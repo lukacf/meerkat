@@ -18847,6 +18847,102 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         );
     }
 
+    /// The session list answers the labels of a session whose run has ended,
+    /// a label filter returns it, and a filter on another value does not. A
+    /// restarted server over the same stores answers the same, and
+    /// `meerkat_resume`, which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_meerkat_sessions_lists_and_filters_a_run_session_by_its_labels() {
+        /// The list under each filter and `meerkat_read` answer `labels` for
+        /// `session_id`, and a filter on another value does not return it.
+        async fn assert_answers(
+            state: &MeerkatMcpState,
+            session_id: &meerkat::SessionId,
+            labels: &Value,
+            stage: &str,
+        ) {
+            let id = session_id.to_string();
+            for (filter, returned) in [
+                (json!({}), true),
+                (json!({"labels": {"org": "acme"}}), true),
+                (json!({"labels": {"org": "acme", "tier": "gold"}}), true),
+                (json!({"labels": {"org": "another"}}), false),
+            ] {
+                let listed = Box::pin(handle_tools_call(state, "meerkat_sessions", &filter))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{stage}: the sessions list answers: {}", err.message)
+                    });
+                let listed = unwrap_payload(listed);
+                let session = listed["sessions"]
+                    .as_array()
+                    .expect("the list holds its sessions")
+                    .iter()
+                    .find(|session| session["session_id"] == id.as_str());
+                assert_eq!(
+                    session.map(|session| &session["labels"]),
+                    returned.then_some(labels),
+                    "{stage}: the list under {filter} {} the session: {listed}",
+                    if returned {
+                        "returns"
+                    } else {
+                        "does not return"
+                    }
+                );
+            }
+            let read = Box::pin(handle_tools_call(
+                state,
+                "meerkat_read",
+                &json!({ "session_id": id }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{stage}: the read answers: {}", err.message));
+            assert_eq!(
+                &unwrap_payload(read)["state"]["labels"],
+                labels,
+                "{stage}: the read answers the session's labels"
+            );
+        }
+
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let labels = json!({"org": "acme", "tier": "gold"});
+        // A restarted test server opens a fresh realm, and a WorkGraph
+        // namespace grant is bound to its realm, so the session leaves
+        // WorkGraph off to stay resumable there.
+        let run_input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "hello",
+            "model": "claude-sonnet-4-5",
+            "provider": "anthropic",
+            "enable_workgraph": false,
+            "labels": labels,
+        }))
+        .expect("run input");
+        let session_id = session_id_of(
+            Box::pin(handle_meerkat_run(&state, run_input, None, None))
+                .await
+                .expect("meerkat_run succeeds"),
+        );
+        assert_answers(&state, &session_id, &labels, "after the run").await;
+
+        drop(state);
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        assert_answers(&state, &session_id, &labels, "a restarted server").await;
+
+        resume_with_client_tools(&state, &session_id, vec![]).await;
+        assert_answers(
+            &state,
+            &session_id,
+            &labels,
+            "resumed without naming labels",
+        )
+        .await;
+    }
+
     #[cfg(feature = "comms")]
     #[tokio::test]
     async fn test_handle_meerkat_run_keep_alive_requires_comms_name() {

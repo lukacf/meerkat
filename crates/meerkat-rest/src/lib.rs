@@ -20856,6 +20856,176 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(payload["text"], "ok");
     }
 
+    /// A session created with labels keeps them: the list answers them after
+    /// its first turn has run, a label filter returns it, a filter on another
+    /// value does not, and its details answer them. A host loaded again over
+    /// the same directory answers the same, and continuing the session there,
+    /// which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_returns_a_session_that_has_run() {
+        async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body)));
+            (status, payload)
+        }
+
+        /// The list, the label filters and the details of `session_id` all
+        /// answer `labels`, and a filter on another value does not return it.
+        async fn assert_answers(app: &Router, session_id: &str, labels: &Value, stage: &str) {
+            let (status, all) = get(app, "/sessions").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {all}");
+            let listed = |payload: &Value| {
+                payload["sessions"].as_array().and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|session| session["session_id"] == session_id)
+                        .map(|session| session["labels"].clone())
+                })
+            };
+            assert_eq!(
+                listed(&all).as_ref(),
+                Some(labels),
+                "{stage}: the list answers the session's labels: {all}"
+            );
+            for filter in ["label=env%3Dtest", "label=team%3Dinfra"] {
+                let (status, filtered) = get(app, &format!("/sessions?{filter}")).await;
+                assert_eq!(status, StatusCode::OK, "{stage}: {filter}: {filtered}");
+                assert_eq!(
+                    listed(&filtered).as_ref(),
+                    Some(labels),
+                    "{stage}: {filter} returns the session: {filtered}"
+                );
+            }
+            let (status, other) = get(app, "/sessions?label=env%3Dprod").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {other}");
+            assert_eq!(
+                listed(&other),
+                None,
+                "{stage}: a filter on another value does not return the session: {other}"
+            );
+            let (status, details) = get(app, &format!("/sessions/{session_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {details}");
+            assert_eq!(
+                &details["labels"], labels,
+                "{stage}: the session's details answer its labels: {details}"
+            );
+        }
+
+        let temp = TempDir::new().unwrap();
+        let labels = json!({"env": "test", "team": "infra"});
+
+        let mut first = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        first.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(first.clone());
+        let (status, created) = rest_post(
+            &app,
+            "/sessions",
+            json!({"prompt": "Reply briefly.", "labels": labels}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the create failed: {created}");
+        assert_eq!(created["text"], "ok", "the create ran its first turn");
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+        assert_answers(&app, &session_id, &labels, "after the first turn").await;
+
+        drop(app);
+        first.shutdown_schedule_host().await;
+        unregister_runtime_sessions_for_shutdown(&first).await;
+        drop(first);
+
+        let mut second = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        second.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(second.clone());
+        assert_answers(&app, &session_id, &labels, "a host loaded again").await;
+
+        // A continue names no labels: the session built again from its
+        // stored record keeps the labels it was created with.
+        let (status, continued) = rest_post(
+            &app,
+            &format!("/sessions/{session_id}/messages"),
+            json!({"session_id": session_id, "prompt": "And once more."}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the continue failed: {continued}");
+        assert_answers(&app, &session_id, &labels, "continued after the restart").await;
+    }
+
+    /// The list reads its `label` query as the repeatable filter it is
+    /// documented as: no pair, one pair, two pairs. A value without `=` is
+    /// the caller's mistake and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_reads_its_label_query() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions", StatusCode::OK),
+            ("/sessions?label=env%3Dprod", StatusCode::OK),
+            (
+                "/sessions?label=env%3Dprod&label=team%3Dinfra",
+                StatusCode::OK,
+            ),
+            (
+                "/sessions?limit=5&label=env%3Dprod&offset=0",
+                StatusCode::OK,
+            ),
+            ("/sessions?label=env", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            } else {
+                assert!(
+                    text.contains("malformed label filter"),
+                    "{uri}: the refusal names the malformed filter: {text}"
+                );
+            }
+        }
+    }
+
     /// A `POST /sessions` whose reasoning effort level the route does not
     /// accept is refused by the session's build, before a session exists:
     /// HTTP 400 with the typed details, which name no created session, and

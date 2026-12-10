@@ -28968,6 +28968,18 @@ auth_profile = "openai_key"
         );
     }
 
+    /// Default build options change nothing of a build: a request that
+    /// carries them is built as one that carries none. The session service
+    /// gives a request default options when it has an entry of its own to
+    /// hand to the build, the labels its create names.
+    #[test]
+    fn default_session_build_options_change_nothing_of_a_build() {
+        let plain = AgentBuildConfig::new("claude-sonnet-4-5");
+        let mut with_defaults = AgentBuildConfig::new("claude-sonnet-4-5");
+        with_defaults.apply_session_build_options(&SessionBuildOptions::default());
+        assert_eq!(format!("{with_defaults:?}"), format!("{plain:?}"));
+    }
+
     /// A build's tool discovery choice survives the deferred-session round
     /// trip through `SessionBuildOptions`. Every member of a mob takes this
     /// hop: its build reaches the factory as the build options of a session

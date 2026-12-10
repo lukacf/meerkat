@@ -4900,6 +4900,10 @@ mod unsent_commit;
 /// order.
 mod token_order;
 
+/// A session's labels are in its catalog entry and in the session slot's
+/// listing, before and after a reopen.
+mod session_labels;
+
 /// A batch unsettled past its retry budget is judged by the reopen alone.
 mod unsettled_budget;
 

@@ -18,7 +18,7 @@ pub(super) struct RunComposition {
     pub(super) session_id: SessionId,
 }
 
-fn a_scripted_model() -> Arc<dyn LlmClient> {
+pub(super) fn a_scripted_model() -> Arc<dyn LlmClient> {
     Arc::new(CapturingLlmClient::new(
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(None)),
@@ -54,6 +54,8 @@ struct RunStack {
     /// Whether the run has the WorkGraph tools; its session records them
     /// as on.
     workgraph_tools: bool,
+    /// The labels the run creates its session under (`rkat run --label`).
+    labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
 fn a_run_stack(scope: &RuntimeScope, persistence: PersistenceBundle) -> RunStack {
@@ -101,10 +103,17 @@ fn a_run_stack_with(
         runtime_adapter,
         sessions,
         workgraph_tools,
+        labels: None,
     }
 }
 
 impl RunStack {
+    /// The run creates its session under `labels`.
+    fn under_labels(mut self, labels: std::collections::BTreeMap<String, String>) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+
     /// Create the run's session and run its first turn.
     async fn one_turn(self, help_run: bool) -> RunComposition {
         let RunStack {
@@ -112,6 +121,7 @@ impl RunStack {
             runtime_adapter,
             sessions,
             workgraph_tools,
+            labels,
         } = self;
         one_turn_in(
             service,
@@ -119,6 +129,7 @@ impl RunStack {
             sessions,
             help_run,
             workgraph_tools,
+            labels,
         )
         .await
     }
@@ -130,6 +141,7 @@ async fn one_turn_in(
     sessions: Arc<dyn meerkat::SessionStore>,
     help_run: bool,
     workgraph_tools: bool,
+    labels: Option<std::collections::BTreeMap<String, String>>,
 ) -> RunComposition {
     let session = Session::new();
     let session_id = session.id().clone();
@@ -164,7 +176,7 @@ async fn one_turn_in(
             initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
             deferred_prompt_policy: DeferredPromptPolicy::Discard,
             build: Some(build),
-            labels: None,
+            labels,
         })
         .await
         .expect("create the session with its first turn deferred");
@@ -240,6 +252,23 @@ pub(super) async fn a_session_an_earlier_process_stored(scope: &RuntimeScope) ->
         .await
         .expect("the realm's persistence opens");
     a_run_with_one_turn(scope, persistence).await.end().await
+}
+
+/// A session an earlier rkat process ran under `labels` (`rkat run --label`)
+/// and stored; that process has ended. Answers the stored session's id.
+pub(super) async fn a_session_an_earlier_process_stored_under_labels(
+    scope: &RuntimeScope,
+    labels: std::collections::BTreeMap<String, String>,
+) -> SessionId {
+    let (_, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    a_run_stack(scope, persistence)
+        .under_labels(labels)
+        .one_turn(false)
+        .await
+        .end()
+        .await
 }
 
 /// A session an earlier rkat process ran with the WorkGraph tools on and

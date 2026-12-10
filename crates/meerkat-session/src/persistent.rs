@@ -66252,4 +66252,592 @@ mod tests {
             );
         }
     }
+
+    /// Rows for the labels a session was created with, through the
+    /// persistent session service. The service's create gives them to the
+    /// build as the session's own metadata entry, so the session's document
+    /// carries them from its first save: the list, a filtered list and a read
+    /// answer them after a run and from a second service over the same
+    /// stores. A build that names none keeps the document's, and a fork
+    /// child starts without its source's.
+    mod session_labels_service {
+        use super::*;
+        use meerkat_core::service::SessionServiceTranscriptEditExt;
+
+        /// Writes the build's initial metadata entries into the session it
+        /// builds, as the agent factory does.
+        struct EntryApplyingBuilder;
+
+        #[async_trait::async_trait]
+        impl SessionAgentBuilder for EntryApplyingBuilder {
+            type Agent = DummyAgent;
+
+            fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+                meerkat_core::SessionCommsIdentityRoot::NotKept
+            }
+
+            async fn build_agent(
+                &self,
+                req: &CreateSessionRequest,
+                event_tx: tokio::sync::mpsc::Sender<meerkat_core::event::AgentEvent>,
+            ) -> Result<Self::Agent, SessionError> {
+                let agent = DummyBuilder.build_agent(req, event_tx).await?;
+                if let Some(build) = req.build.as_ref() {
+                    let mut session = agent
+                        .session
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (key, value) in &build.initial_metadata_entries {
+                        session
+                            .try_set_metadata(key, value.clone())
+                            .map_err(|error| {
+                                SessionError::Agent(AgentError::InternalError(error.to_string()))
+                            })?;
+                    }
+                }
+                Ok(agent)
+            }
+        }
+
+        type Service = PersistentSessionService<EntryApplyingBuilder>;
+        type Stores = (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>);
+
+        fn whole_blob_stores() -> Stores {
+            (
+                Arc::new(MemoryStore::new()),
+                Arc::new(InMemoryRuntimeStore::new()),
+            )
+        }
+
+        fn head_canonical_stores(directory: &tempfile::TempDir) -> Stores {
+            let database_path = directory.path().join("runtime.sqlite3");
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::new(
+                meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&database_path)
+                    .expect("head-canonical runtime store"),
+            );
+            let store: Arc<dyn SessionStore> = Arc::new(
+                meerkat_store::SqliteSessionStore::open(&database_path)
+                    .expect("co-located head-canonical session store"),
+            );
+            (store, runtime_store)
+        }
+
+        /// A service over `stores`: a second one over the same stores is
+        /// what a process started again has.
+        fn service_over(stores: &Stores) -> Service {
+            PersistentSessionService::new(
+                EntryApplyingBuilder,
+                4,
+                Arc::clone(&stores.0),
+                Arc::clone(&stores.1),
+                memory_blob_store(),
+            )
+        }
+
+        fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+
+        fn create_with(labels: Option<&BTreeMap<String, String>>) -> CreateSessionRequest {
+            let mut req = create_request("hello", InitialTurnPolicy::Defer);
+            req.labels = labels.cloned();
+            req
+        }
+
+        /// The labels the list answers for `id`, or `None` when the list
+        /// under `filter` does not return the session.
+        async fn listed_labels(
+            service: &Service,
+            id: &SessionId,
+            filter: Option<&BTreeMap<String, String>>,
+        ) -> Option<BTreeMap<String, String>> {
+            service
+                .list(SessionQuery {
+                    labels: filter.cloned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions")
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.labels)
+        }
+
+        /// The list, a filtered list and the read all answer `named` for
+        /// `id`, and a filter on another value does not return it. Every
+        /// answer is taken before any is judged, so a failure names each
+        /// answer that differs.
+        async fn assert_answers(
+            service: &Service,
+            id: &SessionId,
+            named: &BTreeMap<String, String>,
+            stage: &str,
+        ) {
+            let mut differing = Vec::new();
+            let listed = listed_labels(service, id, None).await;
+            if listed.as_ref() != Some(named) {
+                differing.push(format!("the list answers {listed:?}"));
+            }
+            for (key, value) in named {
+                let this_value = labels(&[(key.as_str(), value.as_str())]);
+                let filtered = listed_labels(service, id, Some(&this_value)).await;
+                if filtered.as_ref() != Some(named) {
+                    differing.push(format!("a filter on {key}={value} answers {filtered:?}"));
+                }
+                let another_value = labels(&[(key.as_str(), "another value")]);
+                if listed_labels(service, id, Some(&another_value))
+                    .await
+                    .is_some()
+                {
+                    differing.push(format!(
+                        "a filter on another value of {key} returns the session"
+                    ));
+                }
+            }
+            let read = service
+                .read(id)
+                .await
+                .expect("read the session")
+                .state
+                .labels;
+            if &read != named {
+                differing.push(format!("the read answers {read:?}"));
+            }
+            assert!(
+                differing.is_empty(),
+                "{stage}: the session's labels are {named:?}, and {}",
+                differing.join("; ")
+            );
+        }
+
+        async fn labels_are_answered_before_and_after_a_run(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            let unlabelled = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+
+            assert_answers(&service, &id, &named, "after the create").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after the first run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after the second run").await;
+
+            assert_eq!(
+                listed_labels(&service, &unlabelled, None).await,
+                Some(BTreeMap::new()),
+                "a session created without labels is listed without any"
+            );
+            assert_eq!(
+                listed_labels(&service, &unlabelled, Some(&labels(&[("env", "test")]))).await,
+                None,
+                "and a label filter does not return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_whole_blob() {
+            labels_are_answered_before_and_after_a_run(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_before_and_after_a_run(head_canonical_stores(&directory)).await;
+        }
+
+        async fn labels_are_answered_by_a_second_service(stores: Stores) {
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let first = service_over(&stores);
+            let id = first
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&first, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            first
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(first);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+
+            // The resume names no labels: the session keeps its document's,
+            // and its live read answers them.
+            let stored = second
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            second
+                .create_session(resume_request(stored))
+                .await
+                .expect("resume the session without naming labels");
+            assert!(
+                second
+                    .has_live_session(&id)
+                    .await
+                    .expect("ask whether the session is live"),
+                "the resume made the session live"
+            );
+            assert_answers(&second, &id, &named, "resumed without naming labels").await;
+            committed_content_turn(&second, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&second, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_whole_blob() {
+            labels_are_answered_by_a_second_service(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_by_a_second_service(head_canonical_stores(&directory)).await;
+        }
+
+        /// A build that names labels gives the session those: they replace
+        /// the labels its document held, through the session's next run and
+        /// for a second service over the same stores.
+        async fn labels_a_resume_names_replace_the_documents(stores: Stores) {
+            let service = service_over(&stores);
+            let first = labels(&[("env", "test")]);
+            let id = service
+                .create_session(create_with(Some(&first)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let renamed = labels(&[("env", "prod"), ("tier", "gold")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(renamed.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under other labels");
+            assert_answers(&service, &id, &renamed, "resumed under other labels").await;
+            assert_eq!(
+                listed_labels(&service, &id, Some(&first)).await,
+                None,
+                "a filter on the labels the session had before does not return it"
+            );
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(
+                &service,
+                &id,
+                &renamed,
+                "after a run of the resumed session",
+            )
+            .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(
+                &second,
+                &id,
+                &renamed,
+                "a second service, the session stored",
+            )
+            .await;
+            assert_eq!(
+                listed_labels(&second, &id, Some(&first)).await,
+                None,
+                "a second service: a filter on the labels the session had before does not \
+                 return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_whole_blob() {
+            labels_a_resume_names_replace_the_documents(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_a_resume_names_replace_the_documents(head_canonical_stores(&directory)).await;
+        }
+
+        /// A session whose document holds no labels (one created without
+        /// any, or stored by a release that kept a session's labels on its
+        /// live handle only) is given labels by a later build that names
+        /// them, and keeps them from then on.
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let id = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            assert!(
+                !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                "the stored document holds no labels"
+            );
+
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(named.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under labels");
+            assert_answers(&service, &id, &named, "resumed under labels").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_whole_blob() {
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A fork child is a session of its own: it starts without its
+        /// source's labels, in its document and in the list, and the source
+        /// keeps its own.
+        async fn a_fork_child_starts_without_its_sources_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the session")
+                .session_id;
+
+            assert_answers(&service, &source, &named, "the source of a fork").await;
+            assert_eq!(
+                listed_labels(&service, &child, None).await,
+                Some(BTreeMap::new()),
+                "the fork child is listed without its source's labels"
+            );
+            for (key, value) in &named {
+                let one_label = labels(&[(key.as_str(), value.as_str())]);
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "a filter on the source's {key}={value} does not return the fork child"
+                );
+            }
+            let stored_child = service
+                .load_authoritative_session(&child)
+                .await
+                .expect("load the fork child")
+                .expect("the fork child is stored");
+            assert!(
+                !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                "the fork child's document holds no labels"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_whole_blob() {
+            a_fork_child_starts_without_its_sources_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_fork_child_starts_without_its_sources_labels(head_canonical_stores(&directory)).await;
+        }
+
+        /// A mob's rule, from the side a kept label would hurt. The attention
+        /// bound to a member is given to the newest session listed under the
+        /// member's `mob_id` and `agent_identity`. After a member's session
+        /// is forked, and before the child is built under labels of its own,
+        /// that session is still the source's: the child is not listed
+        /// under the source member's labels.
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let member = labels(&[
+                ("mob_id", "alpha"),
+                ("agent_identity", "planner"),
+                ("role", "worker"),
+            ]);
+            let source = service
+                .create_session(create_with(Some(&member)))
+                .await
+                .expect("create the member's session")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the member's session")
+                .session_id;
+
+            let mut listed = service
+                .list(SessionQuery {
+                    labels: Some(labels(&[
+                        ("mob_id", "alpha"),
+                        ("agent_identity", "planner"),
+                    ])),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions under the member's labels");
+            // Newest first, as the attention is given.
+            listed.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|summary| &summary.session_id)
+                    .collect::<Vec<_>>(),
+                [&source],
+                "the sessions listed under the member's labels, newest first, are the source \
+                 alone: the fork child {child} is not among them"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_whole_blob()
+         {
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A create that names no labels, or an empty set, writes no labels
+        /// into the session's document.
+        #[tokio::test]
+        async fn a_create_that_names_no_labels_writes_none() {
+            let stores = whole_blob_stores();
+            let service = service_over(&stores);
+            for (named, what) in [
+                (None, "no labels"),
+                (Some(BTreeMap::new()), "an empty set of labels"),
+            ] {
+                let id = service
+                    .create_session(create_with(named.as_ref()))
+                    .await
+                    .expect("create a session")
+                    .session_id;
+                let stored = service
+                    .load_authoritative_session(&id)
+                    .await
+                    .expect("load the stored session")
+                    .expect("the session is stored");
+                assert!(
+                    !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                    "a create that names {what} writes no labels key"
+                );
+                assert_eq!(
+                    listed_labels(&service, &id, None).await,
+                    Some(BTreeMap::new()),
+                    "a create that names {what} is listed without labels"
+                );
+            }
+        }
+    }
 }

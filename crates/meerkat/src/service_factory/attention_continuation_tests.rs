@@ -285,3 +285,182 @@ async fn a_stored_attention_continuation_of_a_stopped_binding_calls_no_model() {
     );
     fixture.service.try_shutdown().await.expect("shutdown");
 }
+
+impl Fixture {
+    /// One more session on the fixture's service, created under `labels`.
+    async fn session_with_labels(
+        &self,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> SessionId {
+        let request = CreateSessionRequest {
+            model: "claude-sonnet-4-5".into(),
+            prompt: "a session of a mob member".into(),
+            injected_context: Vec::new(),
+            system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::default(),
+            build: None,
+            labels: Some(labels.clone()),
+        };
+        Box::pin(crate::surface::materialize_session(
+            &self.service,
+            &self.machine,
+            meerkat_core::Session::new(),
+            request,
+            {
+                let service = self.service.clone();
+                let machine = self.machine.clone();
+                let workgraph_service = self.workgraph_service.clone();
+                move |id| {
+                    crate::surface::default_persistent_executor_with_workgraph_service(
+                        service,
+                        machine,
+                        id,
+                        workgraph_service,
+                    )
+                }
+            },
+        ))
+        .await
+        .expect("materialize a session under labels")
+        .session_id
+    }
+}
+
+/// Attention bound to a mob member is given to one session: the newest of
+/// the sessions that carry the member's labels. An older session of the
+/// member that is still live is given none, so two generations of one
+/// member never both hold the member's attention.
+#[tokio::test]
+async fn attention_bound_to_a_member_goes_to_the_newest_session_with_its_labels() {
+    let fixture = Fixture::new().await;
+    let member = std::collections::BTreeMap::from([
+        ("mob_id".to_string(), "alpha".to_string()),
+        ("agent_identity".to_string(), "planner".to_string()),
+    ]);
+    let older = fixture.session_with_labels(&member).await;
+    // The two sessions are told apart by when they were created.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let newer = fixture.session_with_labels(&member).await;
+
+    // Attention bound to a member lives in that mob's realm.
+    let workgraph_service = crate::WorkGraphService::with_scope(
+        Arc::new(crate::MemoryWorkGraphStore::new()),
+        meerkat_core::mob_realm_id("alpha")
+            .expect("mob realm")
+            .as_str(),
+        crate::WorkNamespace::default(),
+    );
+    workgraph_service
+        .create_goal(crate::GoalCreateRequest {
+            failed_child_join_policy: Default::default(),
+            cancelled_child_join_policy: Default::default(),
+            priority: Default::default(),
+            labels: Default::default(),
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+            evidence_refs: Vec::new(),
+            status: None,
+            realm_id: None,
+            namespace: None,
+            title: "A goal the member is bound to".to_string(),
+            description: None,
+            target: crate::GoalAttentionTarget::Owner {
+                owner_key: crate::WorkOwnerKey::agent("mob/alpha/agent/planner")
+                    .expect("owner key"),
+            },
+            mode: crate::WorkAttentionMode::Coordinate,
+            completion_policy: crate::WorkCompletionPolicy::SelfAttest,
+            delegated_authority: crate::AttentionDelegatedAuthority::AddEvidence,
+            projection_policy: crate::AttentionProjectionPolicy::default(),
+        })
+        .await
+        .expect("create the member-bound goal");
+
+    let mut given = Vec::new();
+    for session_id in [&newer, &older] {
+        let mut request = meerkat_core::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: meerkat_core::ContentInput::Text(String::new()),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::new(
+                meerkat_core::types::HandlingMode::Queue,
+                None,
+                None,
+            ),
+        };
+        crate::surface::inject_workgraph_attention_turn_overlay(
+            fixture.service.as_ref(),
+            Some(&workgraph_service),
+            session_id,
+            &mut request,
+        )
+        .await
+        .expect("prepare the session's turn");
+        given.push(request.runtime.turn_tool_overlay.is_some_and(|overlay| {
+            overlay
+                .dispatch_context
+                .contains_key("workgraph.attention_projection")
+        }));
+    }
+    assert_eq!(
+        given,
+        [true, false],
+        "the newest session of the member is given the member's attention and the older one \
+         is given none: [newest, older] were given {given:?}"
+    );
+    fixture.service.try_shutdown().await.expect("shutdown");
+}
+
+/// An attention target that names a session of a mob member is classified by
+/// the labels the session holds: a stored session that no live actor holds
+/// names its member, as a live one does.
+#[tokio::test]
+async fn a_session_attention_target_of_a_stored_member_session_names_its_member() {
+    use crate::AttentionTargetRealmResolver;
+
+    let fixture = Fixture::new().await;
+    let member = std::collections::BTreeMap::from([
+        ("mob_id".to_string(), "alpha".to_string()),
+        ("agent_identity".to_string(), "planner".to_string()),
+    ]);
+    let session_id = fixture.session_with_labels(&member).await;
+    let sessions: Arc<dyn meerkat_core::SessionService> = fixture.service.clone();
+    let resolver = crate::surface::SessionServiceAttentionRealmResolver::new(sessions);
+    let owner = crate::WorkOwnerKey::mob_agent("alpha", "planner").expect("owner key");
+
+    assert_eq!(
+        resolver
+            .member_owner_key_for_session(&session_id)
+            .await
+            .expect("classify the live session"),
+        Some(owner.clone()),
+        "a live session of the member names the member"
+    );
+
+    fixture
+        .service
+        .discard_live_session(&session_id)
+        .await
+        .expect("stop the live session");
+    assert!(
+        !meerkat_core::SessionService::has_live_session(fixture.service.as_ref(), &session_id)
+            .await
+            .expect("ask whether the session is live"),
+        "no live actor holds the session"
+    );
+    assert_eq!(
+        resolver
+            .member_owner_key_for_session(&session_id)
+            .await
+            .expect("classify the stored session"),
+        Some(owner),
+        "a stored session of the member names the member"
+    );
+    fixture.service.try_shutdown().await.expect("shutdown");
+}

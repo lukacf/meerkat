@@ -7275,15 +7275,28 @@ fn unmasked_resume_divergence(
 /// snapshotted into `SpawnMemberSpec::override_profile` with
 /// `auto_compact_threshold` replaced by the floor, which meerkat-mob lowers
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
-/// compaction-threshold authority). The registry is in-memory only, and the
-/// verb clears the entry when it rebuilds the member without the floor. The
-/// floor itself is persisted all the same: Core journals a spawn's override
-/// profile on the seat's `MemberSpawned` row and replays it at a restart, so
-/// a member seated with the floor builds with it until a later seat is made
-/// without it (the verb's restoring rebuild; a reset; a respawn of an
-/// identity the host's roster declares). A crash mid-verb therefore leaves
-/// the member compacting at the floor after the next boot, with no entry
-/// here.
+/// compaction-threshold authority).
+///
+/// The registry is in-memory only, and only the verb changes an entry. It
+/// clears the entry once the floor is off the member's seat. It keeps the
+/// entry with the removal owed when the call ended without taking the floor
+/// off although it was entitled to, or when a successor on the same session
+/// replaced the member: the verb's next call for the identity asks for that
+/// removal before anything else. It keeps the entry as it is when the call
+/// ended with no right to rebuild the member (its maintenance turn may still
+/// run): later calls are refused until the process ends. A respawn or a
+/// reset of the identity leaves the entry alone, so an owed removal is still
+/// asked for after either.
+///
+/// The floor itself is persisted all the same: Core journals a spawn's
+/// override profile on the seat's `MemberSpawned` row and replays it at a
+/// restart, so a member seated with the floor builds with it until a later
+/// seat is made without it (the verb's restoring rebuild; the seat or the
+/// retirement it asks for when its first rebuild fails; the removal a later
+/// call finishes; a reset; a respawn of an identity the host's roster
+/// declares). A process that ends mid-verb therefore leaves the member
+/// compacting at the floor after the next boot, with no entry here, and
+/// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
 pub struct CompactionFloorRegistry {
     floors: std::sync::Mutex<std::collections::BTreeMap<String, CompactionFloorEntry>>,
@@ -7297,6 +7310,15 @@ struct CompactionFloorEntry {
     floor: std::num::NonZeroU64,
     operation_id: Option<String>,
     apply_to_build: bool,
+    /// The call that seated the floor ended without taking it off again,
+    /// though it was entitled to, or a successor on the same session
+    /// replaced its member: the removal is owed, and the verb's next call
+    /// for the identity asks for it before anything else. An entry that is
+    /// neither armed for a build nor owed belongs to a call still in
+    /// flight, or to one that ended with no right to rebuild the member
+    /// (its turn may still run), and holds the identity until the process
+    /// ends.
+    removal_owed: bool,
 }
 
 pub(crate) struct CompactionFloorChange<'a> {
@@ -7321,8 +7343,59 @@ impl CompactionFloorRegistry {
                     floor,
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: true,
+                    removal_owed: false,
                 },
             );
+    }
+
+    /// Record that the call `operation_id` ended with `floor` possibly
+    /// still on `identity`'s seat, and that taking it off is owed: the
+    /// entry is kept, or made, for the verb's next call for the identity
+    /// ([`Self::owed_removal`]). It lowers no floor into a build.
+    pub(crate) fn owe_removal(
+        &self,
+        identity: &AgentIdentity,
+        operation_id: &str,
+        floor: std::num::NonZeroU64,
+    ) {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                identity.to_string(),
+                CompactionFloorEntry {
+                    floor,
+                    operation_id: Some(operation_id.to_string()),
+                    apply_to_build: false,
+                    removal_owed: true,
+                },
+            );
+    }
+
+    /// The floor an earlier call left on `identity`'s seat and whose
+    /// removal is owed ([`Self::owe_removal`]), if any.
+    pub(crate) fn owed_removal(&self, identity: &AgentIdentity) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed)
+            .map(|entry| entry.floor)
+    }
+
+    /// The removal `identity`'s entry owed is done: the entry goes. An
+    /// entry that owes none stays.
+    pub(crate) fn settle_owed_removal(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if floors
+            .get(identity.as_str())
+            .is_some_and(|entry| entry.removal_owed)
+        {
+            floors.remove(identity.as_str());
+        }
     }
 
     pub(crate) fn finish_owned_build(&self, identity: &AgentIdentity, operation_id: &str) {
@@ -7391,6 +7464,7 @@ impl CompactionFloorRegistry {
                     floor,
                     operation_id: None,
                     apply_to_build: true,
+                    removal_owed: false,
                 },
             )
             .map(|entry| entry.floor)

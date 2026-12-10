@@ -17,8 +17,11 @@ built from the bump commit.
                    repository's release workflow run from main or the tag on a
                    GitHub-hosted runner whose subject names the exact asset
                    with the archive's sha256 (`gh attestation verify`, up to
-                   three attempts) and holds exactly one rkat-rpc binary at its
-                   root, and both
+                   three attempts) and is an archive the SDKs install from:
+                   exactly one rkat-rpc binary at its root and nothing else, as
+                   the SDKs' own reader reads it, within the SDKs' 1 GiB binary
+                   cap (the check every release build job runs on the archives
+                   it packs, scripts/check-release-archive-shape), and both
                    SDK packages carry the tag's version. Then rewrite both
                    pinned-digest modules (archive digest from the manifest,
                    binary digest from the binary inside the verified archive)
@@ -42,7 +45,7 @@ built from the bump commit.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -50,11 +53,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import tomllib
-import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -65,6 +66,18 @@ _spec = importlib.util.spec_from_file_location(
 assert _spec is not None and _spec.loader is not None
 release_assets = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(release_assets)
+
+# The check every release build job runs on the archives it packs. It reads
+# an archive with the SDKs' own reader under the SDKs' binary cap; the stamp
+# asks the same function, so it refuses exactly what a build job refuses and
+# what an SDK would refuse to install from.
+_shape_loader = importlib.machinery.SourceFileLoader(
+    "check_release_archive_shape", str(SCRIPTS / "check-release-archive-shape")
+)
+_shape_spec = importlib.util.spec_from_loader(_shape_loader.name, _shape_loader)
+assert _shape_spec is not None
+archive_shape = importlib.util.module_from_spec(_shape_spec)
+_shape_loader.exec_module(archive_shape)
 
 BINARY = "rkat-rpc"
 PYTHON_MODULE = Path("sdks/python/meerkat/_rkat_rpc_digests.py")
@@ -185,46 +198,20 @@ def read_complete_manifest(release_dir: Path, tag: str, version: str) -> dict[st
     return checksums
 
 
-def _sha256_stream(source) -> str:
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: source.read(1 << 20), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
 def archived_binary_sha256(archive_path: Path, target: str) -> str:
-    """The sha256 of the one rkat-rpc binary at the root of a verified archive."""
-    name = binary_name(target)
-    refusal = StampError(
-        f"{archive_path.name} must hold exactly one regular file {name!r} at its root"
-    )
+    """The sha256 of the one rkat-rpc binary in an archive the SDKs install from.
+
+    Asked of the check every release build job runs on the archives it packs:
+    the SDKs' own reader reads the archive, with the SDKs' binary cap, so the
+    stamp refuses exactly what an SDK would refuse after downloading it: a
+    second member, a nested or extension-headed one, a binary over the cap, a
+    damaged stream.
+    """
+    kind = "zip" if archive_path.name.endswith(".zip") else "tar.gz"
     try:
-        if archive_path.name.endswith(".tar.gz"):
-            with tarfile.open(archive_path, "r:gz") as archive:
-                members = [
-                    member
-                    for member in archive.getmembers()
-                    if PurePosixPath(member.name).name == name
-                ]
-                if len(members) != 1 or members[0].name != name or not members[0].isfile():
-                    raise refusal
-                source = archive.extractfile(members[0])
-                if source is None:
-                    raise refusal
-                with source:
-                    return _sha256_stream(source)
-        with zipfile.ZipFile(archive_path) as archive:
-            entries = [
-                entry
-                for entry in archive.infolist()
-                if PurePosixPath(entry.filename).name == name
-            ]
-            if len(entries) != 1 or entries[0].filename != name or entries[0].is_dir():
-                raise refusal
-            with archive.open(entries[0]) as source:
-                return _sha256_stream(source)
-    except (OSError, tarfile.TarError, zipfile.BadZipFile) as error:
-        raise StampError(f"cannot read {archive_path.name}: {error}") from error
+        return archive_shape.archived_binary_sha256(archive_path, binary_name(target), kind)
+    except archive_shape.ArchiveShapeError as error:
+        raise StampError(str(error)) from error
 
 
 def release_signer_identity(repo: str, tag: str) -> str:

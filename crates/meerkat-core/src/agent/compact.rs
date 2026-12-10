@@ -754,10 +754,63 @@ const REQUEST_BYTE_SAFETY_DENOMINATOR: u64 = 5;
 /// Combined single-walk estimate of transcript pressure in both units the
 /// runtime triggers on: tokens (model context window) and serialized request
 /// bytes (provider request-size cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TranscriptPressure {
     tokens: u64,
     /// Safety-adjusted serialized request size estimate.
     request_bytes: u64,
+}
+
+/// What a compaction check reads of a model boundary projection: how many
+/// rows it holds and what they weigh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundaryMeasures {
+    rows: usize,
+    /// The estimate of the rows, or why they could not be estimated.
+    pressure: Result<TranscriptPressure, String>,
+}
+
+impl BoundaryMeasures {
+    /// The measures of `projection`, a model boundary projection.
+    pub(crate) fn of(projection: &[Message]) -> Self {
+        Self {
+            rows: projection.len(),
+            pressure: estimate_transcript_pressure(projection).map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// The [`BoundaryMeasures`] of the model boundary projection a request was
+/// composed from, with what that projection was a function of.
+///
+/// A compaction check parked at a model call's boundary reads the measures
+/// of the session's model boundary projection, and the request of that call
+/// is composed from the same projection. So the composition measures its
+/// projection for the check, and the check takes the measures while the
+/// session still projects that boundary
+/// ([`crate::session::ModelBoundaryInputs`]). Anything else, and the check
+/// projects for itself.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ComposedBoundaryMeasures {
+    inputs: crate::session::ModelBoundaryInputs,
+    measures: BoundaryMeasures,
+}
+
+impl ComposedBoundaryMeasures {
+    /// The measures of `projection`, the model boundary projection of
+    /// `session` as it stands.
+    pub(crate) fn of(session: &Session, projection: &[Message]) -> Self {
+        Self {
+            inputs: session.model_boundary_inputs(),
+            measures: BoundaryMeasures::of(projection),
+        }
+    }
+
+    /// The measures, when `session` still projects the boundary they were
+    /// taken from.
+    pub(crate) fn for_session(self, session: &Session) -> Option<BoundaryMeasures> {
+        (self.inputs == session.model_boundary_inputs()).then_some(self.measures)
+    }
 }
 
 fn estimate_inline_video_tokens(data: &str) -> u64 {
@@ -833,6 +886,10 @@ fn estimate_content_blocks(blocks: &[crate::types::ContentBlock]) -> (u64, u64) 
 fn estimate_transcript_pressure(
     messages: &[Message],
 ) -> Result<TranscriptPressure, CompactionError> {
+    crate::digest_observability::record_transcript_pass(
+        crate::digest_observability::TranscriptPass::PressureEstimate,
+        messages.len(),
+    );
     let mut tokens: u64 = 0;
     let mut content_bytes: u64 = 0;
     for msg in messages {
@@ -963,14 +1020,36 @@ pub fn build_compaction_context(
     last_compaction_boundary_index: Option<u64>,
     session_boundary_index: u64,
 ) -> CompactionContext {
-    let (estimated_history_tokens, estimated_request_bytes) =
-        match estimate_transcript_pressure(messages) {
-            Ok(pressure) => (pressure.tokens, pressure.request_bytes),
-            Err(err) => {
-                tracing::warn!("failed to estimate history pressure for compaction context: {err}");
-                (0, 0)
-            }
-        };
+    build_compaction_context_from_measures(
+        &BoundaryMeasures::of(messages),
+        last_input_tokens,
+        answered_request,
+        request_context_budget,
+        provider_request_pressure,
+        last_compaction_boundary_index,
+        session_boundary_index,
+    )
+}
+
+/// [`build_compaction_context`] from the measures of the projection instead
+/// of its rows: the context is the same whether the rows are measured here
+/// or were measured where the request was composed from them.
+pub(crate) fn build_compaction_context_from_measures(
+    measures: &BoundaryMeasures,
+    last_input_tokens: u64,
+    answered_request: Option<AnsweredRequestAnchor<'_>>,
+    request_context_budget: Option<crate::ContextBudgetFact>,
+    provider_request_pressure: Option<crate::ProviderRequestPressure>,
+    last_compaction_boundary_index: Option<u64>,
+    session_boundary_index: u64,
+) -> CompactionContext {
+    let (estimated_history_tokens, estimated_request_bytes) = match &measures.pressure {
+        Ok(pressure) => (pressure.tokens, pressure.request_bytes),
+        Err(err) => {
+            tracing::warn!("failed to estimate history pressure for compaction context: {err}");
+            (0, 0)
+        }
+    };
     let projected_input_tokens =
         answered_request.and_then(|anchor| match estimate_tokens(anchor.appended_rows) {
             Ok(appended_tokens) => Some(crate::compact::InputTokenProjection {
@@ -987,7 +1066,7 @@ pub fn build_compaction_context(
 
     CompactionContext {
         last_input_tokens,
-        message_count: messages.len(),
+        message_count: measures.rows,
         estimated_history_tokens,
         estimated_request_bytes,
         request_context_budget,

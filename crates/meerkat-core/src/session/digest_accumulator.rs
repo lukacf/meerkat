@@ -38,6 +38,7 @@
 //! invalidation set cannot silently drift.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
@@ -180,13 +181,66 @@ struct AccumulatorState {
     /// Monotonic count of non-append transcript mutations. Observability for
     /// tests and diagnostics; correctness does not depend on it.
     epoch: u64,
-    /// Accumulator parked across an in-place scan whose mutation verdict is
-    /// not yet known. Never served as a witness while parked.
-    parked: Option<Box<AccumulatorState>>,
+    /// What an in-place scan whose mutation verdict is not yet known set
+    /// aside when it began. Never served as a witness while parked.
+    parked: Option<Box<ParkedScan>>,
+}
+
+/// The witnesses an in-place scan set aside when it began, until the scan
+/// reports what it changed.
+#[derive(Debug, Clone)]
+struct ParkedScan {
+    /// The witnesses of the rows the buffer held when the scan began.
+    witnesses: AccumulatorState,
+    /// The lowest row the scan may change. A scan that never reports (its
+    /// future was dropped) is resolved as one that changed this row.
+    lowest_row: usize,
+}
+
+/// Which rows a transcript buffer holds, as a number unique in this process.
+///
+/// A buffer draws one when it is made and again at every seam that changes a
+/// row, so two buffers answer the same stamp only while one is a clone of
+/// the other and neither has changed a row since. Whoever kept a result
+/// computed from a buffer's rows asks the buffer for its stamp to learn
+/// whether its rows are still those rows, without comparing them.
+///
+/// Neither of the buffer's other answers serves for that. The mutation epoch
+/// counts the non-append mutations of one buffer, so two clones that each
+/// append a different row hold different rows under the same epoch. The
+/// transcript's revision is the digest of the rows, which is the durable
+/// identity this module exists to avoid recomputing: asking for it costs a
+/// pass over the rows whenever no witness covers them.
+///
+/// A stamp is a fact about one buffer in the memory of one process. It is
+/// never stored and never sent, and nothing compares it across processes: a
+/// buffer read back from a store draws a new one, and two buffers that hold
+/// equal rows without being clones answer different stamps.
+///
+/// Nor is its number printed: see the `Debug` impl below.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptRowsStamp(u64);
+
+impl TranscriptRowsStamp {
+    /// A stamp no buffer of this process has answered before.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A stamp prints no number. Two buffers that hold equal rows without being
+/// clones (two sessions decoded from the same stored bytes, for one) answer
+/// different stamps, and whatever holds a stamp, up to a session, prints the
+/// same text for both.
+impl std::fmt::Debug for TranscriptRowsStamp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TranscriptRowsStamp(..)")
+    }
 }
 
 /// Retained SHA-256 midstate over the transcript identity byte stream.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TranscriptDigestAccumulator {
     /// Boxed deliberately: `Session` is embedded in the agent's async state
     /// machine, whose futures compose sizes additively through nesting, so
@@ -199,12 +253,32 @@ pub(crate) struct TranscriptDigestAccumulator {
     /// against a struct that already heap-allocates its transcript, metadata
     /// map and Arc.
     state: Mutex<Box<AccumulatorState>>,
+    /// The stamp of the rows this accumulator stands beside. It lives
+    /// here, behind the buffer's pointer to its accumulator, so that
+    /// `Session` does not grow inline.
+    rows_stamp: TranscriptRowsStamp,
+    /// The stamp the buffer answered when an in-place scan began whose
+    /// verdict is not known yet. A scan that reports no change puts it back.
+    stamp_before_scan: Option<TranscriptRowsStamp>,
+}
+
+impl Default for TranscriptDigestAccumulator {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            rows_stamp: TranscriptRowsStamp::next(),
+            stamp_before_scan: None,
+        }
+    }
 }
 
 impl Clone for TranscriptDigestAccumulator {
     fn clone(&self) -> Self {
         Self {
             state: Mutex::new(self.locked().clone()),
+            // A clone holds the rows its source holds.
+            rows_stamp: self.rows_stamp,
+            stamp_before_scan: self.stamp_before_scan,
         }
     }
 }
@@ -245,8 +319,15 @@ impl TranscriptDigestAccumulator {
         self.locked().epoch
     }
 
+    /// The rows changed, or may have: answer a stamp nothing has read.
+    fn advance_rows_stamp(&mut self) {
+        self.rows_stamp = TranscriptRowsStamp::next();
+        self.stamp_before_scan = None;
+    }
+
     /// Drop every retained midstate and advance the mutation epoch.
     fn invalidate(&mut self) {
+        self.advance_rows_stamp();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         state.stream_a = None;
         state.boundaries.clear();
@@ -265,6 +346,7 @@ impl TranscriptDigestAccumulator {
     /// vector and is deferred to the first digest query). Retained prefix
     /// boundaries survive an append by construction.
     fn extend(&mut self, appended: &[Message]) {
+        self.advance_rows_stamp();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         state.lazy_exact_row_current_count =
             state
@@ -298,9 +380,23 @@ impl TranscriptDigestAccumulator {
         }
     }
 
-    /// Park the accumulator across an in-place scan of unknown outcome.
-    fn begin_in_place_scan(&mut self) {
+    /// Park the accumulator across an in-place scan of unknown outcome that
+    /// changes no row below `lowest_row`.
+    ///
+    /// The scan may change a row at any point, so the buffer answers a new
+    /// stamp from here on. The one it answered is kept for a scan that
+    /// reports no change; a scan that never reports (its future was
+    /// dropped) leaves the new one, and the next scan keeps that.
+    ///
+    /// What an earlier scan parked and never reported on does not outlive
+    /// this call: the buffer resolves such a scan before it begins the next
+    /// one ([`Self::unreported_scan_lowest_row`]), and whatever is still
+    /// parked here is dropped, so that no report can bring it back.
+    fn begin_in_place_scan(&mut self, lowest_row: usize) {
+        self.stamp_before_scan = Some(self.rows_stamp);
+        self.rows_stamp = TranscriptRowsStamp::next();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        state.parked = None;
         if state.stream_a.is_none()
             && state.boundaries.is_empty()
             && state.exact_row_anchor.is_none()
@@ -311,7 +407,7 @@ impl TranscriptDigestAccumulator {
         {
             return;
         }
-        let parked = AccumulatorState {
+        let witnesses = AccumulatorState {
             stream_a: state.stream_a.take(),
             boundaries: std::mem::take(&mut state.boundaries),
             exact_row_anchor: state.exact_row_anchor.take(),
@@ -322,7 +418,25 @@ impl TranscriptDigestAccumulator {
             epoch: state.epoch,
             parked: None,
         };
-        state.parked = Some(Box::new(parked));
+        state.parked = Some(Box::new(ParkedScan {
+            witnesses,
+            lowest_row,
+        }));
+    }
+
+    /// The lowest row a scan that began and never reported may have changed.
+    ///
+    /// A scan is still parked when another begins only if its future was
+    /// dropped between its begin and its report. The buffer resolves it
+    /// from this row on, as that scan's own error return would have, before
+    /// it parks anything for the next scan.
+    fn unreported_scan_lowest_row(&mut self) -> Option<usize> {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .parked
+            .as_ref()
+            .map(|parked| parked.lowest_row)
     }
 
     /// Resolve a parked in-place scan.
@@ -342,6 +456,14 @@ impl TranscriptDigestAccumulator {
     /// WholeBlob mark (no installed prefix); the caller re-marks it at the
     /// post-scan length.
     fn finish_in_place_scan(&mut self, lowest_mutated_index: Option<usize>) -> bool {
+        // A scan that changed nothing leaves the rows the buffer held when
+        // it began, so the buffer answers the stamp it answered then.
+        let stamp_before_scan = self.stamp_before_scan.take();
+        if lowest_mutated_index.is_none()
+            && let Some(stamp) = stamp_before_scan
+        {
+            self.rows_stamp = stamp;
+        }
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let Some(parked) = state.parked.take() else {
             if lowest_mutated_index.is_some() {
@@ -356,18 +478,29 @@ impl TranscriptDigestAccumulator {
             }
             return false;
         };
+        let parked = parked.witnesses;
         if let Some(lowest_mutated_index) = lowest_mutated_index {
             let lazy_whole_blob_lineage = parked.lazy_exact_row_current_count.is_some()
                 && parked.exact_row_anchor.is_none()
                 && parked.exact_row_committed.is_none()
                 && parked.exact_row_current.is_none();
-            state.exact_row_anchor = parked.exact_row_anchor.filter(|anchor| {
-                u64::try_from(lowest_mutated_index).is_ok_and(|index| index >= anchor.row_count())
-            });
-            state.exact_row_committed = parked.exact_row_committed.filter(|committed| {
-                u64::try_from(lowest_mutated_index)
-                    .is_ok_and(|index| index >= committed.row_count())
-            });
+            // A scan that reports held the buffer from its begin on, so
+            // the buffer was given nothing meanwhile. A scan resolved when
+            // the next one begins (its future was dropped) can meet a
+            // boundary the buffer was given since, as an acknowledged
+            // commit installs one. That boundary is of the rows as they
+            // stand: it stays, with its anchor, and what the scan set aside
+            // fills only a buffer that was given none.
+            if state.exact_row_committed.is_none() {
+                state.exact_row_anchor = parked.exact_row_anchor.filter(|anchor| {
+                    u64::try_from(lowest_mutated_index)
+                        .is_ok_and(|index| index >= anchor.row_count())
+                });
+                state.exact_row_committed = parked.exact_row_committed.filter(|committed| {
+                    u64::try_from(lowest_mutated_index)
+                        .is_ok_and(|index| index >= committed.row_count())
+                });
+            }
             state.verified_entry_rows = parked.verified_entry_rows.min(lowest_mutated_index);
             state.epoch = state.epoch.saturating_add(1);
             return lazy_whole_blob_lineage;
@@ -804,7 +937,30 @@ impl TranscriptMessages {
     /// [`Self::finish_in_place_scan`]; an unpaired call (early error return)
     /// leaves the accumulator invalidated.
     pub(crate) fn begin_in_place_scan(&mut self) -> &mut Vec<Message> {
-        self.accumulator.begin_in_place_scan();
+        self.begin_in_place_scan_from(0)
+    }
+
+    /// [`Self::begin_in_place_scan`] for a scan that changes no row below
+    /// `lowest_row`.
+    ///
+    /// A scan that began and never reported (its future was dropped between
+    /// two rows) may have changed any row from its own lowest row on. It is
+    /// resolved here, before this scan parks anything, as its error return
+    /// would have resolved it: an exact durable-row boundary below its
+    /// lowest row is kept, a lineage that was only the lazy WholeBlob mark
+    /// is marked again, and every other witness of the rows before it is
+    /// dropped. So no report of this scan or of a later one brings back a
+    /// witness of rows the unreported scan may have changed.
+    ///
+    /// What the buffer was given since that scan began stands: a boundary
+    /// installed in between, as an acknowledged commit installs one, is of
+    /// the rows as they are, and the resolution leaves it and its anchor in
+    /// place.
+    pub(crate) fn begin_in_place_scan_from(&mut self, lowest_row: usize) -> &mut Vec<Message> {
+        if let Some(unreported) = self.accumulator.unreported_scan_lowest_row() {
+            self.finish_in_place_scan(Some(unreported));
+        }
+        self.accumulator.begin_in_place_scan(lowest_row);
         Arc::make_mut(&mut self.messages)
     }
 
@@ -860,6 +1016,13 @@ impl TranscriptMessages {
     /// Non-append mutation count of this buffer.
     pub(crate) fn mutation_epoch(&self) -> u64 {
         self.accumulator.epoch()
+    }
+
+    /// Which rows this buffer holds ([`TranscriptRowsStamp`]): the same as
+    /// another buffer's only while one is a clone of the other and neither
+    /// changed a row since.
+    pub(crate) fn rows_stamp(&self) -> TranscriptRowsStamp {
+        self.accumulator.rows_stamp
     }
 }
 
@@ -1212,6 +1375,395 @@ mod tests {
         assert_eq!(
             messages.digest().unwrap(),
             super::super::transcript_messages_digest(&messages).unwrap()
+        );
+    }
+
+    /// A scan that never reported is over when the next one begins. It may
+    /// have changed any row, so a later scan that reports no change brings
+    /// back nothing that was parked for it.
+    #[test]
+    fn an_unmutated_scan_after_an_abandoned_one_brings_back_no_witness() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let before = messages.digest().unwrap();
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[2] = user("changed");
+            // No finish call: the scan was dropped here.
+        }
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+
+        let recomputed = super::super::transcript_messages_digest(&messages).unwrap();
+        assert_ne!(before, recomputed, "the abandoned scan changed a row");
+        assert_eq!(
+            messages.digest_witness(),
+            None,
+            "nothing witnesses the rows the abandoned scan left"
+        );
+        assert_eq!(messages.digest().unwrap(), recomputed);
+    }
+
+    /// The scan after an abandoned one reports the lowest row it changed
+    /// itself, which says nothing of the rows the abandoned scan changed:
+    /// no exact row prefix and no verified entry row parked for the
+    /// abandoned scan is kept on that report.
+    #[test]
+    fn a_mutating_scan_after_an_abandoned_one_keeps_nothing_parked_for_it() {
+        let mut messages = TranscriptMessages::from_vec(transcript(4));
+        let anchor = exact_row_prefix(&messages[..2]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor, current));
+        messages.record_verified_entry_rows(4);
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[0] = user("changed inside the anchored prefix");
+            // No finish call: the scan was dropped here.
+        }
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[3] = user("changed after the anchored prefix");
+        }
+        messages.finish_in_place_scan(Some(3));
+
+        for count in [2_usize, 4] {
+            if let Some(answered) = messages.exact_row_prefix_at(count as u64) {
+                assert_eq!(
+                    answered,
+                    exact_row_prefix(&messages[..count]),
+                    "the exact row prefix answered for {count} rows is not the prefix of the \
+                     rows the buffer holds"
+                );
+            }
+        }
+        assert_eq!(
+            messages.verified_entry_row_count(),
+            0,
+            "the abandoned scan changed the first row, so no row is still verified"
+        );
+    }
+
+    /// A scan that never reported is resolved from its own lowest row when
+    /// the next scan begins. A boundary below that row is kept and the
+    /// prefix of all rows is derived from it again; a row verified at or
+    /// above it is not kept, nor a digest witness of the rows before.
+    #[test]
+    fn an_unreported_scan_is_resolved_from_its_own_lowest_row() {
+        let mut messages = TranscriptMessages::from_vec(transcript(4));
+        let anchor = exact_row_prefix(&messages[..2]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor.clone(), current));
+        messages.record_verified_entry_rows(4);
+        let _ = messages.digest().unwrap();
+        {
+            let buffer = messages.begin_in_place_scan_from(2);
+            buffer[2] = user("changed after the anchored prefix");
+            // No finish call: the scan was dropped here.
+        }
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            Some(anchor),
+            "the unreported scan changed no row of the anchored prefix"
+        );
+        assert_eq!(
+            messages.exact_row_prefix_at(4),
+            Some(exact_row_prefix(&messages)),
+            "the prefix of all rows is derived from the kept boundary and the rows after it"
+        );
+        assert_eq!(
+            messages.verified_entry_row_count(),
+            2,
+            "the rows the unreported scan could have changed are not still verified"
+        );
+        assert_eq!(messages.digest_witness(), None);
+        assert_eq!(
+            messages.digest().unwrap(),
+            super::super::transcript_messages_digest(&messages).unwrap()
+        );
+    }
+
+    /// A boundary the buffer is given after a scan was dropped, as an
+    /// acknowledged commit installs one, is of the rows as they stand. The
+    /// next scan's begin resolves the dropped scan and leaves that boundary
+    /// in place. Here the boundary set aside for the dropped scan lay above
+    /// that scan's lowest row: it is gone, and so is the older anchor.
+    #[test]
+    fn a_boundary_installed_after_a_dropped_scan_stands_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(4));
+        let anchor = exact_row_prefix(&messages[..2]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor, current));
+        {
+            let buffer = messages.begin_in_place_scan_from(2);
+            buffer[2] = user("changed after the anchored prefix");
+            // No finish call: the scan was dropped here.
+        }
+        let installed = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_prefix(installed.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the boundary installed after the dropped scan is still the committed one"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(installed));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the anchor set aside for the dropped scan does not come back beside it"
+        );
+    }
+
+    /// The same where the boundary set aside for the dropped scan lay below
+    /// that scan's lowest row: the resolution would keep it, and it does
+    /// not take the place of the boundary installed since.
+    #[test]
+    fn a_boundary_installed_after_a_dropped_scan_is_not_replaced_by_an_older_one() {
+        let mut messages = TranscriptMessages::from_vec(transcript(2));
+        assert!(messages.install_exact_row_prefix(exact_row_prefix(&messages)));
+        messages.push(user("third"));
+        messages.push(user("fourth"));
+        assert_eq!(messages.committed_row_prefix_count(), Some(2));
+        {
+            let buffer = messages.begin_in_place_scan_from(2);
+            buffer[2] = user("changed after the committed boundary");
+            // No finish call: the scan was dropped here.
+        }
+        let installed = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_prefix(installed.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the boundary installed after the dropped scan is still the committed one"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(installed));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the older boundary does not come back beside it"
+        );
+    }
+
+    /// A lineage the buffer is given after a scan was dropped, with its
+    /// anchor below its current prefix, stands through the resolution in the
+    /// same way: the anchor and the committed boundary are the installed
+    /// ones. The buffer held no committed boundary when the lineage came
+    /// (the one it had was set aside for the dropped scan), so the lineage's
+    /// current prefix became the committed one, as it does for a buffer
+    /// that never held one.
+    #[test]
+    fn a_lineage_installed_after_a_dropped_scan_stands_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(2));
+        assert!(messages.install_exact_row_prefix(exact_row_prefix(&messages)));
+        messages.push(user("third"));
+        messages.push(user("fourth"));
+        assert_eq!(messages.committed_row_prefix_count(), Some(2));
+        {
+            let buffer = messages.begin_in_place_scan_from(3);
+            buffer[3] = user("changed after the committed boundary");
+            // No finish call: the scan was dropped here.
+        }
+        let anchor = exact_row_prefix(&messages[..3]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor.clone(), current.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.exact_row_prefix_at(3),
+            Some(anchor),
+            "the anchor installed after the dropped scan is still the anchor"
+        );
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the lineage's current prefix is still the committed boundary"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(current));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the older boundary does not come back beside them"
+        );
+    }
+
+    /// A digest taken after a scan was dropped is of the rows as they
+    /// stand, and the next scan's begin leaves its witness in place: a
+    /// scan that then reports no change answers it without a recomputation.
+    #[test]
+    fn a_digest_taken_after_a_dropped_scan_stays_a_witness_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let _ = messages.digest().unwrap();
+        {
+            let buffer = messages.begin_in_place_scan_from(1);
+            buffer[1] = user("changed");
+            // No finish call: the scan was dropped here.
+        }
+        let taken = messages.digest().unwrap();
+        assert_eq!(
+            taken,
+            super::super::transcript_messages_digest(&messages).unwrap()
+        );
+
+        let _ = messages.begin_in_place_scan_from(3);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(messages.digest_witness(), Some(taken));
+    }
+
+    /// The accumulator by itself drops what a scan parked and never
+    /// reported on when the next scan begins, whoever calls it: a report of
+    /// no change then has nothing to bring back.
+    #[test]
+    fn the_accumulator_drops_what_an_unreported_scan_parked_when_the_next_begins() {
+        let messages = transcript(3);
+        let mut accumulator = TranscriptDigestAccumulator::default();
+        let before = accumulator.digest(&messages).unwrap();
+        assert_eq!(accumulator.witness(&messages), Some(before));
+
+        accumulator.begin_in_place_scan(0);
+        // No report: the scan was dropped here.
+        accumulator.begin_in_place_scan(0);
+        assert!(!accumulator.finish_in_place_scan(None));
+
+        assert_eq!(accumulator.witness(&messages), None);
+    }
+
+    /// A buffer answers a stamp no earlier rows answered at every seam
+    /// that changes a row, and the stamp it answered before a scan once
+    /// that scan reports no change.
+    #[test]
+    fn rows_stamp_changes_with_every_row_change_and_survives_an_unmutated_scan() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let mut seen = vec![messages.rows_stamp()];
+        let mut changed = |messages: &TranscriptMessages, seam: &str| {
+            let stamp = messages.rows_stamp();
+            assert!(
+                !seen.contains(&stamp),
+                "{seam} answers a stamp no earlier rows answered"
+            );
+            seen.push(stamp);
+        };
+
+        messages.push(user("appended"));
+        changed(&messages, "an append");
+        messages.extend_batch(vec![user("a"), user("b")]);
+        changed(&messages, "a batch append");
+        messages.replace(transcript(2));
+        changed(&messages, "a replacement");
+        messages.mutate_in_place()[0] = user("rewritten");
+        changed(&messages, "an in-place rewrite");
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[1] = user("scanned");
+        }
+        messages.finish_in_place_scan(Some(1));
+        changed(&messages, "a scan that changed a row");
+        assert!(messages.remove_row(0).is_some());
+        changed(&messages, "a removal");
+
+        // An empty batch appends nothing.
+        let before = messages.rows_stamp();
+        messages.extend_batch(Vec::new());
+        assert_eq!(messages.rows_stamp(), before);
+
+        // While a scan's verdict is open the buffer answers another
+        // stamp; a scan that reports no change puts the earlier one back.
+        let _ = messages.begin_in_place_scan();
+        assert_ne!(messages.rows_stamp(), before);
+        messages.finish_in_place_scan(None);
+        assert_eq!(messages.rows_stamp(), before);
+    }
+
+    /// A scan that never reported (its future was dropped) may have changed
+    /// a row. The buffer keeps the stamp that scan was given, a later
+    /// scan that changes nothing keeps it too, and neither puts back the
+    /// stamp of the rows before the first scan.
+    #[test]
+    fn an_abandoned_scan_never_puts_back_the_stamp_of_the_rows_before_it() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let before = messages.rows_stamp();
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[2] = user("changed");
+        }
+        let abandoned = messages.rows_stamp();
+        assert_ne!(abandoned, before);
+
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+        assert_eq!(messages.rows_stamp(), abandoned);
+    }
+
+    /// A clone answers its source's stamp while both hold the same rows.
+    /// Two clones that each append a different row hold different rows
+    /// under the same mutation epoch and the same length: their stamps
+    /// differ from each other and from the rows they were cloned at.
+    #[test]
+    fn clones_share_a_rows_stamp_until_one_changes_a_row() {
+        let source = TranscriptMessages::from_vec(transcript(3));
+        let mut left = source.clone();
+        let mut right = source.clone();
+        assert_eq!(left.rows_stamp(), source.rows_stamp());
+        assert_eq!(right.rows_stamp(), source.rows_stamp());
+
+        left.push(user("left"));
+        right.push(user("right"));
+        assert_eq!(
+            left.mutation_epoch(),
+            right.mutation_epoch(),
+            "an append moves no epoch"
+        );
+        assert_eq!(left.len(), right.len());
+        assert_ne!(left.rows_stamp(), right.rows_stamp());
+        assert_ne!(left.rows_stamp(), source.rows_stamp());
+        assert_ne!(right.rows_stamp(), source.rows_stamp());
+
+        // Buffers made from equal rows are not clones: each draws its own.
+        assert_ne!(
+            TranscriptMessages::from_vec(transcript(3)).rows_stamp(),
+            TranscriptMessages::from_vec(transcript(3)).rows_stamp()
+        );
+        assert_ne!(
+            TranscriptMessages::default().rows_stamp(),
+            TranscriptMessages::default().rows_stamp()
+        );
+    }
+
+    /// A stamp is a fact of one buffer in one process and no part of what a
+    /// session prints. Two sessions decoded from the same stored bytes hold
+    /// two stamps and print the same Debug text.
+    #[test]
+    fn two_sessions_decoded_from_the_same_bytes_print_the_same_debug_text() {
+        let mut stored = crate::Session::new();
+        stored.push(user("the first row"));
+        stored.push(user("the second row"));
+        let document = serde_json::to_vec(&stored).unwrap();
+        let first = crate::Session::decode_whole_blob_document(&document).unwrap();
+        let second = crate::Session::decode_whole_blob_document(&document).unwrap();
+        assert_ne!(
+            first.session().transcript_rows_stamp(),
+            second.session().transcript_rows_stamp(),
+            "two buffers made in one process answer two stamps"
+        );
+
+        assert_eq!(
+            format!("{:?}", first.session()),
+            format!("{:?}", second.session()),
+            "equal documents print equal text"
         );
     }
 

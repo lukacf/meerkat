@@ -1,9 +1,13 @@
-"""A run of this suite leaves nothing under the caller's homes.
+"""A run of this suite that is given its gateway leaves nothing under the
+caller's homes.
 
 ``conftest.py`` gives the process of a run homes of its own before a test
 module is imported (``run_homes``). Every gateway a row starts takes them,
 and keeps its sessions' comms key pairs under them: before, a run left the
-key pairs of its gateways under the caller's home.
+key pairs of its gateways under the caller's home. With no gateway named,
+the lookup of a built one still asks the Cargo wrappers under the caller's
+homes, and the repository's wrapper makes its lane directory there
+(``gateway_lookup``).
 
 - Three rows without a gateway: the process's homes are the run's own; the
   lookup of a built gateway still reads the caller's homes, and a home a row

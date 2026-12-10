@@ -7,8 +7,9 @@
 // it homes of its own (tests/own-homes.ts). This runner gives every test
 // process an empty temporary home in place of the caller's, as the gateway
 // check does (scripts/productization.cjs), and fails when a test leaves
-// anything in it. So nothing a run starts writes under the caller's home,
-// and a file that starts a gateway without homes of its own fails here.
+// anything in it. So a gateway that a test starts with its process's
+// environment writes under the run's home and not under the caller's, and a
+// file that starts one without homes of its own fails here.
 //
 // usage: node scripts/run-tests.cjs [flags of node --test] [test files]
 // With no test file named, every tests/*.test.ts is run.

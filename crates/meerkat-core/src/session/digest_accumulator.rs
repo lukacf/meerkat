@@ -38,6 +38,7 @@
 //! invalidation set cannot silently drift.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
@@ -185,8 +186,38 @@ struct AccumulatorState {
     parked: Option<Box<AccumulatorState>>,
 }
 
+/// Which rows a transcript buffer holds, as a number unique in this process.
+///
+/// A buffer draws one when it is made and again at every seam that changes a
+/// row, so two buffers answer the same stamp only while one is a clone of
+/// the other and neither has changed a row since. Whoever kept a result
+/// computed from a buffer's rows asks the buffer for its stamp to learn
+/// whether its rows are still those rows, without comparing them.
+///
+/// Neither of the buffer's other answers serves for that. The mutation epoch
+/// counts the non-append mutations of one buffer, so two clones that each
+/// append a different row hold different rows under the same epoch. The
+/// transcript's revision is the digest of the rows, which is the durable
+/// identity this module exists to avoid recomputing: asking for it costs a
+/// pass over the rows whenever no witness covers them.
+///
+/// A stamp is a fact about one buffer in the memory of one process. It is
+/// never stored and never sent, and nothing compares it across processes: a
+/// buffer read back from a store draws a new one, and two buffers that hold
+/// equal rows without being clones answer different stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptRowsStamp(u64);
+
+impl TranscriptRowsStamp {
+    /// A stamp no buffer of this process has answered before.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Retained SHA-256 midstate over the transcript identity byte stream.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TranscriptDigestAccumulator {
     /// Boxed deliberately: `Session` is embedded in the agent's async state
     /// machine, whose futures compose sizes additively through nesting, so
@@ -199,12 +230,32 @@ pub(crate) struct TranscriptDigestAccumulator {
     /// against a struct that already heap-allocates its transcript, metadata
     /// map and Arc.
     state: Mutex<Box<AccumulatorState>>,
+    /// The stamp of the rows this accumulator stands beside. It lives
+    /// here, behind the buffer's pointer to its accumulator, so that
+    /// `Session` does not grow inline.
+    rows_stamp: TranscriptRowsStamp,
+    /// The stamp the buffer answered when an in-place scan began whose
+    /// verdict is not known yet. A scan that reports no change puts it back.
+    stamp_before_scan: Option<TranscriptRowsStamp>,
+}
+
+impl Default for TranscriptDigestAccumulator {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            rows_stamp: TranscriptRowsStamp::next(),
+            stamp_before_scan: None,
+        }
+    }
 }
 
 impl Clone for TranscriptDigestAccumulator {
     fn clone(&self) -> Self {
         Self {
             state: Mutex::new(self.locked().clone()),
+            // A clone holds the rows its source holds.
+            rows_stamp: self.rows_stamp,
+            stamp_before_scan: self.stamp_before_scan,
         }
     }
 }
@@ -245,8 +296,15 @@ impl TranscriptDigestAccumulator {
         self.locked().epoch
     }
 
+    /// The rows changed, or may have: answer a stamp nothing has read.
+    fn advance_rows_stamp(&mut self) {
+        self.rows_stamp = TranscriptRowsStamp::next();
+        self.stamp_before_scan = None;
+    }
+
     /// Drop every retained midstate and advance the mutation epoch.
     fn invalidate(&mut self) {
+        self.advance_rows_stamp();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         state.stream_a = None;
         state.boundaries.clear();
@@ -265,6 +323,7 @@ impl TranscriptDigestAccumulator {
     /// vector and is deferred to the first digest query). Retained prefix
     /// boundaries survive an append by construction.
     fn extend(&mut self, appended: &[Message]) {
+        self.advance_rows_stamp();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         state.lazy_exact_row_current_count =
             state
@@ -299,7 +358,14 @@ impl TranscriptDigestAccumulator {
     }
 
     /// Park the accumulator across an in-place scan of unknown outcome.
+    ///
+    /// The scan may change a row at any point, so the buffer answers a new
+    /// stamp from here on. The one it answered is kept for a scan that
+    /// reports no change; a scan that never reports (its future was
+    /// dropped) leaves the new one, and the next scan keeps that.
     fn begin_in_place_scan(&mut self) {
+        self.stamp_before_scan = Some(self.rows_stamp);
+        self.rows_stamp = TranscriptRowsStamp::next();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         if state.stream_a.is_none()
             && state.boundaries.is_empty()
@@ -342,6 +408,14 @@ impl TranscriptDigestAccumulator {
     /// WholeBlob mark (no installed prefix); the caller re-marks it at the
     /// post-scan length.
     fn finish_in_place_scan(&mut self, lowest_mutated_index: Option<usize>) -> bool {
+        // A scan that changed nothing leaves the rows the buffer held when
+        // it began, so the buffer answers the stamp it answered then.
+        let stamp_before_scan = self.stamp_before_scan.take();
+        if lowest_mutated_index.is_none()
+            && let Some(stamp) = stamp_before_scan
+        {
+            self.rows_stamp = stamp;
+        }
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let Some(parked) = state.parked.take() else {
             if lowest_mutated_index.is_some() {
@@ -861,6 +935,13 @@ impl TranscriptMessages {
     pub(crate) fn mutation_epoch(&self) -> u64 {
         self.accumulator.epoch()
     }
+
+    /// Which rows this buffer holds ([`TranscriptRowsStamp`]): the same as
+    /// another buffer's only while one is a clone of the other and neither
+    /// changed a row since.
+    pub(crate) fn rows_stamp(&self) -> TranscriptRowsStamp {
+        self.accumulator.rows_stamp
+    }
 }
 
 #[cfg(test)]
@@ -1212,6 +1293,107 @@ mod tests {
         assert_eq!(
             messages.digest().unwrap(),
             super::super::transcript_messages_digest(&messages).unwrap()
+        );
+    }
+
+    /// A buffer answers a stamp no earlier rows answered at every seam
+    /// that changes a row, and the stamp it answered before a scan once
+    /// that scan reports no change.
+    #[test]
+    fn rows_stamp_changes_with_every_row_change_and_survives_an_unmutated_scan() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let mut seen = vec![messages.rows_stamp()];
+        let mut changed = |messages: &TranscriptMessages, seam: &str| {
+            let stamp = messages.rows_stamp();
+            assert!(
+                !seen.contains(&stamp),
+                "{seam} answers a stamp no earlier rows answered"
+            );
+            seen.push(stamp);
+        };
+
+        messages.push(user("appended"));
+        changed(&messages, "an append");
+        messages.extend_batch(vec![user("a"), user("b")]);
+        changed(&messages, "a batch append");
+        messages.replace(transcript(2));
+        changed(&messages, "a replacement");
+        messages.mutate_in_place()[0] = user("rewritten");
+        changed(&messages, "an in-place rewrite");
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[1] = user("scanned");
+        }
+        messages.finish_in_place_scan(Some(1));
+        changed(&messages, "a scan that changed a row");
+        assert!(messages.remove_row(0).is_some());
+        changed(&messages, "a removal");
+
+        // An empty batch appends nothing.
+        let before = messages.rows_stamp();
+        messages.extend_batch(Vec::new());
+        assert_eq!(messages.rows_stamp(), before);
+
+        // While a scan's verdict is open the buffer answers another
+        // stamp; a scan that reports no change puts the earlier one back.
+        let _ = messages.begin_in_place_scan();
+        assert_ne!(messages.rows_stamp(), before);
+        messages.finish_in_place_scan(None);
+        assert_eq!(messages.rows_stamp(), before);
+    }
+
+    /// A scan that never reported (its future was dropped) may have changed
+    /// a row. The buffer keeps the stamp that scan was given, a later
+    /// scan that changes nothing keeps it too, and neither puts back the
+    /// stamp of the rows before the first scan.
+    #[test]
+    fn an_abandoned_scan_never_puts_back_the_stamp_of_the_rows_before_it() {
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        let before = messages.rows_stamp();
+        {
+            let buffer = messages.begin_in_place_scan();
+            buffer[2] = user("changed");
+        }
+        let abandoned = messages.rows_stamp();
+        assert_ne!(abandoned, before);
+
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+        assert_eq!(messages.rows_stamp(), abandoned);
+    }
+
+    /// A clone answers its source's stamp while both hold the same rows.
+    /// Two clones that each append a different row hold different rows
+    /// under the same mutation epoch and the same length: their stamps
+    /// differ from each other and from the rows they were cloned at.
+    #[test]
+    fn clones_share_a_rows_stamp_until_one_changes_a_row() {
+        let source = TranscriptMessages::from_vec(transcript(3));
+        let mut left = source.clone();
+        let mut right = source.clone();
+        assert_eq!(left.rows_stamp(), source.rows_stamp());
+        assert_eq!(right.rows_stamp(), source.rows_stamp());
+
+        left.push(user("left"));
+        right.push(user("right"));
+        assert_eq!(
+            left.mutation_epoch(),
+            right.mutation_epoch(),
+            "an append moves no epoch"
+        );
+        assert_eq!(left.len(), right.len());
+        assert_ne!(left.rows_stamp(), right.rows_stamp());
+        assert_ne!(left.rows_stamp(), source.rows_stamp());
+        assert_ne!(right.rows_stamp(), source.rows_stamp());
+
+        // Buffers made from equal rows are not clones: each draws its own.
+        assert_ne!(
+            TranscriptMessages::from_vec(transcript(3)).rows_stamp(),
+            TranscriptMessages::from_vec(transcript(3)).rows_stamp()
+        );
+        assert_ne!(
+            TranscriptMessages::default().rows_stamp(),
+            TranscriptMessages::default().rows_stamp()
         );
     }
 

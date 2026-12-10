@@ -22,11 +22,14 @@ import uuid
 
 from .projects import DraftConflict
 from .deployment_deadlines import (UNREPORTED_GATEWAY_SHUTDOWN_HORIZON_MS, USER_SERVICE_STOP_TIMEOUT, SERVICE_STOP_COMMAND_MARGIN,
-                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, reported_gateway_horizon,
+                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, followed_startup_steps, reported_gateway_horizon,
                                    service_stop_budgets, shutdown_budget)
 
 SERVICE_TIMEOUT = 60
 SERVICE_UPDATE_TIMEOUT = 1200
+# What may suspend an update's budgets, in all: a service that reports pending
+# admission, and a service whose worker follows the startup steps of its
+# application, each for as long as its own fresh report says.
 SERVICE_PENDING_MAX_WAIT = 1200
 SERVICE_START_TIMEOUT = 270
 UPDATE_STARTUP_PROTOCOL = 1
@@ -1384,22 +1387,30 @@ async def update_background(directory, manager, mode, *, update_id, update_selec
                 instance, attempt = current.get("service_instance_id"), current.get("startup_attempt_id")
                 health = current.get("startup_console_health") or {}
                 manager_observation = observed.get("service_observation") or {}
-                pending = (observed.get("status") == "starting" and observed.get("health") == "pending"
-                    and observed.get("process_live") is True
+                fresh_service = (observed.get("status") == "starting"
                     and manager_observation.get("owned") is True
                     and manager_observation.get("state") in {"running", "active"}
                     and manager_observation.get("pid") == current.get("service_supervisor_pid")
                     and instance and instance != previous_instance and attempt and attempt != previous_attempt
                     and current.get("service_cleanup_confirmed") is False
-                    and _service_health_current(current, observed)
+                    and _service_health_current(current, observed))
+                pending = (fresh_service and observed.get("health") == "pending"
+                    and observed.get("process_live") is True
                     and fresh_pending_admission(current) is not None)
+                # The fresh service's worker follows the startup steps of its
+                # application, and its own wait for the next one still runs.
+                # That worker ends a start that is silent or too long; this
+                # wait is suspended meanwhile, as for pending admission and
+                # within the same cumulative cap.
+                following = fresh_service and followed_startup_steps(current) is not None
                 checked_at = asyncio.get_running_loop().time()
                 suspended = self.pending_suspended + (checked_at - pending_since if pending_since is not None else 0.0)
-                pause = pending and suspended < self.pending_limit
+                pause = (pending or following) and suspended < self.pending_limit
                 if pause and pending_since is None:
                     remaining = update_deadline.when() - checked_at
                     if remaining <= 0 or checked_at >= deadline:
-                        raise TimeoutError("The update startup deadline expired before admission recovery was observed.")
+                        raise TimeoutError("The update startup deadline expired before admission recovery was observed." if pending
+                            else "The update startup deadline expired before the application's startup steps were observed.")
                     # Fresh pending frames may suspend the normal budgets,
                     # within one cumulative cap across this transaction.
                     # Even a parked manager query remains bounded overall.

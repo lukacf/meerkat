@@ -400,21 +400,50 @@ seconds for the whole start:
 The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.
 ```
 
-A package built by an earlier Forge reports no steps. So does a package
-started from a terminal by its own commands, whatever Forge built it: its
-`start` command does not follow steps, and its limits are these. The
-installed package waits 240 seconds for the application and then says, in
-its own words:
+A package built by an earlier Forge reports no steps.
+
+A package installed as a background service by its own commands follows the
+same steps, with the same two limits and the same stretch without a silence
+limit. Its service prints each step into its own log and ends a start with
+the sentences above. For an application that reports no step it waits 240
+seconds and then says, in its own words:
 
 ```text
 Native startup did not report readiness before exit or the time limit.
 ```
 
-The package's own `start` command waits 250 seconds for a background
-service and then prints:
+The package's own `start` and `restart` commands print each step while they
+wait, and until the application is ready `status` shows the last one as
+`startup`. A command without steps waits 250 seconds. Each step gives the
+command 250 seconds more, to at most 1,210 seconds; while the agent runtime
+starts it waits for all of those, as the service does. When its wait ends it
+prints the sentence every `start` had, and the last step if there was one:
 
 ```text
-The service has not reported verified native readiness. Its owned unit remains available for status or stop.
+The service has not reported verified native readiness. Its owned unit remains available for status or stop. Its last reported startup step: Starting the agent runtime.
+```
+
+The service manager starts a service again 30 seconds after a start that
+failed. The command follows the first start that reports a step. Once that
+start has ended without readiness the command waits no longer than a command
+without steps, 250 seconds from when it began, so a service that keeps
+failing does not hold it. The service keeps trying, and `status` shows where
+it is.
+
+A package run in the foreground by `bash start.sh` has no service around it:
+the two limits do not apply to it, and it reports no steps.
+
+When Forge updates an application that runs as a background service, it
+waits 270 seconds for the new version's start and gives the whole update
+1,200 seconds. A start that reports steps suspends both for as long as its
+own two limits allow it, to at most 1,200 seconds in one update (agents
+whose admission is still pending suspend them too, within the same 1,200
+seconds). When the start fails, or the 270 seconds end with no step and no
+readiness, Forge puts the previous version back and the update's record
+holds the reason, for a wait that ended:
+
+```text
+The owned background service did not supply fresh native startup and authenticated Console health in time.
 ```
 
 Forge can also give the application's gateway a limit of its own, counted

@@ -13,6 +13,7 @@ import uuid
 import pytest
 
 from launchkit.deployment import DeploymentService, now, read_receipt, update_receipt
+from launchkit import deployment_deadlines
 from launchkit import deployment_service as services
 from launchkit import deployment_updates as updates
 from launchkit.deployment_worker import Redactor, Supervisor, read_settings
@@ -35,6 +36,8 @@ class FakeManager:
         self.block = asyncio.Event()
         # The horizon the fresh service worker's application reports at readiness.
         self.reported_horizon = None
+        # Seconds the fresh service worker's own wait for a startup step still runs.
+        self.step_wait = 1200
 
     async def observe(self, service):
         services.verify_service(self.directory, read_receipt(self.directory))
@@ -91,6 +94,13 @@ class FakeManager:
                           console_url=None, health_checked_at=now(), startup_console_health=None,
                           bootstrap=payload["bootstrap"],
                           admission_health={"attempt_id": attempt, **payload["admission"]})
+        elif behavior == "following":
+            # The fresh service's worker follows the startup steps of its
+            # application: the step it journalled last, and how long its own
+            # wait for the next one still runs.
+            change.update(status="starting", detail="Starting the agent runtime.", startup_console_health=None,
+                          bootstrap=None,
+                          startup_steps=deployment_deadlines.startup_steps_record(attempt, 3, self.step_wait))
         update_receipt(self.directory, **change)
         self.attempts.append({key: change[key] for key in ("service_instance_id", "startup_attempt_id")})
         if behavior == "failed":
@@ -384,6 +394,133 @@ async def test_pending_update_is_bounded_and_rolls_back(background, monkeypatch,
         # pending adds at most the cap to its deadline, so the candidate gets at
         # most this many observations. Slow I/O can only lower the count.
         assert candidate_observations <= int((services.SERVICE_START_TIMEOUT + services.SERVICE_PENDING_MAX_WAIT) / .2) + 2
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+
+
+async def test_update_waits_for_a_start_whose_worker_follows_startup_steps(background, monkeypatch, unflushed_writes):
+    service, directory, target, old, private, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", 2)
+    # The update budget also pays for the work before the candidate starts.
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 3.5)
+    manager.behaviors = ["following"]
+    task = asyncio.create_task(services.update_background(directory, manager, "update", update_id=identity))
+    try:
+        await asyncio.wait_for(manager.started.wait(), 30)
+        following = read_receipt(directory)
+        # The worker's own wait suspends both budgets, as pending admission
+        # does: the start budget and the update budget both pass meanwhile.
+        await asyncio.sleep(services.SERVICE_UPDATE_TIMEOUT + .15)
+        assert not task.done(), "A start whose worker follows its steps is not an update timeout"
+        waiting = read_receipt(directory)
+        assert waiting["status"] == "starting" and waiting["startup_steps"] == following["startup_steps"]
+        assert not waiting.get("update_service_verification") and waiting["console_url"] is None
+        assert manager.stops == [] and len(manager.starts) == 1
+        attempt = waiting["startup_attempt_id"]
+        # The worker reaches readiness: its record ends and health passes.
+        update_receipt(directory, status="running", startup_steps=None,
+            bootstrap={"complete": True, "ready": True, "counts": {"broken": 0},
+                       "identities": {"lead:main": {"state": "active"}}},
+            startup_console_health={"attempt_id": attempt, "status": "pass"})
+        await asyncio.wait_for(task, 30)
+        result = read_receipt(directory)
+        assert result["update"]["status"] == "completed"
+        assert result["update_service_verification"]["startup_attempt_id"] == attempt
+        assert result["build_id"] == service.implementation.identity and result["health"] == "ready"
+        assert (target / ".env").read_bytes() == private
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("fault", ["another-attempt", "wait-ran-out", "wait-past-a-whole-start", "no-count",
+                                   "naive-time", "not-a-record", "reused-instance", "failed-manager", "foreign-pid"])
+async def test_a_step_record_that_is_not_current_cannot_suspend_the_update(background, monkeypatch, fault):
+    service, directory, _, old, _, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .15)
+    manager.behaviors = ["following", "ready"]
+    original_start = manager.start
+
+    async def altered_start(definition):
+        observed = await original_start(definition)
+        if len(manager.starts) == 1:
+            record = read_receipt(directory)["startup_steps"]
+            if fault == "another-attempt":
+                update_receipt(directory, startup_steps={**record, "attempt_id": "previous-startup"})
+            elif fault == "wait-ran-out":
+                update_receipt(directory, startup_steps={**record, "waits_until": "2000-01-01T00:00:00+00:00"})
+            elif fault == "wait-past-a-whole-start":
+                update_receipt(directory, startup_steps=deployment_deadlines.startup_steps_record(
+                    record["attempt_id"], 3, 1260))
+            elif fault == "no-count":
+                update_receipt(directory, startup_steps={**record, "count": 0})
+            elif fault == "naive-time":
+                update_receipt(directory, startup_steps={**record, "waits_until": record["waits_until"][:-6]})
+            elif fault == "not-a-record":
+                update_receipt(directory, startup_steps={**record, "note": "text"})
+            elif fault == "reused-instance":
+                update_receipt(directory, service_instance_id="previous-instance")
+            elif fault == "failed-manager":
+                manager.observation["state"] = "failed"
+            else:
+                manager.observation["pid"] += 999
+        return observed
+
+    monkeypatch.setattr(manager, "start", altered_start)
+    await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 5)
+    result = read_receipt(directory)
+    assert result["update"]["status"] == "rolled-back" and result["build_id"] == old["build_id"]
+    assert manager.starts == [service.implementation.identity, old["build_id"]]
+    assert manager.stops == [service.implementation.identity]
+
+
+@pytest.mark.parametrize("condition", ["wait-ran-out", "cap"])
+async def test_a_followed_update_start_is_bounded_and_rolls_back(background, monkeypatch, condition):
+    service, directory, target, old, private, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .2)
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 3)
+    # Either the worker's own wait runs out with nothing new from it (it
+    # hangs, or it ended without a word), or the cap on everything that
+    # suspends one update is reached.
+    monkeypatch.setattr(services, "SERVICE_PENDING_MAX_WAIT", 2 if condition == "wait-ran-out" else .3)
+    manager.step_wait = .3 if condition == "wait-ran-out" else 1200
+    manager.behaviors = ["following", "ready"]
+    original_observe = manager.observe
+    candidate_observations = 0
+    records = (target / "data/ledger.db").read_bytes()
+
+    async def observe(definition):
+        nonlocal candidate_observations
+        if len(manager.starts) == 1 and not manager.stops:
+            candidate_observations += 1
+        return await original_observe(definition)
+
+    monkeypatch.setattr(manager, "observe", observe)
+    task = asyncio.create_task(services.update_background(directory, manager, "update", update_id=identity))
+    try:
+        # The row observes the transaction ending by itself; the wait is only a hang guard.
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 30)
+        except TimeoutError:
+            pytest.fail("A followed start must not hold the transaction open until external cancellation")
+        result = read_receipt(directory)
+        assert result["update"]["status"] == "rolled-back" and result["build_id"] == old["build_id"]
+        [attempt] = result["update"]["failed_attempts"]
+        assert (attempt["source"], attempt["error_type"]) == ("candidate", "TimeoutError")
+        assert attempt["error"] in {
+            "The update startup deadline expired before the application's startup steps were observed.",
+            "The owned background service did not supply fresh native startup and authenticated Console health in time."}
+        assert manager.starts == [service.implementation.identity, old["build_id"]]
+        assert manager.stops == [service.implementation.identity]
+        assert (target / ".env").read_bytes() == private
+        assert (target / "data/ledger.db").read_bytes() == records
+        # Without a clock: the startup loop polls every 0.2 s and a followed
+        # start adds at most 0.3 s to its deadline here, by the record or by
+        # the cap. Slow I/O can only lower the count.
+        assert candidate_observations <= int((services.SERVICE_START_TIMEOUT + .3) / .2) + 2
     finally:
         if not task.done():
             task.cancel()

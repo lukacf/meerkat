@@ -26,7 +26,7 @@ from .templates.storage_setup import project_lock
 from .deployment_deadlines import (APPLICATION_STOP_TIMEOUT, FOLLOWED_STARTUP_TIMEOUT,
                                    LEGACY_USER_SERVICE_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT,
                                    STARTUP_STEPS_VARIABLE, USER_SERVICE_STOP_MARGIN, WORKER_STOP_MARGIN,
-                                   reported_gateway_horizon, shutdown_budget)
+                                   reported_gateway_horizon, shutdown_budget, startup_steps_record)
 from .deployment_ports import require_available_console_port, LocalConsolePortUnavailable
 from .native_definition_continuity import valid_continuity_projection
 from .owned_worker import end_after_owner_loss, serve_as_owned_worker, spawn_owned_worker
@@ -1523,7 +1523,7 @@ class Supervisor:
         self.gateway_shutdown_horizon_ms = None
         journal(self.directory, "Starting your application and bootstrapping its native agents.",
                 status="starting", phase="start", startup_attempt_id=attempt_id, startup_console_health=None,
-                gateway_shutdown_horizon_ms=None, admission_health=None,
+                gateway_shutdown_horizon_ms=None, admission_health=None, startup_steps=None,
                 startup_port_observation={**observation, "attempt_id": attempt_id,
                     "deployment_id": current["deployment_id"], "package_sha256": current["package_sha256"]},
                 **({"startup_candidate_runtime_proof": candidate_proof} if candidate_proof is not None else {}),
@@ -1634,8 +1634,6 @@ class Supervisor:
                     if sentence is None:
                         continue
                     reported_steps, last_step = reported_steps + 1, sentence
-                    journal(self.directory, sentence, status="starting", phase="start",
-                            runtime_pid=process.pid, process_live=True)
                     if record["step"] == "runtime_starting" and runtime_start == "ahead":
                         runtime_start = "under way"
                     elif record["step"] == "runtime_ready" and runtime_start == "under way":
@@ -1643,6 +1641,11 @@ class Supervisor:
                     elif record["step"] == "gateway_phase" and runtime_start == "under way":
                         runtime_phase = record["phase"]
                     deadline = limit if runtime_start == "under way" else min(clock() + STARTUP_STEP_SILENCE, limit)
+                    # The record says how long this wait still runs: the update
+                    # of a background service waits for its start by it.
+                    journal(self.directory, sentence, status="starting", phase="start",
+                            runtime_pid=process.pid, process_live=True,
+                            startup_steps=startup_steps_record(attempt_id, reported_steps, deadline - clock()))
                     continue
                 try:
                     bootstrap, url = readiness(payload, definition, process.pid, self.port)
@@ -1651,7 +1654,7 @@ class Supervisor:
                         status="starting", phase="start", bootstrap=pending.bootstrap,
                         admission_health={"attempt_id": attempt_id, **pending.admission},
                         console_url=None, runtime_pid=process.pid, process_live=True,
-                        health="pending", health_checked_at=now())
+                        health="pending", health_checked_at=now(), startup_steps=None)
                     if self.service_owned and not pending_budget_attempted:
                         # Admission may remain pending while the gateway owns
                         # durable sessions. Size a Stop for the unreported
@@ -1671,7 +1674,7 @@ class Supervisor:
             journal(self.directory, "Native agents finished bootstrap. Checking the actual Console before publishing readiness.",
                     status="starting", phase="start", bootstrap=bootstrap, console_url=None, runtime_pid=process.pid,
                     process_live=True, health="unknown", health_checked_at=now(), admission_health=None,
-                    gateway_shutdown_horizon_ms=horizon_ms)
+                    gateway_shutdown_horizon_ms=horizon_ms, startup_steps=None)
             self.gateway_shutdown_horizon_ms = horizon_ms
             if self.service_owned:
                 # An application that reports nothing is sized for the

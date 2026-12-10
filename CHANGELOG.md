@@ -680,8 +680,12 @@ them.
   document from the store and takes the live side from the transcript
   authority the session last published; it asks nothing of the session's
   task. A session that commits, or leaves the service, while the document is
-  read is asked about again. SQLite and JSONL realms were not affected:
-  their runtime store answers the comparison itself.
+  read is asked about again. The service also remembers the committed
+  transcript's revision and message count of every session whose document it
+  has verified, apart from the documents it keeps and outside their bounds,
+  so such a read loads no document unless the session's committed document
+  has changed since. SQLite and JSONL realms were not affected: their
+  runtime store answers the comparison itself.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

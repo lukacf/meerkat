@@ -1,5 +1,6 @@
 //! Rows for the create spec of a schedule that creates a session, on a
-//! gateway: the labels only Meta writes on a session are no member of it.
+//! gateway: the labels only Meta writes on a session are no member of it,
+//! and it names no profile.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -564,4 +565,124 @@ async fn a_spec_that_names_no_realm_reaches_a_gateways_session_host_naming_none(
         vec![None],
         "the session host is handed the spec naming no realm"
     );
+}
+
+/// The create specs that name a profile for the session they create, each
+/// with the label key as the spec writes it: the label `profile_name` as a
+/// label of the session, in another letter case, and as a label of the
+/// session's peer metadata.
+fn create_specs_that_name_a_profile() -> Vec<(&'static str, Value)> {
+    const MODEL: &str = "claude-sonnet-4-5";
+    vec![
+        (
+            "profile_name",
+            json!({ "model": MODEL, "labels": { "profile_name": "operator" } }),
+        ),
+        (
+            "Profile_Name",
+            json!({ "model": MODEL, "labels": { "Profile_Name": "operator" } }),
+        ),
+        (
+            "profile_name",
+            json!({ "model": MODEL, "peer_meta": { "labels": { "profile_name": "operator" } } }),
+        ),
+    ]
+}
+
+/// `occurrence` as a gateway is handed it from a store that holds a create
+/// spec written before a write was held to the spec's rules: the spec of its
+/// target, replaced by `create`. A write through a schedule service refuses
+/// such a spec, so it is put on the occurrence itself.
+fn with_stored_create_spec(mut occurrence: Occurrence, create: &Value) -> Occurrence {
+    let meerkat::TargetBinding::Session(binding) = &mut occurrence.target_snapshot else {
+        panic!("expected a session target binding");
+    };
+    let SessionTargetBinding::MaterializeOnDemandSession { create: stored, .. } = binding.as_mut()
+    else {
+        panic!("expected a session created on demand");
+    };
+    *stored = serde_json::from_value(create.clone()).expect("a create spec");
+    occurrence
+}
+
+/// ON A GATEWAY A CREATE SPEC NAMES NO PROFILE. Which profile a session is
+/// built as is a fact a mob states for its member, and a gateway hands it to
+/// its application's build callback. The create spec of a schedule that
+/// creates a session carries no `profile_name` label, as a label or as a
+/// label of the session's peer metadata, in any letter case. An agent's
+/// schedule tools refuse such a create as the other members a session's turn
+/// may not write are (`schedule_session_spec_not_allowed`), the refusal
+/// names the label, and nothing is stored; a write through the gateway's
+/// schedule service is refused as an invalid schedule that names the label;
+/// and a schedule stored earlier with one builds no session when it fires:
+/// the occurrence ends `DeliveryFailed` as `target_materialization_failed`
+/// and its detail names the label.
+#[tokio::test]
+async fn a_create_spec_on_a_gateway_names_no_profile() {
+    let (tools, agents_service) = gateway_agent_schedule_tools();
+    for (label, create) in create_specs_that_name_a_profile() {
+        match created_from_a_turn(&tools, &create).await {
+            Err(meerkat_core::ToolError::PolicyDenied { denial }) => {
+                assert_eq!(
+                    denial.code, "schedule_session_spec_not_allowed",
+                    "{create}: {}",
+                    denial.message
+                );
+                assert!(
+                    denial.message.contains(label),
+                    "{create}: the refusal names the label {label}: {}",
+                    denial.message
+                );
+            }
+            Err(other) => panic!("{create}: refused, but not as a member of the spec: {other}"),
+            Ok(_) => panic!("{create}: an agent's create named a profile"),
+        }
+    }
+    assert_eq!(
+        agents_service.list().await.unwrap(),
+        Vec::new(),
+        "nothing is stored"
+    );
+
+    let service = gateway_schedule_service(Arc::new(MemoryScheduleStore::default()));
+    for (label, create) in create_specs_that_name_a_profile() {
+        let request: CreateScheduleRequest =
+            serde_json::from_value(creating_a_session_from(&create)).unwrap();
+        match service.create(request).await {
+            Err(ScheduleDomainError::InvalidSchedule(text)) => assert!(
+                text.contains(label),
+                "{create}: the refusal names the label {label}: {text}"
+            ),
+            other => panic!("{create}: a write named a profile: {other:?}"),
+        }
+    }
+    assert_eq!(
+        service.list().await.unwrap(),
+        Vec::new(),
+        "nothing is stored"
+    );
+
+    for (label, create) in create_specs_that_name_a_profile() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let planned = stored_earlier(&store, &json!({ "model": "claude-sonnet-4-5" })).await;
+        let occurrence = with_stored_create_spec(planned, &create);
+
+        let (phase, reason, detail, built) = fired_on_a_gateway(store, &occurrence).await;
+
+        assert_eq!(
+            (phase, reason, built),
+            (
+                OccurrencePhase::DeliveryFailed,
+                Some(DeliveryFailureReason::TargetMaterializationFailed),
+                0
+            ),
+            "{create}: {detail:?}"
+        );
+        assert!(
+            detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(label)),
+            "{create}: the detail names the label {label}: {detail:?}"
+        );
+    }
 }

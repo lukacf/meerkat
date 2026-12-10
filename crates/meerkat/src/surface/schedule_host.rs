@@ -12136,7 +12136,7 @@ mod tests {
     /// ordinary labels, peer metadata and app context) builds as before.
     #[tokio::test]
     async fn a_fire_builds_no_session_from_a_stored_spec_with_a_reserved_member() {
-        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 8] = [
+        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 10] = [
             ("the label mob_id", "mob_id", |spec| {
                 spec.labels.insert("mob_id".into(), "ops".into());
             }),
@@ -12146,6 +12146,18 @@ mod tests {
             ("a reserved label in another letter case", "Role", |spec| {
                 spec.labels.insert("Role".into(), "worker".into());
             }),
+            ("the label profile_name", "profile_name", |spec| {
+                spec.labels.insert("profile_name".into(), "worker".into());
+            }),
+            (
+                "the peer-metadata label profile_name in another letter case",
+                "Profile_Name",
+                |spec| {
+                    spec.peer_meta = Some(
+                        meerkat_core::PeerMeta::default().with_label("Profile_Name", "worker"),
+                    );
+                },
+            ),
             (
                 "a label of the reserved namespace",
                 "meerkat.runtime_id",

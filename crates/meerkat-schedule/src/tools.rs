@@ -9236,6 +9236,21 @@ mod tests {
                 }),
             ),
             (
+                "the label profile_name",
+                json!({ "model": MODEL, "labels": { "profile_name": "worker" } }),
+            ),
+            (
+                "the label profile_name in another letter case",
+                json!({ "model": MODEL, "labels": { "Profile_Name": "worker" } }),
+            ),
+            (
+                "the peer-metadata label profile_name",
+                json!({
+                    "model": MODEL,
+                    "peer_meta": { "labels": { "profile_name": "worker" } },
+                }),
+            ),
+            (
                 "an app-context key of the reserved namespace",
                 json!({ "model": MODEL, "app_context": { "meerkat.runtime_id": "r-1" } }),
             ),

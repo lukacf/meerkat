@@ -117,6 +117,9 @@ _GATEWAY_CASES = {
         "test_a_policy_without_a_matching_rule_denies_the_change",
         "test_params_the_gateway_cannot_read_are_the_familys_refusal",
     ),
+    "test_init_protocol_real_gateway.py": (
+        "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
+    ),
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),

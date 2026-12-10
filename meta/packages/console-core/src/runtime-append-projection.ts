@@ -53,8 +53,26 @@ const oneOf = (value: unknown, values: readonly string[]) => string(value) && va
 const uuid = (value: unknown) => string(value)
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 const optionalStrings = (value: RecordValue, keys: string[]) => keys.every(key => optional(value[key], string));
-const operation = (value: unknown) => oneOf(value, ["add", "remove", "reload"]);
-const phase = (value: unknown) => oneOf(value, ["pending", "applied", "draining", "forced", "failed"]);
+
+/** The wire vocabularies this projection accepts, each equal to the Core wire
+ * schema's (artifacts/schemas/wire-types.json); runtime-append-projection.vitest.test.ts
+ * fails when the schema gains a value one of them lacks. A notice of a kind
+ * outside SYSTEM_NOTICE_KINDS makes its whole notice snapshot unusable. */
+export const SYSTEM_NOTICE_KINDS = [
+  "generic", "comms", "external_event", "mcp_pending", "mcp", "background_job",
+  "tool_scope", "tool_scope_warning", "auth_reauth_required", "tool_process_recovery",
+] as const;
+export const SYSTEM_NOTICE_DIRECTIONS = ["incoming", "outgoing", "internal"] as const;
+export const SENDER_CONTENT_TAINTS = ["clean", "tainted"] as const;
+export const BACKGROUND_JOB_TERMINAL_STATUSES = [
+  "completed", "failed", "aborted", "cancelled", "retired", "terminated",
+] as const;
+export const TOOL_CONFIG_CHANGE_OPERATIONS = ["add", "remove", "reload"] as const;
+export const EXTERNAL_TOOL_DELTA_PHASES = ["pending", "applied", "draining", "forced", "failed"] as const;
+export const TOOL_CONFIG_CHANGE_DOMAINS = ["tool_scope", "deferred_catalog"] as const;
+
+const operation = (value: unknown) => oneOf(value, TOOL_CONFIG_CHANGE_OPERATIONS);
+const phase = (value: unknown) => oneOf(value, EXTERNAL_TOOL_DELTA_PHASES);
 
 // Validate the Core wire shape before a complete image can invalidate existing
 // rows. Core's SystemNoticeBlock decoder preserves unknown block tags, while
@@ -100,7 +118,7 @@ function toolConfig(value: unknown): boolean {
   return !!payload && operation(payload.operation) && string(payload.target) && boolean(lifecycleBit(payload))
     && toolConfigStatus(payload.status_info)
     && optional(payload.applied_at_turn, value => ordinal(value) && value <= 0xffff_ffff)
-    && optional(payload.domain, value => oneOf(value, ["tool_scope", "deferred_catalog"]))
+    && optional(payload.domain, value => oneOf(value, TOOL_CONFIG_CHANGE_DOMAINS))
     && optional(payload.deferred_catalog_delta, value => {
       const delta = record(value);
       return !!delta && ["added_hidden_names", "removed_hidden_names", "pending_sources"]
@@ -113,12 +131,12 @@ function noticeBlock(value: unknown): boolean {
   if (!block || !string(block.type)) return false;
   const content = (value: unknown) => Array.isArray(value) && value.every(contentBlock);
   switch (block.type) {
-    case "comms": return string(block.kind) && oneOf(block.direction, ["incoming", "outgoing", "internal"])
+    case "comms": return string(block.kind) && oneOf(block.direction, SYSTEM_NOTICE_DIRECTIONS)
       && optional(block.peer, value => {
         const peer = record(value);
         return !!peer && uuid(peer.id) && optional(peer.display_name, string);
       })
-      && optional(block.sender_taint, value => oneOf(value, ["clean", "tainted"]))
+      && optional(block.sender_taint, value => oneOf(value, SENDER_CONTENT_TAINTS))
       && optionalStrings(block, ["request_id", "intent", "status", "summary"])
       && defaulted(block.content, content);
     case "external_event": return string(block.source) && string(block.event_type)
@@ -129,7 +147,7 @@ function noticeBlock(value: unknown): boolean {
       && defaulted(block.settled, boolean) && defaulted(block.persisted, boolean)
       && defaulted(block.pending_sources, strings);
     case "background_job": return string(block.job_id)
-      && oneOf(block.status, ["completed", "failed", "aborted", "cancelled", "retired", "terminated"])
+      && oneOf(block.status, BACKGROUND_JOB_TERMINAL_STATUSES)
       && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean);
     case "auth": return string(block.state) && optionalStrings(block, ["binding", "detail"]);
     case "runtime_notice": return string(block.category) && optional(block.detail, string);
@@ -140,8 +158,7 @@ function noticeBlock(value: unknown): boolean {
 
 function canonicalNotice(message: RecordValue): boolean {
   return message.role === "system_notice"
-    && oneOf(message.kind, ["generic", "comms", "external_event", "mcp_pending", "mcp", "background_job",
-      "tool_scope", "tool_scope_warning", "auth_reauth_required"])
+    && oneOf(message.kind, SYSTEM_NOTICE_KINDS)
     && optional(message.body, string)
     && defaulted(message.blocks, value => Array.isArray(value) && value.every(noticeBlock))
     && string(message.created_at) && Number.isFinite(Date.parse(message.created_at));

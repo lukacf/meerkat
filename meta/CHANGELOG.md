@@ -98,6 +98,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The Console names the skill, and says why, when a preloaded skill does not
+  resolve. Its row for a `skill_resolution_failed` event read "Skill
+  resolution failed" with the bare name of the reason (`not_found`, `load`)
+  and never the skill, and a conversation's transcript read "Skill resolution
+  failed." alone. The row now reads `<agent> could not load the skill <name>`
+  with the reason in words: not found in its source, with the source's id;
+  the loader's own message; and words for every other reason the event
+  carries. It reads the same in the activity rail, the logs, the Today story
+  and the transcript. A reason the Console does not know still shows the row
+  and the skill.
 - A gateway's in-memory event log (`runtime_options.event_log` with
   `storage = "memory"`) grew for as long as the gateway ran, and every
   `meta/query_events` copied the whole log while holding its lock, so a

@@ -259,10 +259,7 @@ them.
   - **After the member moved.** The member is woken in the session it is in
     when the wake arrives, and no longer in the session the claim names. A
     claim that names a session that has since ended no longer ends the wake
-    as `undeliverable` while the member goes on in another session. One
-    surface differs: the JSON-RPC server's session host answers nothing for
-    an archived session, as it does for a schedule's session target, so
-    there the wake of an archived session ends as before.
+    as `undeliverable` while the member goes on in another session.
   - **The form of the wake.** It is a member's wake: it is delivered by the
     mob's host inside a fired occurrence of the wait's timer or its carrier,
     its facts are the last line of the prompt, and a host that binds an
@@ -283,6 +280,23 @@ them.
     that keeps the trait's default states nothing, and its sessions are
     woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
     asked with the id that record names.
+
+- JSON-RPC server: a schedule whose session target is a mob member's
+  session, and a WorkGraph wait whose holder a claim names by the session
+  owner key of such a session, follow the member once that session is
+  archived, as they do on the REST server, the MCP server, the CLI and the
+  runtime-backed session host. Asked whose member's session a missing
+  session target was, the server's schedule host answered nothing for an
+  archived session: a due occurrence ended by the schedule's
+  missing-target policy (`skipped`, or `misfired` with `target_missing`),
+  and the wake of such a holder ended as `undeliverable`. It now answers
+  the member the stored session names, and the mob's host probes and
+  delivers as for a schedule that targets the member: a member that goes
+  on in another session (a worker's respawn gives its successor a new
+  one) is reached there, and a member whose life ended is still a missing
+  target. To keep a schedule from following the member, pause or delete
+  it. A session that is no member's, and a member's session that is not
+  archived, are answered as before.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
@@ -364,6 +378,29 @@ them.
   extended attribute, on every pull request that touches the installers. The
   deploying guide's container example and the quickstart's manual download
   now check the archive before unpacking it and take only its one binary.
+
+- **The release's archive read is held in more spellings, and an `rkat-rpc`
+  archive no SDK could download is refused.** Nothing changes for a release
+  as it is built today; the release's own checks are stricter.
+  `scripts/check-release-archive-shape`, which every build job and each
+  publisher runs on an archive before it is uploaded, now also refuses an
+  `rkat-rpc` archive larger than the 256 MiB the SDKs download at most
+  (0.9.22's are 107 to 132 MiB). Such an archive had a shape every read
+  took, and only the digest stamp refused it, after publication. The
+  contract check of the release workflow (`make release-doctor`, check
+  `archive-shape`) now refuses a workflow line it cannot read (a quoted key
+  such as `"if": false`, a space before a key's colon, a flow mapping, an
+  alias), where it used to step over the line and pass; reads an upload's
+  condition and patterns as the runner and the release action do (a status
+  function's name in any case, `success()` refused with the other three,
+  `files` split on commas); and holds that a
+  file reaches a release through the release action or the semver
+  baseline's upload alone, that a publisher's read runs this repository's
+  check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
+  variable and on the runner's own search path, that a publisher's steps
+  before its read are the ones the check holds by name, and that no
+  archive is written again after its read by `tar` in any spelling or by
+  `zip`. The release guide lists what a pass of the check does not say.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
@@ -510,6 +547,25 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A model fallback to a GPT-5.6 or GPT-6 model is committed. A fallback
+  whose target was an OpenAI catalog model that gives its requests a
+  prompt-cache key naming the model (the eleven GPT-5.6 and GPT-6 rows) was
+  staged and then skipped with the reason `request_unsupported`, whatever
+  the failing model: the retries ran on the failing model, the target was
+  never asked, and the turn ended with the failing model's failure. Before
+  a fallback is committed its request is rebuilt for the target and judged
+  once more, and there the target's own request defaults were read as
+  requirements of the caller that the target did not keep. A field of the
+  request that equals the target's own default is no requirement of the
+  caller now: the request rebuilt for the target is admitted, and so is a
+  failed request that names a provider parameter with the value the
+  target's own default already carries. A provider-specific parameter the
+  caller set (`provider_params.provider_tag`) that the target does not
+  carry still skips the target, with the same reason. A target without
+  request defaults of its own (a custom model, or a catalog model whose row
+  names no prompt-cache default, such as GPT-5.5) fell back before and
+  still does. Every release since 0.8.49 has this defect.
+
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
   spawned from another member's session, as that member's spawn tools do)
@@ -558,6 +614,28 @@ them.
   in 0.9.22. The oracle follows the existing production guard: pending or
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
+
+- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
+  evaluates the peer projection and host/peer comparison used by
+  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
+  valid placed-member recovery. Duplicate member peers and host IDs used
+  as member peers remain refused; production transitions and stored formats
+  are unchanged.
+
+- A session whose unregister is still running is no longer logged as a
+  fault. Where many sessions were stopped at once on a busy host, some logged
+  `WARN runtime-loop exit teardown did not complete; the registration is
+  detached until an explicit resume completes its unregister` with
+  `error=Unregister teardown is still in progress`, a moment before the host
+  reported its cleanup complete. Nothing had failed and nothing needed a
+  resume: the watcher of a session's runtime loop waits two seconds for the
+  unregister it joins, and the end of that wait cancels nothing. That case is
+  now one INFO line, `runtime-loop exit teardown is still in progress; the
+  unregister it joined runs on under its coordinator and needs no resume`.
+  The warning is unchanged for a teardown that failed, which does leave its
+  registration detached until a resume. That holds for one that fails after
+  the two seconds as well: the watcher goes on waiting for the unregister's
+  end and warns then. Earlier releases log the warning in both cases.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -776,6 +854,26 @@ them.
   and beside a session that refuses. `session/list` lists as before, and
   still waits and refuses that way. The row counts were taken in an
   unoptimised build with a counter that is not in the product.
+
+- JSON-RPC: a `turn/start` for a session created with
+  `"initial_turn": "deferred"` is no longer answered `-32001` (`session not
+  found`) when it arrives while the session's first `turn/start` is still
+  building the session. 0.9.22 has this defect: the first turn takes the
+  staged session's capacity, and until its build has made the session live
+  a second request found neither, although the session existed and was
+  listed, so a caller read the answer as a lost session. Such a request now
+  waits for that build and is then admitted as one sent later is: queued
+  behind the first turn once the session is built, or as the session's
+  first turn when the build failed, after the failed turn's own cleanup. A
+  build that has not ended after 30 seconds answers it `-32002`
+  (`SESSION_BUSY`), which is retryable. The same holds for a `turn/start`
+  sent to the session of a `session/create` that runs its first turn, read
+  off `session/list` while that turn builds it: a create refused before its
+  build still leaves no session, and the waiting request is then answered
+  `-32001`. `session/read`, `session/input_status`, `session/stream_open`,
+  `session/external_event` and `turn/interrupt` answered in that time
+  before and are unchanged. REST and the MCP server build a session when
+  they create it and never had the window.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

@@ -882,7 +882,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The client reads one rc file, the repository's. Left to itself it also reads
+# the .bazelrc of HOME (which the client's environment names) and a
+# system-wide file, and the endpoint scan below reads the repository's alone:
+# an endpoint flag in one of the other two would be among Bazel's options
+# without a scan having seen it. So both are off, for every backend and
+# command: what a run does is then decided by the repository's rc and the
+# command line, and by no file of the machine it runs on.
 startup_args=()
+startup_args+=(--nohome_rc --nosystem_rc)
 startup_args+=(--bazelrc="${workspace_root}/.bazelrc")
 if [[ "${meerkat_bazel_backend}" != "gcp-local" ]]; then
   remote_header_dir="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-buildbuddy-auth.XXXXXX")"
@@ -1266,9 +1274,10 @@ fi
 # socket. Every endpoint token is checked: the client argv
 # (BUILDBUDDY_GRPC_URL/BUILDBUDDY_ENDPOINT and explicit flags, in both
 # `--flag=value` and `--flag value` form) and every line of the repository
-# .bazelrc. A .bazelrc shape this scan cannot read exactly (an import, or a
-# quoted endpoint flag) is refused rather than guessed at. The same scan names
-# the hosts the credential helper answers for.
+# .bazelrc, the one rc file the client reads (--nohome_rc and --nosystem_rc
+# among its startup options). A .bazelrc shape this scan cannot read exactly
+# (an import, or a quoted endpoint flag) is refused rather than guessed at.
+# The same scan names the hosts the credential helper answers for.
 remote_endpoint_is_tls() {
   case "$1" in
     "" | grpcs://* | https://* | unix:*) return 0 ;;

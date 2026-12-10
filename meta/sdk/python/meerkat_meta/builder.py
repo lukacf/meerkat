@@ -408,10 +408,14 @@ class MetaBuilder:
         The same root is the user-global convention root of the agents the
         gateway builds, which Meerkat consults when it resolves skill
         repositories. Pass an absolute path: the gateway takes the path as it
-        is given and does not check that the directory exists. Opt-in:
-        without this call the gateway keeps the per-user default as before.
-        Mirrors the TypeScript builder's ``sessionIdentityConfigRoot`` and
-        the Rust builder's ``session_identity_config_root``.
+        is given and does not check that the directory exists. A relative
+        path is not refused: it resolves against the working directory of
+        the gateway process, which is this host's own when the SDK starts
+        the gateway, so a host started from another directory looks for the
+        key pairs in another place. Opt-in: without this call the gateway
+        keeps the per-user default as before. Mirrors the TypeScript
+        builder's ``sessionIdentityConfigRoot`` and the Rust builder's
+        ``session_identity_config_root``.
         """
         text = str(path)
         if not text.strip():

@@ -8234,6 +8234,141 @@ mod tests {
         Ok(())
     }
 
+    /// The tail read does not hide a row damaged before the page, it meets
+    /// it later. A process that has not read the log answers the log's last
+    /// page from its end; its next exact append, which validates the whole
+    /// log, fails with the error the validating read reports and appends
+    /// nothing; and so does a read of a page inside the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_damage_before_the_tail_fails_the_next_exact_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+
+        // The first row's schema version is changed in place, the length
+        // kept, and a writer that shares no index with this process appends
+        // one row. The durable head still covers the 128 rows it was written
+        // for and is held to them by its last row; the log is one row longer.
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+        let needle = b"\"schema_version\":2";
+        let position = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .ok_or("the first row carries the current schema version")?;
+        bytes[position + needle.len() - 1] = b'3';
+        tokio::fs::write(&path, &bytes).await?;
+        let appended = StoredEvent {
+            seq: 129,
+            schema_version: EVENT_SCHEMA_VERSION,
+            timestamp: SystemTime::now(),
+            source: EventSourceIdentity::external("independent-test-writer"),
+            mob_id: None,
+            stream_seq: 129,
+            event: AgentEvent::TurnStarted {
+                turn_number: 129,
+                assistant_message_id: None,
+            },
+        };
+        let mut appended_bytes = serde_json::to_vec(&appended)?;
+        appended_bytes.push(b'\n');
+        let mut log = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await?;
+        log.write_all(&appended_bytes).await?;
+        log.flush().await?;
+        log.sync_all().await?;
+        drop(log);
+        let damaged_len = std::fs::metadata(&path)?.len();
+
+        // A process that has not read the log answers its last page.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold
+            .read_from_bounded(&session_id, 114, 16)
+            .await
+            .map_err(|error| format!("the read of the last page met the damaged row: {error}"))?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (114..=129).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 1 + 16 + 1,
+            "the row after the head, the page and the row before it: {} of 129",
+            cold.decoded_rows()
+        );
+
+        // Its next exact append validates the whole log, and is refused.
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        let error = cold
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await
+            .expect_err("an exact append validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact append reports the damaged row: {error}"
+        );
+        let error = cold
+            .append_interaction_terminals_exact_batch(&session_id, 0, &[(interaction_id, terminal)])
+            .await
+            .expect_err("an exact batch validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact batch reports the damaged row: {error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            damaged_len,
+            "a refused exact append writes nothing"
+        );
+
+        // A page inside the log is read by the validating read.
+        let error = cold
+            .read_from_bounded(&session_id, 1, 16)
+            .await
+            .expect_err("a page inside the log is validated");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the read of a page inside the log reports the damaged row: {error}"
+        );
+
+        // The tail read keeps no record of a validation that failed: the
+        // last page is still answered from the end of the log.
+        let again = cold.read_from_bounded(&session_id, 114, 16).await?;
+        assert_eq!(page_rows(&again)?, page_rows(&page)?);
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn file_event_store_index_tracks_clone_and_independent_append_growth()

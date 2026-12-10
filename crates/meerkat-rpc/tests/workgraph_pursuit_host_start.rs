@@ -57,8 +57,23 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const LIMIT: Duration = Duration::from_mins(1);
-const MOB: &str = "rpc_pursuit_host_start_mob";
 const MEMBER: &str = "pursuer";
+
+/// A mob id of the row's own, made from the line that asks for it, so two
+/// rows cannot hold the same one. A mob's supervisor registers
+/// `<mob_id>/__mob_supervisor__` in the process-global in-process comms
+/// registry, and a name with a live route is refused: two rows that seat
+/// one id while both run in one process collide with
+/// `ParticipantNameOccupied`. `cargo test` runs this file's rows as threads
+/// of one process. A row asks once, into a constant, and every launch,
+/// phase and assertion of the row reads that constant; a row whose launches
+/// are processes of their own runs the same line in each, so they share
+/// the row's id.
+macro_rules! row_mob {
+    () => {
+        concat!("rpc_pursuit_host_start_mob_", line!())
+    };
+}
 
 /// Ends every turn at once, and counts the turns it was asked for. A held
 /// one answers no call: a turn that asked it stays in flight.
@@ -328,42 +343,42 @@ impl Host {
     }
 }
 
-fn mob_id() -> MobId {
-    MobId::from(MOB)
-}
-
-/// The mob's realm of the mob set's WorkGraph service.
-fn mob_workgraph(mob_set: &meerkat_mob_mcp::MobMcpState) -> meerkat::WorkGraphService {
+/// The mob `mob`'s realm of the mob set's WorkGraph service.
+fn mob_workgraph(mob_set: &meerkat_mob_mcp::MobMcpState, mob: &str) -> meerkat::WorkGraphService {
     mob_set
-        .workgraph_service_for_mob(&mob_id())
+        .workgraph_service_for_mob(&MobId::from(mob))
         .expect("the mob's realm")
         .expect("the RPC host's mob set has a WorkGraph service")
 }
 
-/// A pursue-mode goal bound to the member, in the mob's realm.
-async fn bind_goal(mob_set: &meerkat_mob_mcp::MobMcpState) -> GoalCreateResult {
-    let target =
-        meerkat_mob::lower_agent_identity_attention_target(&mob_id(), &AgentIdentity::from(MEMBER))
-            .expect("the member's attention target");
+/// A pursue-mode goal bound to the member, in the realm of the mob `mob`.
+async fn bind_goal(mob_set: &meerkat_mob_mcp::MobMcpState, mob: &str) -> GoalCreateResult {
+    let target = meerkat_mob::lower_agent_identity_attention_target(
+        &MobId::from(mob),
+        &AgentIdentity::from(MEMBER),
+    )
+    .expect("the member's attention target");
     let request = serde_json::from_value(json!({
         "title": "a goal the member pursues",
         "target": target,
     }))
     .expect("a goal create request");
-    mob_workgraph(mob_set)
+    mob_workgraph(mob_set, mob)
         .create_goal(request)
         .await
         .expect("create the goal")
 }
 
-/// The mob's newest start-time pass in this host, once it is complete.
-async fn completed_pass(mob_set: &meerkat_mob_mcp::MobMcpState) -> WorkGraphPursuitPass {
+/// The newest start-time pass of the mob `mob` in this host, once it is
+/// complete.
+async fn completed_pass(mob_set: &meerkat_mob_mcp::MobMcpState, mob: &str) -> WorkGraphPursuitPass {
+    let mob_id = MobId::from(mob);
     let pursuit = mob_set
         .workgraph_pursuit()
         .expect("the RPC host's mob set holds the host's WorkGraph pursuit");
     tokio::time::timeout(LIMIT, async {
         loop {
-            if let Some(pass) = pursuit.host_start_pass(&mob_id())
+            if let Some(pass) = pursuit.host_start_pass(&mob_id)
                 && pass.complete
             {
                 return pass;
@@ -375,13 +390,14 @@ async fn completed_pass(mob_set: &meerkat_mob_mcp::MobMcpState) -> WorkGraphPurs
     .unwrap_or_else(|_| {
         panic!(
             "no complete start-time pass for the mob: {:?}",
-            pursuit.host_start_pass(&mob_id())
+            pursuit.host_start_pass(&mob_id)
         )
     })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_rpc_host_asks_once_at_a_host_start_and_is_answered_opted_out() {
+    const MOB: &str = row_mob!();
     let mut host = Host::new();
 
     // The first launch: the mob and its member, made over the wire.
@@ -398,7 +414,7 @@ async fn the_rpc_host_asks_once_at_a_host_start_and_is_answered_opted_out() {
             json!({"mob_id":MOB,"profile":"worker","agent_identity":MEMBER,"runtime_mode":"turn_driven"}),
         )
         .await;
-    let goal = bind_goal(&host.mob_set()).await;
+    let goal = bind_goal(&host.mob_set(), MOB).await;
     drop(first);
 
     // The second launch restores the mob from its store: its host start.
@@ -411,7 +427,7 @@ async fn the_rpc_host_asks_once_at_a_host_start_and_is_answered_opted_out() {
     );
     let mob_set = host.mob_set();
 
-    let pass = completed_pass(&mob_set).await;
+    let pass = completed_pass(&mob_set, MOB).await;
     assert!(!pass.turn_starts_enabled, "this host did not opt in");
     assert_eq!(pass.bindings.len(), 1, "one eligible binding: {pass:?}");
     assert_eq!(pass.bindings[0].binding_id, goal.attention.binding_id);
@@ -424,7 +440,7 @@ async fn the_rpc_host_asks_once_at_a_host_start_and_is_answered_opted_out() {
 
     // The read of the mob's realm shows the pass and its answer, and that
     // nothing was written.
-    let status = mob_workgraph(&mob_set)
+    let status = mob_workgraph(&mob_set, MOB)
         .goal_attention_status(GoalStatusRequest {
             binding_id: goal.attention.binding_id.clone(),
             realm_id: None,
@@ -714,28 +730,29 @@ async fn stop_host(
         .unwrap();
 }
 
-/// Make the mob and seat its member, over the wire.
-async fn seat_member_over_the_wire(connection: &mut Connection) {
+/// Make the mob `mob` and seat its member, over the wire.
+async fn seat_member_over_the_wire(connection: &mut Connection, mob: &str) {
     connection
         .request(
             "mob/create",
-            json!({"definition":{"id":MOB,"profiles":{"worker":{"model":"claude-sonnet-4-6","tools":{"comms":true}}}}}),
+            json!({"definition":{"id":mob,"profiles":{"worker":{"model":"claude-sonnet-4-6","tools":{"comms":true}}}}}),
         )
         .await;
     connection
         .request(
             "mob/spawn",
-            json!({"mob_id":MOB,"profile":"worker","agent_identity":MEMBER,"runtime_mode":"turn_driven"}),
+            json!({"mob_id":mob,"profile":"worker","agent_identity":MEMBER,"runtime_mode":"turn_driven"}),
         )
         .await;
 }
 
-/// The member's goal status, read in the mob's realm.
+/// The member's goal status, read in the realm of the mob `mob`.
 async fn member_goal_status(
     mob_set: &meerkat_mob_mcp::MobMcpState,
+    mob: &str,
     goal: &GoalCreateResult,
 ) -> meerkat::GoalAttentionStatus {
-    mob_workgraph(mob_set)
+    mob_workgraph(mob_set, mob)
         .goal_attention_status(GoalStatusRequest {
             binding_id: goal.attention.binding_id.clone(),
             realm_id: None,
@@ -755,6 +772,7 @@ async fn member_goal_status(
 /// starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_opted_in_rpc_host_keeps_a_witnessed_ledger_and_starts_the_owed_turn() {
+    const MOB: &str = row_mob!();
     let witness = tempfile::tempdir().unwrap();
     let mut host = RealmHost::opted_in(witness.path()).await;
     let mut first = host.connect().await;
@@ -807,13 +825,13 @@ async fn the_opted_in_rpc_host_keeps_a_witnessed_ledger_and_starts_the_owed_turn
     );
     assert_eq!(continuity["verdict"], json!("carried"), "{status}");
 
-    seat_member_over_the_wire(&mut first).await;
-    let goal = bind_goal(&host.mob_set()).await;
+    seat_member_over_the_wire(&mut first, MOB).await;
+    let goal = bind_goal(&host.mob_set(), MOB).await;
     // The row waits for the turn's end as the ledger records it.
     let mob_set = host.mob_set();
     let status = tokio::time::timeout(LIMIT, async {
         loop {
-            let status = member_goal_status(&mob_set, &goal).await;
+            let status = member_goal_status(&mob_set, MOB, &goal).await;
             if matches!(
                 status.attention_weighing,
                 Some(AttentionWeighingView::Row {
@@ -848,7 +866,7 @@ async fn the_opted_in_rpc_host_keeps_a_witnessed_ledger_and_starts_the_owed_turn
         "the relaunched host serves the mob: {listed}"
     );
     let mob_set = host.mob_set();
-    let pass = completed_pass(&mob_set).await;
+    let pass = completed_pass(&mob_set, MOB).await;
     assert!(pass.turn_starts_enabled, "this host opted in");
     assert_eq!(pass.bindings.len(), 1, "one eligible binding: {pass:?}");
     assert_eq!(pass.bindings[0].binding_id, goal.attention.binding_id);
@@ -873,11 +891,13 @@ async fn the_opted_in_rpc_host_keeps_a_witnessed_ledger_and_starts_the_owed_turn
 /// on it, before its mob set is composed and before a connection is
 /// served. The runtime holds no mob set and no model was asked. A host
 /// that served all the same finds its mob set refusing every create: the
-/// set runs the step itself, which fails the same way.
+/// set runs the step itself, which fails the same way. `mob` is the id the
+/// row asks the refused create for.
 async fn the_start_of_an_rpc_host_fails(
     state_root: &std::path::Path,
     witness: &std::path::Path,
     reason: &str,
+    mob: &str,
 ) {
     let mut host =
         RealmHost::opted_in_at(state_root, witness, Arc::new(CountingProvider::default())).await;
@@ -900,7 +920,7 @@ async fn the_start_of_an_rpc_host_fails(
     let refused = connection
         .call(
             "mob/create",
-            json!({"definition":{"id":MOB,"profiles":{"worker":{"model":"claude-sonnet-4-6","tools":{"comms":true}}}}}),
+            json!({"definition":{"id":mob,"profiles":{"worker":{"model":"claude-sonnet-4-6","tools":{"comms":true}}}}}),
         )
         .await;
     assert!(
@@ -913,7 +933,7 @@ async fn the_start_of_an_rpc_host_fails(
     );
     let listed = connection.request("mob/list", json!({})).await;
     assert!(
-        !listed.to_string().contains(MOB),
+        !listed.to_string().contains(mob),
         "nothing of the mob exists: {listed}"
     );
     assert_eq!(host.model_calls(), 0, "no model was asked");
@@ -924,11 +944,13 @@ async fn the_start_of_an_rpc_host_fails(
 /// A witness directory that is not there fails the opted-in start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_opted_in_rpc_host_without_its_witness_directory_does_not_start() {
+    const MOB: &str = row_mob!();
     let temp = tempfile::tempdir().unwrap();
     the_start_of_an_rpc_host_fails(
         &temp.path().join("host"),
         &temp.path().join("not-there"),
         "the witness directory cannot be resolved",
+        MOB,
     )
     .await;
 }
@@ -937,6 +959,7 @@ async fn the_opted_in_rpc_host_without_its_witness_directory_does_not_start() {
 /// holder has a realm's witness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_opted_in_rpc_host_beside_a_witness_holder_does_not_start() {
+    const MOB: &str = row_mob!();
     let temp = tempfile::tempdir().unwrap();
     let witness = temp.path().join("witness");
     std::fs::create_dir_all(&witness).unwrap();
@@ -946,7 +969,8 @@ async fn the_opted_in_rpc_host_beside_a_witness_holder_does_not_start() {
     meerkat::AttentionWitnessPlace::in_directory(&witness, &elsewhere, REALM)
         .hold_on(&holder)
         .expect("the other handle holds the realm's witness");
-    the_start_of_an_rpc_host_fails(&temp.path().join("host"), &witness, "another holder").await;
+    the_start_of_an_rpc_host_fails(&temp.path().join("host"), &witness, "another holder", MOB)
+        .await;
     drop(holder);
 }
 
@@ -1014,12 +1038,13 @@ fn kill_phase_at(test: &str, name: &str, dir: &std::path::Path, marker: &str) {
 /// The member's goal status once its record reads `record`.
 async fn member_goal_status_at(
     mob_set: &meerkat_mob_mcp::MobMcpState,
+    mob: &str,
     binding_id: &meerkat::WorkAttentionBindingId,
     record: meerkat::AttentionWeighingRecordValue,
 ) -> meerkat::GoalAttentionStatus {
     tokio::time::timeout(LIMIT, async {
         loop {
-            let status = mob_workgraph(mob_set)
+            let status = mob_workgraph(mob_set, mob)
                 .goal_attention_status(GoalStatusRequest {
                     binding_id: binding_id.clone(),
                     realm_id: None,
@@ -1047,13 +1072,14 @@ async fn member_goal_status_at(
 /// is read again.
 async fn member_goal_status_once_ended_incomplete(
     mob_set: &meerkat_mob_mcp::MobMcpState,
+    mob: &str,
     binding_id: &meerkat::WorkAttentionBindingId,
     carried: &meerkat::AttentionContinuityView,
 ) -> meerkat::GoalAttentionStatus {
     let mut last = None;
     let settled = tokio::time::timeout(LIMIT, async {
         loop {
-            let status = mob_workgraph(mob_set)
+            let status = mob_workgraph(mob_set, mob)
                 .goal_attention_status(GoalStatusRequest {
                     binding_id: binding_id.clone(),
                     realm_id: None,
@@ -1105,6 +1131,8 @@ async fn member_goal_status_once_ended_incomplete(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_kill_the_rpc_host_asks_nothing_again_for_the_turn_in_flight() {
     const TEST: &str = "after_a_kill_the_rpc_host_asks_nothing_again_for_the_turn_in_flight";
+    // Both launches run this line, each in its own process: one id.
+    const MOB: &str = row_mob!();
     let Some((phase, dir)) = phase() else {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("witness")).unwrap();
@@ -1124,11 +1152,12 @@ async fn after_a_kill_the_rpc_host_asks_nothing_again_for_the_turn_in_flight() {
                 .await
                 .started();
             let mut connection = host.connect().await;
-            seat_member_over_the_wire(&mut connection).await;
-            let goal = bind_goal(&host.mob_set()).await;
+            seat_member_over_the_wire(&mut connection, MOB).await;
+            let goal = bind_goal(&host.mob_set(), MOB).await;
             // The start is committed and the turn waits for its model.
             let status = member_goal_status_at(
                 &host.mob_set(),
+                MOB,
                 &goal.attention.binding_id,
                 meerkat::AttentionWeighingRecordValue::Started,
             )
@@ -1176,7 +1205,7 @@ async fn after_a_kill_the_rpc_host_asks_nothing_again_for_the_turn_in_flight() {
                 "the relaunched host serves the mob: {listed}"
             );
             let mob_set = host.mob_set();
-            let pass = completed_pass(&mob_set).await;
+            let pass = completed_pass(&mob_set, MOB).await;
             assert_eq!(pass.bindings.len(), 1, "one eligible binding: {pass:?}");
             assert_eq!(pass.bindings[0].binding_id, binding_id);
             assert_eq!(
@@ -1202,7 +1231,8 @@ async fn after_a_kill_the_rpc_host_asks_nothing_again_for_the_turn_in_flight() {
                 verdict: meerkat::AttentionContinuityVerdict::Carried,
             };
             let status =
-                member_goal_status_once_ended_incomplete(&mob_set, &binding_id, &carried).await;
+                member_goal_status_once_ended_incomplete(&mob_set, MOB, &binding_id, &carried)
+                    .await;
             assert!(
                 matches!(
                     status.attention_weighing,

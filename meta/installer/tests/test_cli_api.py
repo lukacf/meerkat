@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 from cli_support import DEPLOYMENT_ID, GUIDE_ID, Recording, Terminal, cli
-from launchkit import server
+from launchkit import bootstrap, server
 from launchkit.architect import ArchitectUnavailable
 from launchkit.blueprint import starter_blueprint
 from launchkit.cli import cli_version
@@ -882,3 +882,23 @@ async def test_provider_and_guide_commands(forge):
     assert (result.code, result.document["error"]["code"]) == (86, "prerequisite_unavailable")
     assert result.document["needs"][0]["handle"] == "forge-provider:*"
     assert forge.architect.start.await_count == 1
+
+
+async def test_version_shows_the_servers_own_tuple_and_another_build_is_refused(forge, monkeypatch):
+    # The developer entry selects no runtime for the guide: the server names none, and nothing differs.
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", None)
+    result = await run(forge, "version", "--json")
+    assert result.code == 0, result.text
+    folder, answered = result.document["result"]["cli"], result.document["result"]["server"]
+    assert (answered["compatible"], answered["differs"], answered["unreported"]) == (True, [], [])
+    assert answered["capabilities"]["guide_runtime"] is None
+    assert answered["capabilities"]["agent_team_runtime"]["version"] == folder["agent_team_runtime"]["version"]
+    assert "Guide runtime: none selected by this launcher" in (await run(forge, "version")).stdout
+    # The same Forge release that installs agent teams on another Meta release is another build of it.
+    monkeypatch.setattr(server, "agent_team_runtime", lambda: {"sdk": "meerkat-meta", "version": "0.0.1",
+                                                                "release": "https://example.test/release"})
+    forge.transport.requests.clear()
+    result = await run(forge, "setup", "list", "--json")
+    assert (result.code, result.document["error"]["code"]) == (80, "server_incompatible")
+    assert "meerkat-meta 0.0.1" in result.document["error"]["detail"]
+    assert [route for _, route, _, _ in forge.transport.requests] == ["/api/capabilities"]

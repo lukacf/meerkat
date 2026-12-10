@@ -828,16 +828,53 @@ else
 fi
 
 module_lock_backup=""
-secret_bazelrc=""
+# --- Remote headers reach Bazel through a credential helper -------------------
+# The run's remote headers (the API key, and for the live lanes the provider
+# keys as secret-env-overrides) must not be process arguments: argv is
+# readable in `ps`. A private bazelrc does not keep them out of it, because
+# the bb client turns every option of every bazelrc into an argument of the
+# Bazel client it starts. Bazel asks a credential helper for the headers
+# instead (--credential_helper). The helper is a file in a directory only
+# this user can enter, its path is all a command line shows, and it prints
+# the headers from 0600 files beside it. Bazel sends them to the hosts the
+# helper is named for (the run's remote endpoints) and to no other, and the
+# helper gives the headers meant for execution requests (what
+# --remote_exec_header carried) only to calls of the Execution service.
+remote_header_dir=""
+remote_headers=""
+remote_execution_headers=""
+# add_remote_header every-call|execution NAME VALUE
+add_remote_header() {
+  local scope="$1" name="$2" value="$3" entry
+  # A header value is printable ASCII, and the helper's answer carries it as
+  # a JSON string written without escapes: a value neither carries exactly is
+  # refused, never mangled. The range is read in the C locale, in a subshell
+  # so that the shell's own locale stays as it is.
+  if ! (
+    LC_ALL=C
+    [[ -n "${value}" && "${value}" != *[!!-~]* && "${value}" != *[\"\\]* ]]
+  ); then
+    echo "error: the ${name} remote header value is empty or contains whitespace, a quote, a backslash or a character outside printable ASCII" >&2
+    exit 1
+  fi
+  printf -v entry '"%s":["%s"]' "${name}" "${value}"
+  if [[ "${scope}" == "execution" ]]; then
+    remote_execution_headers+="${remote_execution_headers:+,}${entry}"
+  else
+    remote_headers+="${remote_headers:+,}${entry}"
+  fi
+}
 cleanup() {
   if [[ -n "${module_lock_backup}" && -f "${module_lock_backup}" ]]; then
     cp -p "${module_lock_backup}" "${lockfile}"
     rm -f "${module_lock_backup}"
     module_lock_backup=""
   fi
-  if [[ -n "${secret_bazelrc}" ]]; then
-    rm -f "${secret_bazelrc}"
-    secret_bazelrc=""
+  if [[ -n "${remote_header_dir}" ]]; then
+    rm -f "${remote_header_dir}/headers.json" "${remote_header_dir}/execution-headers.json" \
+      "${remote_header_dir}/credential-helper"
+    rmdir "${remote_header_dir}" 2>/dev/null || true
+    remote_header_dir=""
   fi
 }
 trap cleanup EXIT
@@ -845,10 +882,9 @@ trap cleanup EXIT
 startup_args=()
 startup_args+=(--bazelrc="${workspace_root}/.bazelrc")
 if [[ "${meerkat_bazel_backend}" != "gcp-local" ]]; then
-  secret_bazelrc="$(mktemp "${TMPDIR:-/tmp}/meerkat-buildbuddy-auth.XXXXXX")"
-  chmod 600 "${secret_bazelrc}"
-  printf 'build --remote_header=x-buildbuddy-api-key=%s\n' "${BUILDBUDDY_API_KEY}" >"${secret_bazelrc}"
-  startup_args+=(--bazelrc="${secret_bazelrc}")
+  remote_header_dir="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-buildbuddy-auth.XXXXXX")"
+  chmod 700 "${remote_header_dir}"
+  add_remote_header every-call x-buildbuddy-api-key "${BUILDBUDDY_API_KEY}"
 fi
 if [[ -z "${BUILDBUDDY_NO_DEFAULT_OUTPUT_BASE:-}" ]]; then
   if [[ -z "${BUILDBUDDY_OUTPUT_BASE:-}" ]]; then
@@ -954,6 +990,9 @@ fi
 bb_args+=(
   --config="${config}"
 )
+# Where the credential helper options go once the run's endpoints are known:
+# among the command's options, before any target or `--`.
+credential_args_at="${#bb_args[@]}"
 if [[ "${meerkat_bazel_backend}" == "gcp-local" ]]; then
   if [[ -n "${MEERKAT_BAZEL_DISK_CACHE:-}" ]]; then
     mkdir -p "${MEERKAT_BAZEL_DISK_CACHE}"
@@ -1049,10 +1088,12 @@ fi
 # Bazel records every client environment variable as `--client_env=NAME=value`
 # and the full command line in the build event stream it sends to BuildBuddy,
 # and argv is visible in `ps`. Provider keys for the live lanes therefore go
-# only through BuildBuddy's secret-env-overrides platform header, written into
-# the same 0600 temp bazelrc as the API key (removed on exit). The client
-# process itself runs under `env -i` with an explicit allowlist (see
-# bb_client_exec below), so nothing else from this environment reaches it.
+# only through BuildBuddy's secret-env-overrides platform header, which Bazel
+# gets from the same credential helper as the API key, for its execution
+# requests only (see add_remote_header above; the helper and its files are
+# removed on exit). The client process itself runs under `env -i` with an
+# explicit allowlist (see bb_client_exec below), so nothing else from this
+# environment reaches it.
 live_provider_lane=0
 case "${requested_command}" in
   e2e-live-rbe|e2e-auth-rbe|e2e-smoke-remote-rbe|e2e-smoke-turbo-s-rbe)
@@ -1089,8 +1130,8 @@ if [[ "${live_provider_lane}" == "1" ]]; then
         continue
       fi
       provider_value="${!provider_key}"
-      # The plain header is a comma-separated K=V list inside a bazelrc
-      # token: a value it cannot carry exactly is refused, never mangled.
+      # The plain header is a comma-separated K=V list in one header value:
+      # a value it cannot carry exactly is refused, never mangled.
       if [[ "${provider_value}" == *[,[:space:]\"\'\\]* ]]; then
         echo "error: ${provider_key} contains characters the secret-env-overrides header cannot carry (comma, whitespace, quote or backslash); pass it through MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64 or unset it" >&2
         exit 1
@@ -1100,23 +1141,23 @@ if [[ "${live_provider_lane}" == "1" ]]; then
   fi
 fi
 if [[ -n "${secret_env_overrides}" || -n "${MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64:-}" ]]; then
-  if [[ "${meerkat_bazel_backend}" == "gcp-local" || -z "${secret_bazelrc}" ]]; then
+  if [[ "${meerkat_bazel_backend}" == "gcp-local" || -z "${remote_header_dir}" ]]; then
     echo "error: BuildBuddy secret environment overrides require remote execution" >&2
     exit 1
   fi
   if [[ -n "${secret_env_overrides}" ]]; then
     if [[ "${secret_env_overrides}" == *[[:space:]\"\'\\]* ]]; then
-      echo "error: MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES contains whitespace, a quote or a backslash, which a bazelrc token cannot carry exactly" >&2
+      echo "error: MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES contains whitespace, a quote or a backslash, which a header value cannot carry exactly" >&2
       exit 1
     fi
-    printf 'build --remote_exec_header=x-buildbuddy-platform.secret-env-overrides=%s\n' "${secret_env_overrides}" >>"${secret_bazelrc}"
+    add_remote_header execution x-buildbuddy-platform.secret-env-overrides "${secret_env_overrides}"
   fi
   if [[ -n "${MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64:-}" ]]; then
     if [[ "${MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64}" == *[[:space:]\"\'\\]* ]]; then
       echo "error: MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64 contains whitespace, a quote or a backslash" >&2
       exit 1
     fi
-    printf 'build --remote_exec_header=x-buildbuddy-platform.secret-env-overrides-base64=%s\n' "${MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64}" >>"${secret_bazelrc}"
+    add_remote_header execution x-buildbuddy-platform.secret-env-overrides-base64 "${MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES_BASE64}"
   fi
 fi
 unset secret_env_overrides provider_value
@@ -1145,6 +1186,38 @@ while IFS= read -r exported_key; do
       ;;
   esac
 done < <(compgen -e | LC_ALL=C sort)
+# The client's sidecar stays out of the run. By default the bb client starts a
+# sidecar and points Bazel's --bes_backend at it (and --remote_cache, when no
+# remote executor is set). The sidecar opens its own connection to the
+# backend. It does not read --tls_certificate, so it cannot reach an endpoint
+# whose certificate a private CA signed (the self-hosted control plane):
+# outside CI the build events were dropped without failing the run, and under
+# CI=true, where the client makes the sidecar synchronous, a green build
+# failed with exit code 38. And it sends none of the headers a credential
+# helper gives Bazel, so the build events (and the proxied cache calls) would
+# arrive without the API key. With the sidecar off, Bazel makes every remote
+# call itself, with one TLS configuration and one credential helper. The
+# switch is an environment variable of the client, so a client that does not
+# name it is refused: its sidecar would stay on.
+bb_client_env+=("BB_DISABLE_SIDECAR=1")
+if [[ -n "${remote_header_dir}" ]]; then
+  bb_path="$(command -v "${bb_bin}" 2>/dev/null || true)"
+  if [[ -z "${bb_path}" ]] || ! LC_ALL=C grep -a -q -F BB_DISABLE_SIDECAR "${bb_path}" 2>/dev/null; then
+    echo "error: the bb client '${bb_bin}' does not name BB_DISABLE_SIDECAR, the switch that keeps its sidecar out of the run; through the sidecar the build events would not carry the API key, and the sidecar cannot reach an endpoint whose certificate only --tls_certificate vouches for. Use the pinned client (make buildbuddy-install) or point BUILDBUDDY_BB at a client that honours the switch" >&2
+    exit 1
+  fi
+fi
+# A key that `bb login` stored (buildbuddy.api-key in the repository's git
+# config) is one more way onto a command line: the bb client appends it to
+# Bazel's arguments as a --remote_header option whenever no such option is
+# among them, with or without a remote endpoint. A repository that holds one
+# is refused, as is one whose git config cannot be read.
+stored_login_key_status=0
+git -C "${workspace_root}" config --get buildbuddy.api-key >/dev/null 2>&1 || stored_login_key_status="$?"
+if [[ "${stored_login_key_status}" -ne 1 ]]; then
+  echo "error: this repository's git config holds buildbuddy.api-key (what bb login stores), or it could not be read; the bb client would put that key on the Bazel command line. Remove it (git config --unset buildbuddy.api-key); remote runs take their key from BUILDBUDDY_API_KEY" >&2
+  exit 1
+fi
 bb_client_exec() {
   env -i "${bb_client_env[@]}" "${bb_bin}" "$@"
 }
@@ -1173,15 +1246,17 @@ if [[ "${#enforced_args[@]}" -gt 0 ]]; then
   bb_args+=("${enforced_args[@]}")
 fi
 
-# --- The API key travels only over TLS ----------------------------------------
-# The x-buildbuddy-api-key header in the private bazelrc above goes to every
-# remote endpoint of the run (cache, executor, BES, downloader). While it is
-# set, each endpoint must be TLS: grpcs://, https://, no scheme (Bazel reads
-# that as grpcs) or a local unix: socket. Every endpoint token is checked: the
-# client argv (BUILDBUDDY_GRPC_URL/BUILDBUDDY_ENDPOINT and explicit flags, in
-# both `--flag=value` and `--flag value` form) and every line of the
-# repository .bazelrc. A .bazelrc shape this scan cannot read exactly (an
-# import, or a quoted endpoint flag) is refused rather than guessed at.
+# --- The remote headers travel only over TLS, and only to the endpoints --------
+# The API key header goes to the remote endpoints of the run (cache, executor,
+# BES, downloader), and the live lanes' secret-env-overrides with it to the
+# executor's Execution service. While they are set, each endpoint must be TLS:
+# grpcs://, https://, no scheme (Bazel reads that as grpcs) or a local unix:
+# socket. Every endpoint token is checked: the client argv
+# (BUILDBUDDY_GRPC_URL/BUILDBUDDY_ENDPOINT and explicit flags, in both
+# `--flag=value` and `--flag value` form) and every line of the repository
+# .bazelrc. A .bazelrc shape this scan cannot read exactly (an import, or a
+# quoted endpoint flag) is refused rather than guessed at. The same scan names
+# the hosts the credential helper answers for.
 remote_endpoint_is_tls() {
   case "$1" in
     "" | grpcs://* | https://* | unix:*) return 0 ;;
@@ -1189,31 +1264,36 @@ remote_endpoint_is_tls() {
     *) return 0 ;;
   esac
 }
-# Prints every non-TLS endpoint value among the given tokens.
-non_tls_endpoint_tokens() {
-  local previous="" token value
+# Prints the value of every endpoint flag among the given tokens.
+endpoint_tokens() {
+  local previous="" token
   for token in "$@"; do
-    value=""
     case "${previous}" in
       --remote_cache | --remote_executor | --bes_backend | --remote_downloader)
-        value="${token}"
+        printf '%s\n' "${token}"
         ;;
     esac
     case "${token}" in
       --remote_cache=* | --remote_executor=* | --bes_backend=* | --remote_downloader=*)
-        value="${token#*=}"
+        printf '%s\n' "${token#*=}"
         ;;
     esac
-    if [[ -n "${value}" ]] && ! remote_endpoint_is_tls "${value}"; then
-      printf '%s\n' "${value}"
-    fi
     previous="${token}"
   done
 }
-# Prints every non-TLS endpoint and every unscannable line of a bazelrc.
-non_tls_rc_endpoints() {
+# Prints every non-TLS endpoint value among the given tokens.
+non_tls_endpoint_tokens() {
+  local value
+  while IFS= read -r value; do
+    if [[ -n "${value}" ]] && ! remote_endpoint_is_tls "${value}"; then
+      printf '%s\n' "${value}"
+    fi
+  done < <(endpoint_tokens "$@")
+}
+# Prints the logical lines of a bazelrc: continuation lines joined, leading
+# space removed, blank lines and comments left out.
+rc_logical_lines() {
   local rc_file="$1" raw line="" stripped
-  local -a rc_tokens
   [[ -f "${rc_file}" ]] || return 0
   while IFS= read -r raw || [[ -n "${raw}" ]]; do
     if [[ "${raw}" == *\\ ]]; then
@@ -1225,6 +1305,16 @@ non_tls_rc_endpoints() {
     line=""
     case "${stripped}" in
       "" | "#"*) ;;
+      *) printf '%s\n' "${stripped}" ;;
+    esac
+  done <"${rc_file}"
+}
+# Prints every non-TLS endpoint and every unscannable line of a bazelrc.
+non_tls_rc_endpoints() {
+  local stripped
+  local -a rc_tokens
+  while IFS= read -r stripped; do
+    case "${stripped}" in
       import[[:space:]]* | try-import[[:space:]]*)
         printf '%s\n' "${stripped} (imported rc files are not scanned)"
         ;;
@@ -1238,9 +1328,32 @@ non_tls_rc_endpoints() {
         fi
         ;;
     esac
-  done <"${rc_file}"
+  done < <(rc_logical_lines "$1")
 }
-if [[ -n "${secret_bazelrc}" ]]; then
+# Prints the value of every endpoint flag of a bazelrc that the scan above has
+# read exactly.
+rc_endpoint_tokens() {
+  local stripped
+  local -a rc_tokens
+  while IFS= read -r stripped; do
+    read -r -a rc_tokens <<<"${stripped}"
+    endpoint_tokens ${rc_tokens[@]+"${rc_tokens[@]}"}
+  done < <(rc_logical_lines "$1")
+}
+# Prints the host of an endpoint value, in lower case; nothing for a local
+# socket.
+endpoint_host() {
+  local value="$1"
+  case "${value}" in
+    unix:*) return 0 ;;
+  esac
+  value="${value#*://}"
+  value="${value%%/*}"
+  value="${value##*@}"
+  value="${value%%:*}"
+  printf '%s\n' "${value}" | tr '[:upper:]' '[:lower:]'
+}
+if [[ -n "${remote_header_dir}" ]]; then
   plaintext_endpoints=()
   while IFS= read -r plaintext_endpoint; do
     plaintext_endpoints+=("${plaintext_endpoint}")
@@ -1251,6 +1364,71 @@ if [[ -n "${secret_bazelrc}" ]]; then
   if [[ "${#plaintext_endpoints[@]}" -gt 0 ]]; then
     echo "error: refusing to send the BuildBuddy API key to non-TLS or unscannable endpoint configuration: ${plaintext_endpoints[*]}; use grpcs:// (or https://)" >&2
     exit 1
+  fi
+
+  # The credential helper answers for the hosts of the run's endpoints: those
+  # on the client argv and those of the repository .bazelrc. The self-hosted
+  # backend overrides every endpoint of the .bazelrc and refuses a hosted one,
+  # so its key is never offered to a buildbuddy.io host.
+  remote_header_hosts=()
+  while IFS= read -r remote_endpoint; do
+    remote_header_host="$(endpoint_host "${remote_endpoint}")"
+    if [[ -z "${remote_header_host}" ]]; then
+      continue
+    fi
+    if [[ "${meerkat_bazel_backend}" == "gcp-buildbuddy" ]]; then
+      case "${remote_header_host}" in
+        buildbuddy.io | *.buildbuddy.io) continue ;;
+      esac
+    fi
+    if ! [[ "${remote_header_host}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+      echo "error: cannot name a credential helper for the remote endpoint host '${remote_header_host}': a DNS name or an IPv4 address is needed" >&2
+      exit 1
+    fi
+    case " ${remote_header_hosts[*]-} " in
+      *" ${remote_header_host} "*) ;;
+      *) remote_header_hosts+=("${remote_header_host}") ;;
+    esac
+  done < <(
+    endpoint_tokens "${bb_args[@]}"
+    rc_endpoint_tokens "${workspace_root}/.bazelrc"
+  )
+  if [[ "${#remote_header_hosts[@]}" -gt 0 ]]; then
+    (
+      umask 077
+      printf '{"headers":{%s}}\n' "${remote_headers}" >"${remote_header_dir}/headers.json"
+      printf '{"headers":{%s}}\n' "${remote_headers}${remote_execution_headers:+,${remote_execution_headers}}" \
+        >"${remote_header_dir}/execution-headers.json"
+      cat >"${remote_header_dir}/credential-helper" <<'CREDENTIAL_HELPER'
+#!/bin/sh
+# Bazel credential helper of one scripts/buildbuddy-bazel-poc run. Bazel runs
+# it as `credential-helper get` with {"uri":"https://HOST/SERVICE"} on stdin
+# and sends the headers it reads from stdout. They come from the private files
+# beside this one: the run's headers for every call, and with them the headers
+# meant for execution requests when the call is one of the Execution service.
+dir="$(dirname "$0")"
+case "$(cat)" in
+  *'/build.bazel.remote.execution.v2.Execution"'*) exec cat "${dir}/execution-headers.json" ;;
+  *) exec cat "${dir}/headers.json" ;;
+esac
+CREDENTIAL_HELPER
+      chmod 700 "${remote_header_dir}/credential-helper"
+    )
+    credential_args=()
+    for remote_header_host in "${remote_header_hosts[@]}"; do
+      credential_args+=("--credential_helper=${remote_header_host}=${remote_header_dir}/credential-helper")
+    done
+    # Bazel keeps a helper's answer per endpoint service in its server and
+    # reuses it across commands (for 30 minutes by default), whatever helper a
+    # later command names. One second bounds how long a later command of the
+    # same server can still send this run's headers; it costs one helper
+    # process per second per endpoint service while calls are made.
+    credential_args+=(--credential_helper_cache_duration=1s)
+    bb_args=(
+      "${bb_args[@]:0:credential_args_at}"
+      "${credential_args[@]}"
+      "${bb_args[@]:credential_args_at}"
+    )
   fi
 fi
 

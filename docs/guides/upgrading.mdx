@@ -251,6 +251,12 @@ built-in `work-orders` skill, about 2.4 KB. A new session receives the text in i
 at its first fresh run if the host can resolve the skill. On an ordinary
 runtime, an existing session receives it at its next fresh run; if compaction
 later removes that block, a subsequent fresh run can supply it again.
+The text has versions (0.9.21 holds version 4, 0.9.22 version 5), and a
+session is given each change of version once: the first build by a release
+whose text differs from the version the session records owes that release's
+text, and the session's next fresh run carries it, beside the copy it
+already holds. A start of an earlier release and the return from it are such
+builds too.
 A governed runtime does not add the block to an existing session, including
 after compaction. If the skill cannot be resolved, the run proceeds without
 it. In 0.9.22, a session that is shown none of the nine receives

@@ -552,6 +552,31 @@ them.
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
 
+- A mob's start no longer ends `Stopped`, or with a broken member, when one
+  member's runtime stops while the start restores the members' bindings. A
+  mob started again in a process that still holds its members' registrations
+  takes over a registration whose runtime has stopped, but it looked once
+  per member, before it registered the member. A runtime that stopped a
+  moment later, by itself or by its host, was met in one of two ways. Before
+  the registration: the start failed with `restore composition custody for
+  member '<name>': materialization registration for session <id> has another
+  owner`, or with `Runtime stop cleanup is still in progress for runtime
+  rt:session:<id>` while the stop's cleanup was running, the mob entered
+  `Stopped`, and requests to its members were refused with
+  `mob_not_running`. After it: the mob ran and that member was broken with
+  `MemberRestoreFailed` (`... was restored at this start but its readiness
+  failed: session '<id>' has no committed runtime attachment; explicit
+  create or resume is required`). The start now takes such a registration
+  over where it meets it, at the registration and at the readiness check,
+  waiting for a stop cleanup that is still running for the same bound as the
+  first look does, and the member is served again on its session, as one
+  whose runtime had stopped before the start began. A registration with a
+  live owner, a stop cleanup that failed and one still running at the bound
+  are answered as before. `meerkat-runtime` gains
+  `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
+  and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
+  this defect.
+
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
   reads the tool sources as they stand at the call, and a session backs the

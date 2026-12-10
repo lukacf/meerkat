@@ -2011,6 +2011,12 @@ impl MeerkatMachine {
     /// must not rewrite that terminal truth. The exact runtime and driver
     /// identity prevent cleanup from removing a registration that predated the
     /// archive or replaced its recovered incarnation.
+    ///
+    /// The registration leaves no writer behind. Its operations registry is
+    /// sealed before the entry goes, so a caller that was handed the
+    /// registry is refused every change from then on and can replace no
+    /// stored row; and its persistence worker is joined while T is held, so
+    /// it has ended before the session can register again.
     async fn remove_archive_recovered_registration_exact(
         &self,
         session_id: &SessionId,
@@ -2062,15 +2068,27 @@ impl MeerkatMachine {
                     "archive-recovered quiescent runtime {runtime_id} acquired a live attachment before cleanup"
                 )));
             }
+            // The entry goes next. Seal its operations registry first, under
+            // this lock: whoever kept the registry meets the seal, never a
+            // registry that still takes a change for a registration the
+            // session no longer has.
+            super::session_management::seal_ops_lifecycle_for_registration_removal(
+                entry, session_id,
+            )
+            .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
             sessions.remove(session_id)
         };
-        if let Some(entry) = removed.as_ref() {
+        if let Some(mut entry) = removed {
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            drop(entry);
+            joined.map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
         }
-        drop(removed);
         Ok(())
     }
 

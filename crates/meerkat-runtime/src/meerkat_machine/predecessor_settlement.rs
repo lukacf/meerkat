@@ -1825,6 +1825,13 @@ impl MeerkatMachine {
     /// vacant), with no other publication task on its driver. It writes
     /// nothing, so it equals a process exit at this point; an absent
     /// registration is converged.
+    ///
+    /// The registration leaves no writer behind. Its operations registry is
+    /// sealed before the entry goes, so a caller that was handed the
+    /// registry (a job's delivery is, when it is routed) is refused every
+    /// change from then on and can replace no stored row; and its
+    /// persistence worker is joined before T is released, so it has ended
+    /// before a successor can register.
     async fn remove_predecessor_settlement_registration_exact(
         &self,
         session_id: &SessionId,
@@ -1883,15 +1890,26 @@ impl MeerkatMachine {
             {
                 return Err(not_exact("a publication task still runs for its driver"));
             }
+            // The entry goes next. Seal its operations registry first, under
+            // this lock: whoever kept the registry meets the seal, never a
+            // registry that still takes a change for a registration the
+            // session no longer has.
+            super::session_management::seal_ops_lifecycle_for_registration_removal(
+                entry, session_id,
+            )?;
             sessions.remove(session_id)
         };
-        if let Some(entry) = removed.as_ref() {
+        if let Some(mut entry) = removed {
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            drop(entry);
+            joined?;
         }
-        drop(removed);
         Ok(())
     }
 }

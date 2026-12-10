@@ -689,7 +689,10 @@ struct ShellState {
     feed_buffer: Arc<FeedBuffer>,
     /// Persistence channel for durable snapshot writes (set via `set_persistence_channel`).
     persist_tx: Option<crate::tokio::sync::mpsc::UnboundedSender<OpsLifecyclePersistenceRequest>>,
-    /// Terminal unregister permanently fences any later channel replacement.
+    /// The registration that owned this registry is no longer the session's:
+    /// an unregister retired it, or a discard or an exact removal sealed it.
+    /// Final. No persistence channel is wired afterwards, and no holder's
+    /// change of an operation is admitted ([`ShellState::admit_change`]).
     persistence_sealed: bool,
     /// Epoch ID for persistence snapshots.
     persist_epoch_id: Option<meerkat_core::RuntimeEpochId>,
@@ -708,6 +711,19 @@ struct ShellState {
     /// authority's, so a change of this registry's authority bumps it twice,
     /// before and after.
     quiescence: crate::session_quiescence::SessionQuiescenceCounter,
+}
+
+/// Who asks the registry for a change of an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeBy {
+    /// A caller that holds the registry: a tool, a delivery, a callback of
+    /// work the session started. Admitted only while the owner's admission
+    /// is open.
+    Holder,
+    /// The owner's own teardown, which ends what the registry still holds
+    /// live. Admitted until the owner is retired: the registration of a
+    /// sealed registry can still be unregistered.
+    OwnerTeardown,
 }
 
 /// Wrapper around the DSL authority that provides `Debug` output.
@@ -781,6 +797,33 @@ impl ShellState {
 
     fn ensure_owner_active(&self) -> Result<(), OpsLifecycleError> {
         if self.owner_retired {
+            Err(OpsLifecycleError::OwnerRetired)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The door of every change of an operation: a registration, a
+    /// transition, a rollback.
+    ///
+    /// A holder's change is admitted only while the owner's admission is
+    /// open. A registry whose owner is retired refuses it, and so does a
+    /// sealed one: its registration left the session without an unregister,
+    /// the stored row is the authority, and a change applied here would be
+    /// answered `Ok` to a caller while nobody reads it and nothing stores
+    /// it. Both answer [`OpsLifecycleError::OwnerRetired`];
+    /// [`OpsLifecycleRegistry::owner_admission`] tells the two apart.
+    ///
+    /// What is not a change of an operation keeps
+    /// [`Self::ensure_owner_active`]: reads, a wait for ends, the collection
+    /// of ended operations, the completion cursors and the starter-job
+    /// facts, none of which a sealed registry stores.
+    fn admit_change(&self, by: ChangeBy) -> Result<(), OpsLifecycleError> {
+        let closed = match by {
+            ChangeBy::Holder => self.owner_retired || self.persistence_sealed,
+            ChangeBy::OwnerTeardown => self.owner_retired,
+        };
+        if closed {
             Err(OpsLifecycleError::OwnerRetired)
         } else {
             Ok(())
@@ -3103,9 +3146,39 @@ impl RuntimeOpsLifecycleRegistry {
     /// producer lets the machine join the exact persistence worker before a
     /// replacement registration is admitted. `owner_retired` stays false:
     /// callbacks that retained the old Arc may still read its operation
-    /// identity, while persistence sealing prevents them from publishing that
-    /// uncertain image. The recovered successor owns canonical terminalization.
+    /// identity, while the seal refuses every change they would make of an
+    /// operation ([`ShellState::admit_change`]) and prevents them from
+    /// publishing that uncertain image. The recovered successor owns
+    /// canonical terminalization.
     pub(crate) fn seal_owner_for_reload_required_discard(&self) -> Result<(), OpsLifecycleError> {
+        self.seal_owner()
+    }
+
+    /// Seal the registry of a registration that is removed from its session
+    /// without an unregister: the one a predecessor settlement published for
+    /// its drain, and the one an archive recovered.
+    ///
+    /// The removal writes nothing and ends no operation, so the stored row
+    /// stays the authority and whichever registration the session has next
+    /// recovers from it. A caller that was handed this registry before the
+    /// removal (a job's delivery is, when it is routed) keeps it afterwards.
+    /// From the seal on it reads the operations as the registration left
+    /// them, is refused every change, and can store nothing: the producer
+    /// is taken here, so the machine can join the registration's persistence
+    /// worker before a successor registers.
+    pub(crate) fn seal_owner_for_registration_removal(&self) -> Result<(), OpsLifecycleError> {
+        self.seal_owner()
+    }
+
+    /// Close the persistence producer and the door of every holder's change.
+    ///
+    /// The seal takes the writers' turn, so it waits for a write in flight:
+    /// a change that reached the registry before the seal is a change of the
+    /// session's own registration and stands as written. No snapshot is
+    /// queued behind it, because each writer waits for its own store answer
+    /// inside its turn. Dropping the producer therefore ends the persistence
+    /// worker's loop with nothing left to write.
+    fn seal_owner(&self) -> Result<(), OpsLifecycleError> {
         let closed_sender = {
             let mut state = self.write_state()?;
             state.persistence_sealed = true;
@@ -3125,9 +3198,11 @@ impl RuntimeOpsLifecycleRegistry {
         self.seal_owner_for_reload_required_discard()
     }
 
-    /// Reopen persistence only for a registry reconstructed from durable
-    /// authority during an exact ReloadRequired cold replacement. No ordinary
-    /// sealed or retired registry can cross this boundary.
+    /// Open persistence for a registry reconstructed from durable authority
+    /// by a mechanical registration: an exact ReloadRequired cold
+    /// replacement, an archive's recovery, a predecessor settlement. No
+    /// sealed or retired registry can cross this boundary: a seal is final,
+    /// and what follows it is a registry recovered anew from the stored row.
     pub(crate) fn install_recovered_persistence_channel(
         &self,
         tx: crate::tokio::sync::mpsc::UnboundedSender<OpsLifecyclePersistenceRequest>,
@@ -3135,13 +3210,13 @@ impl RuntimeOpsLifecycleRegistry {
         cursor_state: Arc<meerkat_core::EpochCursorState>,
     ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        if state.owner_retired || state.persist_tx.is_some() {
+        if state.owner_retired || state.persistence_sealed || state.persist_tx.is_some() {
             return Err(OpsLifecycleError::Internal(
-                "recovered operation registry is already retired or has a persistence owner"
+                "recovered operation registry is already retired, sealed, or has a persistence \
+                 owner"
                     .to_string(),
             ));
         }
-        state.persistence_sealed = false;
         state.persist_tx = Some(tx);
         state.persist_epoch_id = Some(epoch_id);
         state.persist_cursor_state = Some(cursor_state);
@@ -3286,6 +3361,7 @@ impl RuntimeOpsLifecycleRegistry {
                 if op_state.status == OperationStatus::Running {
                     apply_op_transition(
                         &mut shell,
+                        ChangeBy::Holder,
                         &op_id,
                         mm_dsl::MeerkatMachineInput::StartOp {
                             operation_id: mm_dsl::OperationId::from_domain(&op_id).0,
@@ -3843,11 +3919,12 @@ impl RuntimeOpsLifecycleRegistry {
     fn apply_terminal_op_transition_durably<'a>(
         &'a self,
         mut state: StateWrite<'a>,
+        by: ChangeBy,
         id: &OperationId,
         input: mm_dsl::MeerkatMachineInput,
         action: mm_dsl::OpLifecycleActionKind,
     ) -> Result<StateWrite<'a>, OpsLifecycleError> {
-        let Some(staged) = stage_terminal_op_transition(&mut state, id, input, action)? else {
+        let Some(staged) = stage_terminal_op_transition(&mut state, by, id, input, action)? else {
             return Ok(state);
         };
         let turn = state.into_turn();
@@ -3867,7 +3944,8 @@ impl RuntimeOpsLifecycleRegistry {
         action: mm_dsl::OpLifecycleActionKind,
     ) -> Result<(), OpsLifecycleError> {
         let state = self.write_state()?;
-        let mut state = self.apply_terminal_op_transition_durably(state, id, input, action)?;
+        let mut state =
+            self.apply_terminal_op_transition_durably(state, ChangeBy::Holder, id, input, action)?;
         let completion_entry = state.finalize_terminal(id)?;
         state.publish_completion_entry(completion_entry);
         Ok(())
@@ -3875,12 +3953,16 @@ impl RuntimeOpsLifecycleRegistry {
 
     /// End every live operation of the owner, each in its own durable
     /// write, inside the turn the caller holds.
+    ///
+    /// This is the owner's teardown and not a holder's change
+    /// ([`ChangeBy::OwnerTeardown`]): it runs on a sealed registry too, in
+    /// memory, since a sealed registry writes nothing.
     fn terminate_owner_in_turn<'a>(
         &'a self,
         mut state: StateWrite<'a>,
         reason: &str,
     ) -> Result<StateWrite<'a>, OpsLifecycleError> {
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::OwnerTeardown)?;
         let to_terminate = state.owner_termination_targets()?;
 
         for (op_id, _status) in &to_terminate {
@@ -3891,6 +3973,7 @@ impl RuntimeOpsLifecycleRegistry {
 
             state = self.apply_terminal_op_transition_durably(
                 state,
+                ChangeBy::OwnerTeardown,
                 op_id,
                 mm_dsl::MeerkatMachineInput::TerminateOp {
                     operation_id: mm_dsl::OperationId::from_domain(op_id).0,
@@ -4140,11 +4223,12 @@ fn classify_generated_op_rejection(
 
 fn apply_op_transition(
     state: &mut ShellState,
+    by: ChangeBy,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
 ) -> Result<(), OpsLifecycleError> {
-    state.ensure_owner_active()?;
+    state.admit_change(by)?;
     state
         .dsl_apply_raw(input)
         .map_err(|err| classify_generated_op_rejection(state, err, id, action))
@@ -4163,12 +4247,13 @@ fn apply_op_transition(
 /// hand-over leaves the registry as it was and is the error.
 fn stage_terminal_op_transition(
     state: &mut ShellState,
+    by: ChangeBy,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
 ) -> Result<Option<StagedTerminalTransition>, OpsLifecycleError> {
     let previous = state.dsl.0.snapshot();
-    apply_op_transition(state, id, input, action)?;
+    apply_op_transition(state, by, id, input, action)?;
     match state.begin_persist(StoredForm::Whole) {
         Ok(None) => Ok(None),
         Ok(Some(pending)) => {
@@ -4264,7 +4349,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         max_concurrent: Option<usize>,
     ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::Holder)?;
         let operation_id = spec.id.clone();
         let kind = spec.kind;
         let max_concurrent = max_concurrent
@@ -4303,6 +4388,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::StartOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4345,6 +4431,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::PeerReadyOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4391,6 +4478,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::ProgressReportedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4455,7 +4543,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
     fn rollback_unreturned_operation(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::Holder)?;
         let expected_id = mm_dsl::OperationId::from_domain(id).0;
         let effects = state.dsl_apply_with_effects(
             mm_dsl::MeerkatMachineInput::RollbackUnreturnedOp {
@@ -4516,6 +4604,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::RetireRequestedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -10177,6 +10266,74 @@ mod tests {
             registry.owner_admission().unwrap(),
             OpsOwnerAdmission::Sealed
         );
+    }
+
+    /// The registration of a sealed registry can still be unregistered: a
+    /// discard that seals and then fails leaves it in the session. The
+    /// owner's teardown is not a holder's change, so it passes the seal: it
+    /// ends what the registry still holds live, in memory, and retires the
+    /// owner. A sealed registry writes nothing, so the stored row stays as
+    /// the registration left it.
+    #[test]
+    fn the_owners_teardown_ends_the_operations_of_a_sealed_registry_and_stores_nothing() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let held = HeldPersistence::wire(&registry);
+        let id = running(&registry, "live-when-the-registry-was-sealed");
+        registry
+            .seal_owner_for_registration_removal()
+            .expect("the registry is sealed");
+
+        registry
+            .retire_owner_for_unregister("the registration ends".into())
+            .expect("the owner of a sealed registry is retired");
+
+        assert_eq!(
+            registry.snapshot(&id).unwrap().map(|ended| ended.status),
+            Some(OperationStatus::Terminated),
+            "the teardown ends what the sealed registry still held live"
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Retired
+        );
+        assert!(
+            held.took
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "a sealed registry handed a snapshot to its persistence worker"
+        );
+    }
+
+    /// A seal is final. A persistence channel is opened only for a registry
+    /// recovered anew from the stored row, never for one that was sealed:
+    /// its image is not the session's any more.
+    #[test]
+    fn a_sealed_registry_takes_no_persistence_channel_again() {
+        let wire = |registry: &RuntimeOpsLifecycleRegistry| {
+            let (tx, rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            let installed = registry.install_recovered_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            (installed, rx)
+        };
+
+        let recovered = RuntimeOpsLifecycleRegistry::new();
+        let (installed, _open) = wire(&recovered);
+        installed.expect("a registry recovered anew takes its persistence channel");
+
+        let sealed = RuntimeOpsLifecycleRegistry::new();
+        sealed
+            .seal_owner_for_registration_removal()
+            .expect("the registry is sealed");
+        let (installed, _closed) = wire(&sealed);
+        assert!(
+            matches!(installed, Err(OpsLifecycleError::Internal(_))),
+            "a sealed registry answered a new persistence channel {installed:?}"
+        );
+        assert_eq!(sealed.owner_admission().unwrap(), OpsOwnerAdmission::Sealed);
     }
 
     #[test]

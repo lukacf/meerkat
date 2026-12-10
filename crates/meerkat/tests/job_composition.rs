@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -14,14 +14,15 @@ use meerkat::{
     JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalEvidenceKind,
     JobTerminalEvidenceProjection, JobTerminalEvidenceProjector, JobTerminalResult,
     JobWorkGraphLink, MemoryDetachedJobStore, MemoryWorkGraphStore, RestartClass, RunnerHandleRef,
-    RunnerIdentity, ScheduledDurableJobRunnable, ScheduledJobTemplate, SessionId, ToolIdentity,
-    WorkGraphService, WorkItemRef, WorkNamespace, WorkerId,
+    RunnerIdentity, ScheduledDurableJobRunnable, ScheduledJobTemplate, SessionId,
+    SessionOperationsSource, ToolIdentity, WorkGraphService, WorkItemRef, WorkNamespace, WorkerId,
 };
 use meerkat_core::ops_lifecycle::{
     OperationKind, OperationSource, OperationSpec, OperationStatus, OpsLifecycleRegistry,
+    OpsOwnerAdmission,
 };
 use meerkat_jobs::{InsertJobOutcome, StoredJob};
-use meerkat_runtime::RuntimeOpsLifecycleRegistry;
+use meerkat_runtime::{MeerkatMachine, RuntimeOpsLifecycleRegistry};
 use meerkat_schedule::{OccurrenceId, ScheduleId};
 use tokio::sync::{Mutex, Notify};
 
@@ -1120,6 +1121,404 @@ async fn terminal_delivery_is_not_acknowledged_on_a_sealed_registrys_missing_wai
             .map(|wait| wait.status)
     );
     assert_eq!(*downstream.applications.lock().await, 0);
+}
+
+/// What a delivery host answers for the registry of a session's registration
+/// now: the row's answer to each ask, by the number of asks before it.
+struct RegistrationNow<F> {
+    answer: F,
+    asks: AtomicUsize,
+}
+
+impl<F> RegistrationNow<F>
+where
+    F: Fn(usize) -> Option<Arc<dyn OpsLifecycleRegistry>> + Send + Sync + 'static,
+{
+    fn answering(answer: F) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asks: AtomicUsize::new(0),
+        })
+    }
+
+    fn asks(&self) -> usize {
+        self.asks.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl<F> SessionOperationsSource for RegistrationNow<F>
+where
+    F: Fn(usize) -> Option<Arc<dyn OpsLifecycleRegistry>> + Send + Sync + 'static,
+{
+    async fn operations_now(
+        &self,
+        _session_id: &SessionId,
+    ) -> Option<Arc<dyn OpsLifecycleRegistry>> {
+        (self.answer)(self.asks.fetch_add(1, Ordering::SeqCst))
+    }
+}
+
+/// A registry whose registration left its session without an unregister.
+fn sealed(registry: Arc<RuntimeOpsLifecycleRegistry>) -> Arc<RuntimeOpsLifecycleRegistry> {
+    registry
+        .seal_owner_for_reload_required_discard_for_test()
+        .expect("seal the registry");
+    registry
+}
+
+/// What `registry` holds for `operation`.
+fn held_as(
+    registry: &RuntimeOpsLifecycleRegistry,
+    operation: &meerkat_core::OperationId,
+) -> Option<OperationStatus> {
+    registry
+        .snapshot(operation)
+        .expect("snapshot")
+        .map(|held| held.status)
+}
+
+/// A delivery host can answer the registry of the session's registration
+/// now. A delivery that meets the sealed registry it was routed with asks
+/// for that one and tells the job's end there: the wait the session's
+/// registration holds ends, the sealed registry stays as it was, and the
+/// delivery is acknowledged and goes on.
+#[tokio::test]
+async fn a_delivery_routed_with_a_sealed_registry_tells_the_end_to_the_sessions_registry_now() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    // The registration the delivery was routed with holds the wait, and so
+    // does the session's next registration, which recovered it.
+    let routed = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-told-again", &session_id, &routed).await;
+    let successor = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    JobAwaitCoordinator::new("realm-a", jobs.clone(), successor.clone())
+        .await_job(&session_id, &reference)
+        .await
+        .expect("the successor holds the wait");
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+    let routed = sealed(routed);
+
+    let now = RegistrationNow::answering({
+        let successor = successor.clone();
+        move |_| Some(successor.clone() as Arc<dyn OpsLifecycleRegistry>)
+    });
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::with_registration_now(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), routed.clone()),
+        now.clone(),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    assert_eq!(answered, Ok(()));
+    assert_eq!(
+        held_as(&successor, &waiting.operation_id),
+        Some(OperationStatus::Completed),
+        "the job's end is told to the wait the session's registration holds"
+    );
+    assert_eq!(
+        held_as(&routed, &waiting.operation_id),
+        Some(OperationStatus::Running),
+        "the sealed registry is left as its registration left it"
+    );
+    assert_eq!(now.asks(), 1);
+    assert_eq!(*downstream.applications.lock().await, 1);
+}
+
+/// The same when the sealed registry holds no such wait and the session's
+/// registration now does: the end is told there, not acknowledged on the
+/// sealed registry's word.
+#[tokio::test]
+async fn a_delivery_routed_with_a_sealed_registry_finds_a_wait_only_the_sessions_registry_now_holds()
+ {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let successor = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-held-by-the-next", &session_id, &successor).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    let now = RegistrationNow::answering({
+        let successor = successor.clone();
+        move |_| Some(successor.clone() as Arc<dyn OpsLifecycleRegistry>)
+    });
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::with_registration_now(
+        JobAwaitCoordinator::new(
+            "realm-a",
+            jobs.clone(),
+            sealed(Arc::new(RuntimeOpsLifecycleRegistry::new())),
+        ),
+        now.clone(),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    assert_eq!(answered, Ok(()));
+    assert_eq!(
+        held_as(&successor, &waiting.operation_id),
+        Some(OperationStatus::Completed)
+    );
+    assert_eq!(now.asks(), 1);
+    assert_eq!(*downstream.applications.lock().await, 1);
+}
+
+/// A sealed registry's registration left a stored operations row, and the
+/// registration the session has next recovers the wait from it. While the
+/// session shows no other registry (it has no registration now, or the
+/// sealed one is still what it shows) this sink does not acknowledge the
+/// delivery: it asks once and no more, and the delivery reaches no later
+/// sink. That is one application through one sink. The delivery's owner
+/// keeps no sink: at its next wake it applies the delivery through a route
+/// built then, and the delivery surface's rows say what that route is for a
+/// session that has not registered by then.
+#[tokio::test]
+async fn a_delivery_routed_with_a_sealed_registry_is_left_pending_while_the_session_shows_no_other()
+{
+    for shows_the_sealed_registry in [false, true] {
+        let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+        let session_id = SessionId::new();
+        let routed = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (reference, claim, waiting) =
+            awaited_running_job(&jobs, "await-owed-to-the-next", &session_id, &routed).await;
+        let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+        let routed = sealed(routed);
+
+        let now = RegistrationNow::answering({
+            let routed = routed.clone();
+            move |_| {
+                shows_the_sealed_registry.then(|| routed.clone() as Arc<dyn OpsLifecycleRegistry>)
+            }
+        });
+        let downstream = Arc::new(CountingDeliverySink::default());
+        let sink = JobAwaitDeliverySink::with_registration_now(
+            JobAwaitCoordinator::new("realm-a", jobs.clone(), routed.clone()),
+            now.clone(),
+            downstream.clone(),
+        );
+        let answered = sink.apply(application).await;
+
+        assert!(
+            matches!(answered, Err(JobDeliveryApplyError::Infrastructure(_))),
+            "with the session showing the sealed registry: {shows_the_sealed_registry}, the \
+             delivery was answered {answered:?}"
+        );
+        assert_eq!(
+            held_as(&routed, &waiting.operation_id),
+            Some(OperationStatus::Running)
+        );
+        assert_eq!(now.asks(), 1, "asking again at once is answered the same");
+        assert_eq!(*downstream.applications.lock().await, 0);
+    }
+}
+
+/// A delivery follows the session's registration at most three times. A
+/// session whose registration is another sealed one at every ask is changing
+/// faster than the delivery can follow: the delivery is not acknowledged and
+/// reaches no later sink.
+#[tokio::test]
+async fn a_delivery_asks_for_the_sessions_registry_now_at_most_three_times() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let routed = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, _waiting) =
+        awaited_running_job(&jobs, "await-never-caught-up", &session_id, &routed).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    let now = RegistrationNow::answering(|_| {
+        Some(sealed(Arc::new(RuntimeOpsLifecycleRegistry::new())) as Arc<dyn OpsLifecycleRegistry>)
+    });
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::with_registration_now(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), sealed(routed)),
+        now.clone(),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    assert!(
+        matches!(answered, Err(JobDeliveryApplyError::Infrastructure(_))),
+        "a delivery that never met a live registry was answered {answered:?}"
+    );
+    assert_eq!(now.asks(), 3);
+    assert_eq!(*downstream.applications.lock().await, 0);
+}
+
+/// A registry that is its session's own can refuse a job's end too: here its
+/// store does not take the write. That is not a registry whose registration
+/// left the session, so the delivery asks for no other one. It is not
+/// acknowledged, the wait still runs, and it reaches no later sink.
+#[tokio::test]
+async fn a_delivery_whose_own_registry_refuses_the_end_asks_for_no_other_registry() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let operations = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-its-store-refuses", &session_id, &operations).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    // The registry's persistence worker refuses every write handed to it.
+    let (persist_tx, mut persist_rx) =
+        tokio::sync::mpsc::unbounded_channel::<meerkat_runtime::OpsLifecyclePersistenceRequest>();
+    operations.set_persistence_channel(
+        persist_tx,
+        meerkat_core::RuntimeEpochId::new(),
+        Arc::new(meerkat_core::EpochCursorState::new()),
+    );
+    let _refusing_worker = std::thread::spawn(move || {
+        while let Some(request) = persist_rx.blocking_recv() {
+            request.complete(Err(
+                meerkat_core::ops_lifecycle::OpsLifecycleError::Internal(
+                    "the store did not take the write".into(),
+                ),
+            ));
+        }
+    });
+
+    let now = RegistrationNow::answering(|_| None);
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::with_registration_now(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), operations.clone()),
+        now.clone(),
+        downstream.clone(),
+    );
+    let answered = sink.apply(application).await;
+
+    assert!(
+        matches!(answered, Err(JobDeliveryApplyError::Infrastructure(_))),
+        "a delivery whose registry's store refused the end was answered {answered:?}"
+    );
+    assert_eq!(operations.owner_admission(), Ok(OpsOwnerAdmission::Open));
+    assert_eq!(
+        held_as(&operations, &waiting.operation_id),
+        Some(OperationStatus::Running)
+    );
+    assert_eq!(now.asks(), 0, "the registry is still the session's own");
+    assert_eq!(*downstream.applications.lock().await, 0);
+}
+
+/// A runtime is a delivery host's source for the registry of a session's
+/// registration now. A delivery is routed with the registry of the session's
+/// registration; the session is unregistered and registers again, and its
+/// new registration awaits the job. The delivery then meets the registry of
+/// the unregistered registration, which holds no such wait, asks the runtime
+/// and tells the job's end to the wait the new registration holds.
+#[tokio::test]
+async fn a_delivery_routed_before_an_unregister_tells_the_wait_of_the_sessions_next_registration() {
+    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+    let session_id = SessionId::new();
+    let runtime = Arc::new(MeerkatMachine::ephemeral());
+    runtime
+        .register_session(session_id.clone())
+        .await
+        .expect("the session registers");
+    let routed = runtime
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the registration has an operations registry");
+    let downstream = Arc::new(CountingDeliverySink::default());
+    let sink = JobAwaitDeliverySink::with_registration_now(
+        JobAwaitCoordinator::new("realm-a", jobs.clone(), routed.clone()),
+        runtime.clone(),
+        downstream.clone(),
+    );
+
+    runtime
+        .unregister_session(&session_id)
+        .await
+        .expect("the session is unregistered");
+    assert_eq!(routed.owner_admission(), Ok(OpsOwnerAdmission::Retired));
+    runtime
+        .register_session(session_id.clone())
+        .await
+        .expect("the session registers again");
+    let successor = runtime
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the new registration has an operations registry");
+    assert!(!Arc::ptr_eq(&routed, &successor));
+    let (reference, claim, waiting) =
+        awaited_running_job(&jobs, "await-after-the-unregister", &session_id, &successor).await;
+    let application = succeeded_delivery(&jobs, &reference, &claim, &session_id).await;
+
+    let answered = sink.apply(application).await;
+
+    assert_eq!(answered, Ok(()));
+    assert_eq!(
+        held_as(&successor, &waiting.operation_id),
+        Some(OperationStatus::Completed),
+        "the job's end is told to the wait the session's registration holds now"
+    );
+    assert_eq!(*downstream.applications.lock().await, 1);
+}
+
+/// An unregister ends every wait its registration held, and no later
+/// registration recovers one of them. A delivery that meets the registry of
+/// an unregistered registration, for a session that shows no other registry,
+/// has no wait to tell: it is acknowledged and goes on, as it always was.
+#[tokio::test]
+async fn a_delivery_routed_before_an_unregister_goes_on_when_the_session_has_no_other_registry() {
+    for shows_the_retired_registry in [false, true] {
+        let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+        let session_id = SessionId::new();
+        let runtime = MeerkatMachine::ephemeral();
+        runtime
+            .register_session(session_id.clone())
+            .await
+            .expect("the session registers");
+        let routed = runtime
+            .ops_lifecycle_registry(&session_id)
+            .await
+            .expect("the registration has an operations registry");
+        runtime
+            .unregister_session(&session_id)
+            .await
+            .expect("the session is unregistered");
+        let reference = terminal_job(
+            &jobs,
+            "ended-after-the-unregister",
+            session_id.clone(),
+            JobTerminalResult::Succeeded { result_ref: None },
+        )
+        .await;
+
+        let now = RegistrationNow::answering({
+            let routed = routed.clone();
+            move |_| {
+                shows_the_retired_registry.then(|| routed.clone() as Arc<dyn OpsLifecycleRegistry>)
+            }
+        });
+        let downstream = Arc::new(CountingDeliverySink::default());
+        let sink = JobAwaitDeliverySink::with_registration_now(
+            JobAwaitCoordinator::new("realm-a", jobs.clone(), routed),
+            now.clone(),
+            downstream.clone(),
+        );
+        let answered = sink
+            .apply(JobDeliveryApplication::Notification {
+                job_id: reference.job_id().clone(),
+                delivery_sequence: 1,
+                subscription: JobSubscription::new(
+                    JobSubscriptionId::new("origin-of-the-ended-job").expect("subscription"),
+                    session_id,
+                    JobDeliveryKind::Notification,
+                ),
+                content: JobDeliveryContent::Terminal(JobTerminalResult::Succeeded {
+                    result_ref: None,
+                }),
+            })
+            .await;
+
+        assert_eq!(
+            answered,
+            Ok(()),
+            "with the session showing the retired registry: {shows_the_retired_registry}"
+        );
+        assert_eq!(now.asks(), 1);
+        assert_eq!(*downstream.applications.lock().await, 1);
+    }
 }
 
 /// End-to-end regression for the mob-realm terminal-delivery strand: a

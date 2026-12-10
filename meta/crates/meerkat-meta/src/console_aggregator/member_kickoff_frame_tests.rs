@@ -1482,10 +1482,25 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
         .expect("the journal holds the seated member's kickoff");
 
     // The held spawn: admitted by its mob and in flight there. Its call is
-    // polled here until the mob looks the member's event injector up, which
-    // it does to ready the member for its kickoff; the mob's own tasks carry
-    // the spawn from there.
-    let held = waiting.sessions.hold_event_injector_lookups();
+    // polled here until the mob looks the member's event injector up to
+    // ready the seated member for its kickoff; the mob's own tasks carry the
+    // spawn from there. A mob looks injectors up before that too, this
+    // member's and other members': only the lookup of the session the
+    // roster holds the member under is held.
+    let held = waiting.sessions.hold_event_injector_lookups_when({
+        let handle = handle.clone();
+        move |session_id| {
+            let handle = handle.clone();
+            Box::pin(async move {
+                handle
+                    .get_member(&crate::member_comms_id::mob_member_id(HELD))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.bridge_session_id() == Some(&session_id))
+            })
+        }
+    });
     let mut spawn = Box::pin(waiting.runtime.spawn(SpawnMemberSpec::from_wire(
         "worker".to_string(),
         HELD.to_string(),

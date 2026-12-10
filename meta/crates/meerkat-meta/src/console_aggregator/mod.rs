@@ -15687,9 +15687,10 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
-        /// The gate every later lookup of a session's interaction event
-        /// injector waits at ([`Self::hold_event_injector_lookups`]).
-        held_injector_lookups: Arc<std::sync::Mutex<Option<Arc<HistoryReadGate>>>>,
+        /// The gate the held lookups of a session's interaction event
+        /// injector wait at, and which lookups are held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        held_injector_lookups: Arc<std::sync::Mutex<Option<HeldInjectorLookups>>>,
     }
 
     #[derive(Clone)]
@@ -15734,6 +15735,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Says whether the lookup of one session's interaction event injector is
+    /// held.
+    type HeldInjectorLookup =
+        Arc<dyn Fn(SessionId) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+    /// The lookups of interaction event injectors a row holds, and the gate
+    /// they wait at.
+    #[derive(Clone)]
+    struct HeldInjectorLookups {
+        gate: Arc<HistoryReadGate>,
+        held: HeldInjectorLookup,
+    }
+
     impl DelayedHistorySessionService {
         pub(crate) fn new(inner: Arc<dyn MobSessionService>, delay: Duration) -> Self {
             Self {
@@ -15755,35 +15769,57 @@ pub(crate) mod tests {
             }
         }
 
-        /// Hold every later lookup of a session's interaction event injector
-        /// until the returned gate is released. A mob looks a member's
-        /// injector up while it readies the member for its kickoff: by then
-        /// it has admitted the spawn, the member is on its roster and the
-        /// first records of the kickoff are in its journal, and the spawn
-        /// stays in flight in the mob until the lookup answers. One release
+        /// Hold the lookups of a session's interaction event injector that
+        /// `held` says to hold, until the returned gate is released. A mob
+        /// looks a member's injector up more than once in a spawn, before it
+        /// admits the spawn and again while it readies the seated member for
+        /// its kickoff, and it looks other members' injectors up meanwhile:
+        /// `held` is asked at each lookup, with the session whose injector
+        /// is wanted. A lookup held after the member is on the roster keeps
+        /// the spawn in flight in the mob, admitted and with its first
+        /// records in the journal, until the lookup answers. One release
         /// lets every held lookup go on, and every later one.
-        pub(super) fn hold_event_injector_lookups(&self) -> Arc<HistoryReadGate> {
+        pub(super) fn hold_event_injector_lookups_when(
+            &self,
+            held: impl Fn(SessionId) -> futures::future::BoxFuture<'static, bool>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<HistoryReadGate> {
             let gate = HistoryReadGate::new();
             *self
                 .held_injector_lookups
                 .lock()
-                .expect("held injector lookups lock") = Some(gate.clone());
+                .expect("held injector lookups lock") = Some(HeldInjectorLookups {
+                gate: gate.clone(),
+                held: Arc::new(held),
+            });
             gate
         }
 
-        /// Wait where the lookups of event injectors are held
-        /// ([`Self::hold_event_injector_lookups`]).
-        async fn injector_lookup_allowed(&self) {
-            let gate = self
+        /// Wait where the lookup of `session_id`'s event injector is held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        async fn injector_lookup_allowed(&self, session_id: &SessionId) {
+            let lookups = self
                 .held_injector_lookups
                 .lock()
                 .expect("held injector lookups lock")
                 .clone();
-            if let Some(gate) = gate {
-                gate.entered.add_permits(1);
+            let Some(lookups) = lookups else {
+                return;
+            };
+            if (lookups.held)(session_id.clone()).await {
+                lookups.gate.entered.add_permits(1);
                 // The permit goes back: the one release opens the gate for
                 // every lookup that waits and every one that follows.
-                drop(gate.release.acquire().await.expect("release gate open"));
+                drop(
+                    lookups
+                        .gate
+                        .release
+                        .acquire()
+                        .await
+                        .expect("release gate open"),
+                );
             }
         }
 
@@ -16078,7 +16114,7 @@ pub(crate) mod tests {
             &self,
             session_id: &SessionId,
         ) -> Option<Arc<dyn meerkat_core::event_injector::SubscribableInjector>> {
-            self.injector_lookup_allowed().await;
+            self.injector_lookup_allowed(session_id).await;
             self.inner.interaction_event_injector(session_id).await
         }
     }

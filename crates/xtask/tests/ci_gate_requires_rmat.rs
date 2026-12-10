@@ -948,21 +948,33 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         }),
         "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
     );
-    assert_eq!(
-        machine_verify
-            .get("timeout-minutes")
-            .and_then(serde_json::Value::as_u64),
-        Some(90),
-        "cargo.yml's machine-verify job has nightly.yml's limit for the same step"
-    );
-    assert_eq!(
-        machine_verify
-            .get("env")
-            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
-            .and_then(serde_json::Value::as_str),
-        Some("1800"),
-        "cargo.yml's machine-verify job has nightly.yml's per-run TLC cap for the same sweep"
-    );
+    // The limit and the per-run cap are nightly.yml's: both jobs are read
+    // here, so a change of one workflow without the other fails. 120 minutes
+    // and 2400 s are sized for the slower kind of hosted runner (the
+    // readings are in nightly.yml's job).
+    let nightly = read_workflow(&workflow_yml_path("nightly.yml"));
+    let nightly_machine_verify = nightly
+        .pointer("/jobs/machine-verify")
+        .and_then(serde_json::Value::as_object)
+        .expect("nightly.yml's machine-verify job");
+    for (workflow, job) in [
+        ("cargo.yml", machine_verify),
+        ("nightly.yml", nightly_machine_verify),
+    ] {
+        assert_eq!(
+            job.get("timeout-minutes")
+                .and_then(serde_json::Value::as_u64),
+            Some(120),
+            "{workflow}'s machine-verify job has the limit of the sweep's step, the same in cargo.yml and nightly.yml"
+        );
+        assert_eq!(
+            job.get("env")
+                .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+                .and_then(serde_json::Value::as_str),
+            Some("2400"),
+            "{workflow}'s machine-verify job has the sweep's per-run TLC cap, the same in cargo.yml and nightly.yml"
+        );
+    }
 
     // The lane's audit shards run one per job, as ci.yml's tlc-audits job
     // runs them, from a matrix the changes job reads out of the lane script.
@@ -1179,18 +1191,21 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         .collect();
     // Together with the per-push cargo lane this must cover the complete
     // `make ci` target set — these are the targets deliberately moved off
-    // the hot path, not dropped. Each is a whole step command.
+    // the hot path, not dropped. Each is a whole step command. Three lanes
+    // whose build took a hosted runner's memory, and the runner with it, run
+    // through scripts/run-memory-limited: its label, then the lane's own
+    // command, which the script runs unchanged inside a memory limit.
     for lane in [
-        "make lint",
+        "bash scripts/run-memory-limited \"Clippy\" make lint",
         "make lint-feature-matrix",
         "make test-feature-matrix",
         "make test-minimal",
         "make test-surface-modularity",
         "make e2e-system",
         "make test-sdk-web",
-        "make check-rust-release-packaging",
+        "bash scripts/run-memory-limited \"Release packaging\" make check-rust-release-packaging",
         // Moved off the PR hot path by the Cargo-only PR CI.
-        "make test-unit",
+        "bash scripts/run-memory-limited \"Workspace unit tests\" make test-unit",
         // `make test-int` as rows: its one build of every test harness no
         // longer fits a hosted runner's disk, so the rows job runs the
         // same selection a few harnesses at a time, each row as this whole

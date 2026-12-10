@@ -493,6 +493,7 @@ tests = [
     "tool_scope::tests::staged_update_is_boundary_only_until_apply_staged",
     "tool_scope::tests::sticky_fallback_rebases_pending_staged_revision_after_new_active_commit",
     "tool_scope::tests::structural_base_change_preserves_dormant_filter_names",
+    "tool_scope::tests::the_deferred_authority_catalog_is_what_the_last_boundary_installed",
     "tool_scope::tests::tool_audience_app_projection_obeys_filters_without_loading_model_tools",
     "tool_scope::tests::turn_overlay_allow_of_unknown_tool_is_refused_with_typed_names",
     "tool_scope::tests::turn_overlay_deny_of_absent_tool_is_admitted_no_op",

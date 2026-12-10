@@ -124,6 +124,39 @@ impl CatalogControlVisibilityProvider {
         })
     }
 
+    /// The deferred names the bound scope's owner backs now, each with the
+    /// witness it holds: the names a deferred request can be made for, and
+    /// from which source. `Ok(None)` is an owner that keeps no such catalog
+    /// and backs every name. Fail-closed: an absent scope or a failed read
+    /// yields [`NoToolScope`], so the caller makes no request of an owner it
+    /// could not ask.
+    ///
+    /// In tests, an injected `visibility_state_override` stands in for a
+    /// bound scope whose owner keeps no catalog.
+    fn deferred_authority_catalog(
+        &self,
+    ) -> Result<Option<BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>, NoToolScope> {
+        #[cfg(test)]
+        if self
+            .visibility_state_override
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        let guard = self
+            .scope
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .ok_or(NoToolScope)?
+            .deferred_authority_catalog()
+            .map_err(|_| NoToolScope)
+    }
+
     /// The bound scope's staged session filters, composed once for a caller
     /// that asks about several names. Fail-closed: an absent scope or a
     /// scope projection failure yields [`NoToolScope`], so the caller
@@ -318,6 +351,25 @@ impl CatalogControlDispatcher {
             .is_some_and(|held_from| !held_from.same_source(provenance))
     }
 
+    /// Whether the scope's owner backs a deferred request for `name` from
+    /// the source `provenance` names. `backed` is the owner's deferred tool
+    /// authority catalog; an owner that keeps none (`None`) backs every
+    /// name. The comparison is the one the owner makes: the source's kind
+    /// and id, not the artifact.
+    fn backed_by_the_owner(
+        backed: Option<&BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let Some(backed) = backed else {
+            return true;
+        };
+        backed
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|backed_from| backed_from.same_source(provenance))
+    }
+
     fn search_results(&self, args: SearchArgs) -> SearchResponse {
         let Some(catalog) = self.exact_session_catalog() else {
             return SearchResponse {
@@ -479,6 +531,11 @@ impl CatalogControlDispatcher {
         // included, is what every name of this load is held against.
         let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
             None;
+        // The deferred names the scope's owner backs, read at most once for
+        // the whole load, when the first name is about to be accepted.
+        let mut backed_names: Option<
+            Result<Option<BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>, NoToolScope>,
+        > = None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -596,6 +653,34 @@ impl CatalogControlDispatcher {
                             accepted_noop: false,
                             rejected_reason: Some(
                                 ToolCatalogLoadRejectedReason::HeldByAnotherSource,
+                            ),
+                        });
+                        continue;
+                    }
+                    // The scope's owner backs the deferred names the last
+                    // model-call boundary mounted, each from the source it
+                    // mounted then, and refuses a request for any other. The
+                    // catalog read here is the dispatcher's as it stands, so
+                    // a name a source brought since that boundary, or took
+                    // over while no load holds it, is not backed yet. The
+                    // name is put off: the next boundary backs it, and one
+                    // precedes the model's next call. An owner that cannot
+                    // be asked is not asked for a request either.
+                    let backed = backed_names
+                        .get_or_insert_with(|| {
+                            self.visibility_provider.deferred_authority_catalog()
+                        })
+                        .as_ref()
+                        .is_ok_and(|backed| {
+                            Self::backed_by_the_owner(backed.as_ref(), name.as_str(), provenance)
+                        });
+                    if !backed {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::TemporarilyUnavailable,
                             ),
                         });
                         continue;

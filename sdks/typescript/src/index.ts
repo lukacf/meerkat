@@ -941,4 +941,5 @@ export {
   isExtractionSucceeded,
   isExtractionFailed,
   isRunFailed,
+  isSkillResolutionFailed,
 } from "./events.js";

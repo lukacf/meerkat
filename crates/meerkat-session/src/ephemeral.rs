@@ -2448,6 +2448,12 @@ enum SessionCommand {
         intents: Vec<meerkat_core::CompactionProjectionIntent>,
         reply_tx: oneshot::Sender<Result<(), meerkat_core::error::AgentError>>,
     },
+    /// Publish what the build queued on the agent's event channel, for a
+    /// create made with [`BuildEventPublication::ByCaller`].
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    PublishBuildEvents {
+        reply_tx: oneshot::Sender<()>,
+    },
     AbortUncommittedCompactionProjections {
         reply_tx: oneshot::Sender<Result<(), meerkat_core::error::AgentError>>,
     },
@@ -2794,6 +2800,10 @@ impl SessionCommand {
             | Self::ResolveLiveAssistantPlaybackTarget { .. } => false,
             #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
             Self::ClassifyCallbackResultIngress { .. } => false,
+            // Forwards queued events to the session's stream; it reads no
+            // transcript and changes no authority state.
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            Self::PublishBuildEvents { .. } => false,
             _ => true,
         }
     }
@@ -2956,6 +2966,163 @@ impl InstalledToolRestrictions {
     }
 }
 
+/// What the build of a live session's agent reported on the session's event
+/// channel before the session ran a turn, and which turn it belongs to.
+///
+/// A build that leaves a preloaded skill out reports it with a
+/// `skill_resolution_failed` event. What a build queued is published
+/// outside a turn, when the build ends, so the session's stream has it for
+/// a session that runs no turn. Two things are then still owed, and kept
+/// here until they are taken:
+///
+/// - The same envelopes, to the own sink of the first turn that starts,
+///   once and ahead of the run's events.
+/// - The list of skills, to the answers of the first turn that ends with a
+///   run result. A turn that ends in an error, a pending callback or an
+///   interrupt has no run result to carry the list, so it does not use the
+///   list up: a caller that reads answers and no events still learns it
+///   from the next turn that ends with a result.
+#[derive(Default)]
+struct BuildReport {
+    /// The envelopes the first turn's own sink is owed, until it has
+    /// received them.
+    owed_to_first_turn: Vec<EventEnvelope<AgentEvent>>,
+    /// The skills the build asked for and left out.
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+    /// A turn has started since the build. From then on nothing published
+    /// outside a turn is the build's.
+    turn_started: bool,
+    /// The inputs the running turn applied, kept while no turn has ended
+    /// with a run result yet. A direct turn applies none.
+    running_turn_inputs: Option<Vec<InputId>>,
+    /// The inputs the answering turn applied: the first turn after the
+    /// build that ended with a run result.
+    answering_turn_inputs: Option<Vec<InputId>>,
+    /// A turn started after the answering turn ended.
+    later_turn_started: bool,
+}
+
+/// What published an event outside a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishedOutsideATurn {
+    /// The publication of what a build queued: when the build ended, or at
+    /// the latest when the first turn starts.
+    ForTheBuild,
+    /// A reconciliation between turns.
+    ByAReconciliation,
+}
+
+impl BuildReport {
+    /// Record an event published outside a turn, before the session's
+    /// first turn started. A skill it reports as left out is kept for the
+    /// answering turn. The first turn's own sink is owed what was published
+    /// for the build, and a skill report whoever published it, so that a
+    /// reconciliation that ran first does not take the report away from the
+    /// turn. Anything else a reconciliation forwards is on the session's
+    /// stream only, and so is everything after the first turn started.
+    fn published_outside_a_turn(
+        &mut self,
+        envelope: &EventEnvelope<AgentEvent>,
+        by: PublishedOutsideATurn,
+    ) {
+        if self.turn_started {
+            return;
+        }
+        let failure = meerkat_core::SkillResolutionFailure::of_event(&envelope.payload);
+        if by == PublishedOutsideATurn::ForTheBuild || failure.is_some() {
+            self.owed_to_first_turn.push(envelope.clone());
+        }
+        if let Some(failure) = failure {
+            self.skill_resolution_failures.push(failure);
+        }
+    }
+
+    /// No turn has started since the build.
+    fn awaits_first_turn(&self) -> bool {
+        !self.turn_started
+    }
+
+    /// No turn has ended with a run result since the build: the list is
+    /// still owed to an answer.
+    fn awaits_answering_turn(&self) -> bool {
+        self.answering_turn_inputs.is_none()
+    }
+
+    /// A turn starts. `inputs` are the inputs it applies, given while the
+    /// list is still owed to an answer. The first turn after the build
+    /// takes what its own sink is owed; a later one takes nothing.
+    fn turn_started(&mut self, inputs: Option<Vec<InputId>>) -> Vec<EventEnvelope<AgentEvent>> {
+        if self.answering_turn_inputs.is_some() {
+            self.later_turn_started = true;
+        } else {
+            self.running_turn_inputs = inputs;
+        }
+        if self.turn_started {
+            return Vec::new();
+        }
+        self.turn_started = true;
+        std::mem::take(&mut self.owed_to_first_turn)
+    }
+
+    /// The running turn ended. The first one that ends with a run result is
+    /// the answering turn.
+    fn turn_ended(&mut self, with_run_result: bool) {
+        let inputs = self.running_turn_inputs.take();
+        if with_run_result && self.answering_turn_inputs.is_none() {
+            self.answering_turn_inputs = Some(inputs.unwrap_or_default());
+        }
+    }
+
+    /// The skills the build left out, for an answer read without naming an
+    /// input: the list until a turn starts after the answering turn ended.
+    fn skill_resolution_failures(&self) -> Vec<meerkat_core::SkillResolutionFailure> {
+        if self.later_turn_started {
+            return Vec::new();
+        }
+        self.skill_resolution_failures.clone()
+    }
+
+    /// The skills the build left out, for the answer of the request that
+    /// entered as `input`: the list when the answering turn applied that
+    /// input.
+    fn skill_resolution_failures_for_input(
+        &self,
+        input: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let applied_by_answering_turn = self
+            .answering_turn_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.contains(input));
+        if !applied_by_answering_turn {
+            return Vec::new();
+        }
+        self.skill_resolution_failures.clone()
+    }
+}
+
+type SharedBuildReport = Arc<std::sync::Mutex<BuildReport>>;
+
+fn lock_build_report(report: &SharedBuildReport) -> std::sync::MutexGuard<'_, BuildReport> {
+    report
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Who publishes what a session's build queued on its event channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildEventPublication {
+    /// The create publishes it when the build ends, before the session is
+    /// registered.
+    AtBuildEnd,
+    /// The caller publishes it with
+    /// [`EphemeralSessionService::publish_build_events`] once what it
+    /// installs after the create is in place: a durable event projection
+    /// installed before the publication records the events, and one
+    /// installed after it would not.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    ByCaller,
+}
+
 /// Handle stored in the sessions map.
 struct SessionHandle {
     /// Exact incarnation identity for this registry entry.  Logical-session
@@ -3029,6 +3196,10 @@ struct SessionHandle {
     cancel_after_boundary_handle: Option<CancelAfterBoundarySender>,
     /// Live broadcast and bounded replay for session-wide event subscription.
     event_journal: Arc<SessionEventJournal>,
+    /// What this actor's build reported before the session ran a turn, and
+    /// which turn's answers it belongs to. Written by the session task and
+    /// by the create, read here for the answers of the first turn.
+    build_report: SharedBuildReport,
     /// Singular unbounded queue reserved for an installed persistent event
     /// projector. UI subscribers stay on the lossy broadcast lane, so UI lag
     /// cannot drop projector input.
@@ -3570,6 +3741,9 @@ struct SessionTaskControl {
     event_journal: Arc<SessionEventJournal>,
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     lossless_event_projection_tx: Arc<tokio::sync::Mutex<Option<Arc<LosslessEventProjectionSink>>>>,
+    /// What the build reported before the first turn; shared with the
+    /// session's handle, which reads it for that turn's answers.
+    build_report: SharedBuildReport,
     archive_snapshot_gate: Arc<ArchiveSnapshotGate>,
     /// Session-context DSL handle (W2-E / issue #264). `None` on standalone
     /// / ephemeral builds that have no runtime-backed DSL authority. The
@@ -3633,6 +3807,26 @@ impl SessionTaskControl {
         .await;
         #[cfg(not(all(feature = "session-store", not(target_arch = "wasm32"))))]
         self.event_journal.publish(Arc::new(envelope));
+    }
+
+    /// Publish what is queued on the agent's event channel while no turn
+    /// reads it: what a build reported, what a reconciliation between turns
+    /// finalized. Each event goes to the session's stream now, so it waits
+    /// for no turn and does not end with the actor. Before the session's
+    /// first turn the build report records it for that turn (see
+    /// [`BuildReport::published_outside_a_turn`]).
+    async fn publish_events_queued_outside_a_turn(
+        &self,
+        agent_event_rx: &mut mpsc::Receiver<AgentEvent>,
+        next_seq: &SessionEventLine,
+        source: &EventSourceIdentity,
+        by: PublishedOutsideATurn,
+    ) {
+        while let Ok(event) = agent_event_rx.try_recv() {
+            let envelope = stamp_event_envelope(next_seq, source, event);
+            lock_build_report(&self.build_report).published_outside_a_turn(&envelope, by);
+            self.publish_session_event(envelope).await;
+        }
     }
 
     fn advance_session_context_at(&self, observed_at: SystemTime, reason: &'static str) {
@@ -9360,13 +9554,17 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     }
 
     /// The skills the build of this live session's agent asked for and left
-    /// out, for the surface that answers the first turn after that build.
+    /// out, for the surface that answers for that build.
     ///
     /// The build reports each with a `skill_resolution_failed` event; this
     /// is the same list for a caller that reads an answer and not the event
-    /// stream. It holds from the build until a later turn of the session
-    /// starts, so the first turn's answer reads it and no later turn's
-    /// answer does. A caller whose request entered as a runtime input reads
+    /// stream. The answering turn is the first turn after the build that
+    /// ends with a run result: a turn that ends in an error, a pending
+    /// callback or an interrupt has no result to carry the list and does
+    /// not use it up. The list holds from the build until a turn starts
+    /// after the answering turn ended, so the answering turn's answer reads
+    /// it and no later turn's answer does. A caller whose request entered
+    /// as a runtime input reads
     /// [`Self::build_skill_resolution_failures_for_input`] instead, which
     /// does not depend on when it is read. Empty for a session that is not
     /// live.
@@ -9374,24 +9572,61 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         &self,
         id: &SessionId,
     ) -> Vec<meerkat_core::SkillResolutionFailure> {
-        let _ = id;
-        Vec::new()
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report).skill_resolution_failures()
+            })
+            .await
+            .unwrap_or_default()
     }
 
     /// [`Self::build_skill_resolution_failures`] for the request whose
-    /// runtime input is `input_id`: the list when the first turn after the
-    /// build applied that input, and empty for every other input, whenever
-    /// it is read while the session is live. Each request a first turn
-    /// applied reads the list, and a request a later turn applied reads
-    /// none, although that later turn may have started before the first
+    /// runtime input is `input_id`: the list when the answering turn (the
+    /// first turn after the build that ended with a run result) applied
+    /// that input, and empty for every other input, whenever it is read
+    /// while the session is live. Each request the answering turn applied
+    /// reads the list, and a request a later turn applied reads none,
+    /// although that later turn may have started before the answering
     /// turn's answer was written.
     pub async fn build_skill_resolution_failures_for_input(
         &self,
         id: &SessionId,
         input_id: &InputId,
     ) -> Vec<meerkat_core::SkillResolutionFailure> {
-        let _ = (id, input_id);
-        Vec::new()
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report)
+                    .skill_resolution_failures_for_input(input_id)
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Publish what the build of this live session queued on its event
+    /// channel, for a create made with [`BuildEventPublication::ByCaller`].
+    /// Returns once the session's stream has it. A session that is not
+    /// live, or whose actor is exiting, publishes nothing; a session whose
+    /// first turn already started published it at that turn's start.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn publish_build_events(&self, id: &SessionId) {
+        // The map is released before the actor round trip; see
+        // `session_command_tx`.
+        let command_tx = self
+            .sessions
+            .with_handle(id, |session| session.command_tx.clone())
+            .await;
+        let Some(command_tx) = command_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(SessionCommand::PublishBuildEvents { reply_tx })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = reply_rx.await;
     }
 
     /// Subscribe to session-wide events.
@@ -9626,8 +9861,14 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
     ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
         let origin = ActorMintOrigin::from_request(&req);
-        self.create_session_with_origin(req, reserved_create_admission, actor_witness_slot, origin)
-            .await
+        self.create_session_with_origin(
+            req,
+            reserved_create_admission,
+            actor_witness_slot,
+            origin,
+            BuildEventPublication::AtBuildEnd,
+        )
+        .await
     }
 
     pub(crate) async fn create_session_with_origin(
@@ -9636,6 +9877,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         reserved_create_admission: Option<RuntimeContextAdmissionGuard>,
         actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
         origin: ActorMintOrigin,
+        build_event_publication: BuildEventPublication,
     ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
         // Remove the one-shot carrier before any builder or reusable build
         // options can retain it. Deferred creation has no admitted first work.
@@ -9745,7 +9987,8 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         };
 
         // Create the permanent event channel for this session.
-        let (agent_event_tx, agent_event_rx) = mpsc::channel::<AgentEvent>(EVENT_CHANNEL_CAPACITY);
+        let (agent_event_tx, mut agent_event_rx) =
+            mpsc::channel::<AgentEvent>(EVENT_CHANNEL_CAPACITY);
 
         // Build the agent
         // The agent takes exclusive ownership of the request's tool
@@ -9855,6 +10098,26 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         );
         #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
         let lossless_event_projection_tx = Arc::new(tokio::sync::Mutex::new(None));
+        // What the build queued on the session's channel (a preloaded skill
+        // it left out) is published now, outside a turn, so the session's
+        // stream has it although the session may never run a turn. The
+        // first turn's own sink and answers still receive it: the report
+        // keeps it for them. Nothing here suspends, and no reader exists
+        // before the session is registered below.
+        let build_report = SharedBuildReport::default();
+        match build_event_publication {
+            BuildEventPublication::AtBuildEnd => {
+                let source = EventSourceIdentity::session(session_id.clone());
+                let mut report = lock_build_report(&build_report);
+                while let Ok(event) = agent_event_rx.try_recv() {
+                    let envelope = stamp_event_envelope(&event_journal.line, &source, event);
+                    report.published_outside_a_turn(&envelope, PublishedOutsideATurn::ForTheBuild);
+                    event_journal.publish(Arc::new(envelope));
+                }
+            }
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            BuildEventPublication::ByCaller => {}
+        }
         let interrupt_notify = Arc::new(tokio::sync::Notify::new());
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -9885,6 +10148,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                     event_journal: Arc::clone(&event_journal),
                     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
                     lossless_event_projection_tx: Arc::clone(&lossless_event_projection_tx),
+                    build_report: Arc::clone(&build_report),
                     session_context: session_context.clone(),
                     archive_snapshot_gate: Arc::clone(&archive_snapshot_gate),
                 },
@@ -9926,6 +10190,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                 event_journal: Arc::clone(&event_journal),
                 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
                 lossless_event_projection_tx: Arc::clone(&lossless_event_projection_tx),
+                build_report: Arc::clone(&build_report),
                 session_context: session_context.clone(),
                 archive_snapshot_gate: Arc::clone(&archive_snapshot_gate),
             },
@@ -9967,6 +10232,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             event_journal,
             #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
             lossless_event_projection_tx,
+            build_report,
             live_close_notices: std::sync::Mutex::new(None),
         };
 
@@ -11671,6 +11937,12 @@ async fn drain_session_task_commands<A: SessionAgent>(
             SessionCommand::ReconcileRuntimeCompactionProjections { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(meerkat_core::error::AgentError::Cancelled));
             }
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            SessionCommand::PublishBuildEvents { reply_tx } => {
+                // The actor is exiting before it ran a turn: what its build
+                // queued ends with it.
+                let _ = reply_tx.send(());
+            }
             SessionCommand::AbortUncommittedCompactionProjections { reply_tx } => {
                 // Cleanup is still mandatory while shutting down: dropping
                 // this command would strand an invisible stage after the
@@ -12305,6 +12577,12 @@ async fn session_task<A: SessionAgent>(
                 };
 
                 agent.set_skill_references(skill_references);
+                // While the build's report is still owed to an answer, keep
+                // the inputs this turn applies before the agent takes them:
+                // the turn that ends with a run result answers for the build.
+                let inputs_owed_an_answer = lock_build_report(&control.build_report)
+                    .awaits_answering_turn()
+                    .then(|| run_start_input_ids.clone());
                 // Every runtime dispatch names the inputs it bound to its run;
                 // a direct turn names none, which also clears the previous
                 // run's.
@@ -12543,6 +12821,35 @@ async fn session_task<A: SessionAgent>(
                     .then(|| agent.snapshot().message_count);
                 let mut run_started_observed = false;
                 let mut event_stream_open = true;
+
+                // The run begins. If it is the first after the build, publish
+                // what is still queued outside a turn (nothing, where the
+                // build's publication already ran), then give this turn's own
+                // sink what it is owed, once and ahead of the run's events. A
+                // later turn is owed nothing.
+                if lock_build_report(&control.build_report).awaits_first_turn() {
+                    control
+                        .publish_events_queued_outside_a_turn(
+                            &mut agent_event_rx,
+                            &next_seq,
+                            &source,
+                            PublishedOutsideATurn::ForTheBuild,
+                        )
+                        .await;
+                }
+                let owed_to_this_turn =
+                    lock_build_report(&control.build_report).turn_started(inputs_owed_an_answer);
+                for envelope in owed_to_this_turn {
+                    if event_stream_open
+                        && let Some(ref tx) = event_tx
+                        && tx.send(envelope).await.is_err()
+                    {
+                        event_stream_open = false;
+                        tracing::warn!(
+                            "session event stream receiver dropped; continuing without streaming events"
+                        );
+                    }
+                }
 
                 // Scope the pinned future so its mutable borrow of `agent` is
                 // released before we call `agent.snapshot()`.
@@ -12901,6 +13208,10 @@ async fn session_task<A: SessionAgent>(
                     }
                 };
                 drop(active_admission);
+                // Recorded before the turn's waiter hears: an answer of this
+                // turn reads the build's report by its input, and only a turn
+                // that ends with a run result has an answer to carry it.
+                lock_build_report(&control.build_report).turn_ended(result.is_ok());
                 let _ = result_tx.send(SessionTurnExecutionOutcome {
                     result,
                     machine_terminal_failure: if cleanup_failed {
@@ -13170,11 +13481,27 @@ async fn session_task_command_unboxed<A: SessionAgent>(
             // (a finalized compaction's `CompactionCompleted`) to the
             // session's event stream before the runtime hears back, so
             // it neither waits for the next turn nor ends with the actor.
-            while let Ok(event) = agent_event_rx.try_recv() {
-                let envelope = stamp_event_envelope(next_seq, source, event);
-                control.publish_session_event(envelope).await;
-            }
+            control
+                .publish_events_queued_outside_a_turn(
+                    agent_event_rx,
+                    next_seq,
+                    source,
+                    PublishedOutsideATurn::ByAReconciliation,
+                )
+                .await;
             let _ = reply_tx.send(result);
+        }
+        #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+        SessionCommand::PublishBuildEvents { reply_tx } => {
+            control
+                .publish_events_queued_outside_a_turn(
+                    agent_event_rx,
+                    next_seq,
+                    source,
+                    PublishedOutsideATurn::ForTheBuild,
+                )
+                .await;
+            let _ = reply_tx.send(());
         }
         SessionCommand::AbortUncommittedCompactionProjections { reply_tx } => {
             let result = agent.abort_uncommitted_compaction_projections().await;

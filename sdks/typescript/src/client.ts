@@ -475,7 +475,7 @@ import {
   type SessionInstructionWriteResult,
 } from "./instructions.js";
 import { EventStream, AsyncQueue } from "./streaming.js";
-import { parseUsage } from "./events.js";
+import { parseSkillResolutionFailure, parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
 import { parseMemberInbox } from "./member-inbox.js";
 import { parseNoActionRecord } from "./no-action.js";
@@ -8393,6 +8393,14 @@ export class MeerkatClient {
             ),
           };
         })();
+    // The skills the session's build left out. The answer names them beside
+    // the run result on a call that did not take the turn's events; an
+    // answer with no such member reported nothing.
+    const skillResolutionFailures = data.skill_resolution_failures == null
+      ? []
+      : MeerkatClient.requireRecordArray(data.skill_resolution_failures, context).map((row) =>
+          parseSkillResolutionFailure(row),
+        );
 
     return {
       sessionId: MeerkatClient.requireStringField(data, "session_id", context),
@@ -8412,6 +8420,7 @@ export class MeerkatClient {
       extractionError,
       schemaWarnings,
       skillDiagnostics: MeerkatClient.parseSkillDiagnostics(data.skill_diagnostics),
+      ...(skillResolutionFailures.length > 0 ? { skillResolutionFailures } : {}),
     };
   }
 

@@ -14466,8 +14466,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     }
 
     /// The skills the build of this live session's agent asked for and left
-    /// out, for the surface that answers the first turn after that build
-    /// (see [`EphemeralSessionService::build_skill_resolution_failures`]).
+    /// out, for the surface that answers for that build: the list until a
+    /// turn starts after the first turn that ended with a run result (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures`]).
     /// Empty for a session that is not live.
     pub async fn build_skill_resolution_failures(
         &self,
@@ -14478,7 +14479,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
     /// [`Self::build_skill_resolution_failures`] for the request whose
     /// runtime input is `input_id`: the list when the first turn after the
-    /// build applied that input, and empty for every other input (see
+    /// build that ended with a run result applied that input, and empty for
+    /// every other input (see
     /// [`EphemeralSessionService::build_skill_resolution_failures_for_input`]).
     pub async fn build_skill_resolution_failures_for_input(
         &self,
@@ -19457,6 +19459,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 reserved_create_admission,
                 actor_witness_slot,
                 actor_origin,
+                // Published below, once the durable projection reads the
+                // session's stream.
+                crate::ephemeral::BuildEventPublication::ByCaller,
             )
         })
         .await
@@ -19545,6 +19550,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             let _ = self.discard_live_session(&result.session_id).await;
             return Err(error);
         }
+        // What the build queued on the session's channel (a preloaded skill
+        // it left out) is published now that the durable projection reads
+        // the session's stream. Published when the build ended, it would be
+        // in the live replay window only and never in the event log, which
+        // is what a durable host answers a poll from.
+        self.inner.publish_build_events(&result.session_id).await;
 
         // A resumed actor continues an open run from its provisional tail: its
         // boundary is that run's eventual commit, and its checkpointer already

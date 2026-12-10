@@ -486,6 +486,13 @@ fn canonical_skill_ids(
 /// Result for `session/create` — uses canonical wire type from contracts.
 pub type CreateSessionResult = meerkat_contracts::WireRunResult;
 
+/// What `session/create` answers when it runs a first turn: the
+/// [`CreateSessionResult`] and, beside it, the skills the session's build
+/// left out, for a request that did not take its turn's events
+/// (`session_events: false`). With nothing to say it is the
+/// [`CreateSessionResult`]'s own JSON.
+pub type CreateSessionAnswer = meerkat_contracts::WireRunAnswer;
+
 /// Result for `session/read` — uses canonical wire type from contracts.
 pub type ReadSessionResult = meerkat_contracts::WireSessionInfo;
 
@@ -910,7 +917,7 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
 
     // Start the initial turn — route through runtime for V9 consistency
     let session_events = params.session_events.unwrap_or(true);
-    let result = if params.keep_alive {
+    let answer = if params.keep_alive {
         // The create answers once its first turn has built the session,
         // and that turn runs on. A turn that ends before its session was
         // built (a refused scoped tool grant gate, for example) answers the
@@ -955,7 +962,9 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         // means no promotion signalled this create: an error (a build that
         // failed) is answered as an immediate create answers it, and a
         // success (a session some other path built) answers the placeholder.
-        tokio::select! {
+        // The create answers for what the build left out as well: the first
+        // turn's own answer, which would carry it, is read by no one.
+        let skill_resolution_failures = tokio::select! {
             biased;
             () = first_build.built() => {
                 // The create answers the build. A turn that already ended
@@ -966,10 +975,11 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
                 if let Ok(Err(rpc_err)) = first_turn.try_recv() {
                     log_unanswered_first_turn_failure(&session_id, &rpc_err);
                 }
+                runtime.build_skill_resolution_failures(&session_id).await
             }
             outcome = &mut first_turn => match outcome {
                 // Built by some other path than a promotion.
-                Ok(Ok(_)) => {}
+                Ok(Ok(first_turn_answer)) => first_turn_answer.skill_resolution_failures,
                 Ok(Err(rpc_err)) => {
                     return RpcResponse::from_error(
                         id,
@@ -984,22 +994,25 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
                     );
                 }
             },
-        }
+        };
 
-        meerkat_core::RunResult {
-            reasoning_effort: None,
-            text: String::new(),
-            session_id: session_id.clone(),
-            usage: Default::default(),
-            turns: 0,
-            tool_calls: 0,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: None,
-            run_usage: None,
-            request_usage: Vec::new(),
+        crate::session_runtime::RuntimeTurnAnswer {
+            result: meerkat_core::RunResult {
+                reasoning_effort: None,
+                text: String::new(),
+                session_id: session_id.clone(),
+                usage: Default::default(),
+                turns: 0,
+                tool_calls: 0,
+                terminal_cause_kind: None,
+                structured_output: None,
+                extraction_error: None,
+                schema_warnings: None,
+                skill_diagnostics: None,
+                run_usage: None,
+                request_usage: Vec::new(),
+            },
+            skill_resolution_failures,
         }
     } else {
         match runtime
@@ -1018,7 +1031,7 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
             )
             .await
         {
-            Ok(r) => r,
+            Ok(answer) => answer,
             Err(rpc_err) => {
                 return RpcResponse::from_error(
                     id,
@@ -1028,10 +1041,9 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         }
     };
 
-    let mut response: CreateSessionResult = result.into();
-    response.session_ref = runtime
-        .realm_id()
-        .map(|realm| meerkat_contracts::format_session_ref(&realm, &response.session_id));
+    // A request that took its first turn's events read the build's report
+    // there; one that did not reads it beside the run result.
+    let response: CreateSessionAnswer = answer.into_wire(runtime.realm_id(), session_events);
     RpcResponse::success(id, response)
 }
 

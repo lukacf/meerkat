@@ -102,6 +102,14 @@ fn llm_call_was_dispatched(outcome: &LlmCallWait) -> bool {
     }
 }
 
+/// A request's provider params as they were before the turn's reasoning
+/// preference was lowered onto them (`None` inside: the request carried
+/// none). Kept only where the lowering changed them. It is what a model
+/// fallback's admission is handed: a preference is no requirement of the
+/// caller and never decides a fallback.
+#[derive(Debug, Clone)]
+struct ParamsWithoutPreference(Option<ProviderParamsOverride>);
+
 struct LlmRetryRequest<'a> {
     run_id: &'a RunId,
     turn_count: u32,
@@ -126,6 +134,10 @@ struct LlmRetryRequest<'a> {
     max_tokens: u32,
     temperature: Option<f32>,
     provider_params: Option<&'a ProviderParamsOverride>,
+    /// `provider_params` without the turn's reasoning preference, when the
+    /// lowering changed them: the request a model fallback's admission is
+    /// handed.
+    preference_baseline: Option<&'a ParamsWithoutPreference>,
     prepared_attempt: PreparedModelAttempt,
     authorization: Option<crate::LlmRequestAuthorization>,
     /// Once feedback selects the retained controller, later turns and retries
@@ -289,6 +301,10 @@ struct LlmRetryLoopState<'a> {
     tools: &'a mut Arc<[Arc<ToolDef>]>,
     max_tokens: &'a mut u32,
     provider_params: &'a mut Option<ProviderParamsOverride>,
+    /// The request's params without the turn's reasoning preference, while
+    /// they differ from `provider_params`: what a model fallback's admission
+    /// is handed.
+    admission_params: &'a mut Option<ParamsWithoutPreference>,
     attempt: &'a mut u32,
     /// Set once a model fallback was applied in this call: the failed
     /// attempt the fallback's requests replace.
@@ -982,6 +998,9 @@ struct CallingLlmPrepared {
     effective_max_tokens: u32,
     effective_temperature: Option<f32>,
     typed_provider_params: Option<ProviderParamsOverride>,
+    /// `typed_provider_params` before the turn's reasoning preference was
+    /// lowered onto them, when the lowering changed them.
+    preference_baseline: Option<ParamsWithoutPreference>,
 }
 
 /// Accounting of one tool-loop provider call, carried from the model
@@ -2963,7 +2982,11 @@ where
             .effective_params()
             .map_err(|err| AgentError::ConfigError(err.to_string()))?;
         let provider_params = (!provider_params.is_empty()).then_some(provider_params);
-        let mut provider_params = Self::apply_extraction_request_overrides(
+        // The target's request without the turn's reasoning preference: the
+        // admissions below are handed it as it is, and the caller lowers the
+        // preference onto the attempt's own copy once the switch is applied
+        // and the target's client is the one that serves.
+        let provider_params = Self::apply_extraction_request_overrides(
             switch.new_identity.provider,
             provider_params,
             compiled_extraction_output_schema.as_ref(),
@@ -2972,22 +2995,6 @@ where
             switch.new_identity.provider,
             provider_params.as_ref(),
         )?;
-        // The fallback attempt lowers the turn's reasoning preference again,
-        // against its own target model; extraction keeps its baseline.
-        if extraction_output_schema.is_none()
-            && let Some(event) = self.lower_turn_reasoning_preference(
-                Some(&switch.target_profile),
-                // Judged by the direct route of the target's provider.
-                None,
-                None,
-                Some(request.attempt),
-                &mut provider_params,
-            )
-        {
-            let _ =
-                crate::event_tap::tap_emit(&self.event_tap, self.default_event_tx.as_ref(), event)
-                    .await;
-        }
         let max_tokens = request.max_tokens;
 
         let skipped_targets = switch
@@ -3739,6 +3746,7 @@ where
             max_tokens,
             temperature,
             provider_params,
+            preference_baseline,
             prepared_attempt,
             mut authorization,
             controller_feedback,
@@ -3753,6 +3761,9 @@ where
         let mut current_tools = tools;
         let mut current_max_tokens = max_tokens;
         let mut current_provider_params = provider_params.cloned();
+        // The request without the turn's reasoning preference, while it
+        // differs from the request that is sent.
+        let mut current_admission_params = preference_baseline.cloned();
         let mut attempt = 0u32;
         // Set once a model fallback was applied in this call.
         let mut fallback_attempt: Option<u32> = None;
@@ -4256,6 +4267,7 @@ where
                                     tools: &mut current_tools,
                                     max_tokens: &mut current_max_tokens,
                                     provider_params: &mut current_provider_params,
+                                    admission_params: &mut current_admission_params,
                                     attempt: &mut attempt,
                                     fallback_attempt: &mut fallback_attempt,
                                     durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4351,6 +4363,7 @@ where
                                 tools: &mut current_tools,
                                 max_tokens: &mut current_max_tokens,
                                 provider_params: &mut current_provider_params,
+                                admission_params: &mut current_admission_params,
                                 attempt: &mut attempt,
                                 fallback_attempt: &mut fallback_attempt,
                                 durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4555,12 +4568,20 @@ where
         // fallback proposal, wrap it in the machine-accepted activation
         // authority, then mutate identity/policy/tool visibility atomically
         // for the retry attempt.
+        //
+        // The admission is handed the failed request without the turn's
+        // reasoning preference: a preference is no requirement of the
+        // caller, so a level it wrote on the failed request never decides
+        // whether a target keeps what the caller asked for.
         let fallback_request = crate::model_fallback::ModelFallbackRequest {
             messages: state.messages.as_slice(),
             tools: &state.tools[..],
             max_tokens: *state.max_tokens,
             temperature: context.temperature,
-            provider_params: state.provider_params.as_ref(),
+            provider_params: match state.admission_params.as_ref() {
+                Some(ParamsWithoutPreference(baseline)) => baseline.as_ref(),
+                None => state.provider_params.as_ref(),
+            },
             output_schema: context.extraction_output_schema,
             attempt: retry_schedule.plan.attempt,
         };
@@ -4595,7 +4616,36 @@ where
                     next_durable_visibility_parent,
                 )) => {
                     *state.tools = next_tools;
-                    *state.provider_params = next_params;
+                    // The switch is applied and the target's client serves
+                    // the attempt. Its request takes the turn's reasoning
+                    // preference now, as every later request on the target
+                    // does: judged on the route that client observes, with
+                    // the tag it applies by default. Extraction keeps its
+                    // baseline. The request without the preference stays
+                    // what a later fallback's admission is handed.
+                    let mut attempt_params = next_params.clone();
+                    let lowered = if context.extraction_output_schema.is_none() {
+                        self.lower_turn_reasoning_preference(
+                            self.request_model_profile(false).as_ref(),
+                            self.request_preference_route(false).as_ref(),
+                            None,
+                            Some(retry_schedule.plan.attempt),
+                            &mut attempt_params,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(event) = lowered {
+                        let _ = crate::event_tap::tap_emit(
+                            &self.event_tap,
+                            self.default_event_tx.as_ref(),
+                            event,
+                        )
+                        .await;
+                    }
+                    *state.admission_params = (attempt_params != next_params)
+                        .then_some(ParamsWithoutPreference(next_params));
+                    *state.provider_params = attempt_params;
                     *state.fallback_attempt = Some(retry_schedule.plan.attempt);
                     *state.max_tokens = next_max_tokens;
                     let messages = Arc::make_mut(state.messages);
@@ -9835,10 +9885,13 @@ where
             Some(effective_provider_params).filter(|params| !params.is_empty());
         // The turn's reasoning preference, lowered onto this request's own
         // copy against the model this attempt selected. Extraction is a
-        // separate tool-free request and keeps its baseline.
-        if !in_extraction
-            && self.active_turn_request_reasoning.is_some()
-            && let Some(event) = self.lower_turn_reasoning_preference(
+        // separate tool-free request and keeps its baseline. The copy as it
+        // was before is kept where the preference changed it: a model
+        // fallback's admission is handed the request without the preference.
+        let mut preference_baseline = None;
+        if !in_extraction && self.active_turn_request_reasoning.is_some() {
+            let baseline = typed_provider_params.clone();
+            if let Some(event) = self.lower_turn_reasoning_preference(
                 self.request_model_profile(*ctx.controller_feedback)
                     .as_ref(),
                 self.request_preference_route(*ctx.controller_feedback)
@@ -9846,9 +9899,12 @@ where
                 Some(ctx.turn_count),
                 None,
                 &mut typed_provider_params,
-            )
-        {
-            emit_phase_event!(self, ctx, event);
+            ) {
+                emit_phase_event!(self, ctx, event);
+            }
+            if typed_provider_params != baseline {
+                preference_baseline = Some(ParamsWithoutPreference(baseline));
+            }
         }
         Ok(CallingLlmGate::Continue(CallingLlmPrepared {
             in_extraction,
@@ -9856,6 +9912,7 @@ where
             effective_max_tokens,
             effective_temperature,
             typed_provider_params,
+            preference_baseline,
         }))
     }
     /// [`Self::execute_calling_llm_request_unboxed`], built and boxed in its
@@ -10231,6 +10288,13 @@ where
             emit_phase_event!(self, ctx, notice);
         }
         let bounded_whole = bound.map(|bound| bound.whole).unwrap_or_default();
+        // A controller request carries the controller's own params and
+        // takes no model fallback: it has no baseline to keep.
+        let preference_baseline = if *ctx.controller_feedback {
+            None
+        } else {
+            prepared.preference_baseline.as_ref()
+        };
         let result = match self
             .call_llm_with_retry(LlmRetryRequest {
                 run_id: ctx.run_id,
@@ -10244,6 +10308,7 @@ where
                 max_tokens: prepared.effective_max_tokens,
                 temperature: prepared.effective_temperature,
                 provider_params: provider_params.as_ref(),
+                preference_baseline,
                 prepared_attempt,
                 authorization,
                 controller_feedback: ctx.controller_feedback,

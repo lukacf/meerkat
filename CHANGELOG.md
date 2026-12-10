@@ -165,9 +165,10 @@ them.
   skips a `gemini-4-hydrogen` target on either of those two routes. A turn
   reasoning preference of `xhigh` is applied on the Gemini API and on
   Vertex AI and recorded as not applied elsewhere. A turn that prefers
-  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
-  without it; the requests that follow on the target, in the same turn and
-  in later ones, are judged on the target's own route.
+  `xhigh` and falls back to `gemini-4-hydrogen` is judged on the target's
+  own route from the retry itself on: on those two routes the retry carries
+  `xhigh`, and the requests that follow on the target, in the same turn and
+  in later ones, are judged the same way.
   Nothing changes for a session that names no level (it sends no
   thinking config, and the model thinks at its default) or for any other
   Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
@@ -310,6 +311,16 @@ them.
   target. To keep a schedule from following the member, pause or delete
   it. A session that is no member's, and a member's session that is not
   archived, are answered as before.
+
+- Event stream: `request_reasoning_lowered` for a model-fallback attempt is
+  published after that fallback's `model_fallback_committed`, and an
+  attempt that is skipped before its request reports nothing. Earlier
+  releases published the report before the fallback was decided, also for
+  an attempt that was then skipped and sent no request (the 0.9.15 notes
+  say so). The attempt is now judged once the target's client serves it,
+  on the route that client observes (see Fixed), and that is known only
+  after the commit. `request_reasoning_effort_resolved` stays the record
+  of what a request was sent with.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
@@ -606,6 +617,33 @@ them.
   request defaults of its own (a custom model, or a catalog model whose row
   names no prompt-cache default, such as GPT-5.5) fell back before and
   still does. Every release since 0.8.49 has this defect.
+
+- A turn's reasoning preference does not stop a model fallback. A
+  preference that the failing model applied to its request, or that the
+  fallback's own attempt applied, was written onto the request as a
+  provider parameter and then read as a requirement of the caller that the
+  target does not keep: the target was skipped with the reason
+  `request_unsupported`, and the turn ended with the failing model's
+  failure. A preference is no requirement of the caller. The fallback is
+  now decided on the request without the preference, and the attempt takes
+  the preference once the target serves it. A session that holds a
+  `reasoning_effort` level was not affected: there the preference replaces
+  the level and writes no provider parameter. Every release since 0.8.52
+  has this defect, for a turn that carries a reasoning preference.
+
+- A turn's reasoning preference at a model-fallback attempt is judged on
+  the target's own route. Every other request of a turn is judged on the
+  route its client observes (0.9.15), but the retry a fallback sends was
+  judged on the direct route of the target's provider, whatever route the
+  target is served on. On a route that states levels itself (a GitHub
+  Copilot account's entry for the model, or a self-hosted route with
+  declared levels) the retry could carry a preferred level the route does
+  not state, and it left out a level the route does state for a model
+  without a catalog row (reported as not applied, `no_catalog_fact`); the
+  next request on the target was judged differently from the retry. The
+  retry is now judged as the requests that follow it are, with the tag the
+  target's client applies by default (see Changed for the order of the
+  reports).
 
 - A Rust embedding that drives an agent itself (`Agent::run`, with no
   runtime in front of it) can run that agent again after a run that failed

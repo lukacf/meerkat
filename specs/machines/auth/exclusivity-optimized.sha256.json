@@ -1,0 +1,1827 @@
+{
+  "version": 1,
+  "schema": "AuthMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
+    "config_sha256": "8af1f01cf3d5336bad34e4d5ab0ce361ad97068b0bcca55ab36b4abf5da03e30",
+    "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
+    "output_companion_sha256": "670d450c0aa44e6889e3999174ecab3c342d2d6e11d88bd98b9d15baf81e8324",
+    "admitted_transitions": {
+      "Acquire": [
+        "OptionU64Values",
+        "0..2",
+        "OptionStringValues"
+      ],
+      "AdmitOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "CompleteRefresh": [
+        "OptionU64Values",
+        "0..2",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiredFromValid": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ReopenReleasedForOAuthBrowserFlowAdmission": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReopenReleasedForOAuthDeviceFlowAdmission": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ResolveCredentialUseAdmissionExpiredNoCredentialExpired": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionValidNoCredentialValid": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RestoreOAuthBrowserFlowExpired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowValid": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowExpired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowValid": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDevicePollExpired": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollExpiring": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollReauthRequired": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollRefreshing": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollValid": [
+        "StringValues"
+      ],
+      "VerifyOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AuthLifecyclePhaseValues": "{\"Valid\", \"Expiring\", \"Expired\", \"Refreshing\", \"ReauthRequired\", \"Released\"}",
+      "cfg:CredentialUseIntentValues": "{\"UseCredential\", \"HoldAuthority\", \"BeginRefresh\"}",
+      "cfg:NatValues": "{1}",
+      "cfg:RefreshFailureDispositionValues": "{\"Transient\", \"ReauthRequired\"}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionAuthLifecyclePhaseValues": "{None} \\cup {Some(x) : x \\in AuthLifecyclePhaseValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "Acquire": [
+        "credential_material_fingerprint",
+        "expires_at_ts",
+        "credential_published_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowExpired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowValid": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowExpired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowValid": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "BeginOAuthDevicePollExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "CompleteRefresh": [
+        "new_expires_at",
+        "now_ts",
+        "credential_published_at_millis"
+      ],
+      "ConsumeOAuthBrowserFlowExpired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowValid": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiredFromValid": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ReopenReleasedForOAuthBrowserFlowAdmission": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "ReopenReleasedForOAuthDeviceFlowAdmission": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "flow_id",
+        "provider",
+        "expires_at_millis"
+      ],
+      "ResolveCredentialUseAdmissionExpiredNoCredentialExpired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionValidNoCredentialValid": [
+        "intent"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
+        "refresh_allowed"
+      ],
+      "RestoreOAuthBrowserFlowExpired": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowExpiring": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowReauthRequired": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowRefreshing": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowValid": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowExpired": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowExpiring": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowReauthRequired": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowRefreshing": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowValid": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollExpired": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollExpiring": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollReauthRequired": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollRefreshing": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollValid": [
+        "flow_id"
+      ],
+      "VerifyOAuthBrowserFlowExpired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowValid": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
+    "config_sha256": "5421effaef8259aee832815a17d58a0a6c85a1acde9182d9084ae69d99ae7382",
+    "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
+    "output_companion_sha256": "67afa6d3bc61f128073cbedd000d3a094e1fd38fe499cacf4788043750d1dcdc",
+    "admitted_transitions": {
+      "Acquire": [
+        "OptionU64Values",
+        "0..2",
+        "OptionStringValues"
+      ],
+      "AdmitOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "AdmitOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "BeginOAuthDevicePollValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "CompleteRefresh": [
+        "OptionU64Values",
+        "0..2",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ConsumeOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiredFromValid": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "0..2",
+        "0..2"
+      ],
+      "ReopenReleasedForOAuthBrowserFlowAdmission": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ReopenReleasedForOAuthDeviceFlowAdmission": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ResolveCredentialUseAdmissionExpiredNoCredentialExpired": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveCredentialUseAdmissionValidNoCredentialValid": [
+        "CredentialUseIntentValues"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "RestoreAuthoritySnapshotExpired": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreAuthoritySnapshotExpiring": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreAuthoritySnapshotReauthRequired": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreAuthoritySnapshotRefreshing": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreAuthoritySnapshotReleased": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreAuthoritySnapshotValid": [
+        "AuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreAuthoritySnapshot_last_refresh",
+        "InputSamples_RestoreAuthoritySnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpired": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpiring": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithOAuth": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithoutOAuth": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotReauthRequired": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotRefreshing": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreCredentialLifecycleSnapshotValid": [
+        "OptionAuthLifecyclePhaseValues",
+        "OptionU64Values",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh",
+        "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt",
+        "BOOLEAN",
+        "0..2",
+        "OptionU64Values",
+        "BOOLEAN",
+        "OptionU64Values",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowExpired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthBrowserFlowValid": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowExpired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDeviceFlowValid": [
+        "StringValues",
+        "OptionStringValues",
+        "OptionU64Values"
+      ],
+      "RestoreOAuthDevicePollExpired": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollExpiring": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollReauthRequired": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollRefreshing": [
+        "StringValues"
+      ],
+      "RestoreOAuthDevicePollValid": [
+        "StringValues"
+      ],
+      "VerifyOAuthBrowserFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthBrowserFlowValid": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowExpired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowExpiring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowReauthRequired": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowRefreshing": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "VerifyOAuthDeviceFlowValid": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AuthLifecyclePhaseValues": "{\"Valid\", \"Expiring\", \"Expired\", \"Refreshing\", \"ReauthRequired\", \"Released\"}",
+      "cfg:CredentialUseIntentValues": "{\"UseCredential\", \"HoldAuthority\", \"BeginRefresh\"}",
+      "cfg:InputSamples_RestoreAuthoritySnapshot_last_refresh": "InputSamples_RestoreAuthoritySnapshot_last_refreshDeep",
+      "cfg:InputSamples_RestoreAuthoritySnapshot_refresh_attempt": "InputSamples_RestoreAuthoritySnapshot_refresh_attemptDeep",
+      "cfg:InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh": "InputSamples_RestoreCredentialLifecycleSnapshot_last_refreshDeep",
+      "cfg:InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt": "InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attemptDeep",
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:RefreshFailureDispositionValues": "{\"Transient\", \"ReauthRequired\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "model:InputSamples_RestoreAuthoritySnapshot_last_refreshDeep": "OptionU64Values",
+      "model:InputSamples_RestoreAuthoritySnapshot_refresh_attemptDeep": "0..2",
+      "model:InputSamples_RestoreCredentialLifecycleSnapshot_last_refreshDeep": "OptionU64Values",
+      "model:InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attemptDeep": "0..2",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionAuthLifecyclePhaseValues": "{None} \\cup {Some(x) : x \\in AuthLifecyclePhaseValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "Acquire": [
+        "credential_material_fingerprint",
+        "expires_at_ts",
+        "credential_published_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowExpired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthBrowserFlowValid": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowExpired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "AdmitOAuthDeviceFlowValid": [
+        "flow_id",
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "provider",
+        "expires_at_millis"
+      ],
+      "BeginOAuthDevicePollExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "BeginOAuthDevicePollValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "CompleteRefresh": [
+        "new_expires_at",
+        "now_ts",
+        "credential_published_at_millis"
+      ],
+      "ConsumeOAuthBrowserFlowExpired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthBrowserFlowValid": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ConsumeOAuthDeviceFlowValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "ObserveCredentialFreshnessExpiredFromExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiredFromValid": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ObserveCredentialFreshnessExpiring": [
+        "now_ts",
+        "refresh_window_secs"
+      ],
+      "ReopenReleasedForOAuthBrowserFlowAdmission": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "expires_at_millis"
+      ],
+      "ReopenReleasedForOAuthDeviceFlowAdmission": [
+        "max_outstanding_flows",
+        "observed_global_outstanding_flows",
+        "flow_id",
+        "provider",
+        "expires_at_millis"
+      ],
+      "ResolveCredentialUseAdmissionExpiredNoCredentialExpired": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionExpiringNoCredentialExpiring": [
+        "intent"
+      ],
+      "ResolveCredentialUseAdmissionValidNoCredentialValid": [
+        "intent"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshDisallowedNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidExpiring": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReauthRequired": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidRefreshing": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionRefreshNonValidReleased": [
+        "credential_present",
+        "force_refresh"
+      ],
+      "ResolveOAuthLoginCredentialDispositionUseCachedValid": [
+        "refresh_allowed"
+      ],
+      "RestoreAuthoritySnapshotExpired": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreAuthoritySnapshotExpiring": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreAuthoritySnapshotReauthRequired": [
+        "lifecycle_phase",
+        "credential_present",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreAuthoritySnapshotRefreshing": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreAuthoritySnapshotReleased": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreAuthoritySnapshotValid": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpired": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "credential_generation",
+        "adopted_marker_generation",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "restored_oauth_membership_observed",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotExpiring": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "credential_generation",
+        "adopted_marker_generation",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "restored_oauth_membership_observed",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithOAuth": [
+        "lifecycle_phase",
+        "credential_present",
+        "restored_oauth_membership_observed",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation",
+        "credential_published_at_millis",
+        "adopted_marker_generation",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotNoCredentialWithoutOAuth": [
+        "lifecycle_phase",
+        "credential_present",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "credential_generation",
+        "credential_published_at_millis",
+        "adopted_marker_generation",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotReauthRequired": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "credential_generation",
+        "adopted_marker_generation",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "restored_oauth_membership_observed",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotRefreshing": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "credential_generation",
+        "adopted_marker_generation",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "restored_oauth_membership_observed",
+        "released_publication_at_millis"
+      ],
+      "RestoreCredentialLifecycleSnapshotValid": [
+        "lifecycle_phase",
+        "credential_published_at_millis",
+        "credential_generation",
+        "adopted_marker_generation",
+        "expires_at",
+        "last_refresh",
+        "refresh_attempt",
+        "restored_oauth_membership_observed",
+        "released_publication_at_millis"
+      ],
+      "RestoreOAuthBrowserFlowExpired": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowExpiring": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowReauthRequired": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowRefreshing": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthBrowserFlowValid": [
+        "provider",
+        "redirect_uri",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowExpired": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowExpiring": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowReauthRequired": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowRefreshing": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDeviceFlowValid": [
+        "provider",
+        "expires_at_millis",
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollExpired": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollExpiring": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollReauthRequired": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollRefreshing": [
+        "flow_id"
+      ],
+      "RestoreOAuthDevicePollValid": [
+        "flow_id"
+      ],
+      "VerifyOAuthBrowserFlowExpired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowExpiring": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthBrowserFlowValid": [
+        "flow_id",
+        "provider",
+        "redirect_uri",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowExpired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowExpiring": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowReauthRequired": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowRefreshing": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ],
+      "VerifyOAuthDeviceFlowValid": [
+        "flow_id",
+        "provider",
+        "now_millis"
+      ]
+    }
+  }
+}

@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
+  folder, drives a running Forge from the same computer, over SSH too: talk
+  to the guide, accept a plan, install an agent team on this computer and
+  operate it, with text, JSON or JSON Lines output, typed exit codes and
+  digests for approvals. It never takes or shows a secret value. It is in
+  Forge's source tree and in Forge packages built from it; a package built
+  earlier does not have it.
 
 ### Changed
 

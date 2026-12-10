@@ -130,6 +130,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- A candidate launch (`mob_composition.authority = "candidate"`; for a host
+  that builds the runtime itself, a mob spec with
+  `CompositionAuthority::NonAuthoritative`) no longer opens the extension
+  document store for its tool bundles. This concerns a host built with the
+  `extension-state` feature that registers a tool bundle; no stock gateway
+  registers one.
+  - Until now such a candidate opened the store as every launch does. It
+    made the store where the state directory held none and applied a pending
+    schema step to one that was there (a store written before 0.9.3 gained
+    its holders table). For each mob that activated in it, its launch mob at
+    the least, it recorded the mob as the holder of the mob's id where the
+    store recorded none, and replaced a recorded holder that differed while
+    no document named the id.
+  - Now the store is not opened for the bundles. They are still built, over
+    a store that refuses every call, so the candidate lists the tools the
+    authoritative launch lists. Each mob it binds has no extension
+    authority: `UnifiedRuntime::extension_mob_quarantines` lists it with
+    `MobIdQuarantineReason::Unverifiable`, whose error names the candidate
+    launch. The storage census lists the `extension-state` slot as
+    `unverified` with the backend
+    `not opened for tool bundles: candidate launch`, and a
+    `candidate launch census` warning says the same.
+  - A mob create that the extension checks is refused under such a
+    candidate, because the check asks the document store whether a document
+    names the id. Until now the candidate admitted the create, made the
+    child mob's store and recorded the child's holder.
+  - The authoritative launch is unchanged: it opens the store, makes it
+    where there is none, and records the holders a candidate left
+    unrecorded.
+  - What remains is the read every launch makes of a document store that
+    is there: its schema ledger, at startup, through read-only connections,
+    which tells a predecessor's store apart. That read leaves the store's
+    `-shm` and `-wal` files beside it, and a candidate does not remove them.
+  - A candidate has tool bundle factories only: the builder refuses a
+    supplied mob spec, which is what makes a launch a candidate, together
+    with an MCP document binding, a storage provider or a host store realm.
+  - A limit: a candidate does not find out whether the document store can
+    be opened. A store that cannot be opened, or one a later release must
+    step, meets the authoritative launch, not the candidate.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

@@ -676,10 +676,28 @@ answers.
   reads an empty store kept in memory and makes no file (a `candidate launch
   census` WARN says so), and where the database is there it opens it as every
   launch does.
-- The extension document store is not covered: a candidate launch of a host
-  built with the `extension-state` feature that registers a tool bundle or an
-  MCP document binding opens that store as every launch does, and makes it
-  where the state directory holds none.
+- It does not open the extension document store for its tool bundles: a
+  candidate launch of a host built with the `extension-state` feature that
+  registers a tool bundle makes no store where the state directory holds
+  none, applies no schema step to one that is there, and neither records nor
+  replaces the holder of a mob id in it. The bundles are still built, over a
+  store that refuses every call, so the candidate lists the tools the
+  authoritative launch lists; each mob it binds has no extension authority
+  (`extension_mob_quarantines` lists it, with an error that names the
+  candidate launch), the storage census lists the `extension-state` slot as
+  `unverified` with the backend
+  `not opened for tool bundles: candidate launch`, and a `candidate launch
+  census` WARN says so. A candidate therefore does not find out whether the
+  document store can be opened: a store that cannot be opened, or one a
+  later release must step, meets the authoritative launch. A mob create that
+  the extension checks is refused in such a launch, because the check asks
+  the document store whether a document names the id. What remains is the
+  read every launch makes of a document store that is there: its schema
+  ledger, at startup, through read-only connections, which tells a
+  predecessor's store apart and leaves the store's `-shm` and `-wal` files
+  beside it. (A candidate has tool bundles only: the builder refuses a
+  supplied mob spec, which is what makes a launch a candidate, together with
+  an MCP document binding, a storage provider or a host store realm.)
 
 #### What a candidate still writes
 
@@ -712,8 +730,9 @@ Four limits are the operator's to keep.
   candidate's restore may complete Meerkat's own recovery of an operation the
   stop interrupted (a spawn, a respawn, a session rebinding or a host bind),
   which records that repair in the shared mob store.
-- A candidate launch opens each store as every launch does and so applies a
-  pending schema step: a store stepped by a later release is refused by an
+- A candidate launch opens each store as every launch does (the extension
+  document store excepted, which it only reads the ledger of) and so applies
+  a pending schema step: a store stepped by a later release is refused by an
   earlier one, so certify a later release over a copy of the state directory,
   or with the backup taken first.
 

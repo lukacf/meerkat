@@ -5,7 +5,7 @@ transport. These rows run the same calls through the shipping path, Python
 SDK -> rpc_gateway -> Meta -> the mob, on a mob that keeps running: its
 roster and every agent's session are the same before and after.
 
-Two kinds of rows:
+Three kinds of rows:
 
 - Rows that need the gateway only. A bind to an address nothing listens on
   is refused and binds nothing; the mob then lists the host as
@@ -20,20 +20,25 @@ Two kinds of rows:
   expected: a host another mob holds, a host that takes a bind or a revoke
   and does not answer, a bound host that is down when it is revoked, and a
   gateway that starts again on the state a bind and a revoke left.
+- Rows that place an agent on the member host (the last rows of the file):
+  the host's configuration declares an agent on the bound host, the agent
+  is built there, the mob lists it, and a message to it runs its turn on
+  the member host.
 
 The gateway of every row logs at ``debug`` into a file, and keeps its home
 under the row's scratch directory: the rows that hand it a bootstrap token
 then search its log and every file it wrote for the token.
 
-No row makes a model call.
+No row calls a model provider. The rows that place an agent need a model in
+both processes, and run them on a stand-in: the local chat-completions fake
+of the cross-mob rows, reached over the self-hosted route with no
+credential.
 
 What these rows do not show. A candidate launch's refusal: the SDK builder
 starts no candidate launch, so that refusal is a row of the gateway's own
 suite (``-32047``, ``candidate_launch``) and of ``test_mob_hosts.py`` (the
-SDK's reading of it). A member placed on the bound host: no row places one,
-so a count of placed members above 0 and a revoke's released members are
-read in ``test_mob_hosts.py`` only, and a placed member running a turn is
-not run at all (the member host would need a model).
+SDK's reading of it). A revoke of a host that holds a placed agent: the
+released members of a revoke are read in ``test_mob_hosts.py`` only.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -69,6 +74,7 @@ from meerkat_meta.errors import MetaError, RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 from .gateway_lookup import find_gateway, report
+from .test_wire_cross_mob_real_gateways import _MODEL, _FakeModel, _config_toml
 
 # The gateway `META_GATEWAY_BIN` names, or else the one this tree built.
 _GATEWAY = report(find_gateway())
@@ -347,7 +353,9 @@ class MemberHost:
         self.log = home / "member-host.log"
         self.process: subprocess.Popen | None = None
 
-    def start(self) -> None:
+    def _environment(self) -> dict[str, str]:
+        """The host's own environment: this process's, without any provider
+        key, with every home under the host's directory."""
         self.home.mkdir(parents=True, exist_ok=True)
         environment = {
             name: value
@@ -362,18 +370,46 @@ class MemberHost:
             XDG_DATA_HOME=str(self.home / "xdg-data"),
             XDG_CACHE_HOME=str(self.home / "xdg-cache"),
         )
+        return environment
+
+    def _realm(self) -> list[str]:
+        """The arguments that name the host's realm."""
+        return [
+            "--state-root",
+            str(self.home / "realms"),
+            "--realm",
+            "member-host-row",
+            "--realm-backend",
+            "sqlite",
+        ]
+
+    def set_config(self, config_toml: str) -> None:
+        """Give the host's realm ``config_toml`` as its configuration, before
+        the host starts: an agent built on the host is built from the host's
+        own configuration, its model route included."""
+        self.home.mkdir(parents=True, exist_ok=True)
+        config = self.home / "host-config.toml"
+        config.write_text(config_toml)
+        subprocess.run(
+            [_RKAT_BIN, *self._realm(), "config", "set", str(config)],
+            cwd=self.home,
+            env=self._environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=self.log.open("ab"),
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=120,
+        )
+
+    def start(self) -> None:
+        environment = self._environment()
         address = ["--listen-tcp", self.listen]
         if self.advertise is not None:
             address += ["--advertise-tcp", self.advertise]
         self.process = subprocess.Popen(
             [
                 _RKAT_BIN,
-                "--state-root",
-                str(self.home / "realms"),
-                "--realm",
-                "member-host-row",
-                "--realm-backend",
-                "sqlite",
+                *self._realm(),
                 "mob",
                 "host",
                 *address,
@@ -975,3 +1011,155 @@ async def test_a_revoke_the_host_takes_and_does_not_answer_is_settled_when_the_g
             assert listed.bound
             await mob.revoke_host(again.host_id)
             assert await mob.hosts() == []
+
+
+# -- an agent placed on a bound member host -----------------------------------
+#
+# These rows build an agent on the member host, so both processes need a
+# model: the self-hosted route with no credential, against the local
+# chat-completions fake of the cross-mob rows. The gateway is given the route
+# as its configuration; the member host's realm is given the same route
+# (`rkat config set`) before the host starts, since an agent built on a host
+# is built from that host's own configuration.
+
+_PLACED = "outpost"
+_LOCAL = "clerk"
+
+
+def _placed_mob_toml(*, skill: bool) -> str:
+    """The mob of the placed rows: one profile on the self-hosted route. With
+    ``skill`` the profile has a skill of its own; without, an agent built
+    elsewhere needs the gateway's base system prompt."""
+    skills = 'skills = ["post"]\n' if skill else ""
+    return f"""\
+[mob]
+id = "{_MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+{skills}
+[profiles.researcher.tools]
+comms = true
+"""
+
+
+class PlacedRoster:
+    """The agents the host's configuration declares: one local agent, and
+    one placed on a member host from the moment the row knows that host's
+    id."""
+
+    def __init__(self) -> None:
+        self.placement: str | None = None
+
+    async def roster(self, context: dict) -> list[DurableAgentSpec]:
+        agents = [
+            DurableAgentSpec(
+                identity=_LOCAL,
+                profile="researcher",
+                addressability="addressable",
+                runtime_mode_override="turn_driven",
+            )
+        ]
+        if self.placement is not None:
+            agents.append(
+                DurableAgentSpec(
+                    identity=_PLACED,
+                    profile="researcher",
+                    addressability="addressable",
+                    runtime_mode_override="turn_driven",
+                    placement=self.placement,
+                )
+            )
+        return agents
+
+
+@contextlib.asynccontextmanager
+async def gateway_with_a_model(scratch: Path, base_url: str, roster: PlacedRoster, *, skill: bool):
+    """A gateway on the state directory under ``scratch`` whose agents run on
+    the stand-in model at ``base_url``."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    mob_toml = scratch / "mob.toml"
+    mob_toml.write_text(_placed_mob_toml(skill=skill))
+    config = scratch / "config.toml"
+    config.write_text(_config_toml(base_url))
+    state_dir = scratch / "state"
+    state_dir.mkdir(exist_ok=True)
+    runtime = await (
+        Meta.builder()
+        .gateway(_GATEWAY_BIN)
+        .mob(str(mob_toml))
+        .meerkat_config(config)
+        .persistent_state(str(state_dir))
+        .roster(roster)
+        .build()
+    )
+    try:
+        await runtime.wait_identity_bootstrap(timeout=120)
+        yield runtime
+    finally:
+        await runtime.shutdown()
+
+
+async def _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch: Path, *, skill: bool):
+    """Bind a member host, declare an agent placed on it, and send that agent
+    a message: the agent is built on the host, the host holds it, and its
+    turn asks the model."""
+    with contextlib.closing(_FakeModel()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster()
+            async with gateway_with_a_model(scratch, fake.base_url, roster, skill=skill) as runtime:
+                mob = runtime.mob_handle()
+                bound = await mob.bind_host(descriptor)
+
+                # The host's configuration now declares an agent on that host.
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                assert outcomes[_PLACED].get("error") is None, outcomes[_PLACED]
+
+                # The member host holds the agent, and the mob lists it beside
+                # the local one.
+                (listed,) = await mob.hosts()
+                assert listed.materialized_member_count == 1, listed
+                assert sorted(member.agent_identity for member in await mob.list_members()) == [
+                    _LOCAL,
+                    _PLACED,
+                ]
+
+                # A message to the placed agent runs its turn on the member
+                # host: the model is asked with the message.
+                token = "outpost-report-7f3a"
+                await runtime.send(_PLACED, f"Report {token} in one word.")
+                deadline = time.monotonic() + 90
+                while True:
+                    with fake._lock:
+                        if any(token in text for text in fake.requests):
+                            break
+                    assert time.monotonic() < deadline, (
+                        "the placed agent's turn did not ask the model: "
+                        + host.log.read_text(errors="replace")[-2000:]
+                    )
+                    await asyncio.sleep(0.2)
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_an_agent_placed_on_a_bound_host_is_built_there_and_takes_a_message(scratch):
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch, skill=True)
+
+
+@needs_a_member_host
+async def test_an_agent_without_a_skill_is_placed_with_the_gateways_base_prompt(scratch):
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch, skill=False)

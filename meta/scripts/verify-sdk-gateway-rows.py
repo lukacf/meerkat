@@ -31,6 +31,8 @@ other:
   named file holds at least one named case. A case of a parametrized Python
   test carries its parameter in brackets, as its test id does
   (``test_x[first]``); the function is what is looked up, not the parameter.
+  A TypeScript title is a whole string literal, or a template literal that
+  gives the case when its placeholders are filled.
 
 A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
@@ -258,9 +260,25 @@ def check(meta: Path) -> tuple[list[str], str]:
     return problems, "Meta SDK gateway rows: " + "; ".join(parts)
 
 
+_TEMPLATE = re.compile(r"`([^`\n]*\$\{[^`\n]*)`")
+_PLACEHOLDER = re.compile(r"(\$\{[^}]*\})")
+
+
 def _titles(text: str, case: str) -> bool:
-    """Whether `text` holds `case` as a whole string literal, as a test title is."""
-    return any(f"{quote}{case}{quote}" in text for quote in "\"'`")
+    """Whether `text` holds `case` as a test title: a whole string literal, or
+    a template literal that gives `case` when its placeholders are filled. A
+    template with fewer than ten characters of its own is not taken: a bare
+    placeholder would stand for every title."""
+    if any(f"{quote}{case}{quote}" in text for quote in "\"'`"):
+        return True
+    for template in _TEMPLATE.findall(text):
+        pieces = _PLACEHOLDER.split(template)
+        if sum(len(piece) for piece in pieces[::2]) < 10:
+            continue
+        pattern = "".join(".+" if index % 2 else re.escape(piece) for index, piece in enumerate(pieces))
+        if re.fullmatch(pattern, case):
+            return True
+    return False
 
 
 def _summary(sdk: str, readers, named_files, case_count: int, listed: dict[str, dict]) -> str:
@@ -298,6 +316,11 @@ def _base() -> dict:
         "typescript": {
             "named-real-gateway.test.ts": (
                 'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does the thing", { skip: !gateway }, () => {});\n'
+                # One title template for two registrations, and a template
+                # that is a bare placeholder and stands for no title.
+                'for (const kind of ["a builder", "a customizer"]) {\n'
+                "  it(`cuts the call of ${kind} at the limit`, { skip: !gateway }, () => {});\n}\n"
+                "const label = `${gateway}`;\n"
             ),
             "listed-real-gateway.test.ts": (
                 'const gateway = process.env.META_RPC_GATEWAY_BIN;\nit("does another thing", { skip: !gateway }, () => {});\n'
@@ -309,7 +332,11 @@ def _base() -> dict:
             "gateway-lookup.ts": "export const NAME = process.env.META_RPC_GATEWAY_BIN;\n",
         },
         "check_files": ["named-real-gateway.test.ts"],
-        "check_cases": ["does the thing"],
+        "check_cases": [
+            "does the thing",
+            "cuts the call of a builder at the limit",
+            "cuts the call of a customizer at the limit",
+        ],
         "check": None,
         "list": {
             "description": ["A list for the self-test."],
@@ -410,6 +437,9 @@ def _defects() -> list[tuple[str, callable, str]]:
     def title_only_in_part(spec):
         spec["check_cases"] = ["does the"]
 
+    def title_only_part_of_a_template(spec):
+        spec["check_cases"] = ["does the thing", "cuts the call of a builder"]
+
     def check_file_without_a_case(spec):
         del spec["list"]["typescript"]["listed-real-gateway.test.ts"]
         spec["check_files"].append("listed-real-gateway.test.ts")
@@ -463,6 +493,8 @@ def _defects() -> list[tuple[str, callable, str]]:
          'typescript: no file of the gateway check holds a test titled "does a thing no file holds"'),
         ("a TypeScript named case is only a part of a title", title_only_in_part,
          'typescript: no file of the gateway check holds a test titled "does the"'),
+        ("a TypeScript named case fills only a part of a title template", title_only_part_of_a_template,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of a builder"'),
         ("a file of the check holds none of its cases", check_file_without_a_case,
          "typescript: listed-real-gateway.test.ts is run by the gateway check and holds none of its named cases"),
         ("a file of the check does not exist", check_file_gone, "typescript: absent-real-gateway.test.ts is named"),
@@ -484,7 +516,7 @@ def selftest() -> int:
             failures.append(f"the consistent tree drew {len(problems)} report(s): {problems}")
         expected = (
             "Meta SDK gateway rows: python: 4 test files reach a gateway, 1 named with 3 cases, 3 listed "
-            "(1 own_runner, 2 not_named_yet); typescript: 3 test files reach a gateway, 1 named with 1 cases, "
+            "(1 own_runner, 2 not_named_yet); typescript: 3 test files reach a gateway, 1 named with 3 cases, "
             "2 listed (1 no_gateway_row, 1 not_named_yet)"
         )
         if summary != expected:

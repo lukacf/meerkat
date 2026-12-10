@@ -27625,6 +27625,125 @@ mod tests {
         Ok(())
     }
 
+    /// Builds as `B` does and, as the factory does for each preloaded skill
+    /// it leaves out, first sends one `skill_resolution_failed` on the
+    /// channel the session hands the build.
+    struct LeavesSkillsOutBuilder<B> {
+        inner: B,
+        left_out: Vec<meerkat_core::skills::SkillKey>,
+    }
+
+    impl<B> LeavesSkillsOutBuilder<B> {
+        async fn report(&self, event_tx: &tokio::sync::mpsc::Sender<AgentEvent>) {
+            for key in &self.left_out {
+                let _ = event_tx
+                    .send(AgentEvent::SkillResolutionFailed {
+                        skill_key: Some(key.clone()),
+                        reason: meerkat_core::SkillResolutionFailureReason::NotFound {
+                            key: key.clone(),
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<B: SessionAgentBuilder> SessionAgentBuilder for LeavesSkillsOutBuilder<B> {
+        type Agent = B::Agent;
+
+        fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+            self.inner.session_comms_identity_root()
+        }
+
+        async fn build_agent(
+            &self,
+            req: &CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent(req, event_tx).await
+        }
+
+        async fn build_agent_taking_tools(
+            &self,
+            req: &mut CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent_taking_tools(req, event_tx).await
+        }
+    }
+
+    /// A session whose build left a preloaded skill out has the build's
+    /// report in its durable event log before any turn runs: the event is
+    /// published when the build ends, once the log's projection is in place,
+    /// so a reader of the log (a member host answering its supervisor's
+    /// event poll, a replay) has it for a session that never ran a turn. The
+    /// same list is read for the answer of the first turn.
+    #[tokio::test]
+    async fn a_skill_the_build_left_out_is_in_the_event_log_before_any_turn() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+        let reported = |events: &[StoredEvent]| {
+            events
+                .iter()
+                .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+                .collect::<Vec<_>>()
+        };
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+
+        // The projection appends on a task of its own.
+        let logged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let events = event_store
+                    .read_from(&session_id, 1)
+                    .await
+                    .expect("read the event log");
+                if !reported(&events).is_empty() {
+                    return events;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the build's report is in the event log with no turn run");
+        assert_eq!(reported(&logged), report);
+        assert_eq!(
+            service.build_skill_resolution_failures(&session_id).await,
+            report,
+            "the answer of the first turn reads the same list"
+        );
+    }
+
     /// The terminal route is closed at the door and not here. A terminal
     /// whose value makes a row no reader reads back is refused where that
     /// value enters. The store's exact append, which a terminal's publisher

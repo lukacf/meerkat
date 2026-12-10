@@ -18680,6 +18680,9 @@ mod staged_prompt_lowering_tests;
 #[cfg(test)]
 mod settled_fallback_event_tests;
 
+#[cfg(test)]
+mod build_event_publication_tests;
+
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 mod operator_instruction_tests;
 

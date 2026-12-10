@@ -10163,6 +10163,7 @@ mod tests {
     mod config_set_body_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
+    mod preload_skill_left_out_tests;
     mod served_hosts_tests;
     mod skill_resources_config_tests;
     mod webhook_secret_order_tests;

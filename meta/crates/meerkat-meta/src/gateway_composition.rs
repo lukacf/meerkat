@@ -4396,8 +4396,7 @@ default_binding = "local"
     }
 
     /// What a gateway's closing line may say of its runtime: "complete" only
-    /// on a report that attests the cleanup. Durable child mobs held until
-    /// the process exits are said as that, a report whose cleanup did not
+    /// on a report that attests the cleanup. A report whose cleanup did not
     /// complete names the phases that did not, and no report attests
     /// nothing.
     #[tokio::test]
@@ -4416,18 +4415,6 @@ default_binding = "local"
         };
         assert_eq!(observed.closing(), GatewayRuntimeClosing::CleanupCompleted);
 
-        // Every other phase at its boundary, the durable child mobs held
-        // until the process exits: not complete, and said as that.
-        let report = observed.report.as_mut().ok_or("the report")?;
-        report.child_mob_stand_down =
-            crate::ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
-        assert!(!report.cleanup_completed());
-        assert_eq!(report.phases_not_completed(), ["child_mob_stand_down"]);
-        assert_eq!(
-            observed.closing(),
-            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
-        );
-
         // A stop that failed and a drain that timed out: the phases are
         // named, in the order the shutdown runs them.
         let report = observed.report.as_mut().ok_or("the report")?;
@@ -4439,14 +4426,13 @@ default_binding = "local"
         assert_eq!(
             observed.closing(),
             GatewayRuntimeClosing::CleanupNotCompleted {
-                not_completed: vec!["event_drain", "mob_stop", "child_mob_stand_down"],
+                not_completed: vec!["event_drain", "mob_stop"],
             }
         );
 
         // One phase alone is enough.
         let report = observed.report.as_mut().ok_or("the report")?;
         report.drain.timed_out = false;
-        report.child_mob_stand_down = crate::ChildMobStandDownOutcome::NotConfigured;
         assert_eq!(
             observed.closing(),
             GatewayRuntimeClosing::CleanupNotCompleted {
@@ -4457,6 +4443,54 @@ default_binding = "local"
         // No report: the horizon cut the observation off, or the task failed.
         observed.report = None;
         assert_eq!(observed.closing(), GatewayRuntimeClosing::ReportAbsent);
+        Ok(())
+    }
+
+    /// Where the one phase short of its boundary is the stand-down of
+    /// durable child mobs, held until the process exits, the closing line
+    /// may say exactly that: it is neither "complete" nor a cleanup that did
+    /// not complete. With one more phase short it is the phases, the held
+    /// child mobs among them.
+    #[tokio::test]
+    async fn the_gateway_closing_says_child_mobs_are_held_where_that_is_all_that_is_left()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime(
+            "gateway-closing-line-held",
+        )
+        .await;
+        let mut report = runtime.shutdown().await;
+        assert!(report.cleanup_completed());
+        report.child_mob_stand_down =
+            crate::ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+        assert!(!report.cleanup_completed());
+        assert!(report.cleanup_retained_until_process_exit());
+        assert_eq!(report.phases_not_completed(), ["child_mob_stand_down"]);
+        let mut observed = GatewayRuntimeShutdown {
+            report: Some(report),
+            member_mcp_at_exit: crate::MemberMcpSettlement::NothingOwned,
+        };
+        let closing = observed.closing();
+        assert_eq!(
+            closing,
+            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
+        );
+        assert_ne!(closing, GatewayRuntimeClosing::CleanupCompleted);
+        assert!(
+            !matches!(closing, GatewayRuntimeClosing::CleanupNotCompleted { .. }),
+            "{closing:?}"
+        );
+
+        // Held child mobs and a drain that timed out: no longer the held
+        // child mobs alone.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.drain.timed_out = true;
+        assert!(!report.cleanup_retained_until_process_exit());
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["event_drain", "child_mob_stand_down"],
+            }
+        );
         Ok(())
     }
 

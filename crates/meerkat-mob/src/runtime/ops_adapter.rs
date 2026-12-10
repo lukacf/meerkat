@@ -286,6 +286,22 @@ pub(crate) enum ExplicitResumeSessionBindingRestore {
     RetainedOwnerContext { owner_bridge_session_id: SessionId },
 }
 
+/// What [`MobOpsAdapter::restore_peer_binding_for_explicit_resume`] did to a
+/// peer-only member's operation binding after an explicit same-handle
+/// resume commit.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExplicitResumePeerBindingRestore {
+    /// The member had no binding, or the identical generated one: the
+    /// generated binding is installed, and its operation is to be marked
+    /// provisioned.
+    Generated,
+    /// The member's live binding is another one (the one its spawn
+    /// reserved): it is kept unchanged, under the owner named, and its
+    /// operation is not touched.
+    Retained { owner_bridge_session_id: SessionId },
+}
+
 /// Exact adapter-local witness for one session operation-registry binding.
 /// Used only when explicit resume has already proved that the corresponding
 /// runtime attachment cannot be reused and must not clear a later binding.
@@ -2184,6 +2200,76 @@ impl MobOpsAdapter {
             },
         );
         Ok(())
+    }
+
+    /// Re-establish the operation binding of a peer-only member after an
+    /// explicit same-handle resume commit.
+    ///
+    /// A same-handle stop and resume ends neither a peer-only member's
+    /// operation nor its binding: the member's spawn registered the
+    /// operation in its owner's registry and reserved the binding for it
+    /// ([`Self::reserve_generic_member_provision`]), and both stand while
+    /// the member does. Such a binding is retained as it is while its
+    /// registry is its owner's live authority, as a session member's
+    /// published owner-context binding is
+    /// ([`Self::restore_session_binding_for_explicit_resume`]): the
+    /// operation stays where the spawn registered it, with the owner it was
+    /// registered for. Binding the member again there
+    /// ([`Self::bind_member_registry`]) is refused, a peer having one live
+    /// binding, which failed every explicit resume of a mob that has an
+    /// owner and a peer-only member spawned in the process.
+    ///
+    /// Everything else is [`Self::bind_member_registry`]'s: a member without
+    /// a binding gets the generated one, the identical generated binding is
+    /// an exact retry, and a live binding of the same peer under another
+    /// endpoint stays refused. So does a binding whose registry is sealed
+    /// or retired: its owner context ended, and this restore neither keeps
+    /// it nor replaces it.
+    pub(crate) fn restore_peer_binding_for_explicit_resume(
+        &self,
+        member_ref: &MemberRef,
+        generated_owner_session_id: SessionId,
+        generated_registry: Arc<dyn OpsLifecycleRegistry>,
+        display_name: impl Into<String>,
+        operation_source: OperationSource,
+    ) -> Result<ExplicitResumePeerBindingRestore, MobError> {
+        let member_key = MemberOpsKey::from_member_ref(member_ref).ok_or_else(|| {
+            MobError::Internal(format!(
+                "mob ops adapter cannot restore the binding of a member without canonical key: {member_ref:?}",
+            ))
+        })?;
+        if !matches!(member_key, MemberOpsKey::BackendPeer { .. }) {
+            return Err(MobError::Internal(
+                "explicit-resume peer binding restore requires a backend peer key".to_string(),
+            ));
+        }
+        let display_name = display_name.into();
+        // The binding is copied out: the bindings are not held across the
+        // read of its registry.
+        if let Some(existing) = self.binding_for_key(&member_key) {
+            let generated = existing.exact_operation_id.is_none()
+                && existing.owner_bridge_session_id == generated_owner_session_id
+                && existing.display_name.as_deref() == Some(display_name.as_str())
+                && existing.operation_source == operation_source;
+            if !generated
+                && matches!(
+                    existing.registry.owner_admission(),
+                    Ok(OpsOwnerAdmission::Open)
+                )
+            {
+                return Ok(ExplicitResumePeerBindingRestore::Retained {
+                    owner_bridge_session_id: existing.owner_bridge_session_id,
+                });
+            }
+        }
+        self.bind_member_registry(
+            member_ref,
+            generated_owner_session_id,
+            generated_registry,
+            display_name,
+            operation_source,
+        )?;
+        Ok(ExplicitResumePeerBindingRestore::Generated)
     }
 
     /// Reserve one generic peer identity and pre-register its exact
@@ -6601,6 +6687,188 @@ mod tests {
                 .unwrap()
                 .progress_count,
             1
+        );
+    }
+
+    /// An explicit same-handle resume keeps the binding a peer-only member's
+    /// spawn reserved. The operation stays in the registry and with the
+    /// owner the spawn registered it for, whichever owner the resume was
+    /// authorized for, and nothing is registered for the member a second
+    /// time. Binding the member again there is refused (a peer has one live
+    /// binding), which is what failed the resume. A member without a
+    /// binding gets the generated one, the same restore again is an exact
+    /// retry, a second endpoint of a bound peer stays refused, and so does
+    /// a binding whose owner's registry was sealed.
+    #[tokio::test]
+    async fn explicit_resume_restore_retains_a_peer_only_members_spawn_binding() {
+        let adapter = MobOpsAdapter::new();
+        let spawn_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let spawn_owner = SessionId::new();
+        let peer_id = PeerId::new();
+        let address = PeerAddress::parse("inproc://resume-peer").expect("peer address");
+        let member_ref = MemberRef::BackendPeer {
+            peer_id: peer_id.to_string(),
+            address: address.to_string(),
+            pubkey: [7u8; 32],
+            bootstrap_token: None,
+            session_id: None,
+        };
+        let operation_source = OperationSource::backend_peer(peer_id, address.clone());
+        let spawn_display_name = "mob/worker/resume-peer";
+        let operation_id = adapter
+            .reserve_generic_member_provision(
+                &member_ref,
+                spawn_owner.clone(),
+                Arc::clone(&spawn_registry) as Arc<dyn OpsLifecycleRegistry>,
+                spawn_display_name,
+                operation_source.clone(),
+            )
+            .expect("the spawn reserves the member's binding");
+        adapter
+            .complete_generic_member_provision_exact(
+                &member_ref,
+                &spawn_owner,
+                spawn_display_name,
+                &operation_source,
+                &operation_id,
+            )
+            .expect("the spawn completes the member's provision");
+
+        // What the resume did before: bind the member again, as a start
+        // binds a member that has no binding.
+        let restored_display_name = format!("mob_member/backend_peer/{peer_id}@{address}");
+        let refused = adapter
+            .bind_member_registry(
+                &member_ref,
+                spawn_owner.clone(),
+                Arc::clone(&spawn_registry) as Arc<dyn OpsLifecycleRegistry>,
+                restored_display_name.clone(),
+                operation_source.clone(),
+            )
+            .expect_err("a peer has one live binding");
+        assert!(
+            refused
+                .to_string()
+                .contains("already bound to a different or exact"),
+            "unexpected refusal: {refused}"
+        );
+
+        for (authorized_for, owner) in [
+            ("the spawn's owner", spawn_owner.clone()),
+            ("another owner", SessionId::new()),
+        ] {
+            let resume_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let restored = adapter
+                .restore_peer_binding_for_explicit_resume(
+                    &member_ref,
+                    owner,
+                    Arc::clone(&resume_registry) as Arc<dyn OpsLifecycleRegistry>,
+                    restored_display_name.clone(),
+                    operation_source.clone(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("a resume authorized for {authorized_for} keeps the spawn's binding: {error}")
+                });
+            assert_eq!(
+                restored,
+                ExplicitResumePeerBindingRestore::Retained {
+                    owner_bridge_session_id: spawn_owner.clone(),
+                },
+                "a resume authorized for {authorized_for}"
+            );
+            assert!(
+                resume_registry
+                    .list_operations()
+                    .expect("list the resume's registry")
+                    .is_empty(),
+                "a resume authorized for {authorized_for} registers nothing for the member"
+            );
+        }
+        assert_eq!(
+            adapter.active_operation_id_for_member(&member_ref).await,
+            Some(operation_id.clone()),
+            "the member's operation is the one its spawn registered"
+        );
+        let snapshots = spawn_registry
+            .list_operations()
+            .expect("list the spawn's registry");
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "the spawn's registry holds the member's one operation"
+        );
+        assert_eq!(snapshots[0].id, operation_id);
+        assert_eq!(snapshots[0].status, OperationStatus::Running);
+
+        // A member without a binding gets the generated one, and the same
+        // restore again is an exact retry.
+        let unbound = MobOpsAdapter::new();
+        let generated_registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let generated_owner = SessionId::new();
+        for attempt in ["first", "second"] {
+            let restored = unbound
+                .restore_peer_binding_for_explicit_resume(
+                    &member_ref,
+                    generated_owner.clone(),
+                    Arc::clone(&generated_registry) as Arc<dyn OpsLifecycleRegistry>,
+                    restored_display_name.clone(),
+                    operation_source.clone(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("the {attempt} restore installs the generated binding: {error}")
+                });
+            assert_eq!(
+                restored,
+                ExplicitResumePeerBindingRestore::Generated,
+                "the {attempt} restore of a member without a spawn binding"
+            );
+        }
+
+        // A second endpoint of a bound peer stays refused.
+        let other_address = PeerAddress::parse("inproc://resume-peer-other").expect("peer address");
+        let other_endpoint = MemberRef::BackendPeer {
+            peer_id: peer_id.to_string(),
+            address: other_address.to_string(),
+            pubkey: [7u8; 32],
+            bootstrap_token: None,
+            session_id: None,
+        };
+        let refused = adapter
+            .restore_peer_binding_for_explicit_resume(
+                &other_endpoint,
+                spawn_owner,
+                Arc::clone(&spawn_registry) as Arc<dyn OpsLifecycleRegistry>,
+                format!("mob_member/backend_peer/{peer_id}@{other_address}"),
+                OperationSource::backend_peer(peer_id, other_address),
+            )
+            .expect_err("a second endpoint of a bound peer is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("already bound to a different or exact"),
+            "unexpected refusal: {refused}"
+        );
+
+        // A binding whose registry is no longer its owner's live authority
+        // is not kept: its owner context ended, and the restore is refused
+        // as binding the member again is.
+        spawn_registry
+            .seal_owner_for_reload_required_discard_for_test()
+            .expect("seal the spawn owner's registry");
+        let refused = adapter
+            .restore_peer_binding_for_explicit_resume(
+                &member_ref,
+                SessionId::new(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>,
+                restored_display_name,
+                operation_source,
+            )
+            .expect_err("a binding whose owner context ended is not kept");
+        assert!(
+            refused
+                .to_string()
+                .contains("already bound to a different or exact"),
+            "unexpected refusal: {refused}"
         );
     }
 

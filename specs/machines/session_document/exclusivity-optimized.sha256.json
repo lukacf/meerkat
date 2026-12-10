@@ -8,7 +8,7 @@
     "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
     "config_sha256": "7554da188753930189ba2ea7641df2851f75d977d63dedefe996910146b51049",
     "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
-    "output_companion_sha256": "1462bd907de949793a2c7ed7e32ebe9f302679a7f8d8cddc3eaf9deaa7dec781",
+    "output_companion_sha256": "3f51dbe345f628b9d5dd6607bf5b1ccf2567a03e1399c21f7aab2cc25f9fc47e",
     "admitted_transitions": {
       "AdmitLiveAssistantPlaybackTarget": [
         "SessionIdValues",
@@ -143,6 +143,36 @@
         "SessionIdValues",
         "InstructionTargetOwnerValues",
         "StringValues",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
         "BOOLEAN"
       ],
       "RecoverLiveAssistantPlaybackTarget": [
@@ -516,6 +546,7 @@
       ]
     },
     "domain_recipes": {
+      "cfg:ActivationHeadOriginValues": "{\"Own\", \"Copied\"}",
       "cfg:DurableHeadRelationValues": "{\"AbsentOrExact\", \"RuntimeSnapshotAhead\", \"VerifiedStrictDescendant\", \"Diverged\", \"Unverifiable\", \"VerifiedRewriteDescendant\"}",
       "cfg:DurableTailRunCursorValues": "{\"Disagrees\", \"Absent\", \"Agrees\"}",
       "cfg:DurableTailStopReasonValues": "{\"Absent\", \"EndTurn\", \"ToolUse\", \"Other\"}",
@@ -523,6 +554,8 @@
       "cfg:InputSamples_ClassifyDurableTail_dangling_tool_use_count": "{0}",
       "cfg:InputSamples_ClassifyDurableTail_orphan_tool_result_count": "{0}",
       "cfg:InputSamples_RecoverSessionGuidance_records": "{2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_generation": "{0}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_last_entry_sequence": "{0, 1}",
       "cfg:InputSamples_RecoverSessionInstructionState_entry_sequence": "{0}",
       "cfg:InputSamples_RecoverSessionInstructionState_target_generation": "{2}",
       "cfg:InputSamples_SetSessionInstruction_body_bytes": "{1}",
@@ -534,6 +567,7 @@
       "cfg:LiveContextCommittedRowKindValues": "{\"UserText\", \"AssistantText\", \"AssistantTranscript\", \"NonText\"}",
       "cfg:LiveContextCommittedTextProvenanceValues": "{\"ParentSessionServiceTurn\", \"LiveRealtimeTranscript\", \"ExecutorTrace\"}",
       "cfg:LiveTranscriptReconciliationValues": "{\"Provisional\", \"Committed\", \"Missing\"}",
+      "cfg:NatValues": "{1}",
       "cfg:ObservedSessionTailKindValues": "{\"Empty\", \"System\", \"SystemNotice\", \"User\", \"BlockAssistant\", \"ToolResults\"}",
       "cfg:RealtimeTranscriptLaneKindValues": "{\"Display\", \"Spoken\", \"SpokenUnmeasured\"}",
       "cfg:RealtimeTranscriptRoleKindValues": "{\"User\", \"Assistant\"}",
@@ -546,6 +580,10 @@
       "cfg:SessionIdValues": "{\"sessionid_1\"}",
       "cfg:StringValues": "{\"alpha\"}",
       "cfg:TranscriptEditKindValues": "{\"Fork\", \"Rewrite\"}",
+      "model:MapStringActivationHeadOriginValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in ActivationHeadOriginValues }",
+      "model:MapStringInstructionEffectValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in InstructionEffectValues }",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
       "model:None": "[tag |-> \"none\", value |-> \"none\"]",
       "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
@@ -671,6 +709,35 @@
         "mob_id",
         "member_bound",
         "session_id"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes"
       ],
       "RecoverLiveAssistantPlaybackTarget": [
         "session_id",
@@ -974,7 +1041,7 @@
     "model_sha256": "c06ebcc3833403b3cdaf1f2b8bad1f868994a03426efad2a4f2ba24d3af3d44d",
     "config_sha256": "b614c94e6427ddce110349e3416ac552b98bcde86daecad99d0d51ad57fdbeb9",
     "incoming_companion_sha256": "43271e18e06e8fa268b5c481d082037e796dab6a3f36a0fc6c7ef9d176e9477f",
-    "output_companion_sha256": "1462bd907de949793a2c7ed7e32ebe9f302679a7f8d8cddc3eaf9deaa7dec781",
+    "output_companion_sha256": "3f51dbe345f628b9d5dd6607bf5b1ccf2567a03e1399c21f7aab2cc25f9fc47e",
     "admitted_transitions": {
       "AdmitLiveAssistantPlaybackTarget": [
         "SessionIdValues",
@@ -1109,6 +1176,36 @@
         "SessionIdValues",
         "InstructionTargetOwnerValues",
         "StringValues",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "BOOLEAN"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "SessionIdValues",
+        "StringValues",
+        "0..2",
+        "MapStringU64Values",
+        "MapStringInstructionEffectValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
         "BOOLEAN"
       ],
       "RecoverLiveAssistantPlaybackTarget": [
@@ -1482,6 +1579,7 @@
       ]
     },
     "domain_recipes": {
+      "cfg:ActivationHeadOriginValues": "{\"Own\", \"Copied\"}",
       "cfg:DurableHeadRelationValues": "{\"AbsentOrExact\", \"RuntimeSnapshotAhead\", \"VerifiedStrictDescendant\", \"Diverged\", \"Unverifiable\", \"VerifiedRewriteDescendant\"}",
       "cfg:DurableTailRunCursorValues": "{\"Disagrees\", \"Absent\", \"Agrees\"}",
       "cfg:DurableTailStopReasonValues": "{\"Absent\", \"EndTurn\", \"ToolUse\", \"Other\"}",
@@ -1489,6 +1587,8 @@
       "cfg:InputSamples_ClassifyDurableTail_dangling_tool_use_count": "{0, 1, 2}",
       "cfg:InputSamples_ClassifyDurableTail_orphan_tool_result_count": "{0, 1, 2}",
       "cfg:InputSamples_RecoverSessionGuidance_records": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_generation": "{0, 1, 2}",
+      "cfg:InputSamples_RecoverSessionInstructionEffective_last_entry_sequence": "{0, 1, 2}",
       "cfg:InputSamples_RecoverSessionInstructionState_entry_sequence": "{0, 1, 2}",
       "cfg:InputSamples_RecoverSessionInstructionState_target_generation": "{0, 1, 2}",
       "cfg:InputSamples_SetSessionInstruction_body_bytes": "{0, 1, 2}",
@@ -1500,6 +1600,7 @@
       "cfg:LiveContextCommittedRowKindValues": "{\"UserText\", \"AssistantText\", \"AssistantTranscript\", \"NonText\"}",
       "cfg:LiveContextCommittedTextProvenanceValues": "{\"ParentSessionServiceTurn\", \"LiveRealtimeTranscript\", \"ExecutorTrace\"}",
       "cfg:LiveTranscriptReconciliationValues": "{\"Provisional\", \"Committed\", \"Missing\"}",
+      "cfg:NatValues": "{0, 1, 2}",
       "cfg:ObservedSessionTailKindValues": "{\"Empty\", \"System\", \"SystemNotice\", \"User\", \"BlockAssistant\", \"ToolResults\"}",
       "cfg:RealtimeTranscriptLaneKindValues": "{\"Display\", \"Spoken\", \"SpokenUnmeasured\"}",
       "cfg:RealtimeTranscriptRoleKindValues": "{\"User\", \"Assistant\"}",
@@ -1512,6 +1613,10 @@
       "cfg:SessionIdValues": "{\"sessionid_1\", \"sessionid_2\"}",
       "cfg:StringValues": "{\"alpha\", \"beta\", \"\"}",
       "cfg:TranscriptEditKindValues": "{\"Fork\", \"Rewrite\"}",
+      "model:MapStringActivationHeadOriginValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in ActivationHeadOriginValues }",
+      "model:MapStringInstructionEffectValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in InstructionEffectValues }",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
       "model:None": "[tag |-> \"none\", value |-> \"none\"]",
       "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
@@ -1637,6 +1742,35 @@
         "mob_id",
         "member_bound",
         "session_id"
+      ],
+      "RecordInstructionTargetAlreadyRecorded": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedByOtherMob": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes",
+        "member_bound"
+      ],
+      "RecordInstructionTargetOwnedBySession": [
+        "session_id",
+        "mob_id",
+        "generation",
+        "revision",
+        "effect",
+        "digest",
+        "bytes"
       ],
       "RecoverLiveAssistantPlaybackTarget": [
         "session_id",

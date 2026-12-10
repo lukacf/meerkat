@@ -213,6 +213,11 @@ them.
     woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
     asked with the id that record names.
 
+- Canonical transition-exclusivity checks evaluate early guards before
+  enumerating finite scalar-map payloads when their complete, nonempty
+  domain is proved. Map contents, guard order, and transition effects stay
+  unchanged; partial or unproved domains retain the original enumeration.
+
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
   order and counts.

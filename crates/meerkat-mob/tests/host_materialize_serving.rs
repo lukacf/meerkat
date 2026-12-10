@@ -3905,3 +3905,418 @@ async fn a_replay_with_a_live_runtime_keeps_the_key_and_its_trust_rows() {
 
     fixture.shutdown().await;
 }
+
+// ===========================================================================
+// A Fresh launch mints its session on a carrier
+// ===========================================================================
+
+/// A preloaded skill no source of a member host has.
+fn skill_no_source_has() -> meerkat_core::skills::SkillKey {
+    meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-skill").expect("a skill name"),
+    )
+}
+
+/// The supervisor's poll of the member the ack names, from the first
+/// sequence of its first generation: one page, waiting at most `wait_ms`
+/// for a first event.
+async fn first_event_page(
+    sender: &support::PeerCommsEndpoint,
+    fixture: &support::HostDaemonFixture,
+    mob_id: &str,
+    identity: &str,
+    ack: &meerkat_mob::runtime::bridge_protocol::BridgeMaterializedResponse,
+    wait_ms: u32,
+) -> Vec<meerkat_core::AgentEvent> {
+    let member = member_descriptor_from_ack(identity, ack);
+    let incarnation = member_incarnation_from_ack(fixture, mob_id, identity, ack, 1, 1, 1);
+    sender.trust(member.clone()).await;
+    let poll = raw_poll_member_events_command(
+        sender,
+        mob_id,
+        1,
+        incarnation,
+        BridgeEventCursor::At {
+            generation: 1,
+            seq: 1,
+        },
+        Some(256),
+        Some(wait_ms),
+    );
+    let reply = sender
+        .send_bridge_command_raw(&member, &poll, REPLY_TIMEOUT)
+        .await
+        .expect("the member's event poll reply");
+    let BridgeReply::MemberEventsPage(page) = reply else {
+        panic!("expected the member's event page, got {reply:?}");
+    };
+    page.events
+        .into_iter()
+        .map(|row| row.envelope.payload)
+        .collect()
+}
+
+/// A Fresh launch mints its session on a carrier: the create of its build
+/// holds a session of the pre-assigned id with the intent to mint it, which
+/// is how a member spawned on the controlling host is built. With no
+/// operator-instruction snapshot carried, the carrier holds the id and
+/// nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_launch_mints_its_session_on_a_carrier() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let mut options = HostFixtureOptions::named("mat-carrier-host").with_member_build();
+    options.record_member_creates = true;
+    let fixture = spawn_host_daemon_fixture(options)
+        .await
+        .expect("member-build fixture");
+    let probe = spawn_peer_comms_endpoint("mat-carrier-supervisor", true, None).await;
+    probe.trust(fixture.host_peer_descriptor()).await;
+    let mob_id = format!("mob-carrier-{}", uuid::Uuid::new_v4().simple());
+    let fresh = bind_then_materialize(&probe, &fixture, &mob_id, "b2").await;
+
+    let creates = fixture
+        .failing_create
+        .as_ref()
+        .expect("the fixture records member creates")
+        .recorded_creates();
+    let [create] = creates.as_slice() else {
+        panic!("one member create: {creates:#?}");
+    };
+    assert_eq!(
+        create.carried_session_id.as_ref().map(ToString::to_string),
+        Some(fresh.session_id.clone()),
+        "the build holds a carrier of the session the ack names: {create:#?}"
+    );
+    assert_eq!(
+        create.session_build_intent,
+        Some(meerkat_core::SessionBuildIntent::Mint),
+        "the build mints that session: {create:#?}"
+    );
+    assert!(
+        create.born_instruction_target.is_none(),
+        "no snapshot was carried, so the carrier records none: {create:#?}"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// A member whose build leaves a preloaded skill out is materialized, as a
+/// member spawned on the controlling host is: the launch does not fail on a
+/// skill its host cannot resolve. The supervisor's first poll page, read
+/// from the first sequence of the member's generation before any input is
+/// delivered, holds the `skill_resolution_failed` event that names the
+/// skill. The poll reads the member host's durable event log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_launch_whose_build_leaves_a_skill_out_is_materialized_and_reports_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let mut options = HostFixtureOptions::named("mat-left-out-host").with_member_build();
+    options.record_member_creates = true;
+    let fixture = spawn_host_daemon_fixture(options)
+        .await
+        .expect("member-build fixture");
+    let missing = skill_no_source_has();
+    let asked = missing.clone();
+    fixture
+        .failing_create
+        .as_ref()
+        .expect("the fixture's member service takes a build customizer")
+        .set_build_customizer(std::sync::Arc::new(
+            move |build: &mut meerkat_core::service::SessionBuildOptions| {
+                build
+                    .preload_skills
+                    .get_or_insert_with(Vec::new)
+                    .push(asked.clone());
+            },
+        ));
+    let probe = spawn_peer_comms_endpoint("mat-left-out-supervisor", true, None).await;
+    probe.trust(fixture.host_peer_descriptor()).await;
+    let mob_id = format!("mob-left-out-{}", uuid::Uuid::new_v4().simple());
+    raw_bind(&probe, &fixture, &mob_id, 1).await;
+
+    let payload = sample_materialize_payload(
+        &probe,
+        1,
+        sample_portable_member_spec(&mob_id, "b2", "worker"),
+        1,
+        1,
+        MaterializeLaunchMode::Fresh {},
+    );
+    let reply = probe
+        .send_bridge_command_raw(
+            &fixture.host_peer_descriptor(),
+            &BridgeCommand::MaterializeMember(payload),
+            REPLY_TIMEOUT,
+        )
+        .await
+        .expect("materialize reply");
+    let BridgeReply::MemberMaterialized(ack) = reply else {
+        panic!("a member whose build left a preloaded skill out is materialized, got {reply:?}");
+    };
+
+    let events = first_event_page(&probe, &fixture, &mob_id, "b2", &ack, 5_000).await;
+    let left_out: Vec<_> = events
+        .iter()
+        .filter_map(meerkat_core::SkillResolutionFailure::of_event)
+        .collect();
+    assert_eq!(
+        left_out,
+        vec![meerkat_core::SkillResolutionFailure::new(
+            Some(missing.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key: missing },
+        )],
+        "the first poll page names the skill the build left out: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, meerkat_core::AgentEvent::RunStarted { .. })),
+        "the member has run no turn: {events:?}"
+    );
+
+    fixture.shutdown().await;
+}
+
+/// `text` with every UUID replaced by one word, so that two documents that
+/// differ only in the ids minted for them read the same.
+fn without_uuids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_uuid_at = |at: usize| {
+        bytes.len() >= at + 36
+            && bytes[at..at + 36]
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| match index {
+                    8 | 13 | 18 | 23 => *byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if is_uuid_at(at) {
+            out.push_str("<uuid>");
+            at += 36;
+        } else {
+            let ch = text[at..].chars().next().expect("a char boundary");
+            out.push(ch);
+            at += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// `value` as JSON text in which what two members differ in by their nature
+/// reads the same: each name of `names` is replaced by its word, every UUID
+/// by one word, and every time stamp (a member whose key ends in `_at`) by
+/// one word.
+fn comparable(value: &impl serde::Serialize, names: &[(&str, &str)]) -> String {
+    fn scrub(value: &mut serde_json::Value, names: &[(&str, &str)]) {
+        match value {
+            serde_json::Value::String(text) => {
+                let mut scrubbed = text.clone();
+                for (name, word) in names {
+                    scrubbed = scrubbed.replace(name, word);
+                }
+                *text = without_uuids(&scrubbed);
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scrub(item, names);
+                }
+            }
+            serde_json::Value::Object(members) => {
+                for (key, member) in members.iter_mut() {
+                    if key.ends_with("_at") {
+                        *member = serde_json::Value::String("<time>".to_string());
+                    } else {
+                        scrub(member, names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(value).expect("a JSON value");
+    scrub(&mut value, names);
+    serde_json::to_string_pretty(&value).expect("JSON text")
+}
+
+/// Panic with the first line in which the two texts differ.
+fn assert_same_text(what: &str, on_no_carrier: &str, on_a_carrier: &str) {
+    if on_no_carrier == on_a_carrier {
+        return;
+    }
+    let first_difference = on_no_carrier
+        .lines()
+        .zip(on_a_carrier.lines())
+        .position(|(left, right)| left != right)
+        .unwrap_or_else(|| {
+            on_no_carrier
+                .lines()
+                .count()
+                .min(on_a_carrier.lines().count())
+        });
+    panic!(
+        "{what} differs from line {}.\nbuilt on no carrier:\n{on_no_carrier}\n\
+         built on a carrier:\n{on_a_carrier}",
+        first_difference + 1
+    );
+}
+
+/// What one member's launch, its one turn and its stored state read as.
+struct ObservedMember {
+    /// Whether the create of its build held a session carrier.
+    carried: bool,
+    events_before_a_turn: String,
+    request: String,
+    session: String,
+    events: String,
+}
+
+/// The type names of `events`, one a line.
+fn event_types(events: &[meerkat_core::AgentEvent]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            serde_json::to_value(event).expect("an event is JSON")["type"]
+                .as_str()
+                .expect("an event names its type")
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The carrier changes nothing else. Two members of one member host are
+/// launched Fresh from the same spec, each in a mob of its own. The first
+/// one's build is handed no session carrier: the fixture takes the carrier
+/// out of the create, which leaves the create a launch made before it built
+/// on one. The second one's create is left as the launch makes it. Each
+/// member runs one turn on the same input. What the model was sent, the
+/// member's stored session and the member's events are then the same for
+/// both, once the ids and the time stamps that every session has of its own
+/// are set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_leaves_no_skill_out_is_built_the_same_on_a_carrier_as_on_none() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut options = HostFixtureOptions::named("mat-carrier-control-host").with_member_build();
+    options.member_llm_client = Some(support::scripted_member_client_completing_recorded(
+        "done",
+        std::sync::Arc::clone(&requests),
+    ));
+    options.record_member_creates = true;
+    let fixture = spawn_host_daemon_fixture(options)
+        .await
+        .expect("member-build fixture");
+    let service = fixture
+        .failing_create
+        .as_ref()
+        .expect("the fixture's member service takes a build customizer");
+    let probe = spawn_peer_comms_endpoint("mat-carrier-control-supervisor", true, None).await;
+    probe.trust(fixture.host_peer_descriptor()).await;
+
+    let mut observed = Vec::new();
+    for without_carrier in [true, false] {
+        service.set_build_customizer(std::sync::Arc::new(
+            move |build: &mut meerkat_core::service::SessionBuildOptions| {
+                if without_carrier {
+                    build.resume_session = None;
+                    build.resume_session_intent = meerkat_core::SessionBuildIntent::default();
+                }
+            },
+        ));
+        let mob_id = format!("mob-carrier-control-{}", uuid::Uuid::new_v4().simple());
+        let ack = bind_then_materialize(&probe, &fixture, &mob_id, "b2").await;
+        let names = [
+            (mob_id.as_str(), "<mob>"),
+            (ack.member_peer_id.as_str(), "<member peer>"),
+            (ack.member_pubkey.as_str(), "<member key>"),
+        ];
+        let events_before_a_turn =
+            event_types(&first_event_page(&probe, &fixture, &mob_id, "b2", &ack, 0).await);
+
+        run_one_member_turn(&probe, &fixture, &mob_id, "b2", &ack, (1, 1)).await;
+        wait_until("the member's turn is in its event log", || async {
+            first_event_page(&probe, &fixture, &mob_id, "b2", &ack, 0)
+                .await
+                .iter()
+                .any(|event| matches!(event, meerkat_core::AgentEvent::RunCompleted { .. }))
+        })
+        .await;
+        let events = first_event_page(&probe, &fixture, &mob_id, "b2", &ack, 0).await;
+        let session = fixture
+            .member_session_service()
+            .load_persisted_session(
+                &meerkat_core::SessionId::parse(&ack.session_id).expect("member session id"),
+            )
+            .await
+            .expect("read the member's session")
+            .expect("the member's session is stored");
+        let request = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .cloned()
+            .expect("the member's turn reached its model");
+        let carried = service
+            .recorded_creates()
+            .last()
+            .expect("the member's create is recorded")
+            .carried_session_id
+            .is_some();
+        observed.push(ObservedMember {
+            carried,
+            events_before_a_turn,
+            request: comparable(&request, &names),
+            session: comparable(&session, &names),
+            events: event_types(&events),
+        });
+    }
+    let [on_no_carrier, on_a_carrier] = observed.as_slice() else {
+        panic!("two members were launched");
+    };
+
+    assert!(
+        !on_no_carrier.carried,
+        "setup: the first member's build was handed no carrier"
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        2,
+        "setup: each member's one turn made one model request"
+    );
+    assert!(
+        on_a_carrier
+            .events
+            .lines()
+            .any(|line| line == "run_completed"),
+        "setup: the turn's events were read to its end:\n{}",
+        on_a_carrier.events
+    );
+    assert_same_text(
+        "the events before any turn",
+        &on_no_carrier.events_before_a_turn,
+        &on_a_carrier.events_before_a_turn,
+    );
+    assert_same_text(
+        "what the model was sent",
+        &on_no_carrier.request,
+        &on_a_carrier.request,
+    );
+    assert_same_text(
+        "the stored session",
+        &on_no_carrier.session,
+        &on_a_carrier.session,
+    );
+    assert_same_text(
+        "the member's events",
+        &on_no_carrier.events,
+        &on_a_carrier.events,
+    );
+
+    fixture.shutdown().await;
+}

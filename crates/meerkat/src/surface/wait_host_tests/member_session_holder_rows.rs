@@ -1075,6 +1075,165 @@ async fn a_session_whose_record_names_no_member_is_asked_for_again_at_every_pass
     );
 }
 
+/// What this host remembers of a holder's session goes when the wake ends.
+/// A member's session holds an item in the realm of another mob: the pass
+/// that times the wait out leaves the wake owed and the host remembers the
+/// member the record named. The pass at the time the wake may end at ends
+/// it as undeliverable, and nothing is remembered of it any more. A holder
+/// that is woken as its member in the run of the wait's timer leaves nothing
+/// remembered either.
+#[tokio::test]
+async fn what_is_remembered_of_a_holders_session_goes_when_its_wake_ends() {
+    let realm = realm_of("patrol");
+    let fx = fixture_in(&realm);
+    let scout = a_members_session(&fx, "crew", "scout");
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", session_owner(&scout))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let ends_at = may_end_at(&stored_in(&fx, &realm, &wait_id).await);
+
+    let early = ends_at - chrono::Duration::seconds(4);
+    clock.set(early);
+    let timed_out = adapter
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    assert!(
+        timed_out.still_owed.iter().any(|owed| owed.wake_key == key),
+        "before the age the wake stays owed: {timed_out:?}"
+    );
+    assert_eq!(
+        adapter.workgraph_wait_holders_members_remembered(),
+        Some(1),
+        "while the wake is owed the member its holder's session is is remembered"
+    );
+
+    clock.set(ends_at);
+    let at_the_age = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        at_the_age.ended_undeliverable,
+        vec![key],
+        "the wake ends as undeliverable at the age: {at_the_age:?}"
+    );
+    assert_eq!(
+        adapter.workgraph_wait_holders_members_remembered(),
+        Some(0),
+        "nothing is remembered of a wake that ended"
+    );
+
+    let realm = realm_of("crew");
+    let fx = fixture_in(&realm);
+    let adapter = fx.adapter();
+    let scout = a_members_session(&fx, "crew", "scout");
+    let (_waiter, wait_id, _fired) =
+        a_wait_that_timed_out_on_an_item_held_by(&fx, &adapter, &realm, session_owner(&scout))
+            .await;
+    assert_eq!(
+        holders_wake(&fx, &realm, &wait_id).await,
+        WorkWaitWakeState::Delivered,
+        "the holder is woken as its member"
+    );
+    assert_eq!(
+        adapter.workgraph_wait_holders_members_remembered(),
+        Some(0),
+        "nothing is remembered of a wake that was delivered"
+    );
+}
+
+/// What a host remembers of a holder's session goes when another host ends
+/// the wake. Two hosts serve the same stores. A member's session holds an
+/// item in the realm of another mob. The first host's pass times the wait
+/// out, leaves the holder's wake owed and remembers the member the record
+/// named. At the time the wake may end at the second host's pass ends it as
+/// undeliverable. The first host's next pass finds no such wake owed, and
+/// remembers nothing of it any more.
+#[tokio::test]
+async fn what_is_remembered_of_a_holders_session_goes_when_another_host_ends_its_wake() {
+    let realm = realm_of("patrol");
+    let fx = fixture_in(&realm);
+    let scout = a_members_session(&fx, "crew", "scout");
+    let clock = SetClock::at(Utc::now());
+    let first = fx.adapter_observing_at(&clock);
+    let second = fx.adapter_observing_at(&clock);
+    let host = fx.start(&first);
+    let waiter = SessionId::new();
+    let item = fx
+        .item_claimed_by("report its holder runs late on", session_owner(&scout))
+        .await;
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let wait_id = wait_id_of(&open_wait(&fx.tools_of_session(&waiter), &item, far).await);
+    host.shutdown().await;
+    let key = holders_key(&wait_id);
+    let ends_at = may_end_at(&stored_in(&fx, &realm, &wait_id).await);
+
+    let early = ends_at - chrono::Duration::seconds(4);
+    clock.set(early);
+    let timed_out = first
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    assert!(
+        timed_out.still_owed.iter().any(|owed| owed.wake_key == key),
+        "before the age the wake stays owed: {timed_out:?}"
+    );
+    assert_eq!(
+        (
+            first.workgraph_wait_holders_members_remembered(),
+            second.workgraph_wait_holders_members_remembered(),
+        ),
+        (Some(1), Some(0)),
+        "the host whose pass resolved the wake remembers its holder's member, and the other \
+         host nothing"
+    );
+
+    clock.set(ends_at);
+    let by_the_second = second
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    assert_eq!(
+        by_the_second.ended_undeliverable,
+        vec![key.clone()],
+        "the second host ends the wake as undeliverable at the age: {by_the_second:?}"
+    );
+    let by_the_first = first
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("the adapter serves waits");
+    assert!(
+        by_the_first
+            .still_owed
+            .iter()
+            .all(|owed| owed.wake_key != key)
+            && by_the_first.ended_undeliverable.is_empty(),
+        "the first host finds no such wake owed: {by_the_first:?}"
+    );
+    assert_eq!(
+        (
+            first.workgraph_wait_holders_members_remembered(),
+            second.workgraph_wait_holders_members_remembered(),
+        ),
+        (Some(0), Some(0)),
+        "neither host remembers anything of a wake that ended"
+    );
+    assert_eq!(
+        (woken_as_a_session(&fx, &scout), fx.mobs.delivered().len()),
+        (0, 0),
+        "nobody is woken"
+    );
+}
+
 /// What a pass keeps of a holder's wake while the record of the holder's
 /// session cannot be read is fixed words. They name no session, and nothing
 /// of the session host's own words stands in them: the error of a read of a

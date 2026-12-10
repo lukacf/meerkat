@@ -81,6 +81,11 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- Canonical transition-exclusivity checks evaluate early guards before
+  enumerating finite scalar-map payloads when their complete, nonempty
+  domain is proved. Map contents, guard order, and transition effects stay
+  unchanged; partial or unproved domains retain the original enumeration.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard

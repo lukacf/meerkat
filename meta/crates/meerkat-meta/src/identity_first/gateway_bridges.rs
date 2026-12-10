@@ -3538,4 +3538,49 @@ model = "gpt-5.5"
             "arguments never supply a requester the run lacks: {without}"
         );
     }
+
+    /// A call outside a run's tool round has no dedupe key, and a
+    /// customizer's SDK tool call then carries none: through the dispatch
+    /// that has the call's context, and through the one that has none.
+    #[tokio::test]
+    async fn customizer_tool_callback_outside_a_round_carries_no_dedupe_key() {
+        let with_context =
+            customizer_tool_call_params(&meerkat_core::ToolDispatchContext::default(), "{}").await;
+        assert!(
+            with_context.get("dedupe_key").is_none(),
+            "a context outside a round supplies no key: {with_context}"
+        );
+
+        let mock = Arc::new(MockBridge::new());
+        mock.set_response("callback/call_tool", Ok(json!({"content": "ok"})))
+            .await;
+        let dispatcher = GatewayCallbackToolDispatcher::new(
+            Arc::new(mock.clone()),
+            None,
+            "customize-agent:alpha-0".to_string(),
+            vec![ExternalToolDef {
+                name: "my_tool".to_string(),
+                description: "A custom tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                artifact: None,
+            }],
+        );
+        let raw_args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        AgentToolDispatcher::dispatch(
+            &dispatcher,
+            ToolCallView {
+                id: "call-outside-a-round",
+                name: "my_tool",
+                args: &raw_args,
+            },
+        )
+        .await
+        .unwrap();
+        let (method, without_context) = mock.last_call().await;
+        assert_eq!(method, "callback/call_tool");
+        assert!(
+            without_context.get("dedupe_key").is_none(),
+            "a call dispatched without a context has no key: {without_context}"
+        );
+    }
 }

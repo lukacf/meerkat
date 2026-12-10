@@ -39,6 +39,7 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -47,6 +48,7 @@ from typing import Any
 
 import pytest
 
+import meerkat_meta
 from meerkat_meta import AgentSpec, HostToolCall, HostToolCallCut, IdentityDone, Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
@@ -377,3 +379,53 @@ async def test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut(
     assert tool.ended == ["answered"]
     assert call.cut is None, call
     assert fake.tool_results == ["the slow work is done"]
+
+
+def _core_call_digest(tool: str, canonical_arguments: str) -> str:
+    """Core's digest of one tool call: the lowercase hex SHA-256 of its
+    domain prefix, the tool's name and the call's canonical arguments, each
+    followed by a zero byte but the last."""
+    return hashlib.sha256(
+        b"meerkat.tool_call_digest.v1\x00"
+        + tool.encode("utf-8")
+        + b"\x00"
+        + canonical_arguments.encode("utf-8")
+    ).hexdigest()
+
+
+@pytest.mark.parametrize("registration", _REGISTRATIONS)
+async def test_a_host_tool_call_of_a_run_carries_its_dedupe_key(
+    tmp_path: Path, keyless_gateway_transport, registration: str,
+) -> None:
+    """A call an agent's run makes carries the call's dedupe key, and the
+    handler reads it typed on its call: the run, the round, the call's id as
+    the model gave it, and Core's digest of the tool and its arguments. A run
+    that is resumed after a restart sends the call again under the same key,
+    so a tool whose effect must not happen twice deduplicates on it."""
+    fake = _ToolCallingModel()
+    tool = _HostTool(0.0)
+    runtime = None
+    try:
+        runtime = await _gateway(
+            tmp_path, fake, keyless_gateway_transport, registration=registration, tool=tool,
+        )
+        handle = runtime.mob_handle()
+        await _create_the_agent(handle)
+        text = await handle.agent(_AGENT).send_and_wait("CALL-TOOL token=one", timeout=90)
+        assert text == "observed", text
+    finally:
+        if runtime is not None:
+            await runtime.shutdown()
+        fake.close()
+
+    assert len(tool.calls) == 1, tool.calls
+    call = tool.calls[0]
+    key = call.dedupe_key
+    assert isinstance(key, meerkat_meta.ToolCallDedupeKey), (
+        f"the call carries no dedupe key: {call!r} "
+        "(a gateway built from an older tree sends none)"
+    )
+    assert key.run_id, key
+    assert key.round >= 0, key
+    assert key.call_id == "call-one", key
+    assert key.call_digest == _core_call_digest(_TOOL, "{}"), key

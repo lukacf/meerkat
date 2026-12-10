@@ -31409,6 +31409,115 @@ mob = true
     /// requester.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn console_run_callback_carries_requester() {
+        let person = callback_requester_person();
+        let calls = host_tool_calls_of_a_persons_run(&person).await;
+        assert_eq!(calls.len(), 1, "one host tool call: {calls:?}");
+        assert_eq!(
+            calls[0]["requester"],
+            json!({"principal": serde_json::to_value(&person).expect("principal json")}),
+            "the callback names the run's requester: {calls:?}"
+        );
+        assert_eq!(
+            calls[0]["arguments"],
+            json!({"requester": {"principal": {"kind": "human", "id": "mallory"}}}),
+            "the model's arguments reach the host as arguments"
+        );
+    }
+
+    /// The `callback/call_tool` of a run's host tool call carries the call's
+    /// dedupe key, as Core makes it for a call of a run's tool round: the
+    /// run, the round, the call's id, and the digest of the tool's name and
+    /// the call's arguments. A run that is resumed sends the call again
+    /// under the same key, so a host tool whose effect must not happen
+    /// twice deduplicates on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_runs_host_tool_callback_carries_the_calls_dedupe_key() {
+        let calls = host_tool_calls_of_a_persons_run(&callback_requester_person()).await;
+        assert_eq!(calls.len(), 1, "one host tool call: {calls:?}");
+        let key = &calls[0]["dedupe_key"];
+        assert!(
+            key["run_id"]
+                .as_str()
+                .is_some_and(|run_id| !run_id.is_empty()),
+            "the key names the run: {calls:?}"
+        );
+        assert!(key["round"].is_u64(), "the key names the round: {calls:?}");
+        assert_eq!(
+            key["call_id"],
+            json!(HOST_TOOL_CALL_ID),
+            "the key names the call: {calls:?}"
+        );
+        let arguments = serde_json::value::RawValue::from_string(calls[0]["arguments"].to_string())
+            .expect("the call's arguments");
+        assert_eq!(
+            key["call_digest"],
+            json!(meerkat_core::tool_call_digest(HOST_TOOL, &arguments).expect("call digest")),
+            "the key carries Core's digest of the tool and its arguments: {calls:?}"
+        );
+    }
+
+    /// A call outside a run's tool round has no dedupe key, and its
+    /// `callback/call_tool` then carries none: through the dispatch that has
+    /// the call's context, and through the one that has none.
+    #[tokio::test]
+    async fn a_host_tool_callback_outside_a_round_carries_no_dedupe_key() {
+        let (stdout_tx, stdout_rx) = mpsc::channel(8);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let (log, responder) = answer_sdk_host(stdout_rx, bridge.clone(), inheritance_host_tools());
+        let dispatcher = CallbackToolDispatcher::new(
+            bridge,
+            "build-1".to_string(),
+            vec![CallbackToolSpec::parse(&json!({"name": HOST_TOOL})).expect("tool spec")],
+            None,
+        );
+        let arguments =
+            serde_json::value::RawValue::from_string("{}".to_string()).expect("arguments");
+        let call = ToolCallView {
+            id: "call-outside-a-round",
+            name: HOST_TOOL,
+            args: &arguments,
+        };
+        tokio::time::timeout(BOUND, AgentToolDispatcher::dispatch(&dispatcher, call))
+            .await
+            .expect("the call without a context is answered within the bound")
+            .expect("the call without a context is answered");
+        tokio::time::timeout(
+            BOUND,
+            AgentToolDispatcher::dispatch_with_context(
+                &dispatcher,
+                call,
+                &meerkat_core::ToolDispatchContext::default(),
+            ),
+        )
+        .await
+        .expect("the call with a context is answered within the bound")
+        .expect("the call with a context is answered");
+        responder.abort();
+        let calls = log.calls.lock().expect("call log").clone();
+        assert_eq!(calls.len(), 2, "two host tool calls: {calls:?}");
+        for params in &calls {
+            assert!(
+                params.get("dedupe_key").is_none(),
+                "a call outside a round carries no key: {params}"
+            );
+        }
+    }
+
+    /// The person of the rows that run a console member for a requester.
+    fn callback_requester_person() -> meerkat_core::PrincipalRef {
+        meerkat_core::PrincipalRef::in_domain(
+            meerkat_core::PrincipalKind::Human,
+            "alice",
+            meerkat_core::TrustDomainId::new("oidc-issuer:https://issuer.example")
+                .expect("trust domain"),
+        )
+        .expect("person")
+    }
+
+    /// One run of a console member for `person`, through the gateway's own
+    /// composition, whose model calls the SDK host's tool once: the params
+    /// of every `callback/call_tool` the SDK host received.
+    async fn host_tool_calls_of_a_persons_run(person: &meerkat_core::PrincipalRef) -> Vec<Value> {
         // A console member: addressable from outside the mob, serving its
         // inbox, as the console's members are.
         let definition = MobDefinition::from_toml(&format!(
@@ -31443,13 +31552,6 @@ comms = true
             .await
             .expect("roster read")
             .expect("member entry");
-        let person = meerkat_core::PrincipalRef::in_domain(
-            meerkat_core::PrincipalKind::Human,
-            "alice",
-            meerkat_core::TrustDomainId::new("oidc-issuer:https://issuer.example")
-                .expect("trust domain"),
-        )
-        .expect("person");
         let interaction = uuid::Uuid::new_v4();
         let turn = handle
             .start_host_human_input_bounded(
@@ -31475,17 +31577,7 @@ comms = true
         let calls = composition.sdk_host.calls.lock().expect("call log").clone();
         let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
         composition.responder.abort();
-        assert_eq!(calls.len(), 1, "one host tool call: {calls:?}");
-        assert_eq!(
-            calls[0]["requester"],
-            json!({"principal": serde_json::to_value(&person).expect("principal json")}),
-            "the callback names the run's requester: {calls:?}"
-        );
-        assert_eq!(
-            calls[0]["arguments"],
-            json!({"requester": {"principal": {"kind": "human", "id": "mallory"}}}),
-            "the model's arguments reach the host as arguments"
-        );
+        calls
     }
 
     /// Two builds for one SDK host keep their own routing scopes and stamp

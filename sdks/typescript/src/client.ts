@@ -26,20 +26,21 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import type { SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
+  closeSync,
   createReadStream,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   renameSync,
   rmSync,
   unlinkSync,
-  writeFileSync,
+  writeSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -52,6 +53,11 @@ import {
   meerkatErrorFromJsonRpcCode,
 } from "./generated/errors.js";
 import { BinaryIntegrityError } from "./binary-errors.js";
+import {
+  extractReleaseBinary,
+  ReleaseArchiveError,
+  ReleaseBinaryWriteError,
+} from "./release-archive.js";
 import { RKAT_RPC_DIGESTS, type RkatRpcDigests } from "./rkat-rpc-digests.js";
 import { isCompatibleWith } from "./generated/version_compat.js";
 import type {
@@ -713,7 +719,18 @@ const MEERKAT_BINARY_CACHE_ROOT = path.join(
 const RELEASE_DOWNLOAD_MAX_REDIRECTS = 5;
 // The rkat-rpc release archives are about 100 MB; a far larger body is not one.
 const RELEASE_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024;
+// The binary inside is about 400 MB; the reader stops at this size.
+const RELEASE_BINARY_MAX_BYTES = 1024 * 1024 * 1024;
+// The Linux release binaries are built against this glibc (see the deploying
+// guide, "Linux glibc floor"); no musl target is published.
+const RELEASE_GLIBC_FLOOR: readonly [number, number] = [2, 31];
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The C library of a Linux host, as far as it can be told. */
+type HostLibc =
+  | { family: "glibc"; version: readonly [number, number] | null }
+  | { family: "musl" }
+  | { family: "unknown" };
 
 async function sha256File(file: string): Promise<string> {
   const hash = createHash("sha256");
@@ -10594,31 +10611,94 @@ export class MeerkatClient {
     return `https://github.com/${MEERKAT_REPO}/releases/download/v${version}/${asset}`;
   }
 
-  private static async runCommand(command: string, args: string[]): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const options: SpawnOptions = { stdio: ["ignore", "inherit", "pipe"] };
-      const proc = spawn(command, args, options);
-      let stderr = "";
-      // Decoded as one stream, so a character split across two reads stays whole.
-      proc.stderr?.setEncoding("utf8");
-      proc.stderr?.on("data", (chunk: string) => { stderr += chunk; });
-      proc.on("error", (error: Error) => { reject(error); });
-      proc.on("close", (code: number | null) => {
-        if (code === 0) { resolve(); return; }
-        reject(new MeerkatError("ARCHIVE_EXTRACT_FAILED", `${command} failed with code ${code}: ${stderr.trim()}`));
-      });
-    });
+  /**
+   * The C library of this Linux host: glibc with its version, musl, or
+   * unknown when it cannot be told. A static seam so tests can set the host.
+   */
+  private static hostLibc(): HostLibc {
+    let runtime: unknown;
+    const reporter = process.report as
+      | (NodeJS.ProcessReport & { excludeNetwork?: boolean })
+      | undefined;
+    if (reporter) {
+      // A report names the peers of the process's open sockets by reverse
+      // DNS unless told not to; the C library's version needs none of that.
+      const excluded = reporter.excludeNetwork;
+      try {
+        reporter.excludeNetwork = true;
+        const report = reporter.getReport() as { header?: { glibcVersionRuntime?: unknown } };
+        runtime = report.header?.glibcVersionRuntime;
+      } catch {
+        // No report: the host stays unknown unless it is musl.
+      } finally {
+        reporter.excludeNetwork = excluded;
+      }
+    }
+    if (typeof runtime === "string") {
+      const [major, minor] = runtime.split(".").map((part) => Number.parseInt(part, 10));
+      const known = Number.isInteger(major) && Number.isInteger(minor);
+      return { family: "glibc", version: known ? [major!, minor!] : null };
+    }
+    try {
+      if (readdirSync("/lib").some((entry) => entry.startsWith("ld-musl-"))) {
+        return { family: "musl" };
+      }
+    } catch {
+      // No /lib to look in: the host stays unknown.
+    }
+    return { family: "unknown" };
   }
 
-  private static async extractZip(archivePath: string, destinationDir: string): Promise<void> {
-    try {
-      await MeerkatClient.runCommand("tar", ["-xf", archivePath, "-C", destinationDir]);
-    } catch {
-      await MeerkatClient.runCommand("powershell", [
-        "-NoProfile", "-Command",
-        `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${destinationDir.replaceAll("'", "''")}' -Force`,
-      ]);
+  /**
+   * Refuse a Linux host the release binary cannot run on, before any
+   * download: musl, or a glibc older than the release is built against. A
+   * host whose C library cannot be told is not refused.
+   */
+  private static requireSupportedLibc(target: string): void {
+    if (!target.endsWith("-unknown-linux-gnu")) return;
+    const libc = MeerkatClient.hostLibc();
+    const [floorMajor, floorMinor] = RELEASE_GLIBC_FLOOR;
+    let found: string;
+    if (libc.family === "musl") {
+      found = "musl, not glibc";
+    } else if (
+      libc.family === "glibc" &&
+      libc.version !== null &&
+      (libc.version[0] < floorMajor || (libc.version[0] === floorMajor && libc.version[1] < floorMinor))
+    ) {
+      found = `glibc ${libc.version[0]}.${libc.version[1]}`;
+    } else {
+      return;
     }
+    const floor = `${floorMajor}.${floorMinor}`;
+    throw new MeerkatError(
+      "UNSUPPORTED_PLATFORM",
+      `The ${MEERKAT_RELEASE_BINARY} release binary for Linux needs glibc ${floor} or newer, and this ` +
+        `host has ${found}, so it was not downloaded. Build ${MEERKAT_RELEASE_BINARY} on this host ` +
+        `(cargo install meerkat-rpc --version ${CONTRACT_VERSION}) or use an image with glibc ${floor} ` +
+        `or newer (for example debian:bookworm-slim), then put ${MEERKAT_RELEASE_BINARY} on PATH, ` +
+        "pass its path to new MeerkatClient(path) or set MEERKAT_BIN_PATH to it.",
+    );
+  }
+
+  /** Read the one binary out of a staged archive; a static seam for tests. */
+  private static extractReleaseBinary(
+    archivePath: string,
+    archiveExt: PlatformTarget["archiveExt"],
+    binaryName: string,
+    destination: string,
+    maxBytes: number,
+  ): Promise<string> {
+    return extractReleaseBinary(archivePath, archiveExt, binaryName, destination, maxBytes);
+  }
+
+  /**
+   * Remove a staging directory; a static seam for tests. On Windows another
+   * program (a scanner, an indexer) can hold a file that was just written for
+   * a moment; the removal is tried again then.
+   */
+  private static removeStaging(staging: string): void {
+    rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 
   /** The download cache root; a static seam so tests can redirect it. */
@@ -10664,8 +10744,11 @@ export class MeerkatClient {
     return { archiveSha256: entry.archive_sha256, binarySha256: entry.binary_sha256 };
   }
 
-  /** Download one release archive over HTTPS only, redirects included. */
-  private static async fetchReleaseArchive(url: string): Promise<Buffer> {
+  /**
+   * Download one release archive to `destination` over HTTPS only, redirects
+   * included; resolve to the sha256 of what was written.
+   */
+  private static async fetchReleaseArchive(url: string, destination: string): Promise<string> {
     let current = url;
     for (let hop = 0; hop <= RELEASE_DOWNLOAD_MAX_REDIRECTS; hop += 1) {
       if (new URL(current).protocol !== "https:") {
@@ -10696,7 +10779,7 @@ export class MeerkatClient {
         );
       }
       try {
-        return await MeerkatClient.readReleaseArchive(response, current);
+        return await MeerkatClient.readReleaseArchive(response, current, destination);
       } catch (error) {
         // A transport fault while reading the body is a download failure;
         // it never reaches the digest check as tamper.
@@ -10718,11 +10801,24 @@ export class MeerkatClient {
     return RELEASE_ARCHIVE_MAX_BYTES;
   }
 
+  /** The largest binary the SDK reads out of a release archive; a seam for tests. */
+  private static releaseBinaryMaxBytes(): number {
+    return RELEASE_BINARY_MAX_BYTES;
+  }
+
   /**
-   * Read a release archive body, refusing one over the size cap: by its
-   * declared length before anything is read, else once the stream passes it.
+   * Write a release archive body to `destination` as it arrives, taking its
+   * sha256 on the way, so the body is never held whole in memory. A body over
+   * the size cap is refused: by its declared length before anything is read,
+   * else once the stream passes it. A staging file that cannot be written (a
+   * full disk) is reported as that, with its place, and not as a failed
+   * connection.
    */
-  private static async readReleaseArchive(response: Response, url: string): Promise<Buffer> {
+  private static async readReleaseArchive(
+    response: Response,
+    url: string,
+    destination: string,
+  ): Promise<string> {
     const limit = MeerkatClient.releaseArchiveMaxBytes();
     const tooLarge = () =>
       new MeerkatError(
@@ -10730,24 +10826,61 @@ export class MeerkatClient {
         `Refusing to download ${url}: it is larger than ${RELEASE_ARCHIVE_MAX_BYTES / (1024 * 1024)} MiB, ` +
           `far above any ${MEERKAT_RELEASE_BINARY} release archive.`,
       );
+    const notWritten = (error: unknown) =>
+      new MeerkatError(
+        "BINARY_DOWNLOAD_FAILED",
+        `The download of ${url} could not be written to ${destination}: ` +
+          `${error instanceof Error ? error.message : String(error)}. Nothing was installed.`,
+      );
     const declared = Number(response.headers.get("content-length") ?? Number.NaN);
     if (Number.isFinite(declared) && declared > limit) {
       await response.body?.cancel();
       throw tooLarge();
     }
-    if (!response.body) return Buffer.alloc(0);
-    const reader = response.body.getReader();
-    const chunks: Buffer[] = [];
+    const hash = createHash("sha256");
     let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) {
-        await reader.cancel();
-        throw tooLarge();
+    let out: number | undefined;
+    try {
+      out = openSync(destination, "w");
+    } catch (error) {
+      await response.body?.cancel();
+      throw notWritten(error);
+    }
+    try {
+      const reader = response.body?.getReader();
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel();
+          throw tooLarge();
+        }
+        hash.update(value);
+        try {
+          for (let offset = 0; offset < value.byteLength; ) {
+            offset += writeSync(out, value, offset, value.byteLength - offset);
+          }
+        } catch (error) {
+          await reader.cancel();
+          throw notWritten(error);
+        }
       }
-      chunks.push(Buffer.from(value));
+      const written = out;
+      out = undefined;
+      try {
+        closeSync(written);
+      } catch (error) {
+        throw notWritten(error);
+      }
+    } finally {
+      if (out !== undefined) {
+        try {
+          closeSync(out);
+        } catch {
+          // What ended the download says more than a failed close.
+        }
+      }
     }
     if (Number.isFinite(declared) && total !== declared) {
       throw new MeerkatError(
@@ -10756,7 +10889,7 @@ export class MeerkatClient {
           `${total} of ${declared} bytes`,
       );
     }
-    return Buffer.concat(chunks, total);
+    return hash.digest("hex");
   }
 
   /** Re-verify a cached binary; delete and refuse one that does not match. */
@@ -10783,12 +10916,15 @@ export class MeerkatClient {
 
   /**
    * This SDK version's release `rkat-rpc`, verified before it can run. The
-   * downloaded archive must match its pinned sha256 before anything is
-   * written or extracted, and the binary inside it must match its own pin
-   * before it is installed. A cached binary is re-verified on every reuse.
+   * download is staged beside the cache entry and must match its pinned
+   * sha256 before it is opened. It is then read once, by this program alone,
+   * for the one binary it may hold (see `release-archive.ts`), and that binary
+   * must match its own pin before it is installed. A cached binary is
+   * re-verified on every reuse.
    */
   private static async ensureDownloadedBinary(): Promise<string> {
     const { target, archiveExt, binaryName } = MeerkatClient.platformTarget();
+    MeerkatClient.requireSupportedLibc(target);
     const version = CONTRACT_VERSION;
     const { asset, url } = MeerkatClient.releaseAsset(version, target, archiveExt);
     const pinned = MeerkatClient.pinnedArchive(version, target, asset);
@@ -10799,39 +10935,50 @@ export class MeerkatClient {
       return cached;
     }
 
-    const archive = await MeerkatClient.fetchReleaseArchive(url);
-    const archiveSha256 = createHash("sha256").update(archive).digest("hex");
-    if (archiveSha256 !== pinned.archiveSha256) {
-      throw new BinaryIntegrityError(
-        `The downloaded ${asset} does not match the sha256 this SDK pins for it; ` +
-          "it was discarded without being extracted.",
-        { asset, path: null, expectedSha256: pinned.archiveSha256, actualSha256: archiveSha256 },
-      );
-    }
-
-    // Extract beside the cache entry, check the binary against its own pin,
-    // then move it into place in one rename.
+    // Stage beside the cache entry: the download, then the one binary read
+    // out of it. Each is checked against its own pin, and only then is the
+    // binary moved into place in one rename. The staging directory is removed
+    // whatever happens.
     mkdirSync(baseDir, { recursive: true });
     const staging = mkdtempSync(path.join(baseDir, ".download-"));
     try {
       const archivePath = path.join(staging, asset);
+      const archiveSha256 = await MeerkatClient.fetchReleaseArchive(url, archivePath);
+      if (archiveSha256 !== pinned.archiveSha256) {
+        throw new BinaryIntegrityError(
+          `The downloaded ${asset} does not match the sha256 this SDK pins for it; ` +
+            "it was discarded without being extracted.",
+          { asset, path: null, expectedSha256: pinned.archiveSha256, actualSha256: archiveSha256 },
+        );
+      }
       const extracted = path.join(staging, "extracted");
-      writeFileSync(archivePath, archive);
       mkdirSync(extracted);
-      try {
-        if (archiveExt === "tar.gz") {
-          await MeerkatClient.runCommand("tar", ["-xzf", archivePath, "-C", extracted]);
-        } else {
-          await MeerkatClient.extractZip(archivePath, extracted);
-        }
-      } catch (error) {
-        throw new MeerkatError("BINARY_DOWNLOAD_EXTRACT_FAILED", `Failed to extract ${asset}: ${String(error)}`);
-      }
       const staged = path.join(extracted, binaryName);
-      if (!existsSync(staged) || !lstatSync(staged).isFile()) {
-        throw new MeerkatError("BINARY_DOWNLOAD_EXTRACT_FAILED", `${asset} does not contain '${binaryName}'.`);
+      let binarySha256: string;
+      try {
+        binarySha256 = await MeerkatClient.extractReleaseBinary(
+          archivePath,
+          archiveExt,
+          binaryName,
+          staged,
+          MeerkatClient.releaseBinaryMaxBytes(),
+        );
+      } catch (error) {
+        if (error instanceof ReleaseBinaryWriteError) {
+          // The archive is not at fault: say what could not be written, and where.
+          throw new MeerkatError(
+            "BINARY_DOWNLOAD_EXTRACT_FAILED",
+            `The '${binaryName}' in ${asset} could not be written to ${error.destination}: ` +
+              `${error.reason}. Nothing was installed.`,
+          );
+        }
+        if (!(error instanceof ReleaseArchiveError)) throw error;
+        throw new MeerkatError(
+          "BINARY_DOWNLOAD_EXTRACT_FAILED",
+          `${asset} is not an archive this SDK installs '${binaryName}' from: ${error.message}. ` +
+            "Nothing was installed.",
+        );
       }
-      const binarySha256 = await sha256File(staged);
       if (binarySha256 !== pinned.binarySha256) {
         throw new BinaryIntegrityError(
           `The ${binaryName} in ${asset} does not match the sha256 this SDK pins for it; ` +
@@ -10842,7 +10989,20 @@ export class MeerkatClient {
       if (process.platform !== "win32") chmodSync(staged, 0o755);
       renameSync(staged, cached);
     } finally {
-      rmSync(staging, { recursive: true, force: true });
+      // A staging directory that cannot be removed fails nothing: a verified
+      // install stays installed and a refusal stays the refusal it was. The
+      // directory holds only the downloaded archive (and, before the rename,
+      // the binary read out of it), so it is named and left.
+      try {
+        MeerkatClient.removeStaging(staging);
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        process.emitWarning(
+          `Could not remove the staging directory ${staging} (${why}). It holds a downloaded ` +
+            `${MEERKAT_RELEASE_BINARY} release archive and can be deleted.`,
+          { code: "MEERKAT_STAGING_NOT_REMOVED" },
+        );
+      }
     }
     return cached;
   }

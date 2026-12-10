@@ -38,6 +38,16 @@
 //! 2. this host-level policy (per runtime / per gateway),
 //! 3. meerkat's model-aware default (`context_window * 4 / 5`).
 //!
+//! # The near-compaction notice
+//!
+//! One key of the declaration is not about when compaction fires.
+//! `near_notice` says whether a member whose context nears a compaction is
+//! told (meerkat's one system notice that names `memory_handover`). A host
+//! that asks its agents for the handover itself declares `false`; the tool
+//! stays offered and a recorded handover is carried through every
+//! compaction either way. The key is composed on its own when a policy is
+//! applied ([`apply_compaction_policy`]).
+//!
 //! # Vocabulary
 //!
 //! There is deliberately no Meta-owned config type here. The declaration IS
@@ -83,12 +93,16 @@ pub fn with_meta_compaction_defaults(mut config: Config) -> Config {
 /// unknown keys, so a typo would silently inherit the model-aware default —
 /// the exact failure mode this module exists to remove. Meta's config
 /// surfaces reject the typo instead.
-pub const COMPACTION_POLICY_KEYS: [&str; 5] = [
+///
+/// A slice, so that a key added later changes the list and not the
+/// constant's type.
+pub const COMPACTION_POLICY_KEYS: &[&str] = &[
     "auto_compact_threshold",
     "recent_turn_budget",
     "max_summary_tokens",
     "min_turns_between_compactions",
     "history_retained_rewrites",
+    "near_notice",
 ];
 
 /// Parse a JSON host-level compaction declaration.
@@ -97,7 +111,9 @@ pub const COMPACTION_POLICY_KEYS: [&str; 5] = [
 /// `"auto_compact_threshold must be greater than 0"`, ...) so each config
 /// surface can prefix them with the path the operator actually typed. Absent
 /// keys inherit meerkat's defaults; a present `auto_compact_threshold` pins
-/// the threshold against model-aware scaling.
+/// the threshold against model-aware scaling. A present `near_notice` (a
+/// boolean) states whether members are told that a compaction is near; an
+/// absent one states nothing ([`apply_compaction_policy`]).
 ///
 /// # Errors
 ///
@@ -154,6 +170,14 @@ pub fn validate_compaction_policy(policy: &CompactionRuntimeConfig) -> Result<()
 /// `meerkat::FactoryAgentBuilder`, so this is the moment the policy becomes
 /// the compactor every session on that host is built with.
 ///
+/// The policy replaces `config`'s compaction section as a whole, with one
+/// exception: the near-compaction switch (`near_notice`) is composed the way
+/// Meerkat composes it across its own layers
+/// ([`CompactionRuntimeConfig::near_notice_over`]). A policy that states the
+/// switch wins; one that says nothing of it keeps what `config` (the host's
+/// Meerkat config) states, so declaring a threshold does not hand the notice
+/// back to a host that switched it off.
+///
 /// # Errors
 ///
 /// Fails when [`validate_compaction_policy`] rejects the declaration; `config`
@@ -163,6 +187,7 @@ pub fn apply_compaction_policy(
     policy: &CompactionRuntimeConfig,
 ) -> Result<(), String> {
     validate_compaction_policy(policy)?;
+    let near_notice = policy.near_notice_over(&config.compaction);
     tracing::info!(
         auto_compact_threshold = policy.auto_compact_threshold,
         threshold_pinned = policy.auto_compact_threshold_explicit,
@@ -170,9 +195,11 @@ pub fn apply_compaction_policy(
         max_summary_tokens = policy.max_summary_tokens,
         min_turns_between_compactions = policy.min_turns_between_compactions,
         history_retained_rewrites = policy.history_retained_rewrites,
+        near_notice = ?near_notice,
         "host compaction policy applied to the session-build config"
     );
     config.compaction = policy.clone();
+    config.compaction.near_notice = near_notice;
     Ok(())
 }
 
@@ -295,5 +322,101 @@ mod tests {
         assert_eq!(policy.recent_turn_budget, 6);
         assert_eq!(policy.max_summary_tokens, 8192);
         assert_eq!(policy.min_turns_between_compactions, 5);
+    }
+
+    /// A host declares the near-compaction switch with the rest of its
+    /// compaction policy. The declaration is taken, the session-build config
+    /// the policy is applied to holds the switch as it was stated, and the
+    /// switch alone pins no threshold. A switch that is no boolean is
+    /// refused like any other field of the wrong type.
+    #[test]
+    fn the_near_notice_switch_is_a_policy_key_and_reaches_the_session_build_config() {
+        for stated in [false, true] {
+            let policy = parse_compaction_policy(&json!({ "near_notice": stated }))
+                .expect("the switch is a key of the policy");
+            assert!(
+                !policy.auto_compact_threshold_explicit,
+                "the switch alone pins no threshold"
+            );
+            let mut config = Config::default();
+            apply_compaction_policy(&mut config, &policy).expect("the policy applies");
+            assert_eq!(
+                serde_json::to_value(&config).expect("the config serializes")["compaction"]["near_notice"],
+                json!(stated),
+                "the session-build config holds the switch as the host stated it"
+            );
+        }
+
+        let error = parse_compaction_policy(&json!({ "near_notice": "off" }))
+            .expect_err("a switch that is no boolean must fail closed");
+        assert!(error.contains("is invalid"), "{error}");
+    }
+
+    /// The key list is read as a slice, whatever its length, and names the
+    /// near-compaction switch beside the keys it named before. (The binding
+    /// below does not compile against an array, so this row also holds the
+    /// constant's type.)
+    #[test]
+    fn the_policy_key_list_is_a_slice_that_names_the_near_notice_switch() {
+        let keys: &[&str] = COMPACTION_POLICY_KEYS;
+        for key in [
+            "auto_compact_threshold",
+            "recent_turn_budget",
+            "max_summary_tokens",
+            "min_turns_between_compactions",
+            "history_retained_rewrites",
+            "near_notice",
+        ] {
+            assert!(keys.contains(&key), "the list names {key}: {keys:?}");
+        }
+    }
+
+    /// A host's configuration document can state the switch, and the host
+    /// can declare a compaction policy beside it. A policy replaces the
+    /// document's other compaction keys as a whole, as before. The switch
+    /// is composed on its own: a policy that says nothing of it keeps the
+    /// document's choice, and a policy that states it wins.
+    #[test]
+    fn a_policy_that_says_nothing_of_the_near_notice_keeps_the_documents_choice() {
+        let written_switch = |config: &Config| {
+            serde_json::to_value(config).expect("the config serializes")["compaction"]
+                ["near_notice"]
+                .clone()
+        };
+        let document: Config = serde_json::from_value(json!({
+            "compaction": { "near_notice": false, "recent_turn_budget": 6 },
+        }))
+        .expect("the document parses");
+
+        let threshold_only = parse_compaction_policy(&json!({ "auto_compact_threshold": 120_000 }))
+            .expect("a threshold is a policy");
+        let mut config = document.clone();
+        apply_compaction_policy(&mut config, &threshold_only).expect("the policy applies");
+        assert_eq!(config.compaction.auto_compact_threshold, 120_000);
+        assert_eq!(
+            config.compaction.recent_turn_budget,
+            CompactionRuntimeConfig::default().recent_turn_budget,
+            "a policy replaces the document's other compaction keys, as before"
+        );
+        assert_eq!(
+            written_switch(&config),
+            json!(false),
+            "a policy that says nothing of the switch keeps the document's choice"
+        );
+
+        let states_it =
+            parse_compaction_policy(&json!({ "near_notice": true })).expect("the switch is a key");
+        let mut config = document;
+        apply_compaction_policy(&mut config, &states_it).expect("the policy applies");
+        assert_eq!(
+            written_switch(&config),
+            json!(true),
+            "a policy that states the switch wins over the document"
+        );
+        assert_eq!(
+            config.compaction.recent_turn_budget,
+            CompactionRuntimeConfig::default().recent_turn_budget,
+            "and it replaces the document's other compaction keys like any policy"
+        );
     }
 }

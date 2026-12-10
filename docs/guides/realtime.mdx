@@ -735,13 +735,18 @@ boundaries never prove playback completed.
 The voice model can delegate at a pause in the middle of the user's sentence.
 The rest of that sentence then joins the delegated request: it is passed to
 the request's work while that runs, or held for work that has not started.
-Only the same sentence does: words that begin more than 1.6 s after the
-user's previous word ended (on the positions the provider reports for the
-user's words) are a new turn, which the voice model answers or delegates as a
-request of its own, and nothing of it reaches the earlier request's work. A
-turn joins a request whole or not at all: when the voice model has said
-nothing since the rest of the sentence and the user then speaks again after
-such a pause, both parts are one turn, and neither joins the request.
+Only the same sentence does, and the measure is the provider's transcript: it
+gives each piece of the user's speech a position, in steps of 0.2 s, that in
+recordings marks where the piece ends, and a piece positioned more than 2.2 s
+after the previous one is a new turn, which the voice model answers or
+delegates as a request of its own; nothing of it reaches the earlier
+request's work. The ends of two such pieces are about 2.5 s apart: room for
+an audible pause of up to about 1.6 s before words that take up to about
+0.8 s to say. Two requests spoken less than that apart are therefore joined
+into one, and a longer pause inside one request splits it. A turn joins a
+request whole or not at all: when the voice model has said nothing since the
+rest of the sentence and the user then speaks again after such a gap, both
+parts are one turn, and neither joins the request.
 
 A delegation the voice model creates with nothing spoken since its previous
 one is handed the previous spoken request again, which is right while the

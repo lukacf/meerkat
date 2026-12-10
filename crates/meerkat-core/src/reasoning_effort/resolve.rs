@@ -15,8 +15,8 @@ use super::{
 use crate::Provider;
 use crate::lifecycle::run_primitive::{
     AnthropicEffort, AnthropicProviderTag, AnthropicThinkingConfig, GeminiProviderTag,
-    GeminiThinkingLevel, OpenAiProviderTag, ProviderParamsOverride, ProviderTag, ReasoningEffort,
-    ReasoningMode,
+    GeminiResolvedThinkingLevel, GeminiThinkingLevel, OpenAiProviderTag, ProviderParamsOverride,
+    ProviderTag, ReasoningEffort, ReasoningMode,
 };
 use crate::model_profile::capabilities::{EffortLevel, ModelCapabilities, ThinkingSupport};
 use crate::provider_matrix::{AnthropicBackendKind, GoogleBackendKind, OpenAiBackendKind};
@@ -140,6 +140,8 @@ const PARAM_ANTHROPIC_THINKING_BUDGET_TOKENS: &str =
 const PARAM_GEMINI_THINKING_LEVEL: &str = "provider_params.provider_tag.thinking_level";
 const PARAM_GEMINI_NESTED_THINKING_LEVEL: &str =
     "provider_params.provider_tag.thinking.thinking_level";
+const PARAM_GEMINI_RESOLVED_THINKING_LEVEL: &str =
+    "provider_params.provider_tag.resolved_thinking_level";
 const PARAM_GEMINI_THINKING_BUDGET: &str = "provider_params.provider_tag.thinking_budget";
 const PARAM_GEMINI_NESTED_THINKING_BUDGET: &str =
     "provider_params.provider_tag.thinking.thinking_budget";
@@ -161,9 +163,15 @@ enum Translation {
     /// Messages, Anthropic family on Copilot: `thinking: {type: adaptive}`
     /// and `output_config.effort`, always as a pair.
     AnthropicMessagesWithAdaptiveThinking,
-    /// generateContent, Gemini family:
-    /// `generationConfig.thinkingConfig.thinkingLevel`.
+    /// generateContent, Gemini family, on a backend the provider documents
+    /// its thinking levels for (the Gemini API, Vertex AI):
+    /// `generationConfig.thinkingConfig.thinkingLevel`, with every level the
+    /// field takes: the Gemini thinking level's own values and `xhigh`.
     GeminiGenerateContent,
+    /// generateContent, Gemini family, on a backend with no such statement
+    /// (Code Assist): the same field, with the Gemini thinking level's own
+    /// values only.
+    GeminiGenerateContentTagLevels,
 }
 
 /// The typed value one level is written as.
@@ -176,8 +184,13 @@ enum LevelWrite {
     /// `AnthropicProviderTag.effort` and `thinking = Adaptive`.
     AnthropicWithAdaptiveThinking(AnthropicEffort),
     /// `GeminiProviderTag.thinking_level`: the nested config's level when
-    /// the request has a nested config, else the flat one.
+    /// the request has a nested config, else the flat one. A request-local
+    /// level the copy carried is cleared.
     Gemini(GeminiThinkingLevel),
+    /// `GeminiProviderTag.resolved_thinking_level`, the request-local level
+    /// for a level the Gemini thinking level has no value for; the copy's
+    /// nested and flat thinking levels are cleared.
+    GeminiResolved(GeminiResolvedThinkingLevel),
 }
 
 impl Translation {
@@ -197,8 +210,14 @@ impl Translation {
             (ReasoningBackend::Google(_), ModelApi::ChatCompletions) => {
                 Some(Self::GeminiChatCompletions)
             }
-            (ReasoningBackend::Google(_), ModelApi::GenerateContent) => {
-                Some(Self::GeminiGenerateContent)
+            // The backend kind decides whether the provider documents the
+            // levels beyond the Gemini thinking level's own values there.
+            (ReasoningBackend::Google(kind), ModelApi::GenerateContent) => {
+                Some(if kind.documents_extended_thinking_levels() {
+                    Self::GeminiGenerateContent
+                } else {
+                    Self::GeminiGenerateContentTagLevels
+                })
             }
             (ReasoningBackend::Anthropic(kind), ModelApi::Messages) => Some(match kind {
                 AnthropicBackendKind::AnthropicApi
@@ -236,7 +255,22 @@ impl Translation {
             Self::AnthropicMessagesWithAdaptiveThinking => {
                 anthropic_effort(level).map(LevelWrite::AnthropicWithAdaptiveThinking)
             }
-            Self::GeminiGenerateContent => gemini_thinking_level(level).map(LevelWrite::Gemini),
+            // `xhigh` has no Gemini thinking level: it travels on the
+            // request's own copy.
+            Self::GeminiGenerateContent => match level {
+                EffortLevel::Xhigh => Some(LevelWrite::GeminiResolved(
+                    GeminiResolvedThinkingLevel::Xhigh,
+                )),
+                EffortLevel::None
+                | EffortLevel::Minimal
+                | EffortLevel::Low
+                | EffortLevel::Medium
+                | EffortLevel::High
+                | EffortLevel::Max => gemini_thinking_level(level).map(LevelWrite::Gemini),
+            },
+            Self::GeminiGenerateContentTagLevels => {
+                gemini_thinking_level(level).map(LevelWrite::Gemini)
+            }
             // The Chat Completions effort field has no `minimal`.
             Self::GeminiChatCompletions => match level {
                 EffortLevel::Low | EffortLevel::Medium | EffortLevel::High => {
@@ -261,7 +295,9 @@ impl Translation {
             Self::AnthropicMessagesWithAdaptiveThinking => {
                 &["thinking.type", "output_config.effort"]
             }
-            Self::GeminiGenerateContent => &["generationConfig.thinkingConfig.thinkingLevel"],
+            Self::GeminiGenerateContent | Self::GeminiGenerateContentTagLevels => {
+                &["generationConfig.thinkingConfig.thinkingLevel"]
+            }
         }
     }
 
@@ -280,7 +316,8 @@ impl Translation {
                 Self::GeminiChatCompletions
                 | Self::AnthropicMessages
                 | Self::AnthropicMessagesWithAdaptiveThinking
-                | Self::GeminiGenerateContent,
+                | Self::GeminiGenerateContent
+                | Self::GeminiGenerateContentTagLevels,
             ) => true,
         }
     }
@@ -348,7 +385,9 @@ impl Translation {
                 }
             }
             (
-                Self::GeminiChatCompletions | Self::GeminiGenerateContent,
+                Self::GeminiChatCompletions
+                | Self::GeminiGenerateContent
+                | Self::GeminiGenerateContentTagLevels,
                 Some(ProviderTag::Gemini(tag)),
             ) => {
                 if tag.thinking_budget.is_some() {
@@ -390,7 +429,8 @@ impl Translation {
             Self::OpenAiResponses
             | Self::OpenAiChatCompletions
             | Self::GeminiChatCompletions
-            | Self::GeminiGenerateContent => return None,
+            | Self::GeminiGenerateContent
+            | Self::GeminiGenerateContentTagLevels => return None,
         }
         let row = input
             .catalog_row
@@ -588,8 +628,11 @@ fn catalog_statement(
 /// the catalog row, the account's model list, or the operator's
 /// configuration. Only that source is read; on a Copilot backend the catalog
 /// row is never a source of levels, whatever it lists. The stated levels are
-/// intersected with the levels the route's API can express. With no
-/// observation the levels are unknown; a route that takes no level (the
+/// intersected with the levels the route takes: the levels its API can
+/// express, and a Gemini model's `xhigh`, which the Gemini thinking level
+/// has no value for, only on a backend the provider documents it for (the
+/// Gemini API and Vertex AI, not Code Assist). With
+/// no observation the levels are unknown; a route that takes no level (the
 /// realtime API) states the empty set. These are the facts a level the
 /// request names is judged by; [`resolve_reasoning_effort`] says what a
 /// preference reads beside them.
@@ -738,8 +781,10 @@ fn level_facts(
 ///
 /// On success `params` carries the level in the route's typed field (and,
 /// on an OpenAI-family route, the request-local resolved marker), and the
-/// resolution's `level` equals `requested`. On refusal `params` is
-/// untouched.
+/// resolution's `level` equals `requested`. A level the Gemini thinking
+/// level has no value for (`xhigh`) is carried in the Gemini tag's
+/// request-local level in place of the tag's thinking levels. On refusal
+/// `params` is untouched.
 // Preserve the public value-typed refusal API; callers box at their own boundaries.
 #[allow(clippy::result_large_err)]
 pub fn resolve_reasoning_effort(
@@ -863,6 +908,19 @@ fn write_level(
                 Some(thinking) => thinking.thinking_level = Some(level),
                 None => tag.thinking_level = Some(level),
             }
+            // The request-local level would be sent in its place: the copy
+            // carries one level.
+            tag.resolved_thinking_level = None;
+        }
+        LevelWrite::GeminiResolved(level) => {
+            let tag = gemini_tag(params).ok_or(OTHER_FAMILY_TAG)?;
+            // The copy carries one level: the request-local one, which the
+            // lowering sends in place of the tag's own thinking levels.
+            if let Some(thinking) = tag.thinking.as_mut() {
+                thinking.thinking_level = None;
+            }
+            tag.thinking_level = None;
+            tag.resolved_thinking_level = Some(level);
         }
     }
     Ok(())
@@ -931,20 +989,14 @@ fn anthropic_effort(level: EffortLevel) -> Option<AnthropicEffort> {
 }
 
 fn gemini_thinking_level(level: EffortLevel) -> Option<GeminiThinkingLevel> {
-    Some(match level {
-        EffortLevel::Minimal => GeminiThinkingLevel::Minimal,
-        EffortLevel::Low => GeminiThinkingLevel::Low,
-        EffortLevel::Medium => GeminiThinkingLevel::Medium,
-        EffortLevel::High => GeminiThinkingLevel::High,
-        EffortLevel::None | EffortLevel::Xhigh | EffortLevel::Max => return None,
-    })
+    GeminiThinkingLevel::from_effort_level(level)
 }
 
 /// The provider-specific efforts a tag carries, each with its param path,
-/// in the order the wire reads them (Gemini's nested level wins over the
-/// flat one).
+/// in the order the wire reads them (Gemini's request-local level wins over
+/// the nested level, which wins over the flat one).
 fn provider_efforts(tag: &ProviderTag) -> impl Iterator<Item = (&'static str, EffortLevel)> {
-    let efforts: [Option<(&'static str, EffortLevel)>; 2] = match tag {
+    let efforts: [Option<(&'static str, EffortLevel)>; 3] = match tag {
         ProviderTag::OpenAi(tag) => [
             tag.reasoning_effort.map(|effort| {
                 (
@@ -959,6 +1011,7 @@ fn provider_efforts(tag: &ProviderTag) -> impl Iterator<Item = (&'static str, Ef
                     },
                 )
             }),
+            None,
             None,
         ],
         ProviderTag::Anthropic(tag) => [
@@ -975,8 +1028,15 @@ fn provider_efforts(tag: &ProviderTag) -> impl Iterator<Item = (&'static str, Ef
                 )
             }),
             None,
+            None,
         ],
         ProviderTag::Gemini(tag) => [
+            tag.resolved_thinking_level.map(|level| {
+                (
+                    PARAM_GEMINI_RESOLVED_THINKING_LEVEL,
+                    level.as_effort_level(),
+                )
+            }),
             tag.thinking
                 .as_ref()
                 .and_then(|thinking| thinking.thinking_level)
@@ -984,7 +1044,7 @@ fn provider_efforts(tag: &ProviderTag) -> impl Iterator<Item = (&'static str, Ef
             tag.thinking_level
                 .map(|level| (PARAM_GEMINI_THINKING_LEVEL, level.as_effort_level())),
         ],
-        ProviderTag::Unknown { .. } => [None, None],
+        ProviderTag::Unknown { .. } => [None, None, None],
     };
     efforts.into_iter().flatten()
 }

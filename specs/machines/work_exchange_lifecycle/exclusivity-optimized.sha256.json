@@ -8,7 +8,7 @@
     "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
     "config_sha256": "88ea8b4fa48f6409653fc6806e18b1e3b08c92e6c5bd2f04e8d1e35b3bb97508",
     "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
-    "output_companion_sha256": "bb3278a4f3328ea763b26d8c323726eb9459ff38d5bddd98e46a1e10d7acf645",
+    "output_companion_sha256": "1ba2d52cf1b5c174e6c65309644961bdd1a071f06789884fc4e10ae0eb0fb0e0",
     "admitted_transitions": {
       "ApplyBeforeARead": [
         "0..2",
@@ -50,6 +50,22 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "ApplyWritten": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "BeginApply": [
         "0..2",
         "BOOLEAN",
@@ -340,6 +356,30 @@
         "BOOLEAN",
         "BOOLEAN",
         "0..2"
+      ],
+      "PinUnchanged": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
       ],
       "SettleBeforeARead": [
         "StringValues",
@@ -373,12 +413,16 @@
       ]
     },
     "domain_recipes": {
+      "cfg:NatValues": "{1}",
       "cfg:StringValues": "{\"alpha\"}",
       "cfg:WorkExchangeGraphReadingValues": "{\"HoldsOpen\", \"Clear\", \"GoneWithItsMob\"}",
       "cfg:WorkExchangeOfferersValues": "{\"Members\", \"EveryMember\", \"ThePair\"}",
       "cfg:WorkExchangeRowStandingValues": "{\"InForce\", \"Withdrawn\"}",
       "cfg:WorkExchangeUsageValues": "{\"Offers\", \"CarriedBack\", \"CarriedIn\", \"Holds\"}",
-      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}"
+      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
       "ApplyBeforeARead": [
@@ -404,6 +448,22 @@
       ],
       "ApplyWithoutRevision": [
         "revision"
+      ],
+      "ApplyWritten": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
       ],
       "BeginApply": [
         "revision"
@@ -667,6 +727,30 @@
       "OpenSpeaking": [
         "keeps_document",
         "withdrawn_limit"
+      ],
+      "PinUnchanged": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
       ],
       "SettleBeforeARead": [
         "row",
@@ -707,7 +791,7 @@
     "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
     "config_sha256": "1c701665460c317e0f39282b5209fb6118908bde171a56a8f5f71da0db07e424",
     "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
-    "output_companion_sha256": "bb3278a4f3328ea763b26d8c323726eb9459ff38d5bddd98e46a1e10d7acf645",
+    "output_companion_sha256": "1ba2d52cf1b5c174e6c65309644961bdd1a071f06789884fc4e10ae0eb0fb0e0",
     "admitted_transitions": {
       "ApplyBeforeARead": [
         "0..2",
@@ -749,6 +833,22 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "ApplyWritten": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "BeginApply": [
         "0..2",
         "BOOLEAN",
@@ -1039,6 +1139,30 @@
         "BOOLEAN",
         "BOOLEAN",
         "0..2"
+      ],
+      "PinUnchanged": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
       ],
       "SettleBeforeARead": [
         "StringValues",
@@ -1072,12 +1196,16 @@
       ]
     },
     "domain_recipes": {
+      "cfg:NatValues": "{0, 1, 2}",
       "cfg:StringValues": "{\"alpha\", \"beta\"}",
       "cfg:WorkExchangeGraphReadingValues": "{\"HoldsOpen\", \"Clear\", \"GoneWithItsMob\"}",
       "cfg:WorkExchangeOfferersValues": "{\"Members\", \"EveryMember\", \"ThePair\"}",
       "cfg:WorkExchangeRowStandingValues": "{\"InForce\", \"Withdrawn\"}",
       "cfg:WorkExchangeUsageValues": "{\"Offers\", \"CarriedBack\", \"CarriedIn\", \"Holds\"}",
-      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}"
+      "cfg:WorkExchangeWriteEndValues": "{\"OutcomeNotKnown\", \"NotWritten\"}",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
       "ApplyBeforeARead": [
@@ -1103,6 +1231,22 @@
       ],
       "ApplyWithoutRevision": [
         "revision"
+      ],
+      "ApplyWritten": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
       ],
       "BeginApply": [
         "revision"
@@ -1366,6 +1510,30 @@
       "OpenSpeaking": [
         "keeps_document",
         "withdrawn_limit"
+      ],
+      "PinUnchanged": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
       ],
       "SettleBeforeARead": [
         "row",

@@ -86,7 +86,9 @@ from .test_wire_cross_mob_real_gateways import (
 # The gateway the row starts: the one this variable names, and no other.
 # The row is skipped only when the variable is not set. A variable that is
 # set and names no executable file fails the row: a path that was supplied
-# and is wrong is not a reason to skip.
+# and is wrong is not a reason to skip. Under ``--require-gateway-cases``
+# (``make test-python``) the row is a named case (``conftest.py``): skipped
+# or failing there, it fails the run.
 _GATEWAY_BIN = os.environ.get("META_GATEWAY_BIN", "").strip()
 
 pytestmark = pytest.mark.skipif(

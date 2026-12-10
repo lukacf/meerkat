@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The gateway writes a line for each member its start leaves broken, with
+  the reason: `the mob's start left this member broken` at WARN, with
+  `member`, `code` (Core's refusal code, `none` where Core recorded none)
+  and `reason`. Its ready warning counted and named the members without a
+  reason, so the cause was readable only from `broken_members`. The lines
+  are bounded as the names in the ready warning are, at eight: the reason
+  of a ninth member is read from `meta/status`. Shown by rows over the real
+  gateway: one line for one member left broken, eight for nine.
 - Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
   showed of a durable decision. `MobHandle.decisions_present` /
   `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
@@ -27,6 +35,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can observe the gateway's startup
+  phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
+  (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
+  handler once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement). The handler gets an `InitProgress` with the init id and the
+  phase as the gateway sent them, in the gateway's order, and every call
+  happens before `connect()` returns or raises. If the wait ends with
+  `InitOutcomeUnknownError`, the error's last phase is the last one the
+  handler was given. The handler only observes: its return value is ignored,
+  an exception it raises is logged as a warning and dropped, and the
+  gateway, which asks for no answer to a progress notification, never waits
+  for the handler itself. A handler that blocks holds up the host's event
+  loop, which also runs the provider callbacks the gateway makes during
+  startup and notices the host's own init deadline: a callback that arrives
+  meanwhile starts only when the handler returns, and an init that has
+  settled by the time a deadline is noticed late is reported as it settled.
+  A config built without the builder takes the same value as
+  `init_progress_handler` (Python) or `initProgressHandler` (TypeScript).
+  Nothing changes on the wire or in the gateway, which has sent these
+  notifications since Meta 0.9.0; an older gateway that answers `meta/init`
+  once never calls the handler.
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -37,6 +78,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Forge: a start that Forge runs follows the steps the application reports
+  (an application built by this Forge reports them, and Forge shows them)
+  and ends after 240 seconds without a step or 1,200 seconds in all, where
+  every start had 240 seconds in all; an application that reports no step,
+  and a package started from a terminal by its own commands, keep that one
+  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  only the 1,200 seconds apply, because a restart that restores agents
+  which were in the middle of a run is silent for the length of the restore
+  (in one measurement with a debug gateway on one computer about 25 seconds
+  for six agents with about 800 MB of stored state, about 160 seconds on
+  one processor core), at the price that a gateway which hangs there
+  without exiting is noticed only when the 1,200 seconds end; see "A start
+  runs out of time" in Forge's troubleshooting page.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Fixed), which changes what
+  a gateway answers for such a holder. A shared member named so in the realm
+  of its mob is woken once, as before, and a session that is no member's is
+  woken as before.
+  - A member's session named as a holder in the realm of another mob, or in
+    a realm that is no mob's, is woken no longer. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days.
+  - A member that moved to another session after the claim is woken in the
+    session it is in when the wake arrives, and no longer in the session the
+    claim names.
+  - A member whose life ended, named as a holder by the key of the session
+    it had, is answered as when it is named by its member owner key: nobody
+    takes a turn, the wait is told, `owner_wake` reads `owed`, and the wake
+    ends as `undeliverable` at the wait's deadline plus seven days, and no
+    longer as soon as a pass finds that session ended.
+  - The wake of a member woken so has the form of a member's wake: its
+    facts are the last line of the prompt.
+  - On a store that keeps named audiences, what the wake says is judged for
+    the key the claim wrote, as before, and once more for the member under
+    its member owner key: the member is told why the wait ended only where
+    the host gives the item to both, and otherwise only that a wait on the
+    item ended.
+
+- Grant gates and identity tools: a member whose profile both denies an
+  identity tool and puts it behind a grant (`tools.deny` and
+  `tools.grant_gated` name the same identity tool) is now built, and the
+  deny wins (the tool is not offered and a call of it is refused
+  `access_denied`), where its build was refused before (`'<tool>' is
+  grant-gated, but the build's tool policy refuses it`). A member whose
+  profile gates an identity tool on a launch that offers no identity tool
+  is built now too, where its build was refused before (`... but no tool
+  source of this build provides it`): no identity tool is offered and a
+  call of the name is answered `tool_not_found`. Both come with the change
+  under Fixed for a member whose own profile puts an identity tool behind a
+  grant.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -49,6 +140,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A member whose own profile puts an identity tool behind a grant is no
+  longer left broken by the start that follows a kill of the gateway
+  process. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. Since 0.9.15 by the code, and confirmed by runs
+  on the published 0.9.21 and 0.9.22 gateways, such a member that was in a
+  run when the process was killed (a model turn is enough: no tool call
+  need be in flight) was named in `broken_members` by the next start, with
+  an `error` that reads `failed to restore durable session '<id>': session
+  error: agent error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, a gated identity tool as the name. On a release from
+  0.9.15 to 0.9.22, bring such a member back by stopping the gateway
+  normally (`meta/shutdown`) and starting it again within fifteen minutes,
+  the time a normal stop keeps a turn for: that start lists no broken
+  member and resumes the run the member was in. A later start ends the run
+  instead of resuming it. Do not reload the member before the stop
+  (`meta/reload_member` is refused and ends the run in the same way), and
+  do not retire, respawn or reset it. The cause: a member is offered the
+  identity tools only while the host's identity surface is mounted on its
+  session, and a start after a kill restores a member that was in a run
+  before the gateway has mounted that surface. A member's own grant gate
+  refuses its build for a gated tool name the build does not mount, so the
+  build was refused for the identity tool's name. The hook every member
+  build passes now hands Core each identity tool name of the member's own
+  gate as an entry the gate installs where the build mounts the tool. Such
+  an entry never refuses a build and gates the tool from the moment it
+  appears: the start builds the member, the member's run goes on at that
+  start, the gated tool is not offered, and a call of it is held
+  `tool_grant_required` in the words it had before the kill. Only the eight
+  names are handed over. A gate that names any other tool the build does
+  not mount is refused as before, a misspelt identity tool name included,
+  at a member's first build and at the start after a kill, which names that
+  tool. Two builds that were refused are built now, and neither opens a
+  tool. On a launch that offers no identity tool (it gives no identity
+  policy), a profile that gates one builds its member, and a call of the
+  name is answered `tool_not_found`. A profile that both denies an identity
+  tool and gates it builds its member, and the deny wins: the tool is not
+  offered and a call of it is refused `access_denied`. Not changed: a gate
+  that names a tool of the host's agent customizer, which Known issues
+  describes. Shown by rows over the real gateway with a scripted model (a
+  command in flight at the kill, a model turn at the kill alone and with an
+  input queued, two kills in a row, a misspelt gate at the first build and
+  at the start after a kill, the two builds that were refused) and by rows
+  of the hook with Core's factory.
+- The Console names the skill, and says why, when a preloaded skill does not
+  resolve. Its row for a `skill_resolution_failed` event read "Skill
+  resolution failed" with the bare name of the reason (`not_found`, `load`)
+  and never the skill, and a conversation's transcript read "Skill resolution
+  failed." alone. The row now reads `<agent> could not load the skill <name>`
+  with the reason in words: not found in its source, with the source's id;
+  the loader's own message; and words for every other reason the event
+  carries. It reads the same in the activity rail, the logs, the Today story
+  and the transcript. A reason the Console does not know still shows the row
+  and the skill.
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1
@@ -69,16 +215,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the caller had ignored, as under `nohup`, stays ignored. Once an install
   is done, `.bin` holds what it installed and nothing else. Every check is
   as it was, and the receipts are unchanged.
-- The Console names the skill, and says why, when a preloaded skill does not
-  resolve. Its row for a `skill_resolution_failed` event read "Skill
-  resolution failed" with the bare name of the reason (`not_found`, `load`)
-  and never the skill, and a conversation's transcript read "Skill resolution
-  failed." alone. The row now reads `<agent> could not load the skill <name>`
-  with the reason in words: not found in its source, with the source's id;
-  the loader's own message; and words for every other reason the event
-  carries. It reads the same in the activity rail, the logs, the Today story
-  and the transcript. A reason the Console does not know still shows the row
-  and the skill.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Changed). The gateway reads
+  whose member's session it is from its stored record of the session, and
+  the lane of the member's mob says whether the member can hold work itself,
+  as for a holder named by its name or by its member owner key. A shared
+  member is woken once, in the session it is in then. A member private to a
+  person that is named as a holder by the key of its session is not woken as
+  a holder, as when it is named by its name or by its member owner key:
+  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
+  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
+  the record of the session cannot be read now, the gateway asks again after
+  its pause, unless the session has ended, which ends the wake as before. A
+  waiter is woken as before, whoever it is.
+
+- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
+  `initDeadline(ms)`) no longer fails an init that the gateway settled while
+  the host's event loop was busy. The deadline is noticed on the host's
+  loop. A loop held by other work noticed it late, after the settlement had
+  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
+  the gateway to shut down. An init that has settled by the time the
+  deadline is noticed is now reported as it settled, `ready` or `failed`. In
+  TypeScript the old behaviour took work that held the thread from an I/O
+  callback or what follows one; work in a timer callback did not show it.
+
+### Known issues
+
+- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
+  and 0.9.22 gateways: the start that follows a kill of the gateway process
+  leaves a member broken when the member's own profile puts an identity
+  tool behind a grant and the member was in a run when the process was
+  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. A model turn is enough for the run: no tool
+  call need be in flight. The start names the member in `broken_members`
+  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
+  gives its state as `broken`, and the start's warning that it left members
+  broken counts and names it, without the reason. The member's `error`
+  reads `failed to restore durable session '<id>': session error: agent
+  error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, with a gated identity tool as the name. While that
+  process runs, `meta/send` to the member is refused with the same text. To
+  bring the member back, stop the gateway normally (`meta/shutdown`) and
+  start it again within fifteen minutes, the time a normal stop keeps a
+  turn for. That start lists no broken member and resumes the run the
+  member was in, with nothing sent to the member. A later start lists no
+  broken member either, but ends the run instead of resuming it (run at
+  sixteen minutes): the member is built at its next message, and its model
+  is told that the run was interrupted and its input not queued again. Do
+  not reload the member before the stop: `meta/reload_member` is refused
+  with the same text and ends the run in the same way. Do not retire,
+  respawn or reset the member either. A member without a grant gate is not
+  affected, and neither is a start that follows a normal stop. The 0.9.22
+  notes do not name this. The repair is planned.
+- A gate that names a tool of the host's agent customizer is affected more
+  widely: a member in a run at any stop, a normal one included, is broken
+  at the next start and at the starts after it. Its `error` in
+  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
+  grant-gated, but no tool source of this build provides it`. Until it is
+  repaired, either give the tool from the host's session builder
+  (`callback/build_agent`) in place of its agent customizer, which brings
+  the member back at the next start with the gate holding throughout, or
+  declare the mob definition without the gate entry (a one-shot mob
+  definition update) and start: that brings the member back and its run
+  goes on, but the tool is open while the entry is out; declare the entry
+  again at a start that finds the member idle. A normal stop and start
+  alone does not help. This stands on runs of a gateway built from the
+  0.9.22 tag, after a normal stop. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 
@@ -2917,10 +3121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     it, and without it none of them starts.
   - The first start after the upgrade finds no records, since an earlier
     release's stdio gateway wrote none. It stops nothing, and a command
-    that was in flight when the earlier release was killed is run again at
-    that start, as before. From then on a start after a kill stops what the
-    killed gateway's members left running, with SIGKILL and no earlier
-    signal: nothing may rely on such a process outliving its gateway.
+    that was in flight when the earlier release was killed is run again
+    when its member's run is resumed, as before. That is this start for a
+    member this start builds. For a member this start leaves broken (a
+    known issue found after this release: a member that puts an identity
+    tool behind a grant and was in a run at the kill), it is the start that
+    builds the member, after a normal stop. From then on a start after a
+    kill stops what the killed gateway's members left running, with SIGKILL
+    and no earlier signal: nothing may rely on such a process outliving its
+    gateway.
   - A member's agent is not built while one of that member's records cannot
     be settled. An image or a platform can cause three of the cases: a
     kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a

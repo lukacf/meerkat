@@ -9,10 +9,11 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::unified_runtime::event_log::{SEQ_STARTS_ABOVE_EARLIER_PROCESSES, first_seq_when};
 use crate::unified_runtime::mob_entries_tests::{definition, launch, shut_down};
 use crate::unified_runtime::{
     EventLogConfig, EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention,
@@ -1450,4 +1451,247 @@ async fn the_cursor_a_refusal_names_is_answered_by_the_next_query() {
         );
     }
     assert_eq!(seqs_of(&store, all(Some(7))).await, [8, 9, 10, 11]);
+}
+
+// ---------------------------------------------------------------------------
+// Where a log's numbers start, and a cursor from before its first row
+// ---------------------------------------------------------------------------
+
+/// The instant `seconds` after the epoch.
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+/// The number an event log gives its first row. Numbering from 1 in every
+/// process is one choice; the other starts above every earlier process:
+/// the second of the start shifted by 20 bits, so that a later start gives
+/// greater numbers, with room for a million rows a second in between, and
+/// the numbers stay exact in an IEEE double until the year 2242.
+#[test]
+fn where_the_numbers_of_an_event_log_start() {
+    assert_eq!(first_seq_when(false, at(1_800_000_000)), 1);
+    assert_eq!(first_seq_when(false, SystemTime::now()), 1);
+
+    assert_eq!(first_seq_when(true, at(1_800_000_000)), 1_800_000_000 << 20);
+    // 10 December 2026: about 1.9e15.
+    let in_december_2026 = first_seq_when(true, at(1_796_860_800));
+    assert_eq!(in_december_2026, 1_796_860_800 << 20);
+    assert!(
+        (1_850_000_000_000_000..1_950_000_000_000_000).contains(&in_december_2026),
+        "{in_december_2026}"
+    );
+    // One second later: 1,048,576 higher. A process would have to log more
+    // rows than that for every second it lived to reach the numbers of the
+    // process started after it.
+    assert_eq!(
+        first_seq_when(true, at(1_796_860_801)) - in_december_2026,
+        1_048_576
+    );
+    // Two logs started within one second start at the same number, and a
+    // clock set back starts lower: those are the limits.
+    assert_eq!(
+        first_seq_when(true, at(1_796_860_800) + Duration::from_millis(999)),
+        in_december_2026
+    );
+    assert!(first_seq_when(true, at(1_796_000_000)) < in_december_2026);
+    // Never 0, which as a cursor means "no cursor".
+    assert_eq!(first_seq_when(true, UNIX_EPOCH), 1);
+    assert_eq!(
+        first_seq_when(true, UNIX_EPOCH - Duration::from_secs(60)),
+        1
+    );
+
+    // A number given late in 2241 is below 2^53 and survives a double.
+    let late_in_2241 = first_seq_when(true, at(8_580_000_000)) + 1_000_000;
+    assert!(late_in_2241 < 1 << 53);
+    assert_eq!(late_in_2241 as f64 as u64, late_in_2241);
+    // In 2242 the numbers pass 2^53.
+    assert!(first_seq_when(true, at(8_600_000_000)) > 1 << 53);
+
+    // The choice in force.
+    let in_force = first_seq_when(SEQ_STARTS_ABOVE_EARLIER_PROCESSES, SystemTime::now());
+    if SEQ_STARTS_ABOVE_EARLIER_PROCESSES {
+        assert!(in_force >= in_december_2026, "{in_force}");
+    } else {
+        assert_eq!(in_force, 1);
+    }
+}
+
+/// A store handed to the engine while the row keeps a handle on it.
+struct Shared(Arc<MemoryEventLogStore>);
+
+impl EventLogStore for Shared {
+    fn append_batch(
+        &self,
+        events: Vec<PersistedEvent>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), super::EventLogError>> + Send + '_>,
+    > {
+        self.0.append_batch(events)
+    }
+
+    fn query(
+        &self,
+        query: EventQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<PersistedEvent>, super::EventLogError>>
+                + Send
+                + '_,
+        >,
+    > {
+        self.0.query(query)
+    }
+}
+
+/// The engine numbers the rows it takes one by one, upward from the first
+/// number of a log started when it was: 1, 2, 3 where logs number from 1.
+#[tokio::test]
+async fn the_engine_numbers_its_rows_upward_from_the_first_number_of_its_log() {
+    let store = Arc::new(MemoryEventLogStore::new(EventLogRetention::unbounded()));
+    let not_before = first_seq_when(SEQ_STARTS_ABOVE_EARLIER_PROCESSES, SystemTime::now());
+    let handle = crate::unified_runtime::event_log::start_event_log(
+        EventLogConfig {
+            store: Box::new(Shared(Arc::clone(&store))),
+            filter: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+        },
+        None,
+    );
+    let not_after = first_seq_when(SEQ_STARTS_ABOVE_EARLIER_PROCESSES, SystemTime::now());
+    for name in ["first", "second", "third"] {
+        handle
+            .room()
+            .await
+            .expect("the intake has room")
+            .ingest(crate::types::EventEnvelope {
+                event_id: format!("evt-{name}"),
+                source: "test".to_string(),
+                timestamp_ms: 0,
+                event: crate::types::UnifiedEvent::Module(crate::types::ModuleEvent {
+                    module: "test-module".into(),
+                    event_type: "x".into(),
+                    payload: Value::Null,
+                }),
+            });
+    }
+
+    let mut logged = Vec::new();
+    for _ in 0..400 {
+        logged = seqs_of(store.as_ref(), EventQuery::default()).await;
+        if logged.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        logged.len(),
+        3,
+        "the engine did not log three rows: {logged:?}"
+    );
+    let first = logged[0];
+    assert!(
+        (not_before..=not_after).contains(&first),
+        "the first row is numbered {first}, outside {not_before}..={not_after}"
+    );
+    assert_eq!(logged, [first, first + 1, first + 2]);
+    if !SEQ_STARTS_ABOVE_EARLIER_PROCESSES {
+        assert_eq!(logged, [1, 2, 3]);
+    }
+}
+
+/// A log whose rows are numbered from a high number, as the log of a
+/// process that numbers above earlier processes is. A cursor kept from an
+/// earlier process lies before its first row: the rows that process logged
+/// after it are not here, so the reader is refused, whatever it selects,
+/// and told where this log's rows start. That cursor, one below the first
+/// row, is answered, and so the reader is refused once.
+#[tokio::test]
+async fn a_cursor_from_before_the_first_row_of_the_log_is_refused_once() {
+    let first = first_seq_when(true, at(1_796_860_800));
+    let from_an_earlier_log = first_seq_when(true, at(1_796_000_000)) + 40;
+    let plain = EventQueryOptions::new();
+    let store = keeping(100);
+    append(&store, rows(first..=first + 4)).await;
+    let held: Vec<u64> = (first..=first + 4).collect();
+
+    let refused = refusal_of(&store, after(from_an_earlier_log), plain).await;
+    assert_eq!(
+        refused,
+        EventLogCursorRefusal::history_trimmed(from_an_earlier_log, first, first + 4)
+    );
+    assert_eq!(refused.resume_after_seq(), Some(first - 1));
+    assert_eq!(seqs_of(&store, after(first - 1)).await, held);
+    // The edge: one below the first row is answered, two below is not, and
+    // neither is the lowest cursor there is.
+    assert_eq!(
+        refusal_of(&store, after(first - 2), plain).await,
+        EventLogCursorRefusal::history_trimmed(first - 2, first, first + 4)
+    );
+    assert_eq!(
+        refusal_of(&store, after(1), plain).await.resume_after_seq(),
+        Some(first - 1)
+    );
+    assert_eq!(seqs_of(&store, after(first)).await, held[1..]);
+    // Whatever the query selects: this log cannot know what the earlier
+    // one held of a member.
+    assert_eq!(
+        refusal_of(
+            &store,
+            of_member("nobody:0", Some(from_an_earlier_log)),
+            plain
+        )
+        .await
+        .kind(),
+        EventLogCursorRefusalKind::HistoryTrimmed
+    );
+    // A reader with no cursor claims nothing of an earlier log: answered,
+    // and its complete answer is the log, which dropped nothing.
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, held);
+    assert_eq!(
+        seqs_with(&store, EventQuery::default(), complete()).await,
+        held
+    );
+    // A cursor past the newest row is still a cursor ahead.
+    assert_eq!(
+        refusal_of(&store, after(first + 5), plain).await,
+        EventLogCursorRefusal::cursor_ahead(first + 5, first, first + 4)
+    );
+
+    // After a trim the two cases name the same cursor, one below the oldest
+    // row kept, and it is answered.
+    let trimming = keeping(3);
+    append(&trimming, rows(first..=first + 9)).await;
+    let kept = [first + 7, first + 8, first + 9];
+    for behind in [from_an_earlier_log, first - 2, first, first + 2] {
+        let refused = refusal_of(&trimming, after(behind), plain).await;
+        assert_eq!(
+            refused,
+            EventLogCursorRefusal::history_trimmed(behind, first + 7, first + 9)
+        );
+        assert_eq!(refused.resume_after_seq(), Some(first + 6));
+    }
+    assert_eq!(seqs_of(&trimming, after(first + 6)).await, kept);
+    // The cursor one below the first row the log ever held named rows that
+    // were dropped since: refused for the rows, not for the cursor.
+    assert_eq!(
+        refusal_of(&trimming, after(first - 1), plain).await,
+        EventLogCursorRefusal::history_trimmed(first - 1, first + 7, first + 9)
+    );
+
+    // The same rule in small numbers: a log whose first row is 5.
+    let from_five = keeping(100);
+    append(&from_five, rows(5..=9)).await;
+    assert_eq!(seqs_of(&from_five, after(4)).await, [5, 6, 7, 8, 9]);
+    for before_it in [1, 2, 3] {
+        assert_eq!(
+            refusal_of(&from_five, after(before_it), plain).await,
+            EventLogCursorRefusal::history_trimmed(before_it, 5, 9)
+        );
+    }
+    // A log numbered from 1 has no cursor before its first row.
+    let from_one = keeping(100);
+    append(&from_one, rows(1..=5)).await;
+    assert_eq!(seqs_of(&from_one, after(1)).await, [2, 3, 4, 5]);
 }

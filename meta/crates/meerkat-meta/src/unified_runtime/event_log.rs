@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -406,6 +406,50 @@ const EVENT_LOG_RETRY_BUFFER_CAP: usize = 4096;
 /// dropped at [`EVENT_LOG_RETRY_BUFFER_CAP`], the wait is one interval.
 const EVENT_LOG_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// Whether the sequence numbers of an event log start above every number an
+/// earlier process gave. This is the one place that decides it.
+///
+/// `false`: an event log numbers its rows from 1, in every process. A
+/// cursor kept across a restart then reads as a cursor of the new log as
+/// soon as that log is longer than the cursor.
+///
+/// `true`: the first row's number is the second the log was started in,
+/// shifted left by [`SEQ_BASE_SHIFT`] bits (about 1.9e15 in 2026). Numbers
+/// still increase by one within a process, a later process's numbers are
+/// greater than an earlier one's, and a cursor kept across a restart lies
+/// before the first row of the new log, where a store can refuse it. The
+/// limits: two logs started within one second, or a clock set back between
+/// two starts, give overlapping numbers, as every restart does today; and
+/// the numbers stay exact in an IEEE double (a JavaScript number) until the
+/// year 2242.
+pub(crate) const SEQ_STARTS_ABOVE_EARLIER_PROCESSES: bool = false;
+
+/// The bits of a sequence number below the second its log was started in:
+/// room for 1,048,576 rows for every second a process lives before a later
+/// process's numbers could meet its own.
+const SEQ_BASE_SHIFT: u32 = 20;
+
+/// The sequence number of the first row of an event log started at
+/// `started`.
+fn first_seq(started: SystemTime) -> u64 {
+    first_seq_when(SEQ_STARTS_ABOVE_EARLIER_PROCESSES, started)
+}
+
+/// [`first_seq`] for either value of
+/// [`SEQ_STARTS_ABOVE_EARLIER_PROCESSES`].
+pub(crate) fn first_seq_when(above_earlier_processes: bool, started: SystemTime) -> u64 {
+    if !above_earlier_processes {
+        return 1;
+    }
+    // A clock before the epoch counts as the epoch.
+    let seconds = started
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Never 0: a cursor of 0 means "no cursor".
+    seconds.saturating_mul(1 << SEQ_BASE_SHIFT).max(1)
+}
+
 /// Start the event log ingestion engine. Returns a handle for the runtime
 /// and spawns a background flush task.
 pub(crate) fn start_event_log(
@@ -413,7 +457,7 @@ pub(crate) fn start_event_log(
     error_hook: Option<super::ErrorHook>,
 ) -> EventLogHandle {
     let store: Arc<dyn EventLogStore> = Arc::from(config.store);
-    let seq = Arc::new(AtomicU64::new(1));
+    let seq = Arc::new(AtomicU64::new(first_seq(SystemTime::now())));
     // Clamp batch_size — `mpsc::channel(0)` panics, and `batch_size = 0`
     // would also defeat batching by triggering an immediate flush per
     // event.

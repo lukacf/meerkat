@@ -100,10 +100,13 @@ impl Default for EventLogRetention {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EventLogCursorRefusalKind {
-    /// Rows the query could have selected were dropped after its cursor:
-    /// the reader lost rows. Also the answer to a query that asked for a
-    /// complete answer ([`EventQueryOptions::require_complete`]) with no
-    /// cursor, when rows of its selection were dropped.
+    /// Rows the query could have selected are not in the log any more: they
+    /// were dropped after its cursor, or its cursor lies before the first
+    /// row this log ever held (a cursor of another log, whose rows this one
+    /// never had). The reader lost rows. Also the answer to a query that
+    /// asked for a complete answer
+    /// ([`EventQueryOptions::require_complete`]) with no cursor, when rows
+    /// of its selection were dropped.
     HistoryTrimmed,
     /// The cursor is past the newest row the log holds: it is not a cursor
     /// of this log (a cursor kept from a process that has since stopped,
@@ -288,6 +291,8 @@ struct State {
     /// The ids of `rows`.
     ids: HashSet<HeldId>,
     bytes: u64,
+    /// The lowest `seq` of a row this log ever held.
+    first_seq: Option<u64>,
     /// The newest row dropped, whatever it was.
     dropped_through: Option<u64>,
     /// The latest time any dropped row carries.
@@ -318,6 +323,7 @@ impl State {
         self.ids.insert(HeldId(Arc::clone(&event)));
         self.bytes = self.bytes.saturating_add(bytes);
         let seq = event.seq;
+        self.first_seq = Some(self.first_seq.map_or(seq, |first| first.min(seq)));
         let row = Row { event, bytes };
         if self.rows.back().is_none_or(|newest| newest.event.seq < seq) {
             self.rows.push_back(row);
@@ -465,6 +471,19 @@ impl State {
                         after_seq, earliest, latest,
                     ));
                 }
+                if self
+                    .first_seq
+                    .is_some_and(|first| after_seq < first.saturating_sub(1))
+                {
+                    // Before the first row this log ever held: the cursor
+                    // is of another log, and the rows that log had after it
+                    // are not here, whatever the query selects. The cursor
+                    // one below the first row is the one a refusal names
+                    // while nothing was dropped, and is answered.
+                    return Some(EventLogCursorRefusal::history_trimmed(
+                        after_seq, earliest, latest,
+                    ));
+                }
                 if self.dropped_through.is_none_or(|mark| after_seq >= mark) {
                     // At or past every dropped row: nothing after it is
                     // missing, whatever the query selects.
@@ -514,6 +533,11 @@ impl State {
 /// `after_seq`, or with 0, is answered the rows the log holds; with
 /// [`EventQueryOptions::require_complete`] it is refused when rows of its
 /// selection were dropped.
+///
+/// **A cursor of another log.** A cursor more than one below the first row
+/// this log ever held was not handed out by it: it is refused as one whose
+/// rows are missing, whatever the query selects. (One below the first row
+/// is what a refusal names while nothing was dropped, and is answered.)
 ///
 /// **Reading on.** Every refusal names the same cursor to read on with
 /// ([`EventLogCursorRefusal::resume_after_seq`]): one below the oldest row

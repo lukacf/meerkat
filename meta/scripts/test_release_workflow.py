@@ -2224,6 +2224,19 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
         self.assertEqual(release_candidate.TRAILING_WAIT_MINUTES, 20)
         self.assertGreaterEqual(timeout, release_candidate.TRAILING_WAIT_MINUTES + 20)
         self.assertLess(timeout, 60)
+        # The step has a limit of its own under the job's: a step cut at its
+        # limit is a failed step, which the job's `continue-on-error` covers,
+        # while a job at its own limit is cancelled and the run with it. The
+        # step's limit holds the counted wait, the re-reads of the selection
+        # and the addition.
+        self.assertRegex(block, r"\n    continue-on-error: true\n")
+        limits = re.findall(r"(?m)^        timeout-minutes: (\d+)$", step)
+        self.assertEqual(len(limits), 1, "the waiting step has one limit of its own")
+        rereads = release_candidate.RUN_REREAD_ATTEMPTS * release_candidate.RUN_REREAD_DELAY // 60
+        self.assertEqual(rereads, 10)
+        self.assertGreaterEqual(int(limits[0]), release_candidate.TRAILING_WAIT_MINUTES + rereads + 10)
+        self.assertLess(int(limits[0]), timeout)
+        self.assertNotIn("continue-on-error", step)
         for line in (
             "GH_TOKEN: ${{ github.token }}",
             "RELEASE_MODE: ${{ needs.resolve_release.outputs.mode }}",

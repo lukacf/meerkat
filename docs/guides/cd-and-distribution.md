@@ -494,7 +494,9 @@ once its core tier is public: it waits at most 20 minutes for that attempt
 to succeed, reads no later attempt, and adds the tier by the add-only
 recovery of `make -C meta release-assets-recover`, which stays the way to
 add it whenever the promotion did not (its job says which run and attempt it
-read, when it gave up and why, and fails nothing).
+read, when it gave up and why, and fails nothing). While that job runs the
+promotion's run is not over: a recovery or a registry retry dispatched for
+the tag meanwhile starts once it has ended.
 
 Connect is tagged on the commit the Core and Meta tags name, or on a later
 commit of the default branch whose Core and Meta sources are identical to

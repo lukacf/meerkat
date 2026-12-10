@@ -854,6 +854,64 @@ class CandidateProtocolTests(unittest.TestCase):
         self.assertIn("added the trailing tier", stdout)
         self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
 
+    def test_add_trailing_forms_the_selection_again_after_a_transient_failure(self):
+        """The attempt is green and GitHub answers 502, then drops the
+        connection, for its artifact listing: the selection is formed again
+        after each re-read delay and the tier is added. A failure that is not
+        transient is not read again and leaves the tier to recovery."""
+        trailing, _ = self.trailing_promotion()
+        listing = helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")
+        self.state["api_script"] = {listing: [
+            {"fail": "gh: HTTP 502: Bad Gateway"}, {"fail": "read: connection reset by peer"}]}
+        self.save()
+        stdout, stderr, sleep, reads = self.add_trailing()
+        self.assertEqual(reads, 1, "the attempt was green at its first read")
+        self.assertEqual(sleep.call_args_list, [mock.call(helper.RUN_REREAD_DELAY)] * 2)
+        self.assertEqual(self.api_reads().count(listing), 3)
+        self.assertIn(f"trailing candidate run {TRAILING_RUN} selection: read 1/{helper.RUN_REREAD_ATTEMPTS} missed",
+                      stderr)
+        self.assertEqual(stderr.count("transient API failure"), 2)
+        self.assertIn(f"added the trailing tier of {TAG} from candidate run {TRAILING_RUN}/{ATTEMPT}", stdout)
+        self.assertNotIn("::warning", stdout)
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+
+    def test_add_trailing_does_not_form_the_selection_again_after_a_refusal_that_is_not_transient(self):
+        self.trailing_promotion()
+        before = self.release_files()
+        listing = helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")
+        self.state["api_script"] = {listing: [{"fail": "gh: HTTP 404: Not Found"}]}
+        self.save()
+        stdout, _, sleep, reads = self.add_trailing()
+        self.assertEqual(reads, 1)
+        sleep.assert_not_called()
+        self.assertEqual(self.api_reads().count(listing), 1)
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(stdout, "HTTP 404")
+
+    def test_each_try_at_the_selection_starts_in_an_empty_workspace_of_its_own(self):
+        """What a try wrote before it failed is not there for the next one,
+        and no try's workspace outlives it."""
+        given, empty = [], []
+
+        def selection(_run_id, _attempt, _sha, work):
+            given.append(work)
+            empty.append(not any(work.iterdir()))
+            (work / "written-before-the-failure").write_text("half a download")
+            if len(given) < 3:
+                raise helper.ProtocolError("gh api failed: gh: HTTP 502: Bad Gateway")
+            return {"kind": "accepted-candidate"}
+
+        with mock.patch.object(helper.time, "sleep") as sleep, mock.patch.object(
+                helper, "trailing_candidate_state", return_value=("green", "it completed successfully")), \
+                mock.patch.object(helper, "trailing_selection", side_effect=selection), \
+                contextlib.redirect_stderr(io.StringIO()):
+            answer = helper.wait_for_trailing(TRAILING_RUN, ATTEMPT, SHA, helper.TRAILING_WAIT_MINUTES)
+        self.assertEqual(answer, ({"kind": "accepted-candidate"}, None))
+        self.assertEqual(sleep.call_args_list, [mock.call(helper.RUN_REREAD_DELAY)] * 2)
+        self.assertEqual(empty, [True] * 3, "a try was given what an earlier one wrote")
+        self.assertFalse([work for work in given if work.exists()], "a try's workspace outlived it")
+
     def test_add_trailing_gives_up_at_its_bound_and_recovery_stays_as_it_was(self):
         trailing, endpoint = self.trailing_promotion(status="in_progress", conclusion=None)
         before = self.release_files()

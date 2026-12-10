@@ -1607,7 +1607,10 @@ jobs:
       needs.publish_github_release.result == 'success'
     runs-on: ubuntu-24.04
     # The wait is at most 20 minutes (release-candidate.py
-    # TRAILING_WAIT_MINUTES); the rest is the addition itself.
+    # TRAILING_WAIT_MINUTES), and the selection is read again for at most 10
+    # more when GitHub fails transiently while it is formed
+    # (RUN_REREAD_ATTEMPTS reads, RUN_REREAD_DELAY apart); the rest is the
+    # addition itself.
     timeout-minutes: 45
     continue-on-error: true
     permissions:
@@ -1633,7 +1636,14 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+      # A limit of the step's own, under the job's. A step cut at its limit
+      # is a failed step, and a failed step is what the job's
+      # `continue-on-error` covers; a job that reaches its own limit is
+      # cancelled, and the run would then conclude cancelled although every
+      # publication succeeded. The waits above are counted, so only a call
+      # that hangs reaches either limit.
       - name: Wait for the trailing candidate and add its tier
+        timeout-minutes: 40
         run: python3 .release-tools/meta/scripts/release-candidate.py add-trailing
 
   publish_sdk_packages:

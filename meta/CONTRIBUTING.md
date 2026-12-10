@@ -429,9 +429,11 @@ make release-promote RELEASE_TAG=meta-vX.Y.Z \
 Once the core tier is public, the job `add_trailing_tier` reads that attempt
 for at most 20 minutes, every 30 seconds, until it has completed
 successfully. It then forms the selection that attempt printed (the id, ZIP
-digest and manifest hash of its manifest artifact, all read from the run)
-and adds the tier by the same add-only recovery as `release-assets-recover`,
-with every check of that recovery. What authorizes the trailing bytes here
+digest and manifest hash of its manifest artifact, all read from the run),
+forming it again for at most 10 minutes when GitHub fails transiently
+meanwhile, and adds the tier by the same add-only recovery as
+`release-assets-recover`, with every check of that recovery. What authorizes
+the trailing bytes here
 is the run and attempt you named and the manifest's attestation by that
 attempt, not a selection file you saved: name them only if you would have
 accepted that selection. Only the named attempt is read. If the run is
@@ -442,6 +444,10 @@ and it never fails the run. If the candidate is late, did not succeed, or is
 not this release's trailing candidate, the job's warning and summary name
 the run and attempt it read, the time it gave up and why, and the tier is
 added as before with `release-assets-recover` and the trailing selection.
+While the job runs, the promotion's run is not over and holds the tag's
+release group: a recovery or a registry retry dispatched for the tag
+meanwhile starts once that run has ended, and GitHub keeps only the latest
+such dispatch waiting.
 `TRAILING_CANDIDATE_RUN` is refused by every other target, and a
 `REGISTRY_DRY_RUN=true` promotion skips the job.
 

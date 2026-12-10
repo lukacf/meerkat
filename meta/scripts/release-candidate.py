@@ -1985,13 +1985,20 @@ def wait_for_trailing(run_id, attempt, sha, wait_minutes):
     """(selection, None) once the named attempt is green, read every
     TRAILING_POLL_SECONDS for at most wait_minutes; otherwise (None, why
     not). The reads are counted, not timed: the wait is the sleeps between
-    them."""
+    them. Once the attempt is green its selection is formed, and formed
+    again, each time in a workspace of its own, when GitHub fails
+    transiently meanwhile (reread): one failed read of the artifact listing
+    would otherwise leave the tier of a promotion whose publications all
+    succeeded to a second dispatch. Any other refusal of the selection
+    propagates at once."""
     reads = wait_minutes * 60 // TRAILING_POLL_SECONDS + 1
     for read in range(1, reads + 1):
         state, detail = trailing_candidate_state(run_id, attempt, sha)
         if state == "green":
-            with workspace() as work:
-                return trailing_selection(run_id, attempt, sha, work), None
+            def selection():
+                with workspace() as work:
+                    return trailing_selection(run_id, attempt, sha, work)
+            return reread(f"trailing candidate run {run_id} selection", selection), None
         if state == "unusable":
             return None, detail
         print(f"trailing candidate run {run_id} attempt {attempt}: read {read}/{reads}: {detail}", file=sys.stderr)

@@ -4044,6 +4044,245 @@ mod tests {
         );
     }
 
+    /// The generated owner as an earlier build of a session leaves it: the
+    /// session loaded the tool `deferred` of the source `owner-a` from the
+    /// catalog and a boundary applied the load. The scope of that build is
+    /// gone; the owner stays for the next build's scope.
+    #[cfg(feature = "workspace-tests")]
+    fn kept_owner_with_a_loaded_tool() -> Arc<super::GeneratedTestToolVisibilityOwner> {
+        let owner = Arc::new(super::GeneratedTestToolVisibilityOwner::new());
+        let deferred = tool_with_provenance("deferred", "owner-a");
+        let base: Arc<[Arc<ToolDef>]> =
+            vec![tools(&["visible"])[0].clone(), Arc::clone(&deferred)].into();
+        let scope = ToolScope::new_with_visibility_owner(
+            Arc::clone(&base),
+            HashSet::new(),
+            raw_set(&["deferred"]),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("the first build installs its catalogs");
+        scope
+            .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                "deferred",
+                crate::ToolVisibilityWitness {
+                    last_seen_provenance: deferred.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        let applied = scope
+            .apply_staged(base)
+            .expect("the boundary applies the load");
+        assert_eq!(
+            applied.visible_names,
+            vec!["visible".to_string(), "deferred".to_string()]
+        );
+        assert_eq!(loaded_names(&scope), BTreeSet::from(["deferred".into()]));
+        owner
+    }
+
+    /// The names the scope's owner holds as loaded from the catalog.
+    #[cfg(feature = "workspace-tests")]
+    fn loaded_names(scope: &ToolScope) -> BTreeSet<ToolName> {
+        scope
+            .visibility_state()
+            .expect("the owner's visibility state reads")
+            .active_requested_deferred_names
+    }
+
+    /// A build on an owner that an earlier build of the session left in
+    /// place is not refused for a tool the session loaded from the catalog
+    /// when the new build holds that tool inline, so that no tool of it
+    /// waits. The tool is offered, and the owner still holds the load.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_build_on_a_kept_owner_keeps_a_loaded_tool_that_the_build_holds_inline() {
+        let owner = kept_owner_with_a_loaded_tool();
+        let scope = ToolScope::new_with_visibility_owner(
+            vec![
+                tools(&["visible"])[0].clone(),
+                tool_with_provenance("deferred", "owner-a"),
+            ]
+            .into(),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("a build that holds the loaded tool inline is not refused");
+        assert_eq!(
+            scope.visible_tool_names().unwrap(),
+            BTreeSet::from(["visible".into(), "deferred".into()])
+        );
+        assert_eq!(
+            loaded_names(&scope),
+            BTreeSet::from(["deferred".into()]),
+            "the owner still holds the load"
+        );
+    }
+
+    /// The same build is not refused when no tool of it carries the loaded
+    /// name. Nothing is offered under that name, the owner keeps the load,
+    /// and a later boundary that mounts the tool behind the catalog again
+    /// offers it without a second load.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_build_on_a_kept_owner_keeps_a_loaded_tool_that_the_build_does_not_mount() {
+        let owner = kept_owner_with_a_loaded_tool();
+        let visible = tools(&["visible"])[0].clone();
+        let scope = ToolScope::new_with_visibility_owner(
+            vec![Arc::clone(&visible)].into(),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("a build without the loaded tool is not refused");
+        assert_eq!(
+            scope.visible_tool_names().unwrap(),
+            BTreeSet::from(["visible".into()]),
+            "a name no tool of the build carries is not offered"
+        );
+        assert_eq!(
+            loaded_names(&scope),
+            BTreeSet::from(["deferred".into()]),
+            "the owner still holds the load"
+        );
+
+        let current = scope.visibility_state().unwrap();
+        let applied = scope
+            .apply_staged_projection(
+                vec![visible, tool_with_provenance("deferred", "owner-a")].into(),
+                HashSet::new(),
+                raw_set(&["deferred"]),
+                &current,
+            )
+            .expect("the boundary that mounts the tool applies");
+        assert_eq!(
+            applied.visible_names,
+            vec!["visible".to_string(), "deferred".to_string()],
+            "the load still stands once the tool is mounted again"
+        );
+    }
+
+    /// The same build is not refused when it mounts a tool of another source
+    /// under the loaded name. The load stays bound to the source it was
+    /// witnessed with: the other source's tool waits behind the catalog and
+    /// is not offered as loaded.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_build_on_a_kept_owner_does_not_bind_a_load_to_another_source() {
+        let owner = kept_owner_with_a_loaded_tool();
+        let scope = ToolScope::new_with_visibility_owner(
+            vec![
+                tools(&["visible"])[0].clone(),
+                tool_with_provenance("deferred", "owner-b"),
+            ]
+            .into(),
+            HashSet::new(),
+            raw_set(&["deferred"]),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("a build with a same-name tool of another source is not refused");
+        assert_eq!(
+            scope.visible_tool_names().unwrap(),
+            BTreeSet::from(["visible".into()]),
+            "another source's tool does not take over the load"
+        );
+        let state = scope.visibility_state().unwrap();
+        assert_eq!(
+            state
+                .requested_witnesses
+                .get("deferred")
+                .and_then(|witness| witness.last_seen_provenance.as_ref())
+                .map(|provenance| provenance.source_id.to_string()),
+            Some("owner-a".to_string()),
+            "the load keeps the identity it was witnessed with"
+        );
+    }
+
+    /// A build on a kept owner is not refused for a filter the session holds
+    /// either, when no tool of the build carries a name of that filter. The
+    /// filter stays as the owner holds it.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_build_on_a_kept_owner_keeps_a_filter_whose_tool_the_build_does_not_mount() {
+        let owner = Arc::new(super::GeneratedTestToolVisibilityOwner::new());
+        let base = tools(&["kept", "gone"]);
+        let scope = ToolScope::new_with_visibility_owner(
+            Arc::clone(&base),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("the first build installs its catalogs");
+        scope
+            .handle()
+            .stage_external_filter(ToolFilter::Deny(set(&["gone"])))
+            .expect("the filter is staged");
+        scope.apply_staged(base).expect("the boundary applies it");
+        assert_eq!(
+            scope.visibility_state().unwrap().active_filter,
+            ToolFilter::Deny(set(&["gone"]))
+        );
+        drop(scope);
+
+        let rebuilt = ToolScope::new_with_visibility_owner(
+            tools(&["kept"]),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("a build without the filtered tool is not refused");
+        assert_eq!(
+            rebuilt.visible_tool_names().unwrap(),
+            BTreeSet::from(["kept".into()])
+        );
+        assert_eq!(
+            rebuilt.visibility_state().unwrap().active_filter,
+            ToolFilter::Deny(set(&["gone"])),
+            "the owner still holds the filter"
+        );
+    }
+
+    /// Nor is it refused for an inherited ceiling the session holds, when no
+    /// tool of the build carries a name of that ceiling. The ceiling stays,
+    /// with the identity each name was witnessed with.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn a_build_on_a_kept_owner_keeps_a_ceiling_whose_tool_the_build_does_not_mount() {
+        let owner = Arc::new(super::GeneratedTestToolVisibilityOwner::new());
+        let ceiling = ToolFilter::Allow(set(&["kept", "gone"]));
+        let scope = ToolScope::new_with_visibility_owner(
+            tools(&["kept", "gone"]),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("the first build installs its catalogs");
+        scope
+            .set_base_filter(ceiling.clone())
+            .expect("the ceiling is set");
+        let witnessed = scope.visibility_state().unwrap().filter_witnesses;
+        assert!(witnessed.contains_key("gone"));
+        drop(scope);
+
+        let rebuilt = ToolScope::new_with_visibility_owner(
+            tools(&["kept"]),
+            HashSet::new(),
+            HashSet::new(),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("a build without a tool of the ceiling is not refused");
+        assert_eq!(
+            rebuilt.visible_tool_names().unwrap(),
+            BTreeSet::from(["kept".into()])
+        );
+        let state = rebuilt.visibility_state().unwrap();
+        assert_eq!(state.inherited_base_filter, ceiling);
+        assert_eq!(
+            state.filter_witnesses, witnessed,
+            "the ceiling keeps the identities it was witnessed with"
+        );
+    }
+
     /// The grant gate's layer: a gated name is hidden while its gate is
     /// closed, reappears once a live grant opens it, and hides again when a
     /// boundary's open set drops it. A new gate closes every open name, and

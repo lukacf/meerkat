@@ -96,6 +96,13 @@ enum Unserved {
     /// No session of the member's is kept in a store, so a restart in
     /// between finds no archived session.
     NoStoredSession(&'static str),
+    /// The member a declaration seated with a maintenance rebuild's
+    /// compaction floor, once that rebuild failed
+    /// ([`SuccessorCause::FloorOffUnserved`]): the rebuild's own step
+    /// answered that no one-step successor serves the identity's member.
+    /// Which of the causes above that was is not kept, so no more is said
+    /// about a restart than holds for all of them.
+    SeatedWithFloor,
 }
 
 /// Say that a roster identity's member is retired and then woken, with the
@@ -136,6 +143,16 @@ fn log_retired_for_successor(
             "no same-session successor serves the identity's member, so it is retired and \
              then woken"
         ),
+        Unserved::SeatedWithFloor => tracing::warn!(
+            %identity,
+            session_id = ?live.session_id,
+            step,
+            "a maintenance rebuild failed after its wake's declaration seated the identity's \
+             member with the compaction floor, and no same-session successor serves that \
+             member: it is retired, so that no seat carries the floor, and the identity's next \
+             wake seats it again without the floor. Until that wake a session kept in a store \
+             reads archived"
+        ),
     }
 }
 
@@ -162,6 +179,13 @@ pub(super) enum SuccessorCause {
     /// identity's member, the roster's declaration lowers it into the build
     /// it seats.
     CompactionFloor(Option<std::num::NonZeroU64>),
+    /// The settle of a maintenance rebuild that failed after its wake's
+    /// declaration seated the member with the rebuild's compaction floor,
+    /// for a member no one-step successor serves (the rebuild's own step
+    /// answered that): the member is retired, with nothing composed and no
+    /// successor asked for, so that no seat carries the floor. The
+    /// identity's next wake seats it again.
+    FloorOffUnserved,
 }
 
 /// Whether `binding` is the member of an identity whose record is its row in
@@ -433,9 +457,18 @@ impl IdentityRuntime {
         step: &'static str,
     ) -> Result<EndedForSuccessor, IdentityRuntimeError> {
         let bridge = self.core_bridge(identity)?;
-        let seat = match self.spec_record(identity).await? {
-            SpecRecord::Store => SuccessorSeat::Row(self.adopt_row_spec_locked(identity).await?),
-            SpecRecord::Roster => self.roster_successor_seat_locked(identity, live).await?,
+        let seat = match cause {
+            // The caller knows that no one-step successor serves this
+            // member: it is retired, and the host is asked for no build.
+            SuccessorCause::FloorOffUnserved => SuccessorSeat::Retired(Unserved::SeatedWithFloor),
+            SuccessorCause::Respawn
+            | SuccessorCause::Reload
+            | SuccessorCause::CompactionFloor(_) => match self.spec_record(identity).await? {
+                SpecRecord::Store => {
+                    SuccessorSeat::Row(self.adopt_row_spec_locked(identity).await?)
+                }
+                SpecRecord::Roster => self.roster_successor_seat_locked(identity, live).await?,
+            },
         };
         let prepared = match self
             .prepare_lifecycle_retirement(
@@ -455,7 +488,9 @@ impl IdentityRuntime {
         // cause is one.
         let floor_change = match cause {
             SuccessorCause::CompactionFloor(floor) => Some(floor),
-            SuccessorCause::Respawn | SuccessorCause::Reload => None,
+            SuccessorCause::Respawn | SuccessorCause::Reload | SuccessorCause::FloorOffUnserved => {
+                None
+            }
         };
         let seated = EndedForSuccessor {
             successor_seated: true,

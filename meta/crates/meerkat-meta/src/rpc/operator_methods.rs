@@ -1219,6 +1219,30 @@ impl CompactOperation {
         }
     }
 
+    /// After a restoring rebuild that failed: the entry of a member another
+    /// incarnation replaced goes, as before; an entry that is still the
+    /// call's own says the step that takes the threshold off was not
+    /// carried out, and is kept with the removal owed, for the next call
+    /// for the identity to finish it.
+    async fn leave_removal_owed(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+    ) {
+        runtime
+            .invalidate_superseded_compaction_floor(
+                &self.identity,
+                incarnation,
+                &self.floors,
+                &self.operation_id,
+            )
+            .await;
+        if self.floors.get(&self.identity).is_some() {
+            self.floors
+                .owe_removal(&self.identity, &self.operation_id, self.floor);
+        }
+    }
+
     async fn run(self, early_tx: tokio::sync::oneshot::Sender<JsonRpcResponse>) -> JsonRpcResponse {
         let Ok(_operation_guard) = self.floors.operation_lock(&self.identity).try_lock_owned()
         else {
@@ -1228,6 +1252,27 @@ impl CompactOperation {
                 "compaction already owns this member",
             );
         };
+        let runtime = self.ctx.runtime.runtime();
+        // An earlier call for the identity ended with its temporary
+        // threshold possibly still on the member, and was entitled to take
+        // it off: that removal comes first. It is a step of its own and is
+        // not left to this call's first rebuild, whose seat would replace
+        // the earlier threshold anyway: a call that fails before that
+        // rebuild, or at it, then leaves nothing of the earlier call
+        // behind.
+        if self.floors.owed_removal(&self.identity).is_some() {
+            if let Err(removal) = runtime.take_off_owed_compaction_floor(&self.identity).await {
+                return self.error(
+                    "compact_member_busy",
+                    "admission",
+                    format!(
+                        "an earlier call's temporary threshold could not be taken off the member \
+                         ({removal}); the temporary threshold may still be on the member"
+                    ),
+                );
+            }
+            self.floors.settle_owed_removal(&self.identity);
+        }
         if self.floors.get(&self.identity).is_some() {
             return self.error(
                 "compact_member_busy",
@@ -1235,7 +1280,6 @@ impl CompactOperation {
                 "a prior compaction floor remains unsettled",
             );
         }
-        let runtime = self.ctx.runtime.runtime();
         let initial = match runtime.capture_incarnation(&self.identity).await {
             Ok(initial) => initial,
             Err(error) => return identity_error_response(self.response_id.clone(), &error),
@@ -1289,8 +1333,9 @@ impl CompactOperation {
         {
             Ok(owner) => owner,
             // The rebuild takes the threshold off the member's seat again
-            // when its wake fails; where it could not, the answer says so,
-            // and the rebuild kept this call's registry entry.
+            // when it fails once its first step was asked; where it could
+            // not, or cannot tell, the answer says so, and the rebuild kept
+            // this call's registry entry with the removal owed.
             Err(failure) => {
                 return match failure.floor_left_on_seat {
                     None => self.error(
@@ -1298,12 +1343,11 @@ impl CompactOperation {
                         "floor_install",
                         failure.error,
                     ),
-                    Some(removal) => self.error(
+                    Some(reason) => self.error(
                         "compact_member_rebuild_failed",
                         "floor_install",
                         format!(
-                            "{}; the member could not be seated without the temporary threshold \
-                             again ({removal}); the temporary threshold may still be on the member",
+                            "{}; {reason}; the temporary threshold may still be on the member",
                             failure.error
                         ),
                     ),
@@ -1358,9 +1402,46 @@ impl CompactOperation {
                 }
                 incarnation
             }
+            // The turn was not admitted and will not run: no compaction
+            // comes, and the threshold the first rebuild seated must not
+            // outlive the call. The member is rebuilt at its original
+            // threshold before the refusal is answered, as after a turn
+            // that ended for good; the answer's stage says which it was.
             Err(error) => {
-                self.floors.clear_owned(&self.identity, &self.operation_id);
-                return self.error("compact_member_admission_failed", "dispatch", error);
+                return match runtime
+                    .rebuild_compaction_owner(
+                        &self.identity,
+                        &incarnation,
+                        None,
+                        crate::identity_first::bridge::CompactionFloorChange {
+                            registry: &self.floors,
+                            operation_id: &self.operation_id,
+                            floor: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => self.error(
+                        "compact_member_admission_failed",
+                        "profile_restored",
+                        format!("{error}; member rebuilt at its original threshold"),
+                    ),
+                    Err(crate::identity_first::runtime::CompactionRebuildError {
+                        error: restore,
+                        ..
+                    }) => {
+                        self.leave_removal_owed(runtime, &incarnation).await;
+                        self.error(
+                            "compact_member_rebuild_failed",
+                            "profile_restore",
+                            format!(
+                                "the maintenance turn was not admitted ({error}), and the member \
+                                 could not be rebuilt at its original threshold ({restore}); the \
+                                 temporary threshold may still be on the member"
+                            ),
+                        )
+                    }
+                };
             }
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms);
@@ -1481,13 +1562,7 @@ impl CompactOperation {
             )
             .await
         {
-            runtime
-                .invalidate_superseded_compaction_floor(
-                    &self.identity,
-                    &observed_incarnation,
-                    &self.floors,
-                    &self.operation_id,
-                )
+            self.leave_removal_owed(runtime, &observed_incarnation)
                 .await;
             return match definite_failure {
                 Some((class, deadline_detail, data)) => self.error_with_data("compact_member_rebuild_failed", "profile_restore", format!(
@@ -4313,10 +4388,21 @@ comms = true
     /// rebuild's failure at stage `profile_restore`, with the terminal's
     /// class and typed error, and says the temporary threshold may still be
     /// on the member. Here it is: the member is the same member on the same
-    /// session, its seat and the registry keep the floor, and a second call
-    /// is refused busy.
+    /// session, and its seat and the registry keep the floor. The registry
+    /// entry owes the removal, which the next call for the identity asks
+    /// for first: while the host still refuses, that call answers busy and
+    /// says the threshold may still be on the member, with the seat and the
+    /// entry as they were; once the host composes builds again, a call
+    /// takes the earlier threshold off and goes on as an ordinary call
+    /// (here its own maintenance turn fails too, and it restores the
+    /// profile), after which nothing is left.
+    ///
+    /// Through 0.9.22 the kept entry answered every later call busy until
+    /// the process restarted: at the commit before this change the row
+    /// passed with the second call's kind `compact_member_busy`.
     #[tokio::test(flavor = "multi_thread")]
     async fn compact_member_whose_restoring_rebuild_fails_answers_it_with_the_terminals_class() {
+        const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
         let harness = held_compaction_harness("operator-restore-refused").await;
         harness.fail_maintenance.store(true, Ordering::SeqCst);
         let caller = start_held_compaction_with_timeout(&harness, 30_000);
@@ -4342,17 +4428,22 @@ comms = true
             .expect("status");
         let registry = harness.floors.get(&harness.identity).map(NonZeroU64::get);
         let seat = harness.seat_threshold().await;
+        let call_again = || {
+            rpc(
+                &harness,
+                "meta/compact_member",
+                serde_json::json!({
+                    "identity": harness.member_alias,
+                    "floor_tokens": 256,
+                    "timeout_ms": 30_000,
+                }),
+            )
+        };
+        let refused_again = call_again().await;
+        let registry_still = harness.floors.get(&harness.identity).map(NonZeroU64::get);
+        let seat_still = harness.seat_threshold().await;
         harness.identity_runtime.set_agent_customizer(None).await;
-        let second = rpc(
-            &harness,
-            "meta/compact_member",
-            serde_json::json!({
-                "identity": harness.member_alias,
-                "floor_tokens": 256,
-                "timeout_ms": 30_000,
-            }),
-        )
-        .await;
+        let second = call_again().await;
         let data = &response["error"]["data"];
         assert_eq!(
             (
@@ -4364,14 +4455,12 @@ comms = true
                     .as_str()
                     .is_some_and(|message| {
                         message.contains("exact input ended as abandoned_with_error")
-                            && message
-                                .contains("the temporary threshold may still be on the member")
+                            && message.contains(MAY_STILL_BE_ON)
                     }),
                 registry,
                 seat,
                 after.agent_runtime_id == before.agent_runtime_id,
                 after.session_id == before.session_id,
-                second["error"]["data"]["kind"].as_str(),
             ),
             (
                 Some("compact_member_rebuild_failed"),
@@ -4383,12 +4472,40 @@ comms = true
                 Some(256),
                 true,
                 true,
-                Some("compact_member_busy"),
             ),
             "(kind, completion type, stage, the typed error's kind, the message names the \
              terminal and the threshold, the registry's floor, the seat's threshold, the same \
-             member, the same session, the second call's kind): {response:#}; the second call: \
-             {second:#}"
+             member, the same session): {response:#}"
+        );
+        assert_eq!(
+            (
+                refused_again["error"]["data"]["kind"].as_str(),
+                refused_again["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(MAY_STILL_BE_ON)),
+                registry_still,
+                seat_still,
+            ),
+            (Some("compact_member_busy"), true, Some(256), Some(256)),
+            "a later call while the host still refuses: (kind, whether the answer says the \
+             threshold may still be on the member, the registry's floor, the seat's threshold): \
+             {refused_again:#}"
+        );
+        assert_eq!(
+            (
+                second["error"]["data"]["kind"].as_str(),
+                second["error"]["data"]["stage"].as_str(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_completion_failed"),
+                Some("profile_restored"),
+                None,
+                None,
+            ),
+            "a later call once the host composes builds again is taken, and nothing is left \
+             after it: (kind, stage, the registry's floor, the seat's threshold): {second:#}"
         );
         harness.teardown().await;
     }

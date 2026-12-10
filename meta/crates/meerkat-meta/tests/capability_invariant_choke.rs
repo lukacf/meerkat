@@ -33,6 +33,9 @@ const META_GATEWAY_SOURCE: &str = include_str!("../src/bin/meta_gateway.rs");
 /// The stdin-RPC gateway lives in the library; its binary only delegates.
 const RPC_GATEWAY_SOURCE: &str = include_str!("../src/rpc_gateway.rs");
 const SCHEDULE_WIRING_SOURCE: &str = include_str!("../src/schedule_wiring.rs");
+/// The file that declares the session bridge trait and holds its two
+/// production implementors.
+const SESSION_BRIDGE_SOURCE: &str = include_str!("../src/identity_first/bridge.rs");
 
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
@@ -724,7 +727,8 @@ const KEEPS_DEFAULT: &str = "// Keeps the trait's default for `";
 /// crate and not once for each method.)
 const BOXED_HELPER_SUFFIX: &str = "_boxed";
 
-/// One implementor of a trait in a text: its name, the indentation of its
+/// One implementor of a trait in a text: its name as the header spells it
+/// (a path's segments included, `super::Name`), the indentation of its
 /// `impl` line, and where its block stands in the text, from the
 /// implementor's name to the end of the line before the closing brace at
 /// the `impl` line's own indentation, as rustfmt writes it.
@@ -745,7 +749,7 @@ fn trait_impls<'a>(text: &'a str, trait_name: &str) -> Vec<TraitImpl<'a>> {
             let indentation = &header[..header.len() - header.trim_start().len()];
             let rest = &text[name..];
             let name_len = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
                 .unwrap_or(rest.len());
             let block_end = format!("\n{indentation}}}\n");
             let block_len = rest.find(block_end.as_str()).unwrap_or(rest.len());
@@ -779,12 +783,10 @@ fn methods_at<'a>(block: &'a str, indentation: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The methods `trait_name` declares in `source`, required and provided, in
-/// the trait's order: the method lines one level in ([`methods_at`]) of the
-/// block that follows the column-0 line `pub trait <trait_name>`, up to the
-/// first later line that is exactly `}`. Empty when the text declares no
-/// such trait.
-fn declared_trait_methods<'a>(source: &'a str, trait_name: &str) -> Vec<&'a str> {
+/// The block in which `source` declares `trait_name`: from the column-0
+/// line `pub trait <trait_name>` up to the first later line that is exactly
+/// `}`. `None` when the text declares no such trait.
+fn trait_declaration<'a>(source: &'a str, trait_name: &str) -> Option<&'a str> {
     let header = format!("pub trait {trait_name}");
     source
         .match_indices(header.as_str())
@@ -794,11 +796,36 @@ fn declared_trait_methods<'a>(source: &'a str, trait_name: &str) -> Vec<&'a str>
                 .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
             at_line_start && whole_word
         })
-        .map_or_else(Vec::new, |(at, _)| {
+        .map(|(at, _)| {
             let declaration = &source[at..];
-            let block = declaration.split("\n}\n").next().unwrap_or(declaration);
-            methods_at(block, "    ")
+            declaration.split("\n}\n").next().unwrap_or(declaration)
         })
+}
+
+/// The methods `trait_name` declares in `source`, required and provided, in
+/// the trait's order: the method lines one level in ([`methods_at`]) of the
+/// trait's block ([`trait_declaration`]). Empty when the text declares no
+/// such trait.
+fn declared_trait_methods<'a>(source: &'a str, trait_name: &str) -> Vec<&'a str> {
+    trait_declaration(source, trait_name).map_or_else(Vec::new, |block| methods_at(block, "    "))
+}
+
+/// The methods `trait_name` declares as `async` in `source`, in the trait's
+/// order: of the method lines one level in of the trait's block
+/// ([`trait_declaration`]), those that begin `async fn`.
+fn declared_async_trait_methods<'a>(source: &'a str, trait_name: &str) -> Vec<&'a str> {
+    trait_declaration(source, trait_name).map_or_else(Vec::new, |block| {
+        block
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("    async fn ")?;
+                let name_len = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                (name_len > 0).then(|| &rest[..name_len])
+            })
+            .collect()
+    })
 }
 
 /// The trait defaults a block states it keeps: for each comment line that
@@ -996,9 +1023,11 @@ fn body_as_one_line(definition: &str) -> Option<String> {
 }
 
 /// The `declared` methods this implementor writes out by hand
-/// ([`BOXED_HELPER_SUFFIX`]) and does not hand on as it must. Every method
-/// of the trait is `async`, so a definition with generics after the
-/// method's name is one written out by hand, and all it may do is hand on:
+/// ([`BOXED_HELPER_SUFFIX`]) and does not hand on as it must. `declared`
+/// holds methods the trait declares as `async` (every method of the
+/// schedule host trait; of the session bridge trait, the `async` ones), so
+/// a definition with generics after the method's name is one written out
+/// by hand, and all it may do is hand on:
 /// its body is `self.<method>_boxed(..)` with the names of its own
 /// parameters after the receiver, in their order, and nothing else, not
 /// even a comment; and its helper stands in an inherent block of the
@@ -1813,6 +1842,9 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
             "\nimpl HelpersOutOfReach {\n",
             "\nimpl self::HelpersOutOfReach {\n",
         ),
+        // An implementor named by a path is read with its helpers when
+        // their block names it by the same path.
+        host("super::ByPath", NAMED, KEYED, in_order),
     ]
     .concat();
     let production = production_source(&wiring);
@@ -1840,6 +1872,7 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
                 "HelpersOutOfReach".to_string(),
                 refused(&["member_named", "member_keyed"])
             ),
+            ("super::ByPath".to_string(), vec![]),
         ]
     );
     assert!(
@@ -1861,6 +1894,94 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
     assert_eq!(
         parameter_names("fn m(self: Arc<Self>, wake: Wake<'_>,\n) {"),
         ["wake"]
+    );
+}
+
+/// The session bridge trait, declared in [`SESSION_BRIDGE_SOURCE`].
+const SESSION_BRIDGE_TRAIT: &str = "SessionBridge";
+
+/// The exported session bridge, as the header of its trait impl spells it.
+const EXPORTED_SESSION_BRIDGE: &str = "super::PublicSessionBridge";
+
+/// The exported session bridge writes `#[async_trait]`'s expansion out by
+/// hand, as the schedule hosts do ([`BOXED_HELPER_SUFFIX`]): each `async`
+/// method of the trait is one line in its trait block that hands on to a
+/// `_boxed` helper, and the helper holds the forward to the bridge it
+/// wraps. Many of the trait's methods have one signature, so the compiler
+/// takes a method handed on to another's helper. The rule is
+/// [`hand_on_faults`], applied to the methods the trait declares as
+/// `async`; its plain methods keep their bodies in the trait block.
+///
+/// The rule is held for every implementor of the trait in the trait's own
+/// file, so that the next one to take this form is held from its first
+/// commit. The exported bridge is read whole: every `async` method of the
+/// trait has a definition in its block that this row finds, so the row
+/// cannot pass by reading nothing.
+///
+/// Not seen: an implementor in another file (the test doubles); whether a
+/// helper's body forwards to the method of its own name (the library's row
+/// `public_session_bridge_forwards_every_method` reads that every method
+/// is defined, not what it does); and parameters an implementor names in
+/// another order than the trait does, as for the schedule hosts.
+#[test]
+fn every_session_bridge_written_out_by_hand_hands_on_to_its_own_helpers() {
+    let production = production_source(SESSION_BRIDGE_SOURCE);
+    let declared = declared_async_trait_methods(&production, SESSION_BRIDGE_TRAIT);
+    for known in [
+        "create_session",
+        "resume_session",
+        "deliver",
+        "retire_member",
+        "wire_peer",
+        "unwire_peer",
+    ] {
+        assert!(
+            declared.contains(&known),
+            "the trait's `async` methods are read: {known} is not among {declared:?}"
+        );
+    }
+    for plain in ["tracks_turn_output", "mob_incarnation"] {
+        assert!(
+            declared_trait_methods(&production, SESSION_BRIDGE_TRAIT).contains(&plain)
+                && !declared.contains(&plain),
+            "{plain} is declared without `async` and is no method this rule holds"
+        );
+    }
+    let implementors = trait_impls(&production, SESSION_BRIDGE_TRAIT);
+    let faults: Vec<_> = implementors
+        .iter()
+        .map(|found| (found.name, hand_on_faults(&production, found, &declared)))
+        .filter(|(_, faults)| !faults.is_empty())
+        .collect();
+    assert!(
+        faults.is_empty(),
+        "an implementor of {SESSION_BRIDGE_TRAIT} does more in a method it writes out by hand \
+         than hand it on. Such a method is \
+         `self.<method>{BOXED_HELPER_SUFFIX}(<its own parameters in their order>)` and nothing \
+         else, and its helper stands in an `impl <implementor> {{` block of the same file and \
+         names its parameters as the method does (implementor, faults): {faults:#?}"
+    );
+    let exported = implementors
+        .iter()
+        .find(|found| found.name == EXPORTED_SESSION_BRIDGE)
+        .unwrap_or_else(|| {
+            panic!(
+                "{EXPORTED_SESSION_BRIDGE} is among the implementors read: {:?}",
+                implementors
+                    .iter()
+                    .map(|found| found.name)
+                    .collect::<Vec<_>>()
+            )
+        });
+    let unread: Vec<&str> = declared
+        .iter()
+        .copied()
+        .filter(|method| method_range(&production, exported, method).is_none())
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "{EXPORTED_SESSION_BRIDGE} defines every `async` method of the trait, written out or \
+         under the attribute, and this row reads each definition: {unread:?}"
     );
 }
 

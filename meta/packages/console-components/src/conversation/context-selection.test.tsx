@@ -218,14 +218,14 @@ describe("contextual transcript controls", () => {
       const tall = ticks();
       // The transcript shrinks to 140 px: the offsets are 76 and 764, the rail 60 px.
       transcriptBottom = 300;
-      act(() => observer.callback([{ target: body, contentRect: { height: 140 } } as ResizeObserverEntry], {} as ResizeObserver));
+      act(() => observer.callback([{ target: body, contentRect: { height: 140 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
       const short = ticks();
       expect(short).toBeLessThan(tall);
       // A rail too short for its turns keeps five of them and the jump to the rest.
       expect(short).toBe(6);
       // And it grows back with the transcript.
       transcriptBottom = 800;
-      act(() => observer.callback([{ target: body, contentRect: { height: 640 } } as ResizeObserverEntry], {} as ResizeObserver));
+      act(() => observer.callback([{ target: body, contentRect: { height: 640 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
       expect(ticks()).toBe(tall);
     } finally { bounds.mockRestore(); globalThis.ResizeObserver = previous; }
   });

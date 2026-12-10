@@ -944,6 +944,13 @@ def package(args):
     inputs = load_inputs()
     require(args.target in inputs["targets"], f"no pinned inputs for {args.target}")
     entry, guide = inputs["targets"][args.target], inputs["guide"]
+    # The guide runs on this Forge's own Meta release. Inputs that select
+    # another release are refused here, with both named: the packager's own
+    # refusal names only its side.
+    selected = launchkit_module("guide_sdk").SELECTED_VERSION
+    require(guide["version"] == selected,
+            f"Forge {forge_version()} runs its guide on Meta {selected}; the release inputs select the guide of "
+            f"Meta {guide['version']}. Record Meta {selected}'s pins in {INPUTS} before packaging.")
     root = args.inputs_dir.resolve(strict=True)
     target = launchkit_module("packaged_runtime").relocate_selection(entry["selection"], entry["paths"], root)
     gateway = launchkit_module("connect_installer_caller").ExactFile(
@@ -1016,6 +1023,8 @@ def check_package(args):
     checksum = archive.with_name(archive.name + ".sha256")
     rc.write_new(checksum, f"{rc.assets.sha256(archive)}  {archive.name}\n".encode())
     print(f"verified {archive.name} ({archive.stat().st_size} bytes) for {args.target}")
+    # What this package pairs, as its own manifest records it.
+    print("pairing " + json.dumps(data["pairing"], sort_keys=True))
 
 
 def verify_package_files(folder, version, target, sha, run_id, attempt, ref):

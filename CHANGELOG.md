@@ -480,6 +480,31 @@ them.
 
 ### Fixed
 
+- The Python and TypeScript SDKs read history rows that hold the system
+  notices Core writes after a restart and at a fork. Their history validators
+  checked a notice's kind and its blocks' types against lists written by hand
+  that lacked the kind `tool_process_recovery` and the block types
+  `tool_process_interrupted` and `fork_boundary`, so a session history page,
+  a transcript revision or a mob member's history (Python: also one session
+  message) that held such a notice was refused as `INVALID_RESPONSE`: a
+  forked session's history from its first page, a session interrupted
+  during a tool process after its restart (the kind since 0.8.49, the fork
+  block since 0.9.5). Both lists now name every kind and
+  block type the generated wire types name, and a test in each SDK fails when
+  they differ (TypeScript also at compile time). The two new block types are
+  checked for their required fields; a variant Core does not know inside them
+  is accepted, as Core accepts it.
+
+- The Python and TypeScript SDKs read the history of a voice session that
+  holds a snapshot of an assistant turn still speaking. Both history
+  validators required a `stop_reason` on every assistant row and accepted only
+  `spoken` and `unknown` as a transcript block's source, but Core writes such a
+  snapshot with no stop reason and its transcript marked `spoken_unmeasured`
+  (both since 0.8.40), so the page that held it was refused as
+  `INVALID_RESPONSE`. A missing stop reason is now accepted (one that is
+  present is still checked), `spoken_unmeasured` is accepted, and both lists
+  are held equal to the generated wire types like the notice lists above.
+
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
@@ -533,6 +558,21 @@ them.
   in 0.9.22. The oracle follows the existing production guard: pending or
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
+
+- A session whose unregister is still running is no longer logged as a
+  fault. Where many sessions were stopped at once on a busy host, some logged
+  `WARN runtime-loop exit teardown did not complete; the registration is
+  detached until an explicit resume completes its unregister` with
+  `error=Unregister teardown is still in progress`, a moment before the host
+  reported its cleanup complete. Nothing had failed and nothing needed a
+  resume: the watcher of a session's runtime loop waits two seconds for the
+  unregister it joins, and the end of that wait cancels nothing. That case is
+  now one INFO line, `runtime-loop exit teardown is still in progress; the
+  unregister it joined runs on under its coordinator and needs no resume`.
+  The warning is unchanged for a teardown that failed, which does leave its
+  registration detached until a resume. That holds for one that fails after
+  the two seconds as well: the watcher goes on waiting for the unregister's
+  end and warns then. Earlier releases log the warning in both cases.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

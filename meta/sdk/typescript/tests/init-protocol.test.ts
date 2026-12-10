@@ -7,7 +7,9 @@
  * - once the init request is written, a lost acceptance, a gateway exit, an
  *   init deadline or a foreign init id is `InitOutcomeUnknownError`, never a
  *   refusal;
- * - an older gateway's single response still connects.
+ * - an older gateway's single response still connects;
+ * - an `onInitProgress` handler is handed each startup phase in the gateway's
+ *   order before `connect()` resolves, and can fail nothing.
  */
 
 import { afterEach, describe, it, mock } from "node:test";
@@ -29,6 +31,7 @@ import {
   StorageResolutionError,
   isRpcError,
 } from "../dist/index.js";
+import type { InitProgress } from "../dist/index.js";
 
 // Shared prelude: read the init request, record it, expose answer helpers.
 // `steps` is an async function body using them.
@@ -399,6 +402,257 @@ describe("meta/init accepted then settled", () => {
     assert.equal((builder.initDeadline(null) as any)._config.initDeadlineMs, null);
     assert.equal((builder.initDeadline(2000) as any)._config.initDeadlineMs, 2000);
   });
+});
+
+describe("onInitProgress: the host observes the gateway's startup phases", () => {
+  function observing(
+    bin: string,
+    handler: (progress: InitProgress) => unknown,
+    options: { initDeadlineMs?: number } = {},
+  ): MetaRuntime {
+    const builder = Meta.builder().gateway(bin).onInitProgress(handler as (progress: InitProgress) => void);
+    if (options.initDeadlineMs !== undefined) builder.initDeadline(options.initDeadlineMs);
+    return new MetaRuntime((builder as any)._config);
+  }
+
+  /** The SDK's warnings about a failed handler, read from a mocked `console.warn`. */
+  function handlerWarnings(warn: { mock: { calls: Array<{ arguments: unknown[] }> } }): string[] {
+    return warn.mock.calls
+      .map((call) => String(call.arguments[0]))
+      .filter((text) => text.includes("init progress handler failed"));
+  }
+
+  it("hands every phase to the handler in order before connect resolves", async () => {
+    const phases = ["storage", "owner_publication", "prepare", "restore", "serve"];
+    const { bin, record } = gateway(`
+      accepted();
+      for (const phase of ${JSON.stringify(phases)}) progress(phase);
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      await serveShutdown();
+    `);
+    const seen: InitProgress[] = [];
+    const rt = observing(bin, (progress) => seen.push(progress));
+    let atReturn: InitProgress[] = [];
+    try {
+      await rt.connect();
+      atReturn = [...seen];
+    } finally {
+      await rt.shutdown();
+    }
+    const initId = records(record)[0].init.params.init_id;
+    assert.deepEqual(atReturn, phases.map((phase) => ({ initId, phase })));
+    assert.deepEqual(seen, atReturn, "nothing is handed over after connect() resolved");
+  });
+
+  it("goes on when the handler throws: connect resolves, later phases arrive, one warning", async () => {
+    const { bin } = gateway(`
+      accepted();
+      progress("storage");
+      progress("restore");
+      progress("serve");
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const warn = mock.method(console, "warn", () => undefined);
+    const rt = observing(bin, (progress) => {
+      seen.push(progress.phase);
+      if (progress.phase === "storage") throw new Error("the observer failed");
+    });
+    try {
+      await rt.connect();
+      assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:9");
+    } finally {
+      await rt.shutdown();
+      warn.mock.restore();
+    }
+    assert.deepEqual(seen, ["storage", "restore", "serve"], "later phases still arrive");
+    const said = handlerWarnings(warn);
+    assert.equal(said.length, 1);
+    assert.match(said[0], /"storage"/);
+  });
+
+  it("reports a rejected promise from an async handler and goes on", async () => {
+    const { bin } = gateway(`
+      accepted();
+      progress("storage");
+      progress("restore");
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const warn = mock.method(console, "warn", () => undefined);
+    const rt = observing(bin, async (progress) => {
+      seen.push(progress.phase);
+      if (progress.phase === "restore") throw new Error("the observer failed later");
+    });
+    try {
+      await rt.connect();
+      // The rejection is reported in a later microtask.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      await rt.shutdown();
+      warn.mock.restore();
+    }
+    assert.deepEqual(seen, ["storage", "restore"]);
+    const said = handlerWarnings(warn);
+    assert.equal(said.length, 1);
+    assert.match(said[0], /"restore"/);
+  });
+
+  it("never calls the handler for an older gateway that answers once", async () => {
+    const { bin } = gateway(`
+      emit({ jsonrpc: "2.0", id: init.id, result: { http_base_url: "http://127.0.0.1:5" } });
+      await new Promise(() => {});
+    `);
+    const seen: InitProgress[] = [];
+    const rt = observing(bin, (progress) => seen.push(progress));
+    try {
+      await rt.connect();
+      assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:5");
+    } finally {
+      await rt.shutdown();
+    }
+    assert.deepEqual(seen, []);
+  });
+
+  it("shows the handler the cleanup phase before a failed init's typed error", async () => {
+    const { bin } = gateway(`
+      accepted();
+      progress("storage");
+      progress("cleanup");
+      settled({ outcome: "failed", code: -32602, message: "refused for the test", durable_effects: "none" });
+      // A gateway exits right after a failed settlement.
+      closeCode = 1;
+      await sleep(20);
+      process.exit(1);
+    `);
+    const seen: string[] = [];
+    const rt = observing(bin, (progress) => seen.push(progress.phase));
+    const error = await refusalOfFailedSettlement(rt, 1);
+    assert.equal(error.code, -32602);
+    assert.deepEqual(seen, ["storage", "cleanup"]);
+  });
+
+  it("names in the deadline error the last phase the handler saw, and hands nothing over afterwards", async () => {
+    // The stand-in names one more phase after the SDK stopped waiting: that
+    // one is neither the error's last phase nor handed to the handler.
+    const { bin } = gateway(`
+      accepted();
+      progress("storage");
+      progress("restore");
+      await sleep(1200);
+      progress("schedules");
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const rt = observing(bin, (progress) => seen.push(progress.phase), { initDeadlineMs: 500 });
+    await assert.rejects(rt.connect(), (error: any) => {
+      assert.ok(error instanceof InitOutcomeUnknownError);
+      assert.equal(error.lastPhase, "restore");
+      return true;
+    });
+    assert.deepEqual(seen, ["storage", "restore"]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(seen, ["storage", "restore"], "nothing is handed over after connect() rejected");
+  });
+
+  it("hands over no progress line of another init or without a string phase", async () => {
+    const { bin } = gateway(`
+      accepted();
+      progress("restore", "init-someone-else");
+      emit({ jsonrpc: "2.0", method: "meta/init_progress", params: { init_id: initId, phase: 7 } });
+      emit({ jsonrpc: "2.0", method: "meta/init_progress", params: { init_id: initId } });
+      progress("serve");
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:7" });
+      await serveShutdown();
+    `);
+    const seen: string[] = [];
+    const rt = observing(bin, (progress) => seen.push(progress.phase));
+    try {
+      await rt.connect();
+    } finally {
+      await rt.shutdown();
+    }
+    assert.deepEqual(seen, ["serve"]);
+  });
+
+  it("takes a function or null", () => {
+    const builder = Meta.builder();
+    assert.equal((builder as any)._config.initProgressHandler, null, "no observer by default");
+    const handler = (): void => undefined;
+    assert.equal((builder.onInitProgress(handler) as any)._config.initProgressHandler, handler);
+    for (const bad of ["storage", 5, true, {}]) {
+      assert.throws(() => builder.onInitProgress(bad as any), TypeError);
+    }
+    assert.equal(
+      (builder as any)._config.initProgressHandler,
+      handler,
+      "a refused value changes nothing",
+    );
+    assert.equal((builder.onInitProgress(null) as any)._config.initProgressHandler, null);
+  });
+
+  it("refuses a config with a bad handler before any gateway starts", async () => {
+    // Were the config taken as it is, this stand-in would settle ready: the
+    // row then fails at once and waits for nothing.
+    const { bin, record } = gateway(`
+      accepted();
+      settled({ outcome: "ready", http_base_url: "http://127.0.0.1:9" });
+      await serveShutdown();
+    `);
+    const config = (Meta.builder().gateway(bin) as any)._config;
+    config.initProgressHandler = "not a function";
+    const rt = new MetaRuntime(config);
+    try {
+      await assert.rejects(rt.connect(), TypeError);
+    } finally {
+      await rt.shutdown();
+    }
+    assert.deepEqual(records(record), [], "no gateway was started");
+  });
+
+  // Against a built rpc_gateway, when META_RPC_GATEWAY_BIN names one. No
+  // model call is made: the mob has no member.
+  const realGateway = process.env.META_RPC_GATEWAY_BIN;
+  it(
+    "is handed a real gateway's phases, storage first and serve last",
+    { skip: !realGateway && "META_RPC_GATEWAY_BIN is not set" },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "meta-init-progress-real-"));
+      dirs.push(dir);
+      const mob = join(dir, "mob.toml");
+      writeFileSync(
+        mob,
+        '[mob]\nid = "init-progress-typescript"\n\n[profiles.default]\nmodel = "gpt-5.5"\nexternal_addressable = true\n',
+      );
+      const seen: InitProgress[] = [];
+      const builder = Meta.builder()
+        .gateway(realGateway as string)
+        .mob(mob)
+        .persistentState(join(dir, "state"))
+        .onInitProgress((progress) => {
+          seen.push(progress);
+        });
+      const rt = new MetaRuntime((builder as any)._config);
+      let atReturn: InitProgress[] = [];
+      try {
+        await rt.connect();
+        atReturn = [...seen];
+      } finally {
+        await rt.shutdown();
+      }
+      const phases = atReturn.map((progress) => progress.phase);
+      // A start that settles ready: its first durable step first, serving
+      // setup last, and no failure cleanup in between.
+      assert.equal(phases[0], "storage", phases.join(","));
+      assert.equal(phases[phases.length - 1], "serve", phases.join(","));
+      assert.ok(!phases.includes("cleanup"), phases.join(","));
+      assert.equal(new Set(phases).size, phases.length, "each phase is named once");
+      assert.equal(new Set(atReturn.map((progress) => progress.initId)).size, 1);
+      assert.deepEqual(seen, atReturn, "nothing is handed over after connect() resolved");
+    },
+  );
 });
 
 describe("init in progress refusal", () => {

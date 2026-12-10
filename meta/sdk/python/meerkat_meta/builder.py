@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
-from ._transport import PersistentTransport
+from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
 from .errors import GatewayStartupCleanupError, GatewayTransportConflictError, RpcError
 from .identity_first_models import IdentityBootstrapMode, RoleMigrationDeclaration
 from .live import ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig
@@ -87,6 +87,10 @@ class MetaBuilderConfig:
     # fails. Running out raises InitOutcomeUnknownError.
     init_deadline: float | None = None
     gateway_init_timeout: float = 60.0
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
     # The meta/init parameter shutdown_in_flight_drain_ms; None sends nothing.
     shutdown_in_flight_drain_ms: int | None = None
     modules: list[dict[str, Any]] = field(default_factory=list)
@@ -1262,6 +1266,35 @@ class MetaBuilder:
         ):
             raise ValueError("init_deadline must be a positive finite number of seconds or None")
         self._config.init_deadline = None if seconds is None else float(seconds)
+        return self
+
+    def on_init_progress(
+        self, handler: Callable[[InitProgress], None] | None
+    ) -> MetaBuilder:
+        """Observe the gateway's startup phases while ``connect()`` waits.
+
+        A gateway that accepted ``meta/init`` names each startup phase as it
+        enters it (``storage`` ... ``restore`` ... ``serve``, and ``cleanup``
+        before a failed settlement). ``handler`` is called once per phase
+        with an :class:`InitProgress` (``init_id`` and ``phase``, as the
+        gateway sent them), in the gateway's order, on the event loop that
+        runs ``connect()``. Every call happens before ``connect()`` returns
+        or raises, and none after it::
+
+            def started(progress: InitProgress) -> None:
+                print(f"gateway: {progress.phase}")
+
+            rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
+
+        The handler only observes. Its return value is ignored; an exception
+        it raises is logged as a warning and dropped, and the init goes on.
+        The gateway never waits for it: a handler that blocks holds up only
+        this process's own event loop. It must be a plain function (a
+        coroutine function is refused, since nothing would await it), and
+        ``None`` removes it. An older gateway that answers ``meta/init`` with
+        one final response sends no phases, so the handler is never called.
+        """
+        self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self
 
     def modules(self, module_specs: list[dict[str, Any]]) -> MetaBuilder:

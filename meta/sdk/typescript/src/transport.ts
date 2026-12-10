@@ -157,6 +157,43 @@ const INIT_PROGRESS_METHOD = "meta/init_progress";
 const INIT_SETTLED_METHOD = "meta/init_settled";
 
 /**
+ * One startup phase the gateway entered while `meta/init` runs.
+ *
+ * `initId` names the init the phase belongs to and `phase` is the gateway's
+ * own name for it, both exactly as `meta/init_progress` carried them. The
+ * gateway names `storage`, `owner_publication`, `prepare`, `roster`,
+ * `register_owners`, `activate`, `restore`, `schedules`, `serve` and
+ * `cleanup` today; a later gateway may name more, so treat a name you do not
+ * know as one more phase.
+ */
+export interface InitProgress {
+  readonly initId: string;
+  readonly phase: string;
+}
+
+/** Observer of the gateway's startup phases: see `MetaBuilder.onInitProgress`. */
+export type InitProgressHandler = (progress: InitProgress) => void;
+
+/**
+ * Return `handler` if it can observe init progress, else refuse it. `null`
+ * (or `undefined`) means no observer.
+ */
+export function checkedInitProgressHandler(handler: unknown): InitProgressHandler | null {
+  if (handler === null || handler === undefined) return null;
+  if (typeof handler !== "function") {
+    throw new TypeError("onInitProgress takes a function or null");
+  }
+  return handler as InitProgressHandler;
+}
+
+function warnInitProgressHandlerFailed(phase: string, error: unknown): void {
+  console.warn(
+    `init progress handler failed for phase ${JSON.stringify(phase)}; the init continues:`,
+    error,
+  );
+}
+
+/**
  * Correlates one accepted-then-settled `meta/init`. Registered before the
  * init request is written, so no progress or settlement line arrives
  * unclaimed.
@@ -168,6 +205,10 @@ export class InitWatch {
   private _fail!: (error: Error) => void;
   private _done = false;
   private readonly _settlement: Promise<Record<string, unknown>>;
+  // The host's observer of progress, and whether this watch still hands
+  // phases to it: it stops when the watch is closed.
+  private _progressHandler: InitProgressHandler | null = null;
+  private _observing = true;
 
   constructor(readonly initId: string) {
     this._settlement = new Promise((resolve, reject) => {
@@ -178,10 +219,47 @@ export class InitWatch {
     this._settlement.catch(() => undefined);
   }
 
+  /**
+   * Hand each later `meta/init_progress` phase to `handler`, in the
+   * gateway's order, until the watch is closed. The handler observes: its
+   * return value is ignored, and what it throws (or a promise it returns
+   * that rejects) is reported with `console.warn` and dropped.
+   */
+  observeProgress(handler: InitProgressHandler | null): void {
+    this._progressHandler = checkedInitProgressHandler(handler);
+  }
+
+  /** Stop handing phases over: the caller has stopped waiting. @internal */
+  stopObserving(): void {
+    this._observing = false;
+  }
+
+  private _notifyProgress(phase: string): void {
+    const handler = this._progressHandler;
+    if (handler === null || !this._observing) return;
+    try {
+      const returned: unknown = handler({ initId: this.initId, phase });
+      if (
+        returned !== null &&
+        typeof returned === "object" &&
+        typeof (returned as { then?: unknown }).then === "function"
+      ) {
+        (returned as PromiseLike<unknown>).then(undefined, (error: unknown) =>
+          warnInitProgressHandlerFailed(phase, error),
+        );
+      }
+    } catch (error) {
+      warnInitProgressHandlerFailed(phase, error);
+    }
+  }
+
   /** @internal */
   deliver(method: string, params: Record<string, unknown>): void {
     if (method === INIT_PROGRESS_METHOD) {
-      if (typeof params.phase === "string") this.lastPhase = params.phase;
+      if (typeof params.phase === "string") {
+        this.lastPhase = params.phase;
+        this._notifyProgress(params.phase);
+      }
     } else if (method === INIT_SETTLED_METHOD && !this._done) {
       this._done = true;
       this._settle(params);
@@ -582,6 +660,9 @@ export class PersistentTransport {
   }
 
   closeInitWatch(watch: InitWatch): void {
+    // A phase that arrives from here on is not handed to the observer: the
+    // caller has stopped waiting.
+    watch.stopObserving();
     if (this._initWatch === watch) this._initWatch = null;
   }
 

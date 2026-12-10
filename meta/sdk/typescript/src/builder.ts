@@ -31,7 +31,8 @@ import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
 import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
-import type { GatewayTransportFactory } from "./transport.js";
+import { checkedInitProgressHandler } from "./transport.js";
+import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
 import type {
   RosterProvider,
   AgentCustomizer,
@@ -228,6 +229,12 @@ export interface MetaBuilderConfig {
    * fails. Running out throws `InitOutcomeUnknownError`.
    */
   initDeadlineMs: number | null;
+  /**
+   * Observer of the gateway's startup phases (`onInitProgress()`): called
+   * with one `InitProgress` per `meta/init_progress` line. `null` or absent
+   * observes nothing.
+   */
+  initProgressHandler?: InitProgressHandler | null;
   /** The `meta/init` parameter `shutdown_in_flight_drain_ms`; `null` sends nothing. */
   shutdownInFlightDrainMs: number | null;
   modules: unknown[];
@@ -280,6 +287,7 @@ function defaultConfig(): MetaBuilderConfig {
     gatewayTimeoutMs: null,
     gatewayBin: null,
     initDeadlineMs: null,
+    initProgressHandler: null,
     shutdownInFlightDrainMs: null,
     modules: [],
     persistentState: null,
@@ -1409,6 +1417,35 @@ export class MetaBuilder {
       throw new TypeError("initDeadline must be a positive finite number of milliseconds or null");
     }
     this._config.initDeadlineMs = ms;
+    return this;
+  }
+
+  /**
+   * Observe the gateway's startup phases while `connect()` waits.
+   *
+   * A gateway that accepted `meta/init` names each startup phase as it enters
+   * it (`storage` ... `restore` ... `serve`, and `cleanup` before a failed
+   * settlement). `handler` is called once per phase with an `InitProgress`
+   * (`initId` and `phase`, as the gateway sent them), in the gateway's order.
+   * Every call happens before `connect()` resolves or rejects, and none after
+   * it:
+   *
+   * ```ts
+   * const rt = await Meta.builder()
+   *   .mob("mob.toml")
+   *   .onInitProgress((progress) => console.log(`gateway: ${progress.phase}`))
+   *   .build();
+   * ```
+   *
+   * The handler only observes. Its return value is ignored; what it throws,
+   * or a promise it returns that rejects, is reported with `console.warn` and
+   * dropped, and the init goes on. The gateway never waits for it: a handler
+   * that blocks holds up only this process's own event loop. `null` removes
+   * it. An older gateway that answers `meta/init` with one final response
+   * sends no phases, so the handler is never called.
+   */
+  onInitProgress(handler: InitProgressHandler | null): this {
+    this._config.initProgressHandler = checkedInitProgressHandler(handler);
     return this;
   }
 

@@ -10,7 +10,9 @@ pin the SDK side of every outcome without a real gateway:
   refusal;
 - stdout closing during init leaves no unretrieved settlement exception for
   asyncio to report, and the caller's typed error arrives unchanged;
-- an older gateway's single response still connects.
+- an older gateway's single response still connects;
+- an ``on_init_progress`` handler is handed each startup phase in the
+  gateway's order before ``connect()`` returns, and can fail nothing.
 The real-gateway counterparts live in ``test_init_protocol_real_gateway.py``.
 """
 from __future__ import annotations
@@ -18,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import sys
 import textwrap
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -33,6 +37,7 @@ from meerkat_meta import (
     CompositionProvenanceError,
     GatewayStartupCleanupError,
     InitOutcomeUnknownError,
+    InitProgress,
     RpcError,
     StorageResolutionError,
     TransportReaderFailedError,
@@ -750,3 +755,200 @@ async def test_a_refused_start_says_which_convention_files_the_builder_applied(
                 .build()
             )
     assert said() == []
+
+
+# -- on_init_progress: the host observes the gateway's startup phases ---------
+
+
+def _observing_runtime(
+    script: Path, handler, *, init_deadline: float | None = None
+) -> MetaRuntime:
+    builder = Meta.builder().gateway(str(script)).on_init_progress(handler)
+    if init_deadline is not None:
+        builder.init_deadline(init_deadline)
+    return MetaRuntime(builder._config)
+
+
+@pytest.mark.asyncio
+async def test_init_progress_reaches_the_handler_in_order_before_connect_returns(tmp_path):
+    phases = ("storage", "owner_publication", "prepare", "restore", "serve")
+    script = _gateway(tmp_path, "phases", f"""
+        accepted()
+        for phase in {phases!r}:
+            progress(phase)
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        serve_shutdown()
+    """)
+    seen: list[InitProgress] = []
+    threads: list[threading.Thread] = []
+
+    def handler(progress: InitProgress) -> None:
+        seen.append(progress)
+        threads.append(threading.current_thread())
+
+    runtime = _observing_runtime(script, handler)
+    try:
+        await runtime.connect()
+        at_return = list(seen)
+    finally:
+        await runtime.shutdown()
+    init_id = _records(script)[0]["init"]["params"]["init_id"]
+    assert at_return == [InitProgress(init_id, phase) for phase in phases]
+    assert seen == at_return, "nothing is handed over after connect() returned"
+    # On the loop that ran connect(), never on the transport's reader thread.
+    assert set(threads) == {threading.current_thread()}
+
+
+@pytest.mark.asyncio
+async def test_an_init_progress_handler_that_raises_fails_nothing(tmp_path, caplog):
+    script = _gateway(tmp_path, "observer_raises", """
+        accepted()
+        progress("storage")
+        progress("restore")
+        progress("serve")
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        serve_shutdown()
+    """)
+    seen: list[str] = []
+
+    def handler(progress: InitProgress) -> None:
+        seen.append(progress.phase)
+        if progress.phase == "storage":
+            raise RuntimeError("the observer failed")
+
+    runtime = _observing_runtime(script, handler)
+    with caplog.at_level(logging.WARNING, logger="meerkat_meta"):
+        try:
+            await runtime.connect()
+            assert runtime.is_running
+            assert runtime.rust_http_base_url == "http://127.0.0.1:9"
+        finally:
+            await runtime.shutdown()
+    assert seen == ["storage", "restore", "serve"], "later phases still arrive"
+    said = [
+        record.getMessage()
+        for record in caplog.records
+        if "init progress handler failed" in record.getMessage()
+    ]
+    assert len(said) == 1 and "'storage'" in said[0]
+
+
+@pytest.mark.asyncio
+async def test_an_older_gateway_never_calls_the_init_progress_handler(tmp_path):
+    script = _gateway(tmp_path, "legacy_observed", """
+        emit({"jsonrpc": "2.0", "id": init["id"], "result": {"http_base_url": "http://127.0.0.1:5"}})
+        for raw in sys.stdin:
+            pass
+    """)
+    seen: list[InitProgress] = []
+    runtime = _observing_runtime(script, seen.append)
+    try:
+        await runtime.connect()
+        assert runtime.is_running
+    finally:
+        await runtime.shutdown()
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_init_shows_the_handler_its_cleanup_phase_first(tmp_path):
+    script = _gateway(tmp_path, "failed_observed", """
+        accepted()
+        progress("storage")
+        progress("cleanup")
+        settled(outcome="failed", code=-32602, message="refused for the test",
+                durable_effects="none")
+    """)
+    seen: list[str] = []
+    runtime = _observing_runtime(script, lambda progress: seen.append(progress.phase))
+    error = await _refusal_of_a_failed_settlement(runtime, 0)
+    assert error.code == -32602
+    assert seen == ["storage", "cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_error_names_the_last_phase_the_handler_saw(tmp_path):
+    # The stand-in names one more phase after the SDK stopped waiting: that
+    # one is neither the error's last phase nor handed to the handler.
+    script = _gateway(tmp_path, "observed_never_settles", """
+        accepted()
+        progress("storage")
+        progress("restore")
+        time.sleep(1.2)
+        progress("schedules")
+        serve_shutdown()
+    """)
+    seen: list[str] = []
+    runtime = _observing_runtime(
+        script, lambda progress: seen.append(progress.phase), init_deadline=0.5
+    )
+    with pytest.raises(InitOutcomeUnknownError) as raised:
+        await runtime.connect()
+    assert raised.value.last_phase == "restore"
+    assert seen == ["storage", "restore"]
+    await asyncio.sleep(0.2)
+    assert seen == ["storage", "restore"], "nothing is handed over after connect() raised"
+
+
+@pytest.mark.asyncio
+async def test_foreign_and_malformed_progress_lines_never_reach_the_handler(tmp_path):
+    script = _gateway(tmp_path, "foreign_progress", """
+        accepted()
+        progress("restore", for_init="init-someone-else")
+        emit({"jsonrpc": "2.0", "method": "meta/init_progress",
+              "params": {"init_id": init_id, "phase": 7}})
+        emit({"jsonrpc": "2.0", "method": "meta/init_progress", "params": {"init_id": init_id}})
+        progress("serve")
+        settled(outcome="ready", http_base_url="http://127.0.0.1:7")
+        serve_shutdown()
+    """)
+    seen: list[str] = []
+    runtime = _observing_runtime(script, lambda progress: seen.append(progress.phase))
+    try:
+        await runtime.connect()
+    finally:
+        await runtime.shutdown()
+    assert seen == ["serve"]
+
+
+def test_on_init_progress_takes_a_plain_function_or_none():
+    builder = Meta.builder()
+    assert builder._config.init_progress_handler is None, "no observer by default"
+
+    def handler(progress: InitProgress) -> None:
+        del progress
+
+    assert builder.on_init_progress(handler)._config.init_progress_handler is handler
+    for bad in ("storage", 5, True, object()):
+        with pytest.raises(TypeError):
+            builder.on_init_progress(bad)
+
+    async def awaited_by_nobody(progress: InitProgress) -> None:
+        del progress
+
+    with pytest.raises(TypeError, match="coroutine"):
+        builder.on_init_progress(awaited_by_nobody)
+    assert builder._config.init_progress_handler is handler, "a refused value changes nothing"
+    assert builder.on_init_progress(None)._config.init_progress_handler is None
+
+
+@pytest.mark.asyncio
+async def test_a_config_with_a_bad_init_progress_handler_is_refused_before_any_gateway_starts(
+    tmp_path,
+):
+    # Were the config taken as it is, this stand-in would settle ready: the
+    # row then fails at once and waits for nothing.
+    script = _gateway(tmp_path, "never_started", """
+        accepted()
+        settled(outcome="ready", http_base_url="http://127.0.0.1:9", stdio_shutdown_handshake=True)
+        serve_shutdown()
+    """)
+    config = Meta.builder().gateway(str(script))._config
+    config.init_progress_handler = "not a function"
+    runtime = MetaRuntime(config)
+    try:
+        with pytest.raises(TypeError, match="on_init_progress"):
+            await runtime.connect()
+    finally:
+        await runtime.shutdown()
+    assert _records(script) == [], "no gateway was started"

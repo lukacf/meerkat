@@ -639,6 +639,21 @@ signal it exits once shutdown completes whether or not stdin is still open (a
 terminal, or a parent holding the pipe); both gateways exit explicitly on that
 path because tokio's stdin read cannot be cancelled.
 
+`meta_gateway`'s closing bookend says what its runtime reported of its own
+shutdown. It writes one of four lines, and exits with status 0 after each:
+
+| Bookend | Level | When |
+|---------|-------|------|
+| `meta_gateway shutdown complete; exiting` | INFO | The runtime's report attests that its cleanup completed. |
+| `meta_gateway shutdown ran to its end; its durable child mobs are held until this process exits; exiting` | INFO | Every other phase completed, and durable child mobs are held until the process exits. Its exit releases them. |
+| `meta_gateway shutdown ran to its end, but the runtime's cleanup did not complete; exiting` | WARN | The report says that cleanup did not complete. `not_completed=` names the phases that did not, of `event_drain`, `mob_stop`, `identity_authority_release`, `module_shutdown`, `retired_supervisor_cleanup`, `member_mcp_settlement` and `child_mob_stand_down`. |
+| `meta_gateway shutdown ran to its end, but the runtime gave no report of its own shutdown, so its cleanup is not attested; exiting` | WARN | The gateway has no report of the runtime's shutdown: its wait for the report ran out, or the shutdown task failed. |
+
+Before a bookend at WARN, the gateway's own warning says more: `gateway
+runtime shutdown completed without cleanup attestation` carries the stop's
+result and what became of the mob's terminal teardown, and a wait that ran
+out or a task that failed has a warning of its own.
+
 Panics are reported through the same stream at ERROR, with `thread`, `file`,
 `line`, `column` and `payload` fields, before the standard panic message
 (`RUST_BACKTRACE` still works). A panic on a tokio worker unwinds one task and
@@ -653,6 +668,9 @@ How to read a gateway that is gone:
   the pipe; look at the host first.
 - The "loop ended" line is present but the bookend is not: the shutdown
   sequence wedged or the process was killed during it.
+- `meta_gateway`'s bookend is at WARN: the process exited as it was asked to,
+  and its runtime did not attest its cleanup. `not_completed=` names the
+  phases, and the warnings before the bookend say what the gateway saw.
 - Neither line, but a `panic` ERROR: a crash; the line names the source
   location.
 - No line at all: the process was killed from outside (SIGKILL, an OOM kill,

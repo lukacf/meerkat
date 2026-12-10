@@ -47,19 +47,25 @@ On a mismatch the SDK raises `BinaryIntegrityError` (code
 another binary.
 
 The download is written to a staging file beside the cache entry as it
-arrives and is never held whole in memory; the staging directory is removed
-whether the install succeeds or not. The archive must hold the one `rkat-rpc`
-binary at its root and nothing else. A second or nested member, a link, an
-extension header or a damaged stream is refused with
-`BINARY_DOWNLOAD_FAILED`, and nothing is installed. Every release archive has
-that shape.
+arrives and is never held whole in memory. The staging directory is removed
+whether the install succeeds or not; if it cannot be removed, the SDK logs a
+warning that names it (logger `meerkat.client`) and the outcome stands: a
+verified binary stays installed, and a refusal stays the refusal it was. The
+archive must hold the one `rkat-rpc` binary at its root and nothing else. A
+second or nested member, a link, an extension header or a damaged stream is
+refused with `BINARY_DOWNLOAD_FAILED`, and nothing is installed. A download or
+a binary that cannot be written (a full disk, a cache directory that is not
+writable) is reported under the same code with the file and the cause, and is
+not blamed on the archive or the connection. Every archive of a release is
+read back this way in the job that builds it, before it is published.
 
 On Linux the release binary needs glibc 2.31 or newer. On a musl host such as
 Alpine, or with an older glibc, the SDK does not download it: it raises
 `MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
-`rkat-rpc` on that host (`cargo install meerkat-rpc`) or use an image with
-glibc 2.31 or newer, then put the binary on `PATH` or name it in
-`MEERKAT_BIN_PATH` or `rkat_path`.
+`rkat-rpc` of the SDK's own version on that host
+(`cargo install meerkat-rpc --version <version>`; the error states the command
+with the version) or use an image with glibc 2.31 or newer, then put the
+binary on `PATH` or name it in `MEERKAT_BIN_PATH` or `rkat_path`.
 
 A source or git install of the SDK (for example `pip install -e`) pins no
 digests, so instead of downloading it raises `MeerkatError` with code

@@ -58,11 +58,30 @@ export class ReleaseArchiveError extends Error {
 }
 
 /**
+ * The binary could not be written to its destination. The archive is not at
+ * fault: the destination could not be opened, took no more bytes (a full
+ * disk) or could not be closed.
+ */
+export class ReleaseBinaryWriteError extends Error {
+  readonly destination: string;
+  readonly reason: string;
+
+  constructor(destination: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(`${destination}: ${reason}`);
+    this.name = "ReleaseBinaryWriteError";
+    this.destination = destination;
+    this.reason = reason;
+  }
+}
+
+/**
  * Copy the archive's one binary to `destination`; resolve to its sha256.
  *
  * Rejects with `ReleaseArchiveError` for an archive of any other shape, and
- * for one that cannot be read. `destination` may then hold a partial file;
- * the caller owns its directory and removes it.
+ * for one that cannot be read; with `ReleaseBinaryWriteError` when the
+ * archive is read and `destination` cannot be written. `destination` may
+ * then hold a partial file; the caller owns its directory and removes it.
  */
 export async function extractReleaseBinary(
   archivePath: string,
@@ -79,21 +98,38 @@ export async function extractReleaseBinary(
   try {
     archive = openSync(archivePath, "r");
     const length = fstatSync(archive).size;
-    out = openSync(destination, "w");
-    const copy = new BinaryCopy(out, binaryName, maxBytes);
+    try {
+      out = openSync(destination, "w");
+    } catch (error) {
+      throw new ReleaseBinaryWriteError(destination, error);
+    }
+    const copy = new BinaryCopy(out, destination, binaryName, maxBytes);
     if (archiveExt === "tar.gz") {
       await readTarGz(archivePath, archive, length, copy);
     } else {
       await readZip(archivePath, archive, length, copy);
     }
+    const written = out;
+    out = undefined;
+    try {
+      closeSync(written);
+    } catch (error) {
+      throw new ReleaseBinaryWriteError(destination, error);
+    }
     return copy.hash.digest("hex");
   } catch (error) {
-    if (error instanceof ReleaseArchiveError) throw error;
+    if (error instanceof ReleaseArchiveError || error instanceof ReleaseBinaryWriteError) throw error;
     const why = error instanceof Error ? error.message : String(error);
     throw new ReleaseArchiveError(`it could not be read (${why})`);
   } finally {
-    if (out !== undefined) closeSync(out);
     if (archive !== undefined) closeSync(archive);
+    if (out !== undefined) {
+      try {
+        closeSync(out);
+      } catch {
+        // A refusal is already on its way out and says more than a failed close.
+      }
+    }
   }
 }
 
@@ -104,6 +140,7 @@ class BinaryCopy {
 
   constructor(
     private readonly out: number,
+    private readonly destination: string,
     readonly binaryName: string,
     readonly maxBytes: number,
   ) {}
@@ -113,7 +150,11 @@ class BinaryCopy {
     this.written += piece.length;
     let offset = 0;
     while (offset < piece.length) {
-      offset += writeSync(this.out, piece, offset, piece.length - offset);
+      try {
+        offset += writeSync(this.out, piece, offset, piece.length - offset);
+      } catch (error) {
+        throw new ReleaseBinaryWriteError(this.destination, error);
+      }
     }
   }
 }

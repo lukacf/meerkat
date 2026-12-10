@@ -53,7 +53,11 @@ import {
   meerkatErrorFromJsonRpcCode,
 } from "./generated/errors.js";
 import { BinaryIntegrityError } from "./binary-errors.js";
-import { extractReleaseBinary, ReleaseArchiveError } from "./release-archive.js";
+import {
+  extractReleaseBinary,
+  ReleaseArchiveError,
+  ReleaseBinaryWriteError,
+} from "./release-archive.js";
 import { RKAT_RPC_DIGESTS, type RkatRpcDigests } from "./rkat-rpc-digests.js";
 import { isCompatibleWith } from "./generated/version_compat.js";
 import type {
@@ -10671,9 +10675,9 @@ export class MeerkatClient {
       "UNSUPPORTED_PLATFORM",
       `The ${MEERKAT_RELEASE_BINARY} release binary for Linux needs glibc ${floor} or newer, and this ` +
         `host has ${found}, so it was not downloaded. Build ${MEERKAT_RELEASE_BINARY} on this host ` +
-        `(cargo install meerkat-rpc) or use an image with glibc ${floor} or newer (for example ` +
-        `debian:bookworm-slim), then put ${MEERKAT_RELEASE_BINARY} on PATH, pass its path to ` +
-        "new MeerkatClient(path) or set MEERKAT_BIN_PATH to it.",
+        `(cargo install meerkat-rpc --version ${CONTRACT_VERSION}) or use an image with glibc ${floor} ` +
+        `or newer (for example debian:bookworm-slim), then put ${MEERKAT_RELEASE_BINARY} on PATH, ` +
+        "pass its path to new MeerkatClient(path) or set MEERKAT_BIN_PATH to it.",
     );
   }
 
@@ -10686,6 +10690,15 @@ export class MeerkatClient {
     maxBytes: number,
   ): Promise<string> {
     return extractReleaseBinary(archivePath, archiveExt, binaryName, destination, maxBytes);
+  }
+
+  /**
+   * Remove a staging directory; a static seam for tests. On Windows another
+   * program (a scanner, an indexer) can hold a file that was just written for
+   * a moment; the removal is tried again then.
+   */
+  private static removeStaging(staging: string): void {
+    rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 
   /** The download cache root; a static seam so tests can redirect it. */
@@ -10797,7 +10810,9 @@ export class MeerkatClient {
    * Write a release archive body to `destination` as it arrives, taking its
    * sha256 on the way, so the body is never held whole in memory. A body over
    * the size cap is refused: by its declared length before anything is read,
-   * else once the stream passes it.
+   * else once the stream passes it. A staging file that cannot be written (a
+   * full disk) is reported as that, with its place, and not as a failed
+   * connection.
    */
   private static async readReleaseArchive(
     response: Response,
@@ -10811,6 +10826,12 @@ export class MeerkatClient {
         `Refusing to download ${url}: it is larger than ${RELEASE_ARCHIVE_MAX_BYTES / (1024 * 1024)} MiB, ` +
           `far above any ${MEERKAT_RELEASE_BINARY} release archive.`,
       );
+    const notWritten = (error: unknown) =>
+      new MeerkatError(
+        "BINARY_DOWNLOAD_FAILED",
+        `The download of ${url} could not be written to ${destination}: ` +
+          `${error instanceof Error ? error.message : String(error)}. Nothing was installed.`,
+      );
     const declared = Number(response.headers.get("content-length") ?? Number.NaN);
     if (Number.isFinite(declared) && declared > limit) {
       await response.body?.cancel();
@@ -10818,7 +10839,13 @@ export class MeerkatClient {
     }
     const hash = createHash("sha256");
     let total = 0;
-    const out = openSync(destination, "w");
+    let out: number | undefined;
+    try {
+      out = openSync(destination, "w");
+    } catch (error) {
+      await response.body?.cancel();
+      throw notWritten(error);
+    }
     try {
       const reader = response.body?.getReader();
       while (reader) {
@@ -10830,12 +10857,30 @@ export class MeerkatClient {
           throw tooLarge();
         }
         hash.update(value);
-        for (let offset = 0; offset < value.byteLength; ) {
-          offset += writeSync(out, value, offset, value.byteLength - offset);
+        try {
+          for (let offset = 0; offset < value.byteLength; ) {
+            offset += writeSync(out, value, offset, value.byteLength - offset);
+          }
+        } catch (error) {
+          await reader.cancel();
+          throw notWritten(error);
         }
       }
+      const written = out;
+      out = undefined;
+      try {
+        closeSync(written);
+      } catch (error) {
+        throw notWritten(error);
+      }
     } finally {
-      closeSync(out);
+      if (out !== undefined) {
+        try {
+          closeSync(out);
+        } catch {
+          // What ended the download says more than a failed close.
+        }
+      }
     }
     if (Number.isFinite(declared) && total !== declared) {
       throw new MeerkatError(
@@ -10919,6 +10964,14 @@ export class MeerkatClient {
           MeerkatClient.releaseBinaryMaxBytes(),
         );
       } catch (error) {
+        if (error instanceof ReleaseBinaryWriteError) {
+          // The archive is not at fault: say what could not be written, and where.
+          throw new MeerkatError(
+            "BINARY_DOWNLOAD_EXTRACT_FAILED",
+            `The '${binaryName}' in ${asset} could not be written to ${error.destination}: ` +
+              `${error.reason}. Nothing was installed.`,
+          );
+        }
         if (!(error instanceof ReleaseArchiveError)) throw error;
         throw new MeerkatError(
           "BINARY_DOWNLOAD_EXTRACT_FAILED",
@@ -10936,9 +10989,20 @@ export class MeerkatClient {
       if (process.platform !== "win32") chmodSync(staged, 0o755);
       renameSync(staged, cached);
     } finally {
-      // On Windows another program (a scanner, an indexer) can hold a file
-      // that was just written for a moment; the removal is tried again then.
-      rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      // A staging directory that cannot be removed fails nothing: a verified
+      // install stays installed and a refusal stays the refusal it was. The
+      // directory holds only the downloaded archive (and, before the rename,
+      // the binary read out of it), so it is named and left.
+      try {
+        MeerkatClient.removeStaging(staging);
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        process.emitWarning(
+          `Could not remove the staging directory ${staging} (${why}). It holds a downloaded ` +
+            `${MEERKAT_RELEASE_BINARY} release archive and can be deleted.`,
+          { code: "MEERKAT_STAGING_NOT_REMOVED" },
+        );
+      }
     }
     return cached;
   }

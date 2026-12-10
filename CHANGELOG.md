@@ -91,7 +91,9 @@ them.
     memory. Before, Python held the whole archive (110 to 140 MB) and
     TypeScript twice that at its peak. The archive is opened only after its
     pinned digest matches, and the staging directory is removed whether the
-    install succeeds or not.
+    install succeeds or not. A staging directory that cannot be removed
+    fails nothing: the SDK warns with its path, a verified binary stays
+    installed and a refusal stays the refusal it was.
   - The archive must hold the one `rkat-rpc` binary at its root and nothing
     else: one gzip member with one plain tar header, or a zip with one entry.
     A second or nested member, a link, a pax or GNU long-name header, a
@@ -101,17 +103,25 @@ them.
     took a binary it found in a directory of the archive and ignored other
     members, and TypeScript unpacked every member with the host's `tar` (or
     PowerShell on Windows). The TypeScript SDK now reads the archive itself,
-    so it installs on a host that has neither program. Every published
-    `rkat-rpc` archive has the accepted shape; both readers were run over the
-    five 0.9.22 archives.
+    so it installs on a host that has neither program. Every `rkat-rpc`
+    archive of 0.9.22 has the accepted shape: both readers were run over the
+    five. A download or a binary that cannot be written (a full disk, a
+    cache directory that is not writable) is reported as that, with the file
+    and the cause, and is not blamed on the archive or the connection
+    (`BINARY_DOWNLOAD_FAILED`; in TypeScript `BINARY_DOWNLOAD_EXTRACT_FAILED`
+    for the binary).
   - On Linux the release binary needs glibc 2.31 or newer. On a musl host
     such as Alpine, or with an older glibc, an SDK no longer downloads it:
     it raises `UNSUPPORTED_PLATFORM` before any request and says what to do
-    (build `rkat-rpc` on that host with `cargo install meerkat-rpc`, or use
-    an image with glibc 2.31 or newer, then put the binary on `PATH` or name
-    it in `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
+    (build `rkat-rpc` of the SDK's own version on that host with
+    `cargo install meerkat-rpc --version <version>`, or use an image with
+    glibc 2.31 or newer, then put the binary on `PATH` or name it in
+    `MEERKAT_BIN_PATH`). Before, the download succeeded and the binary
     failed to start. A host whose C library cannot be told is not refused,
-    and an `rkat` on `PATH` is still used through its `rpc` subcommand.
+    and an `rkat` on `PATH` is still used through its `rpc` subcommand. The
+    floor is the one the release holds its Linux binaries to
+    (`scripts/check-linux-release-binary-portability.sh`); a test fails when
+    the two differ.
 
   A release now keeps an archive the SDKs refuse from being published. A
   published archive is never replaced and an SDK package pins its digest, so
@@ -125,9 +135,10 @@ them.
   attribute. The digest stamp reads each `rkat-rpc` archive through the same
   check, so a release cannot pin an archive an SDK would refuse. The two SDK
   suites and the stamp's test reach one verdict on each archive of
-  `sdks/test-fixtures/release-archives`, and the archives 0.9.22 published
-  pass the check (the 14 that were read: every binary for three targets,
-  `rkat-rpc` for all five). The SDK suites run on Linux in CI; the
+  `sdks/test-fixtures/release-archives` (three of them hold a binary longer
+  than the 64 KiB the readers take at a time), and the archives 0.9.22
+  published pass the check (the 14 that were read: every binary for three
+  targets, `rkat-rpc` for all five). The SDK suites run on Linux in CI; the
   dispatch-only workflow `sdk-installer-rows.yml` runs the installer rows on
   Windows and macOS, and on macOS the release's packing over a file that
   carries an extended attribute. The deploying guide's container example and

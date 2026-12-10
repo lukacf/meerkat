@@ -1218,7 +1218,9 @@ message names the exact release asset URL. `BINARY_DOWNLOAD_FAILED` is a
 transport fault (a detected cut-off body included): a transport fault the SDK
 can detect is never reported as tamper. It is also the code for a downloaded
 archive that matched its pinned digest but does not hold the one `rkat-rpc`
-binary at its root and nothing else, or could not be read; nothing is
+binary at its root and nothing else, or could not be read, and for a download
+or a binary that could not be written (a full disk): the message then names
+the file and the cause. In each case nothing is
 installed. `BINARY_DOWNLOAD_TOO_LARGE` is an archive over
 256 MiB. `UNSUPPORTED_PLATFORM` means no release binary exists for this
 operating system and CPU, or this Linux host has musl or a glibc older than

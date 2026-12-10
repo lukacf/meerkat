@@ -60,6 +60,50 @@ class ReleaseArchiveError(Exception):
     """The archive is not the one shape the SDK installs from."""
 
 
+class ReleaseBinaryWriteError(Exception):
+    """The binary could not be written to its destination.
+
+    The archive is not at fault: the destination could not be opened, took
+    no more bytes (a full disk) or could not be closed.
+    """
+
+    def __init__(self, destination: Path, error: OSError):
+        super().__init__(f"{destination}: {error}")
+        self.destination = destination
+        self.error = error
+
+
+class _Destination:
+    """The file the binary is copied to; its errors are kept apart from the archive's."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._out: IO[bytes] | None = None
+
+    def __enter__(self) -> _Destination:
+        try:
+            self._out = self._path.open("wb")
+        except OSError as error:
+            raise ReleaseBinaryWriteError(self._path, error) from error
+        return self
+
+    def write(self, piece: bytes) -> None:
+        assert self._out is not None
+        try:
+            self._out.write(piece)
+        except OSError as error:
+            raise ReleaseBinaryWriteError(self._path, error) from error
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        assert self._out is not None
+        try:
+            self._out.close()
+        except OSError as error:
+            # A refusal already on its way out says more than a failed close.
+            if exc is None:
+                raise ReleaseBinaryWriteError(self._path, error) from error
+
+
 def extract_release_binary(
     archive: Path,
     archive_ext: str,
@@ -70,8 +114,9 @@ def extract_release_binary(
     """Copy the archive's one binary to ``destination``; return its sha256.
 
     Raises ``ReleaseArchiveError`` for an archive of any other shape, and for
-    one that cannot be read. ``destination`` may then hold a partial file; the
-    caller owns its directory and removes it.
+    one that cannot be read; ``ReleaseBinaryWriteError`` when the archive is
+    read and ``destination`` cannot be written. ``destination`` may then hold
+    a partial file; the caller owns its directory and removes it.
     """
     try:
         if archive_ext == "tar.gz":
@@ -130,7 +175,7 @@ def _extract_tar_gz(archive: Path, binary_name: str, destination: Path, max_byte
         if size > max_bytes:
             raise _refuse(f"its '{binary_name}' is larger than {max_bytes} bytes")
         digest = hashlib.sha256()
-        with destination.open("wb") as out:
+        with _Destination(destination) as out:
             remaining = size
             while remaining:
                 piece = stream.read(min(_PIECE, remaining))
@@ -250,7 +295,7 @@ def _extract_zip(archive: Path, binary_name: str, destination: Path, max_bytes: 
         digest = hashlib.sha256()
         checksum = 0
         written = 0
-        with destination.open("wb") as out:
+        with _Destination(destination) as out:
             for plain in _zip_entry_pieces(source, packed, method):
                 written += len(plain)
                 if written > size:
@@ -278,6 +323,10 @@ def _zip_entry_pieces(source: IO[bytes], packed: int, method: int):
             piece = inflater.unconsumed_tail
             if plain:
                 yield plain
+            # The stream ended with packed bytes left over: refuse now, so the
+            # rest of the entry is never collected in memory.
+            if inflater.eof and (inflater.unused_data or remaining):
+                raise _refuse("its entry is followed by data the archive does not declare")
     if inflater is None:
         return
     while not inflater.eof:

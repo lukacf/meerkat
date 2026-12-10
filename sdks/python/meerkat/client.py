@@ -29,6 +29,7 @@ import platform
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import warnings
@@ -626,13 +627,99 @@ def _archive_refused(
     )
 
 
+def _binary_not_written(
+    release: _RkatRpcRelease, error: _release_archive.ReleaseBinaryWriteError
+) -> MeerkatError:
+    # The archive matched its pin and was being read: what failed is the
+    # write, usually a disk that filled.
+    return MeerkatError(
+        "BINARY_DOWNLOAD_FAILED",
+        f"The '{release.binary_name}' in {release.artifact} could not be written "
+        f"to {error.destination}: {error.error}. Nothing was installed.",
+    )
+
+
+@contextmanager
+def _staged_download(url: str, destination: Path) -> Iterator[Callable[[bytes], None]]:
+    """Yield the writer of a download's staging file.
+
+    What the file refuses (it cannot be opened, the disk is full, it cannot be
+    closed) is the host's fault and not the connection's, so it is reported as
+    such, with the place: ``MeerkatError`` is no ``OSError``, and passes the
+    handler that turns a transport fault into a failed download.
+    """
+
+    def not_written(error: OSError) -> MeerkatError:
+        return MeerkatError(
+            "BINARY_DOWNLOAD_FAILED",
+            f"The download of {url} could not be written to {destination}: "
+            f"{error}. Nothing was installed.",
+        )
+
+    try:
+        out = destination.open("wb")
+    except OSError as error:
+        raise not_written(error) from error
+
+    def write(piece: bytes) -> None:
+        try:
+            out.write(piece)
+        except OSError as error:
+            raise not_written(error) from error
+
+    try:
+        yield write
+    except BaseException:
+        # What ended the download says more than a failed close.
+        try:
+            out.close()
+        except OSError:
+            pass
+        raise
+    try:
+        out.close()
+    except OSError as error:
+        raise not_written(error) from error
+
+
+def _remove_staging(staging: Path) -> None:
+    """Remove a staging directory; never fail an install over it.
+
+    On Windows another program (a scanner, an indexer) can hold a file that
+    was just written for a moment, so the removal is tried three times. A
+    directory that still cannot be removed is left where it is, with a
+    warning that names it: a verified binary that is already in place stays
+    installed, and a refusal on its way out is not replaced.
+    """
+    error: OSError | None = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.1)
+        try:
+            shutil.rmtree(staging)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            error = exc
+    _logger.warning(
+        "Could not remove the staging directory %s (%s). It holds a downloaded "
+        "%s release archive and can be deleted.",
+        staging,
+        error,
+        _MEERKAT_BINARY,
+    )
+
+
 def _libc_unsupported(found: str) -> MeerkatError:
     floor = ".".join(str(part) for part in _RKAT_RPC_GLIBC_FLOOR)
+    # The SDK runs only a binary of its own version, so the advice names it.
     return MeerkatError(
         "UNSUPPORTED_PLATFORM",
         f"The {_MEERKAT_BINARY} release binary for Linux needs glibc {floor} or "
         f"newer, and this host has {found}, so it was not downloaded. Build "
-        f"{_MEERKAT_BINARY} on this host (cargo install meerkat-rpc) or use an "
+        f"{_MEERKAT_BINARY} on this host (cargo install meerkat-rpc --version "
+        f"{CONTRACT_VERSION}) or use an "
         f"image with glibc {floor} or newer (for example debian:bookworm-slim), "
         f"then put {_MEERKAT_BINARY} on PATH or set MEERKAT_BIN_PATH or rkat_path "
         "to it.",
@@ -7236,7 +7323,9 @@ class MeerkatClient:
         fault the SDK can detect, a cut-off body included, is a download
         failure and never reaches the digest check as tamper; a body over the
         size cap is refused, by its declared length before anything is read.
-        Every read is bounded at one byte past what the cap still allows.
+        Every read is bounded at one byte past what the cap still allows. A
+        staging file that cannot be written (a full disk) is reported as that,
+        with its place, and not as a failed connection.
         """
         if urllib.parse.urlsplit(url).scheme != "https":
             raise MeerkatError(
@@ -7260,7 +7349,7 @@ class MeerkatClient:
                     raise _archive_too_large(url)
                 else:
                     expected = int(declared)
-                with destination.open("wb") as out:
+                with _staged_download(url, destination) as write:
                     while received <= limit:
                         piece = response.read(
                             min(_RKAT_RPC_DOWNLOAD_PIECE_BYTES, limit + 1 - received)
@@ -7269,7 +7358,7 @@ class MeerkatClient:
                             break
                         received += len(piece)
                         digest.update(piece)
-                        out.write(piece)
+                        write(piece)
                 # A bounded read can return a cut-off body without an error,
                 # so the length check is what catches it.
                 if expected is not None and received != expected:
@@ -7351,10 +7440,12 @@ class MeerkatClient:
         # Stage beside the cache entry: the download, then the one binary read
         # out of it. Each is checked against its own pin, and only then is the
         # binary moved into place in one rename. The staging directory is
-        # removed whatever happens.
+        # removed whatever happens; one that cannot be removed fails nothing
+        # (see _remove_staging).
         cached.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cached.parent, prefix=".download-") as staging:
-            archive = Path(staging) / release.artifact
+        staging = Path(tempfile.mkdtemp(dir=cached.parent, prefix=".download-"))
+        try:
+            archive = staging / release.artifact
             actual = MeerkatClient._fetch_rkat_rpc_archive(release.url, archive)
             if actual != release.archive_sha256:
                 raise BinaryIntegrityError(
@@ -7365,7 +7456,7 @@ class MeerkatClient:
                     expected_sha256=release.archive_sha256,
                     actual_sha256=actual,
                 )
-            staged = Path(staging) / release.binary_name
+            staged = staging / release.binary_name
             try:
                 actual = _release_archive.extract_release_binary(
                     archive,
@@ -7376,6 +7467,8 @@ class MeerkatClient:
                 )
             except _release_archive.ReleaseArchiveError as error:
                 raise _archive_refused(release, error) from error
+            except _release_archive.ReleaseBinaryWriteError as error:
+                raise _binary_not_written(release, error) from error
             if actual != release.binary_sha256:
                 raise BinaryIntegrityError(
                     f"The {release.binary_name} in {release.artifact} does not match "
@@ -7388,6 +7481,8 @@ class MeerkatClient:
             if os.name != "nt":
                 staged.chmod(0o755)
             staged.replace(cached)
+        finally:
+            _remove_staging(staging)
         return str(cached)
 
     # -- Helpers -----------------------------------------------------------

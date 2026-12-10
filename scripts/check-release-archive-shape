@@ -120,6 +120,10 @@ def archived_binary_sha256(archive: Path, binary: str, kind: str) -> str:
             f"{archive.name} must hold exactly one regular file {binary!r} at its root "
             f"and nothing else, as the SDKs read it: {error}"
         ) from error
+    except reader.ReleaseBinaryWriteError as error:
+        raise ArchiveShapeError(
+            f"{archive.name} could not be read through: the null device took no bytes ({error})"
+        ) from error
 
 
 def main(argv: list[str]) -> int:

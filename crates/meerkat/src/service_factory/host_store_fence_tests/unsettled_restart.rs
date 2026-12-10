@@ -44,6 +44,18 @@ impl Durable {
             temp: TempDir::new().expect("temp"),
         })
     }
+
+    /// The project directory of a row that offers Core's `shell` tool
+    /// ([`FenceControl::offer_shell`]): its commands run in it.
+    pub(super) fn project_root(&self) -> std::path::PathBuf {
+        self.temp.path().join("project")
+    }
+
+    /// The runtime root of a row that offers Core's `shell` tool: process
+    /// custody keeps its records under it, across the row's processes.
+    pub(super) fn runtime_root(&self) -> std::path::PathBuf {
+        self.temp.path().join("realm")
+    }
 }
 
 /// One process over the row's host store: its realm, runtime store, runtime,
@@ -93,12 +105,34 @@ impl Process {
             control: Arc::clone(&durable.control),
             closes_during: ClosesDuring::Never,
         });
+        let mut factory = AgentFactory::new(durable.temp.path().join("sessions"))
+            .session_store(durable.store.clone());
+        let mut config = Config::default();
+        if durable.control.shell_command().is_some() {
+            // The row offers Core's `shell` tool, so the process is composed
+            // for it as the runtime-backed service composes one: the factory
+            // keeps process custody under the runtime root, and the machine
+            // has the custody's evidence source, which a pending attachment
+            // asks when the session's bindings hold no evidence yet.
+            let project = durable.project_root();
+            std::fs::create_dir_all(&project).expect("the project directory");
+            let runtime_root = durable.runtime_root();
+            factory = factory
+                .project_root(&project)
+                .shell(true)
+                .runtime_root(&runtime_root);
+            config.shell.program = "sh".to_string();
+            config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            machine.set_interrupted_tool_evidence_source(Arc::new(
+                crate::process_custody::CustodyEvidenceSource::new(runtime_root),
+            ));
+        }
         let builder = FenceBuilder {
-            factory: AgentFactory::new(durable.temp.path().join("sessions"))
-                .session_store(durable.store.clone()),
+            factory,
             client: client.clone(),
             tools: tools.clone(),
-            config: Config::default(),
+            config,
         };
         let service = Arc::new(
             PersistentSessionService::new(

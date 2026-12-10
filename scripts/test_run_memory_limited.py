@@ -773,6 +773,23 @@ class RunMemoryLimitedTests(unittest.TestCase):
         self.assertEqual(machine.pkill_calls(), [])
         self.assertFalse(left, f"something of the script but the build was left; it printed:\n{printed}")
 
+    def test_a_script_ended_while_its_build_runs_looks_for_no_sleep_of_an_ended_sampler(self):
+        """A sampler that ended by itself stays the shell's job 1 until the
+        script has waited for it, and its number may be another process's by
+        then. A script ended while its build runs has a running job, the
+        build. It looks for the sampler's sleep only while the sampler's own
+        number is among the running jobs, so it looks for none here. The
+        build begins when the script has no child but the build: bash has
+        seen the sampler end by then."""
+        machine = self.machine(sudo="refuse", sampler_run="exit 0")
+        status, state, left, printed = self.end_the_script_while_the_build_runs(
+            machine, signal.SIGTERM, before='while [ "$(pgrep -c -P "$PPID")" -gt 1 ]; do sleep 0.05; done; ')
+        self.assertIn(status, (-signal.SIGTERM, 128 + signal.SIGTERM), printed)
+        self.assertIn(state, ("S", "R"), f"the build was stopped or ended; the script printed:\n{printed}")
+        self.assertEqual(machine.pkill_calls(), [])
+        self.assertIn(f"### {LABEL}: memory during the build step", printed)
+        self.assertFalse(left, f"something of the script but the build was left; it printed:\n{printed}")
+
     def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
         """The sampler used to stop through a trap handler. bash 5.2.21 loses
         a handler when the signal arrives while one command substitution of

@@ -44,6 +44,20 @@ filegroup(
 
 
 
+exports_files(
+
+    [
+        "src/artifacts.rs",
+    ],
+
+    visibility = [
+        "//crates/xtask:__pkg__",
+    ],
+
+)
+
+
+
 rust_library(
     name = "meerkat_machine_codegen",
     aliases = aliases(package_name = "crates/meerkat-machine-codegen"),
@@ -54,6 +68,8 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -84,6 +100,8 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = [
@@ -122,6 +140,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -176,6 +196,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -234,6 +256,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -292,6 +316,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -350,6 +376,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -361,6 +389,66 @@ rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.9.22",
         "CARGO_BIN_NAME": "named_type_binding_respected",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-machine-codegen",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
+        "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_schedule_agent_factory_build",
+        "//crates/meerkat:meerkat_workgraph_agent_factory_build",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-machine-codegen",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "operation_source_domains_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-machine-codegen",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "operation_source_domains",
+    crate_root = "tests/operation_source_domains.rs",
+    crate_features = [],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
+    ] + [
+        "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
+        "//crates/meerkat-machine-kernels:src/generated/mob.rs",
+    ],
+    srcs = [
+        "tests/operation_source_domains.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_BIN_NAME": "operation_source_domains",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
     tags = [
@@ -408,6 +496,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -466,6 +556,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -529,6 +621,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -589,6 +683,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -651,6 +747,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -713,6 +811,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -763,6 +863,7 @@ test_suite(
         ":len_lowering_test",
         ":meerkat_machine_codegen_unit_test",
         ":named_type_binding_respected_test",
+        ":operation_source_domains_test",
         ":redacted_field_debug_test",
         ":render_contracts_test",
         ":routed_effect_module_shape_test",

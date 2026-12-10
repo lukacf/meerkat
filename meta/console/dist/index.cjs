@@ -24779,48 +24779,74 @@ var strings = (value) => Array.isArray(value) && value.every(string4);
 var oneOf = (value, values) => string4(value) && values.includes(value);
 var uuid3 = (value) => string4(value) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 var optionalStrings = (value, keys2) => keys2.every((key) => optional2(value[key], string4));
-var operation = (value) => oneOf(value, ["add", "remove", "reload"]);
-var phase = (value) => oneOf(value, ["pending", "applied", "draining", "forced", "failed"]);
+var SYSTEM_NOTICE_KINDS = [
+  "generic",
+  "comms",
+  "external_event",
+  "mcp_pending",
+  "mcp",
+  "background_job",
+  "tool_scope",
+  "tool_scope_warning",
+  "auth_reauth_required",
+  "tool_process_recovery"
+];
+var SYSTEM_NOTICE_DIRECTIONS = ["incoming", "outgoing", "internal"];
+var SENDER_CONTENT_TAINTS = ["clean", "tainted"];
+var BACKGROUND_JOB_TERMINAL_STATUSES = [
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "retired",
+  "terminated"
+];
+var TOOL_CONFIG_CHANGE_OPERATIONS = ["add", "remove", "reload"];
+var EXTERNAL_TOOL_DELTA_PHASES = ["pending", "applied", "draining", "forced", "failed"];
+var TOOL_CONFIG_CHANGE_DOMAINS = ["tool_scope", "deferred_catalog"];
+var operation = (value) => oneOf(value, TOOL_CONFIG_CHANGE_OPERATIONS);
+var phase = (value) => oneOf(value, EXTERNAL_TOOL_DELTA_PHASES);
+var IMAGE_SOURCE_VALIDATORS = {
+  inline: (block) => string4(block.data),
+  blob: (block) => string4(block.blob_id)
+};
+var VIDEO_SOURCE_VALIDATORS = {
+  inline: (block) => string4(block.data),
+  uri: (block) => string4(block.uri)
+};
+var IMAGE_SOURCES = Object.keys(IMAGE_SOURCE_VALIDATORS);
+var VIDEO_SOURCES = Object.keys(VIDEO_SOURCE_VALIDATORS);
+var tagged = (table4, tag, block) => string4(tag) && Object.hasOwn(table4, tag) && table4[tag](block);
+var CONTENT_BLOCK_VALIDATORS = {
+  text: (block) => string4(block.text),
+  image: (block) => string4(block.media_type) && tagged(IMAGE_SOURCE_VALIDATORS, block.source, block),
+  video: (block) => string4(block.media_type) && ordinal(block.duration_ms) && tagged(VIDEO_SOURCE_VALIDATORS, block.source, block),
+  structured: (block) => Object.hasOwn(block, "data"),
+  skill_context: (block) => {
+    const key = record5(block.skill_key);
+    return string4(block.text) && !!key && uuid3(key.source_uuid) && string4(key.skill_name) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
+  }
+};
+var CONTENT_BLOCK_TYPES = Object.keys(CONTENT_BLOCK_VALIDATORS);
 function contentBlock(value) {
   const block = record5(value);
-  if (!block) return false;
-  switch (block.type) {
-    case "text":
-      return string4(block.text);
-    case "image":
-      return string4(block.media_type) && (block.source === "inline" ? string4(block.data) : block.source === "blob" && string4(block.blob_id));
-    case "video":
-      return string4(block.media_type) && ordinal(block.duration_ms) && (block.source === "inline" ? string4(block.data) : block.source === "uri" && string4(block.uri));
-    case "structured":
-      return Object.hasOwn(block, "data");
-    case "skill_context": {
-      const key = record5(block.skill_key);
-      return string4(block.text) && !!key && uuid3(key.source_uuid) && string4(key.skill_name) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
-    }
-    default:
-      return false;
-  }
+  return !!block && tagged(CONTENT_BLOCK_VALIDATORS, block.type, block);
 }
+var TOOL_CONFIG_STATUS_VALIDATORS = {
+  boundary_applied: (status) => boolean4(status.base_changed) && boolean4(status.visible_changed) && ordinal(status.revision),
+  deferred_catalog_delta: (status) => ordinal(status.added_hidden_count) && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count),
+  warning_failed_closed: (status) => string4(status.error),
+  external_tool_delta: (status) => phase(status.phase) && optional2(status.detail, string4)
+};
+var TOOL_CONFIG_STATUS_KINDS = Object.keys(TOOL_CONFIG_STATUS_VALIDATORS);
 function toolConfigStatus(value) {
   const status = record5(value);
-  if (!status) return false;
-  switch (status.kind) {
-    case "boundary_applied":
-      return boolean4(status.base_changed) && boolean4(status.visible_changed) && ordinal(status.revision);
-    case "deferred_catalog_delta":
-      return ordinal(status.added_hidden_count) && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count);
-    case "warning_failed_closed":
-      return string4(status.error);
-    case "external_tool_delta":
-      return phase(status.phase) && optional2(status.detail, string4);
-    default:
-      return false;
-  }
+  return !!status && tagged(TOOL_CONFIG_STATUS_VALIDATORS, status.kind, status);
 }
 var lifecycleBit = (value) => Object.hasOwn(value, "settled") ? value.settled : value.persisted;
 function toolConfig(value) {
   const payload = record5(value);
-  return !!payload && operation(payload.operation) && string4(payload.target) && boolean4(lifecycleBit(payload)) && toolConfigStatus(payload.status_info) && optional2(payload.applied_at_turn, (value2) => ordinal(value2) && value2 <= 4294967295) && optional2(payload.domain, (value2) => oneOf(value2, ["tool_scope", "deferred_catalog"])) && optional2(payload.deferred_catalog_delta, (value2) => {
+  return !!payload && operation(payload.operation) && string4(payload.target) && boolean4(lifecycleBit(payload)) && toolConfigStatus(payload.status_info) && optional2(payload.applied_at_turn, (value2) => ordinal(value2) && value2 <= 4294967295) && optional2(payload.domain, (value2) => oneOf(value2, TOOL_CONFIG_CHANGE_DOMAINS)) && optional2(payload.deferred_catalog_delta, (value2) => {
     const delta = record5(value2);
     return !!delta && ["added_hidden_names", "removed_hidden_names", "pending_sources"].every((key) => defaulted(delta[key], strings));
   });
@@ -24831,10 +24857,10 @@ function noticeBlock(value) {
   const content3 = (value2) => Array.isArray(value2) && value2.every(contentBlock);
   switch (block.type) {
     case "comms":
-      return string4(block.kind) && oneOf(block.direction, ["incoming", "outgoing", "internal"]) && optional2(block.peer, (value2) => {
+      return string4(block.kind) && oneOf(block.direction, SYSTEM_NOTICE_DIRECTIONS) && optional2(block.peer, (value2) => {
         const peer = record5(value2);
         return !!peer && uuid3(peer.id) && optional2(peer.display_name, string4);
-      }) && optional2(block.sender_taint, (value2) => oneOf(value2, ["clean", "tainted"])) && optionalStrings(block, ["request_id", "intent", "status", "summary"]) && defaulted(block.content, content3);
+      }) && optional2(block.sender_taint, (value2) => oneOf(value2, SENDER_CONTENT_TAINTS)) && optionalStrings(block, ["request_id", "intent", "status", "summary"]) && defaulted(block.content, content3);
     case "external_event":
       return string4(block.source) && string4(block.event_type) && optionalStrings(block, ["summary", "body"]) && defaulted(block.content, content3);
     case "tool_config":
@@ -24842,7 +24868,7 @@ function noticeBlock(value) {
     case "mcp":
       return optionalStrings(block, ["server_id", "detail"]) && optional2(block.operation, operation) && optional2(block.phase, phase) && defaulted(block.settled, boolean4) && defaulted(block.persisted, boolean4) && defaulted(block.pending_sources, strings);
     case "background_job":
-      return string4(block.job_id) && oneOf(block.status, ["completed", "failed", "aborted", "cancelled", "retired", "terminated"]) && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean4);
+      return string4(block.job_id) && oneOf(block.status, BACKGROUND_JOB_TERMINAL_STATUSES) && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean4);
     case "auth":
       return string4(block.state) && optionalStrings(block, ["binding", "detail"]);
     case "runtime_notice":
@@ -24854,17 +24880,7 @@ function noticeBlock(value) {
   }
 }
 function canonicalNotice(message) {
-  return message.role === "system_notice" && oneOf(message.kind, [
-    "generic",
-    "comms",
-    "external_event",
-    "mcp_pending",
-    "mcp",
-    "background_job",
-    "tool_scope",
-    "tool_scope_warning",
-    "auth_reauth_required"
-  ]) && optional2(message.body, string4) && defaulted(message.blocks, (value) => Array.isArray(value) && value.every(noticeBlock)) && string4(message.created_at) && Number.isFinite(Date.parse(message.created_at));
+  return message.role === "system_notice" && oneOf(message.kind, SYSTEM_NOTICE_KINDS) && optional2(message.body, string4) && defaulted(message.blocks, (value) => Array.isArray(value) && value.every(noticeBlock)) && string4(message.created_at) && Number.isFinite(Date.parse(message.created_at));
 }
 function consoleCursor(value) {
   if (typeof value !== "string" || !/^console:\d+$/.test(value)) return null;
@@ -102520,7 +102536,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "4006879c468f".trim() : "";
+  const named = true ? "9ed63c472ddb".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

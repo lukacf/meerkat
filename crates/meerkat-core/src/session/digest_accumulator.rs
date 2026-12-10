@@ -1555,6 +1555,51 @@ mod tests {
         );
     }
 
+    /// A lineage the buffer is given after a scan was dropped, with its
+    /// anchor below its current prefix, stands through the resolution in the
+    /// same way: the anchor and the committed boundary are the installed
+    /// ones. The buffer held no committed boundary when the lineage came
+    /// (the one it had was set aside for the dropped scan), so the lineage's
+    /// current prefix became the committed one, as it does for a buffer
+    /// that never held one.
+    #[test]
+    fn a_lineage_installed_after_a_dropped_scan_stands_through_its_resolution() {
+        let mut messages = TranscriptMessages::from_vec(transcript(2));
+        assert!(messages.install_exact_row_prefix(exact_row_prefix(&messages)));
+        messages.push(user("third"));
+        messages.push(user("fourth"));
+        assert_eq!(messages.committed_row_prefix_count(), Some(2));
+        {
+            let buffer = messages.begin_in_place_scan_from(3);
+            buffer[3] = user("changed after the committed boundary");
+            // No finish call: the scan was dropped here.
+        }
+        let anchor = exact_row_prefix(&messages[..3]);
+        let current = exact_row_prefix(&messages);
+        assert!(messages.install_exact_row_lineage(anchor.clone(), current.clone()));
+        assert_eq!(messages.committed_row_prefix_count(), Some(4));
+
+        let _ = messages.begin_in_place_scan_from(4);
+        messages.finish_in_place_scan(None);
+
+        assert_eq!(
+            messages.exact_row_prefix_at(3),
+            Some(anchor),
+            "the anchor installed after the dropped scan is still the anchor"
+        );
+        assert_eq!(
+            messages.committed_row_prefix_count(),
+            Some(4),
+            "the lineage's current prefix is still the committed boundary"
+        );
+        assert_eq!(messages.exact_row_prefix_at(4), Some(current));
+        assert_eq!(
+            messages.exact_row_prefix_at(2),
+            None,
+            "the older boundary does not come back beside them"
+        );
+    }
+
     /// A digest taken after a scan was dropped is of the rows as they
     /// stand, and the next scan's begin leaves its witness in place: a
     /// scan that then reports no change answers it without a recomputation.

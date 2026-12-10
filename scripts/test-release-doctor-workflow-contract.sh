@@ -1095,6 +1095,149 @@ elif name == "archive-shape-upload-unless-success":
         "      - name: Publish release archives\n"
         "        if: ${{ !success() }}\n",
     )
+elif name == "archive-shape-upload-input-in-another-case":
+    # The runner hands an action its inputs by their names in upper case, so
+    # this is the release action's `working_directory`.
+    replace_once(
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n",
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          Working_Directory: elsewhere\n"
+        "          draft: false\n",
+    )
+elif name == "archive-shape-job-at-another-column":
+    # A job YAML reads and the line parser does not: its keys stand two
+    # columns further in than the parser looks for them.
+    replace_once(
+        "\n  update_homebrew:\n",
+        "\n  publish_more:\n"
+        "      runs-on: ubuntu-24.04\n"
+        "      permissions:\n"
+        "          contents: write\n"
+        "      steps:\n"
+        "          - name: Attach more\n"
+        "            uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "            with:\n"
+        "                files: release-artifacts/*.tar.gz\n"
+        "\n  update_homebrew:\n",
+    )
+elif name == "archive-shape-job-calls-a-workflow-elsewhere":
+    # A job without steps: another repository's workflow gets the token.
+    replace_once(
+        "\n  update_homebrew:\n",
+        "\n  publish_elsewhere:\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    uses: someone/workflows/.github/workflows/upload.yml@main\n"
+        "    secrets: inherit\n"
+        "\n  update_homebrew:\n",
+    )
+elif name == "archive-shape-publisher-in-a-container":
+    # The read's bash and python3 are then the image's.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    container: ghcr.io/someone/tools:latest\n",
+    )
+elif name == "archive-shape-publisher-on-another-runner":
+    replace_once(
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: ubuntu-24.04\n",
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: [self-hosted, linux]\n",
+    )
+elif name == "archive-shape-publisher-env-at-another-column":
+    # A job's `env` whose names stand two columns further in than the parser
+    # reads them.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    env:\n"
+        "        GH_PAGER: cat\n",
+    )
+elif name == "archive-shape-workflow-env-name-escaped":
+    # YAML decodes the name to PATH.
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n",
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        '  "PA\\x54H": /opt/tools/bin:/usr/bin:/bin\n',
+    )
+elif name == "archive-shape-workflow-env-name-added":
+    # Python looks for its user site under the home directory.
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n",
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  HOME: /tmp/release-home\n",
+    )
+elif name == "archive-shape-build-job-env-name-escaped":
+    # YAML decodes the name to BASH_ENV.
+    replace_once(
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        "    strategy:\n",
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        '      "BASH\\x5fENV": dist/profile\n'
+        "    strategy:\n",
+    )
+elif name == "archive-shape-build-job-loader-variables":
+    # The loader puts a library of the job's own making into the read.
+    replace_once(
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        "    strategy:\n",
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        "      LD_PRELOAD: dist/shim.so\n"
+        "      DYLD_INSERT_LIBRARIES: dist/shim.dylib\n"
+        "    strategy:\n",
+    )
+elif name == "archive-shape-build-job-shell-options":
+    # With `noexec` bash reads a script, runs nothing and exits 0.
+    replace_once(
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        "    strategy:\n",
+        "    env:\n"
+        "      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n"
+        "      SHELLOPTS: noexec\n"
+        "      BASHOPTS: extglob\n"
+        "    strategy:\n",
+    )
+elif name == "archive-shape-build-job-function-for-later-steps":
+    # bash takes a function named `python3` from this variable.
+    replace_once(
+        HOSTED_READ,
+        "            echo 'BASH_FUNC_python3%%=() { :; }' >> \"${GITHUB_ENV}\"\n" + HOSTED_READ,
+    )
+elif name == "archive-shape-publisher-step-after-the-upload":
+    # A step added after the upload: the job's token writes to the release,
+    # and the command's quoting keeps it from the rule that reads `gh`.
+    replace_once(
+        "      # A tag that publishes an earlier commit's prebuild says so on the\n",
+        "      - name: Attach one more file\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        '        run: gh release "upload" "${GITHUB_REF_NAME}" prebuild-source/rkat-rpc.tar.gz\n'
+        "\n"
+        "      # A tag that publishes an earlier commit's prebuild says so on the\n",
+    )
+elif name == "archive-shape-publisher-later-step-renamed":
+    # A step the check holds by name is no longer there under that name.
+    replace_once(
+        "      - name: Check the published manifest\n",
+        "      - name: Check the manifest\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -2725,6 +2868,58 @@ expect_fail_named archive-shape-repacked-by-bsdtar "${TEST_ROOT}/archive-shape-r
 mutate_tree archive-shape-windows-zip-appended "${TEST_ROOT}/archive-shape-windows-zip-appended"
 expect_tree_fail_named archive-shape-windows-zip-appended "${TEST_ROOT}/archive-shape-windows-zip-appended" \
   "\`.github/actions/build-windows-cross/action.yml\` ${REWRITTEN}" archive-shape
+
+# Lists of what is allowed, where a list of what is refused kept growing. An
+# action's input in another case, a job at another column and a name under a
+# job's or the workflow's `env` in another form are lines the parser does not
+# read. A publisher's job keys, its runner, the names under the workflow's
+# `env` and a publisher's steps after its upload are the ones the check names.
+# A job calls no workflow of another repository. And the names that change
+# what a read runs gain bash's functions and options and the loader's
+# variables. Each single change below passed the check.
+ENV_NAME="(a name under \`env\` is written \`<NAME>:\`, unquoted and with no space before the colon)"
+mutate archive-shape-upload-input-in-another-case "${TEST_ROOT}/archive-shape-upload-input-in-another-case.yml"
+expect_fail_named archive-shape-upload-input-in-another-case "${TEST_ROOT}/archive-shape-upload-input-in-another-case.yml" \
+  "${UNREAD} (an input under \`with\` is named in lower case, the form the checks read it in): \`Working_Directory: elsewhere\`" archive-shape
+mutate archive-shape-job-at-another-column "${TEST_ROOT}/archive-shape-job-at-another-column.yml"
+expect_fail_named archive-shape-job-at-another-column "${TEST_ROOT}/archive-shape-job-at-another-column.yml" \
+  "${UNREAD} (a job's keys stand at column 4, the first on the line under its name): \`runs-on: ubuntu-24.04\`" archive-shape
+mutate archive-shape-job-calls-a-workflow-elsewhere "${TEST_ROOT}/archive-shape-job-calls-a-workflow-elsewhere.yml"
+expect_fail_named archive-shape-job-calls-a-workflow-elsewhere "${TEST_ROOT}/archive-shape-job-calls-a-workflow-elsewhere.yml" \
+  "job \`publish_elsewhere\` calls the workflow \`someone/workflows/.github/workflows/upload.yml@main\`; a job of the release workflow calls only a workflow of this repository" archive-shape
+mutate archive-shape-publisher-in-a-container "${TEST_ROOT}/archive-shape-publisher-in-a-container.yml"
+expect_fail_named archive-shape-publisher-in-a-container "${TEST_ROOT}/archive-shape-publisher-in-a-container.yml" \
+  "job \`publish_critical_release_assets\` sets \`container\`; a publisher's job keys are \`name\`, \`needs\`, \`if\`, \`runs-on\`, \`permissions\`, \`steps\`, \`timeout-minutes\`, \`concurrency\`, \`environment\`, \`outputs\`" archive-shape
+mutate archive-shape-publisher-on-another-runner "${TEST_ROOT}/archive-shape-publisher-on-another-runner.yml"
+expect_fail_named archive-shape-publisher-on-another-runner "${TEST_ROOT}/archive-shape-publisher-on-another-runner.yml" \
+  "job \`publish_github_release\` runs on \`[self-hosted, linux]\`; a publisher's read of the archives runs on an Ubuntu image GitHub hosts" archive-shape
+mutate archive-shape-publisher-env-at-another-column "${TEST_ROOT}/archive-shape-publisher-env-at-another-column.yml"
+expect_fail_named archive-shape-publisher-env-at-another-column "${TEST_ROOT}/archive-shape-publisher-env-at-another-column.yml" \
+  "${UNREAD} (the names under this \`env\` stand at column 6): \`GH_PAGER: cat\`" archive-shape
+mutate archive-shape-workflow-env-name-escaped "${TEST_ROOT}/archive-shape-workflow-env-name-escaped.yml"
+expect_fail_named archive-shape-workflow-env-name-escaped "${TEST_ROOT}/archive-shape-workflow-env-name-escaped.yml" \
+  "${UNREAD} ${ENV_NAME}: \`\"PA\\x54H\": /opt/tools/bin:/usr/bin:/bin\`" archive-shape
+mutate archive-shape-workflow-env-name-added "${TEST_ROOT}/archive-shape-workflow-env-name-added.yml"
+expect_fail_named archive-shape-workflow-env-name-added "${TEST_ROOT}/archive-shape-workflow-env-name-added.yml" \
+  "the workflow sets \`HOME\` for every job; the names under its \`env\` are \`CARGO_TERM_COLOR\`, \`MEERKAT_RELEASE_BUILDBUDDY\`" archive-shape
+mutate archive-shape-build-job-env-name-escaped "${TEST_ROOT}/archive-shape-build-job-env-name-escaped.yml"
+expect_fail_named archive-shape-build-job-env-name-escaped "${TEST_ROOT}/archive-shape-build-job-env-name-escaped.yml" \
+  "${UNREAD} ${ENV_NAME}: \`\"BASH\\x5fENV\": dist/profile\`" archive-shape
+mutate archive-shape-build-job-loader-variables "${TEST_ROOT}/archive-shape-build-job-loader-variables.yml"
+expect_fail_named archive-shape-build-job-loader-variables "${TEST_ROOT}/archive-shape-build-job-loader-variables.yml" \
+  "job \`build_binaries_buildbuddy\` names \`DYLD_INSERT_LIBRARIES\`, \`LD_PRELOAD\`" archive-shape
+mutate archive-shape-build-job-shell-options "${TEST_ROOT}/archive-shape-build-job-shell-options.yml"
+expect_fail_named archive-shape-build-job-shell-options "${TEST_ROOT}/archive-shape-build-job-shell-options.yml" \
+  "job \`build_binaries_buildbuddy\` names \`BASHOPTS\`, \`SHELLOPTS\`" archive-shape
+mutate archive-shape-build-job-function-for-later-steps "${TEST_ROOT}/archive-shape-build-job-function-for-later-steps.yml"
+expect_fail_named archive-shape-build-job-function-for-later-steps "${TEST_ROOT}/archive-shape-build-job-function-for-later-steps.yml" \
+  "job \`build_binaries\` names \`BASH_FUNC_python3\`" archive-shape
+mutate archive-shape-publisher-step-after-the-upload "${TEST_ROOT}/archive-shape-publisher-step-after-the-upload.yml"
+expect_fail_named archive-shape-publisher-step-after-the-upload "${TEST_ROOT}/archive-shape-publisher-step-after-the-upload.yml" \
+  "job \`publish_critical_release_assets\` runs \`Attach one more file\` after its upload of the archives, a step the check does not hold for that job" archive-shape
+mutate archive-shape-publisher-later-step-renamed "${TEST_ROOT}/archive-shape-publisher-later-step-renamed.yml"
+expect_fail_named archive-shape-publisher-later-step-renamed "${TEST_ROOT}/archive-shape-publisher-later-step-renamed.yml" \
+  "job \`publish_github_release\` does not run \`Check the published manifest\` after its upload of the archives, where the check holds it" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

@@ -153,6 +153,42 @@ def test_a_guide_release_that_has_not_the_form_of_one_is_refused_without_being_p
     assert not any(part in printed for part in ("\x1b", "rm -rf", "<b>"))
 
 
+def test_a_package_built_before_the_record_is_told_its_release_as_well(
+        product, bundle_source, tmp_path, monkeypatch, capsys):
+    extracted, _, _ = packaged(product, bundle_source, monkeypatch, tmp_path)
+    # A package of an earlier release has no record in its manifest. Code of
+    # a later release in its folder says so all the same: the release is
+    # judged before the shape of the manifest is.
+    rewritten(extracted, lambda data: data.pop("pairing"))
+    carried = guide_sdk.SELECTED_VERSION
+    other = neighbours(carried)[-1]
+    monkeypatch.setattr(guide_sdk, "SELECTED_VERSION", other)
+    assert refusal(extracted, monkeypatch, capsys) == (
+        f"This Forge {FORGE} runs its guide on Meta {other}; this package carries the guide of Meta {carried}." + FRESH)
+
+
+def test_a_forge_version_that_has_not_the_form_of_one_is_never_printed(
+        product, bundle_source, tmp_path, monkeypatch, capsys):
+    extracted, _, _ = packaged(product, bundle_source, monkeypatch, tmp_path)
+    project = extracted / "pyproject.toml"
+    changed = project.read_bytes().replace(b'version="0.2.0"', b'version="0.2.0\\u001b[31m rm -rf <b>"')
+    assert changed != project.read_bytes()
+    project.write_bytes(changed)
+    # Code of another release than the package's: the sentence that names
+    # both releases names the Forge version too, and reads it before any file
+    # of the package is verified.
+    monkeypatch.setattr(guide_sdk, "SELECTED_VERSION", neighbours(guide_sdk.SELECTED_VERSION)[-1])
+    with pytest.raises(distribution.DistributionError, match="Forge version in pyproject.toml is invalid") as refused:
+        product_distribution.verify(extracted)
+    assert type(refused.value) is distribution.DistributionError
+    monkeypatch.setattr("sys.argv", ["distribution", "--bootstrap-inputs", str(extracted)])
+    with pytest.raises(SystemExit):
+        distribution.main()
+    printed = capsys.readouterr().err
+    assert "could not verify its public package inputs" in printed
+    assert not any(part in printed for part in ("\x1b", "rm -rf", "<b>"))
+
+
 def digest_prefix(value):
     return "none" if value is None else value[:12]
 

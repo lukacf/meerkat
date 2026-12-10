@@ -463,6 +463,12 @@ def verify(root):
     root = Path(root).resolve(strict=True)
     raw = legacy._read(root / legacy.MANIFEST)
     data = json.loads(raw, object_pairs_hook=legacy._unique_object)
+    # A package of another release is told so, with both releases named,
+    # before its manifest's shape is judged and before any of its files is
+    # read: the manifest of another release may have other keys, as one built
+    # before the pairing record has.
+    if type(data) is dict:
+        pairing.require_guide_release(root, data.get("guide"))
     names = {"format", "product", "guide", "frontend_source_sha256", "dom_dependencies_sha256",
         "files", "file_modes", "support", "pairing"}
     if (type(data) is not dict or not names <= data.keys() <= names | {"ordinary", "native_programs"} or data["format"] != FORMAT
@@ -475,9 +481,6 @@ def verify(root):
     if (type(product) is not dict or not {"selection", "paths"} <= product.keys()
             or type(product["selection"]) is not dict or type(product["paths"]) is not dict):
         raise legacy.DistributionError("The product distribution needs its original selection and paths.")
-    # A package of another release is told so, with both releases named,
-    # before any of its files is read.
-    pairing.require_guide_release(root, data["guide"])
     total = 0
     for name, record in data["files"].items():
         if (type(name) is not str or not _public_path(name) or type(record) is not dict

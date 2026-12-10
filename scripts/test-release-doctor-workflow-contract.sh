@@ -801,6 +801,300 @@ elif name == "archive-shape-publisher-read-without-strict-mode":
 elif name == "archive-shape-publisher-job-continues":
     # The trailing publisher's failure does not fail the run.
     replace_once("\n  publish_github_release:\n", "\n  publish_github_release:\n    continue-on-error: true\n")
+elif name == "archive-shape-read-step-quoted-if":
+    # YAML reads a quoted key as the key: the runner skips the read, and a
+    # check that looks for `if:` sees none.
+    replace_once(
+        "      - name: Read every critical archive as the SDKs read it\n",
+        "      - name: Read every critical archive as the SDKs read it\n"
+        '        "if": false\n',
+    )
+elif name == "archive-shape-read-step-spaced-continue-on-error":
+    # The same key with a space before its colon.
+    replace_once(
+        "      - name: Read every archive as the SDKs read it\n",
+        "      - name: Read every archive as the SDKs read it\n"
+        "        continue-on-error : true\n",
+    )
+elif name == "archive-shape-upload-quoted-if":
+    replace_once(
+        "      - name: Publish Linux and macOS arm64 release assets\n",
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        '        "if": always()\n',
+    )
+elif name == "archive-shape-job-quoted-defaults":
+    # The critical publisher's steps run in another directory.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        '    "defaults":\n'
+        "      run:\n"
+        "        working-directory: elsewhere\n",
+    )
+elif name == "archive-shape-upload-quoted-working-directory":
+    # A quoted key of the upload's `with`.
+    replace_once(
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n",
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        '          "working_directory": elsewhere\n'
+        "          draft: false\n",
+    )
+elif name == "archive-shape-packing-step-quoted-continue-on-error":
+    replace_once(
+        "      - name: Package artifacts\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          TARGET: ${{ matrix.platform.target }}\n",
+        "      - name: Package artifacts\n"
+        '        "continue-on-error": true\n'
+        "        shell: bash\n"
+        "        env:\n"
+        "          TARGET: ${{ matrix.platform.target }}\n",
+    )
+elif name == "archive-shape-step-dash-two-spaces":
+    # Two spaces after the dash put the step's keys two columns further in,
+    # where the parser reads none of them.
+    replace_once(
+        "      - name: Read every critical archive as the SDKs read it\n",
+        "      -  name: Read every critical archive as the SDKs read it\n",
+    )
+elif name == "archive-shape-upload-with-on-one-line":
+    # The upload's `with` as a flow mapping: its `files` are on no line of
+    # their own.
+    replace_once(
+        "        with:\n"
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n"
+        "          draft: false\n"
+        "          fail_on_unmatched_files: true\n"
+        "          generate_release_notes: true\n"
+        "          overwrite_files: false\n"
+        "          tag_name: ${{ github.ref_name }}\n",
+        "        with: {files: critical-release-artifacts/*.tar.gz, draft: false, fail_on_unmatched_files: true, "
+        'overwrite_files: false, tag_name: "${{ github.ref_name }}"}\n',
+    )
+elif name == "archive-shape-job-name-quoted":
+    # A publisher the checks cannot find by its name.
+    replace_once("\n  publish_github_release:\n", '\n  "publish_github_release":\n')
+elif name == "archive-shape-upload-uses-an-alias":
+    # The upload's action named somewhere else.
+    replace_once(
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n",
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: *release_upload\n",
+    )
+elif name == "archive-shape-with-under-a-comment":
+    # Equivalent: a comment after `with:` leaves it a block.
+    replace_once(
+        "        with:\n"
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n",
+        "        with: # this run's archives, or a prebuild's\n"
+        "          files: |\n"
+        "            critical-release-artifacts/*.tar.gz\n",
+    )
+elif name == "archive-shape-upload-status-function-case":
+    # The runner takes a status function's name in any case.
+    replace_once(
+        "      - name: Publish Linux and macOS arm64 release assets\n",
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        if: Always()\n",
+    )
+elif name == "archive-shape-files-comma":
+    # The release action splits `files` on commas: the first pattern takes
+    # every file of the directory the archives were downloaded to.
+    replace_once(
+        "          files: prebuild-source/*.txt\n",
+        "          files: release-artifacts/*,prebuild-source/*.txt\n",
+    )
+elif name == "archive-shape-gh-upload-two-spaces":
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Upload early\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        '        run: gh release  upload "${GITHUB_REF_NAME}" critical-release-artifacts/*.tar.gz\n'
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-gh-release-create":
+    # `gh release create` with files puts them on the release.
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Create the release\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        '        run: gh release create "${GITHUB_REF_NAME}" critical-release-artifacts/*.tar.gz\n'
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-another-release-action":
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Upload with another action\n"
+        "        uses: ncipollo/release-action@0000000000000000000000000000000000000000 # v1\n"
+        "        with:\n"
+        "          artifacts: critical-release-artifacts/*\n"
+        "          allowUpdates: true\n"
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-second-checkout":
+    # A second checkout over the working tree puts the tag's helpers where
+    # the read runs them.
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Checkout the tag's helpers\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          ref: ${{ github.ref_name }}\n"
+        "          path: .\n"
+        "          clean: false\n"
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-checkout-of-another-repository":
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "          repository: someone/fork\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-publisher-checkout-conditional":
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        if: ${{ needs.release_prebuild.outputs.run_id == '' }}\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-publisher-checkout-with-submodules":
+    # An option that brings other trees into the one the read runs from.
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "          submodules: recursive\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-publisher-job-bash-env":
+    # bash sources this file before the read's script runs.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    env:\n"
+        "      BASH_ENV: prebuild-source/profile\n",
+    )
+elif name == "archive-shape-publisher-job-pythonpath":
+    # Python takes its modules from the directory the archives are in.
+    replace_once(
+        "\n  publish_github_release:\n",
+        "\n  publish_github_release:\n"
+        "    env:\n"
+        "      PYTHONPATH: prepared-release-artifacts\n",
+    )
+elif name == "archive-shape-workflow-python-variable":
+    replace_once(
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n",
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  PYTHONSTARTUP: scripts/startup.py\n",
+    )
+elif name == "archive-shape-packing-step-writes-pythonpath":
+    # The packing step sets the variable for itself and for every later step.
+    replace_once(
+        HOSTED_READ,
+        '            export PYTHONPATH="${PWD}/dist"\n'
+        '            echo "PYTHONPATH=${PWD}/dist" >> "${GITHUB_ENV}"\n' + HOSTED_READ,
+    )
+elif name == "archive-shape-repacked-by-tar-without-a-dash":
+    # The archive is written again after it was read.
+    replace_once(HOSTED_READ, HOSTED_READ + '            tar czf "dist/${artifact_name}" -C "$(dirname "$src")" .\n')
+elif name == "archive-shape-repacked-by-bsdtar":
+    replace_once(HOSTED_READ, HOSTED_READ + '            bsdtar -czf "dist/${artifact_name}" -C "$(dirname "$src")" .\n')
+elif name == "archive-shape-publisher-step-added":
+    # A step added before the read: it runs in the tree the read runs from.
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Refresh helpers\n"
+        "        run: echo 'raise SystemExit(0)' > scripts/check-release-archive-shape\n"
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-step-renamed":
+    # A step the check holds by name is no longer there under that name.
+    replace_once(
+        "      - name: Prepare and verify complete release asset set\n",
+        "      - name: Prepare the release asset set\n",
+    )
+elif name == "archive-shape-publisher-writes-github-path":
+    # An existing step puts the downloaded archives' directory first on the
+    # search path: the read's `python3` then comes from there.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+        "          set -euo pipefail\n"
+        '          echo "${PWD}/critical-release-artifacts" >> "${GITHUB_PATH}"\n'
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+    )
+elif name == "archive-shape-publisher-sets-path":
+    replace_once(
+        "\n  publish_github_release:\n",
+        "\n  publish_github_release:\n"
+        "    env:\n"
+        "      PATH: prepared-release-artifacts:/usr/bin:/bin\n",
+    )
+elif name == "archive-shape-job-env-on-one-line":
+    # A job's `env` as a flow mapping: its names are on no line of their own.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    env: {GH_PAGER: cat}\n",
+    )
+elif name == "archive-shape-upload-unless-success":
+    # The fourth status function, negated: the upload runs after a failed
+    # read, and only then.
+    replace_once(
+        "      - name: Publish release archives\n",
+        "      - name: Publish release archives\n"
+        "        if: ${{ !success() }}\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -1582,6 +1876,50 @@ elif name == "archive-shape-windows-action-step-continues":
         "      id: package\n"
         "      continue-on-error: true\n",
     )
+elif name == "archive-shape-windows-action-quoted-continue-on-error":
+    # The same key in quotes.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "    - name: Package Windows archives\n"
+        "      id: package\n",
+        "    - name: Package Windows archives\n"
+        "      id: package\n"
+        '      "continue-on-error": true\n',
+    )
+elif name == "archive-shape-windows-action-continues-on-the-dash-line":
+    # The same key as the step's first, on its dash line.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "    - name: Package Windows archives\n"
+        "      id: package\n",
+        "    - continue-on-error: true\n"
+        "      name: Package Windows archives\n"
+        "      id: package\n",
+    )
+elif name == "archive-shape-windows-zip-appended":
+    # `zip` without an option adds a second file to the archive the read
+    # has passed.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"\n',
+        '          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"\n'
+        '          zip "dist/${artifact_name}" "${src%.exe}.pdb"\n',
+    )
+elif name == "archive-shape-windows-check-reassigned":
+    # The read then runs an empty file, which exits 0.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '        for bin in "${BINARIES[@]}"; do\n',
+        "        SHAPE_CHECK=/dev/null\n"
+        '        for bin in "${BINARIES[@]}"; do\n',
+    )
+elif name == "archive-shape-windows-action-pythonpath":
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "        SHAPE_CHECK: ${{ github.action_path }}/../../../scripts/check-release-archive-shape\n",
+        "        SHAPE_CHECK: ${{ github.action_path }}/../../../scripts/check-release-archive-shape\n"
+        "        PYTHONPATH: dist\n",
+    )
 else:
     raise SystemExit(f"unknown tree fixture `{name}`")
 PYEOF
@@ -2248,6 +2586,145 @@ expect_tree_fail_named archive-shape-windows-action-without-strict-mode "${TEST_
 mutate_tree archive-shape-windows-action-step-continues "${TEST_ROOT}/archive-shape-windows-action-step-continues"
 expect_tree_fail_named archive-shape-windows-action-step-continues "${TEST_ROOT}/archive-shape-windows-action-step-continues" \
   "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` sets \`continue-on-error\`: a refused archive must fail the step, or the caller stamps, attests and uploads it" archive-shape
+
+# A line the checks' parser does not read is refused. YAML reads a quoted key,
+# a key with a space before its colon, a flow mapping and an alias as the plain
+# form, so a check that steps over such a line answers for another workflow
+# than the one the runner runs. Each single change below passed the check.
+UNREAD="is in a form the contract checks do not read"
+STEP_KEY="(a step's key is written \`<key>:\`, unquoted and with no space before the colon)"
+mutate archive-shape-read-step-quoted-if "${TEST_ROOT}/archive-shape-read-step-quoted-if.yml"
+expect_fail_named archive-shape-read-step-quoted-if "${TEST_ROOT}/archive-shape-read-step-quoted-if.yml" \
+  "${UNREAD} ${STEP_KEY}: \`\"if\": false\`" archive-shape
+mutate archive-shape-read-step-spaced-continue-on-error "${TEST_ROOT}/archive-shape-read-step-spaced-continue-on-error.yml"
+expect_fail_named archive-shape-read-step-spaced-continue-on-error "${TEST_ROOT}/archive-shape-read-step-spaced-continue-on-error.yml" \
+  "${UNREAD} ${STEP_KEY}: \`continue-on-error : true\`" archive-shape
+mutate archive-shape-upload-quoted-if "${TEST_ROOT}/archive-shape-upload-quoted-if.yml"
+expect_fail_named archive-shape-upload-quoted-if "${TEST_ROOT}/archive-shape-upload-quoted-if.yml" \
+  "${UNREAD} ${STEP_KEY}: \`\"if\": always()\`" archive-shape
+mutate archive-shape-job-quoted-defaults "${TEST_ROOT}/archive-shape-job-quoted-defaults.yml"
+expect_fail_named archive-shape-job-quoted-defaults "${TEST_ROOT}/archive-shape-job-quoted-defaults.yml" \
+  "${UNREAD} (a job's key is written \`<key>:\`, unquoted and with no space before the colon): \`\"defaults\":\`" archive-shape
+mutate archive-shape-upload-quoted-working-directory "${TEST_ROOT}/archive-shape-upload-quoted-working-directory.yml"
+expect_fail_named archive-shape-upload-quoted-working-directory "${TEST_ROOT}/archive-shape-upload-quoted-working-directory.yml" \
+  "${UNREAD} (a key of \`with\` or \`env\` is written \`<key>:\`, unquoted and with no space before the colon): \`\"working_directory\": elsewhere\`" archive-shape
+mutate archive-shape-packing-step-quoted-continue-on-error "${TEST_ROOT}/archive-shape-packing-step-quoted-continue-on-error.yml"
+expect_fail_named archive-shape-packing-step-quoted-continue-on-error "${TEST_ROOT}/archive-shape-packing-step-quoted-continue-on-error.yml" \
+  "${UNREAD} ${STEP_KEY}: \`\"continue-on-error\": true\`" archive-shape
+mutate archive-shape-step-dash-two-spaces "${TEST_ROOT}/archive-shape-step-dash-two-spaces.yml"
+expect_fail_named archive-shape-step-dash-two-spaces "${TEST_ROOT}/archive-shape-step-dash-two-spaces.yml" \
+  "${UNREAD} (a step starts as \`- <key>:\` with one space after the dash): \`-  name: Read every critical archive as the SDKs read it\`" archive-shape
+mutate archive-shape-upload-with-on-one-line "${TEST_ROOT}/archive-shape-upload-with-on-one-line.yml"
+expect_fail_named archive-shape-upload-with-on-one-line "${TEST_ROOT}/archive-shape-upload-with-on-one-line.yml" \
+  "${UNREAD} (\`with\` is written as a block, one key to a line): \`with: {files: critical-release-artifacts/*.tar.gz," archive-shape
+mutate archive-shape-job-name-quoted "${TEST_ROOT}/archive-shape-job-name-quoted.yml"
+expect_fail_named archive-shape-job-name-quoted "${TEST_ROOT}/archive-shape-job-name-quoted.yml" \
+  "${UNREAD} (a job is named \`<name>:\` on a line of its own): \`\"publish_github_release\":\`" archive-shape
+mutate archive-shape-upload-uses-an-alias "${TEST_ROOT}/archive-shape-upload-uses-an-alias.yml"
+expect_fail_named archive-shape-upload-uses-an-alias "${TEST_ROOT}/archive-shape-upload-uses-an-alias.yml" \
+  "${UNREAD} (a YAML alias or anchor as its value): \`uses: *release_upload\`" archive-shape
+mutate_tree archive-shape-windows-action-quoted-continue-on-error "${TEST_ROOT}/archive-shape-windows-action-quoted-continue-on-error"
+expect_tree_fail_named archive-shape-windows-action-quoted-continue-on-error "${TEST_ROOT}/archive-shape-windows-action-quoted-continue-on-error" \
+  "${UNREAD} ${STEP_KEY}: \`\"continue-on-error\": true\`" archive-shape
+# Equivalent: a comment after `with:` leaves it a block the parser reads.
+mutate archive-shape-with-under-a-comment "${TEST_ROOT}/archive-shape-with-under-a-comment.yml"
+expect_pass archive-shape-with-under-a-comment "${TEST_ROOT}/archive-shape-with-under-a-comment.yml" archive-shape
+
+# What an upload's condition and patterns say to the runner and to the release
+# action, not only to this check's spelling of them.
+mutate archive-shape-upload-status-function-case "${TEST_ROOT}/archive-shape-upload-status-function-case.yml"
+expect_fail_named archive-shape-upload-status-function-case "${TEST_ROOT}/archive-shape-upload-status-function-case.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives under a condition that lets it run after a failed step (\`always()\`)" archive-shape
+mutate archive-shape-files-comma "${TEST_ROOT}/archive-shape-files-comma.yml"
+expect_fail_named archive-shape-files-comma "${TEST_ROOT}/archive-shape-files-comma.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish the prebuilt commit description\` uploads by the pattern \`release-artifacts/*\`, which can match a release archive" archive-shape
+mutate archive-shape-upload-unless-success "${TEST_ROOT}/archive-shape-upload-unless-success.yml"
+expect_fail_named archive-shape-upload-unless-success "${TEST_ROOT}/archive-shape-upload-unless-success.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` uploads release archives under a condition that names \`success()\`" archive-shape
+
+# No other door to the release: `gh release` reads, the baseline's job alone
+# uploads with it, and a publisher uses no action but the three the check
+# names.
+mutate archive-shape-gh-upload-two-spaces "${TEST_ROOT}/archive-shape-gh-upload-two-spaces.yml"
+expect_fail_named archive-shape-gh-upload-two-spaces "${TEST_ROOT}/archive-shape-gh-upload-two-spaces.yml" \
+  "job \`publish_critical_release_assets\` step \`Upload early\` uploads with \`gh release upload\`" archive-shape
+mutate archive-shape-gh-release-create "${TEST_ROOT}/archive-shape-gh-release-create.yml"
+expect_fail_named archive-shape-gh-release-create "${TEST_ROOT}/archive-shape-gh-release-create.yml" \
+  "job \`publish_critical_release_assets\` step \`Create the release\` runs \`gh release create\`; the workflow reads a release with \`gh release download\` and \`gh release view\`" archive-shape
+mutate archive-shape-publisher-another-release-action "${TEST_ROOT}/archive-shape-publisher-another-release-action.yml"
+expect_fail_named archive-shape-publisher-another-release-action "${TEST_ROOT}/archive-shape-publisher-another-release-action.yml" \
+  "job \`publish_critical_release_assets\` step \`Upload with another action\` uses \`ncipollo/release-action\`; a publisher uses only \`actions/checkout\`, \`actions/download-artifact\`, \`softprops/action-gh-release\`" archive-shape
+
+# What the read runs: the check of this repository at the workflow's own
+# commit, from the job's one checkout, under no variable that changes what the
+# shell or the interpreter runs before it.
+mutate archive-shape-publisher-second-checkout "${TEST_ROOT}/archive-shape-publisher-second-checkout.yml"
+expect_fail_named archive-shape-publisher-second-checkout "${TEST_ROOT}/archive-shape-publisher-second-checkout.yml" \
+  "job \`publish_critical_release_assets\` step \`Checkout the tag's helpers\` checks out again, at \`path: .\`, before the archives are read" archive-shape
+mutate archive-shape-publisher-checkout-of-another-repository "${TEST_ROOT}/archive-shape-publisher-checkout-of-another-repository.yml"
+expect_fail_named archive-shape-publisher-checkout-of-another-repository "${TEST_ROOT}/archive-shape-publisher-checkout-of-another-repository.yml" \
+  "job \`publish_critical_release_assets\` reads the archives with the helpers of the repository \`someone/fork\`" archive-shape
+mutate archive-shape-publisher-checkout-conditional "${TEST_ROOT}/archive-shape-publisher-checkout-conditional.yml"
+expect_fail_named archive-shape-publisher-checkout-conditional "${TEST_ROOT}/archive-shape-publisher-checkout-conditional.yml" \
+  "job \`publish_critical_release_assets\` step \`Checkout\` checks out under \`if\`" archive-shape
+mutate archive-shape-publisher-checkout-with-submodules "${TEST_ROOT}/archive-shape-publisher-checkout-with-submodules.yml"
+expect_fail_named archive-shape-publisher-checkout-with-submodules "${TEST_ROOT}/archive-shape-publisher-checkout-with-submodules.yml" \
+  "job \`publish_critical_release_assets\` step \`Checkout\` checks out with \`submodules\`; the checkout the read runs from takes only \`fetch-depth\`, \`persist-credentials\`, \`ref\`, \`sparse-checkout\`, \`sparse-checkout-cone-mode\`" archive-shape
+mutate archive-shape-publisher-job-bash-env "${TEST_ROOT}/archive-shape-publisher-job-bash-env.yml"
+expect_fail_named archive-shape-publisher-job-bash-env "${TEST_ROOT}/archive-shape-publisher-job-bash-env.yml" \
+  "job \`publish_critical_release_assets\` names \`BASH_ENV\`" archive-shape
+mutate archive-shape-publisher-job-pythonpath "${TEST_ROOT}/archive-shape-publisher-job-pythonpath.yml"
+expect_fail_named archive-shape-publisher-job-pythonpath "${TEST_ROOT}/archive-shape-publisher-job-pythonpath.yml" \
+  "job \`publish_github_release\` names \`PYTHONPATH\`" archive-shape
+mutate archive-shape-workflow-python-variable "${TEST_ROOT}/archive-shape-workflow-python-variable.yml"
+expect_fail_named archive-shape-workflow-python-variable "${TEST_ROOT}/archive-shape-workflow-python-variable.yml" \
+  "the workflow above its jobs names \`PYTHONSTARTUP\`" archive-shape
+mutate archive-shape-packing-step-writes-pythonpath "${TEST_ROOT}/archive-shape-packing-step-writes-pythonpath.yml"
+expect_fail_named archive-shape-packing-step-writes-pythonpath "${TEST_ROOT}/archive-shape-packing-step-writes-pythonpath.yml" \
+  "job \`build_binaries\` names \`PYTHONPATH\`" archive-shape
+mutate_tree archive-shape-windows-action-pythonpath "${TEST_ROOT}/archive-shape-windows-action-pythonpath"
+expect_tree_fail_named archive-shape-windows-action-pythonpath "${TEST_ROOT}/archive-shape-windows-action-pythonpath" \
+  "\`.github/actions/build-windows-cross/action.yml\` names \`PYTHONPATH\`" archive-shape
+mutate_tree archive-shape-windows-check-reassigned "${TEST_ROOT}/archive-shape-windows-check-reassigned"
+expect_tree_fail_named archive-shape-windows-check-reassigned "${TEST_ROOT}/archive-shape-windows-check-reassigned" \
+  "\`.github/actions/build-windows-cross/action.yml\` assigns \`SHAPE_CHECK\` in a script" archive-shape
+mutate_tree archive-shape-windows-action-continues-on-the-dash-line "${TEST_ROOT}/archive-shape-windows-action-continues-on-the-dash-line"
+expect_tree_fail_named archive-shape-windows-action-continues-on-the-dash-line "${TEST_ROOT}/archive-shape-windows-action-continues-on-the-dash-line" \
+  "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` sets \`continue-on-error\`" archive-shape
+
+# A publisher's steps before its read are the ones the check holds by name:
+# a step added there runs in the tree and the environment of the read. And
+# no step of a publisher, held or not, changes the search path or writes the
+# file the runner takes later steps' environment from.
+mutate archive-shape-publisher-step-added "${TEST_ROOT}/archive-shape-publisher-step-added.yml"
+expect_fail_named archive-shape-publisher-step-added "${TEST_ROOT}/archive-shape-publisher-step-added.yml" \
+  "job \`publish_critical_release_assets\` runs \`Refresh helpers\` before its read of the archives, a step the check does not hold for that job" archive-shape
+mutate archive-shape-publisher-step-renamed "${TEST_ROOT}/archive-shape-publisher-step-renamed.yml"
+expect_fail_named archive-shape-publisher-step-renamed "${TEST_ROOT}/archive-shape-publisher-step-renamed.yml" \
+  "job \`publish_github_release\` does not run \`Prepare and verify complete release asset set\` before its read of the archives, where the check holds it" archive-shape
+mutate archive-shape-publisher-writes-github-path "${TEST_ROOT}/archive-shape-publisher-writes-github-path.yml"
+expect_fail_named archive-shape-publisher-writes-github-path "${TEST_ROOT}/archive-shape-publisher-writes-github-path.yml" \
+  "job \`publish_critical_release_assets\` names \`GITHUB_PATH\`" archive-shape
+mutate archive-shape-publisher-sets-path "${TEST_ROOT}/archive-shape-publisher-sets-path.yml"
+expect_fail_named archive-shape-publisher-sets-path "${TEST_ROOT}/archive-shape-publisher-sets-path.yml" \
+  "job \`publish_github_release\` sets \`PATH\`" archive-shape
+mutate archive-shape-job-env-on-one-line "${TEST_ROOT}/archive-shape-job-env-on-one-line.yml"
+expect_fail_named archive-shape-job-env-on-one-line "${TEST_ROOT}/archive-shape-job-env-on-one-line.yml" \
+  "${UNREAD} (\`env\` is written as a block under its key): \`env: {GH_PAGER: cat}\`" archive-shape
+
+# An archive written again after its read, in the spellings the rule did not
+# take: tar's option cluster without its dash, tar under another name, and
+# `zip` without an option.
+REWRITTEN="writes an archive after \`scripts/check-release-archive-shape\` has read it"
+mutate archive-shape-repacked-by-tar-without-a-dash "${TEST_ROOT}/archive-shape-repacked-by-tar-without-a-dash.yml"
+expect_fail_named archive-shape-repacked-by-tar-without-a-dash "${TEST_ROOT}/archive-shape-repacked-by-tar-without-a-dash.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
+mutate archive-shape-repacked-by-bsdtar "${TEST_ROOT}/archive-shape-repacked-by-bsdtar.yml"
+expect_fail_named archive-shape-repacked-by-bsdtar "${TEST_ROOT}/archive-shape-repacked-by-bsdtar.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
+mutate_tree archive-shape-windows-zip-appended "${TEST_ROOT}/archive-shape-windows-zip-appended"
+expect_tree_fail_named archive-shape-windows-zip-appended "${TEST_ROOT}/archive-shape-windows-zip-appended" \
+  "\`.github/actions/build-windows-cross/action.yml\` ${REWRITTEN}" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

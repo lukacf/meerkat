@@ -978,6 +978,13 @@ pub struct SpiRealm {
     /// accepts any of them; a landed batch on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// What an adapter published of a scope's committed state for a reader
+    /// that does not take the scope ([`Self::publish_committed_view`]), by
+    /// scope. An entry is taken out wherever the scope's committed state
+    /// changes or stops being known: at every adopted batch, at every
+    /// poison, at a quarantine, and when the adapter drops the scope's body
+    /// from memory.
+    committed_views: StdMutex<HashMap<ScopeId, Arc<dyn Any + Send + Sync>>>,
     /// Which calls wait for a scope's cell or for an adapter's gate, and how
     /// those locks are let go ([`super::handoff`]).
     handoff: HandoffRecord,
@@ -1298,6 +1305,7 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            committed_views: StdMutex::new(HashMap::new()),
             handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
@@ -2471,6 +2479,9 @@ impl SpiRealm {
     /// once the realm is lost, changes nothing (every call already refuses
     /// with the realm's cause after a loss).
     pub(crate) fn poison_scope(&self, state: &mut ScopeState, cause: ScopePoisonCause, text: &str) {
+        // Memory may differ from the host from here on, whatever the fence
+        // records: no reader is told the scope's state without its lock.
+        self.drop_committed_view(&state.id);
         if state.classification != Classification::Usable {
             return;
         }
@@ -2896,6 +2907,55 @@ impl SpiRealm {
         cell
     }
 
+    /// Publish `view` as what the committed state of `state`'s scope answers
+    /// a reader that does not take the scope.
+    ///
+    /// The caller holds the scope's lock (`state`), at a moment when the
+    /// adapter's memory of the scope is its committed state: a batch was
+    /// just adopted, or no call has changed memory since the lock was
+    /// taken. Nothing is published for a scope that refuses its calls or
+    /// whose body is not loaded.
+    ///
+    /// The realm takes the view out again wherever that state changes or
+    /// stops being known (an adopted batch, a poison, a quarantine), and
+    /// the adapter where its memory of the scope goes away
+    /// ([`Self::withdraw_committed_view`]). A view a reader finds is
+    /// therefore the scope's committed state, and a scope without one is
+    /// read under its lock.
+    pub(crate) fn publish_committed_view(
+        &self,
+        state: &ScopeState,
+        view: Arc<dyn Any + Send + Sync>,
+    ) {
+        if state.classification != Classification::Usable || state.body != Body::Loaded {
+            return;
+        }
+        lock(&self.committed_views).insert(state.id.clone(), view);
+    }
+
+    /// The view published for the scope `id`
+    /// ([`Self::publish_committed_view`]), when it has one now.
+    pub(crate) fn committed_view(&self, id: &ScopeId) -> Option<Arc<dyn Any + Send + Sync>> {
+        lock(&self.committed_views).get(id).cloned()
+    }
+
+    /// Take out the view published for `state`'s scope, whose lock the
+    /// caller holds: the adapter's memory of the scope goes away.
+    pub(crate) fn withdraw_committed_view(&self, state: &ScopeState) {
+        self.drop_committed_view(&state.id);
+    }
+
+    fn drop_committed_view(&self, id: &ScopeId) {
+        lock(&self.committed_views).remove(id);
+    }
+
+    /// Take the view of the scope `id` out without its lock: a row's way to
+    /// a scope that has none while a call holds it.
+    #[cfg(test)]
+    pub(crate) fn drop_committed_view_for_test(&self, id: &ScopeId) {
+        self.drop_committed_view(id);
+    }
+
     /// The ids of every registered scope of a family, in key order.
     #[must_use]
     pub fn ids_of(&self, family: ScopeFamily) -> Vec<ScopeId> {
@@ -3188,6 +3248,7 @@ impl SpiRealm {
         conflicted: &ScopeRef,
         version: ScopeVersion,
     ) -> SpiError {
+        self.drop_committed_view(&state.id);
         let key = codec::scope_key(state.id.family.tag, &state.id.key);
         let own = state.name.as_ref() == Some(&conflicted.name);
         if !own {
@@ -4045,6 +4106,10 @@ impl SpiRealm {
     }
 
     fn adopt(&self, state: &mut ScopeState, plan: ScopePlan) {
+        // The scope's committed state changes here: a view published of the
+        // earlier one is taken out before the scope's lock is let go, and
+        // the adapter publishes the new one under the same lock.
+        self.drop_committed_view(&state.id);
         if plan.delete {
             // The cell keeps its classification: only a usable scope
             // commits, and a delete leaves it usable.

@@ -1902,6 +1902,29 @@ mod tests {
         }
     }
 
+    /// `runtime_options.compaction.near_notice` is a key of the gateway's
+    /// compaction policy: it reaches the `meerkat::Config` every agent is
+    /// built from as it was stated, and it pins no threshold.
+    #[test]
+    fn gateway_runtime_options_carry_the_near_compaction_switch() {
+        for stated in [false, true] {
+            let params = json!({
+                "runtime_options": { "compaction": { "near_notice": stated } }
+            });
+            let options = parse_gateway_runtime_options(&params, None).expect("runtime options");
+            let config = gateway_agent_config(&options);
+            assert_eq!(
+                serde_json::to_value(&config).expect("the config serializes")["compaction"]["near_notice"],
+                json!(stated),
+                "the gateway's agent config holds the switch as the host stated it"
+            );
+            assert!(
+                !config.compaction.auto_compact_threshold_explicit,
+                "the switch alone pins no threshold"
+            );
+        }
+    }
+
     const HOST_CONFIG_FIXTURE: &str = r#"
 [self_hosted.servers.local]
 transport = "openai_compatible"

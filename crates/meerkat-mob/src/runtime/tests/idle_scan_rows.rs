@@ -1441,7 +1441,11 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the other mob's member retires");
     let retiring = scene
         .observed_when("busy by a member being retired", |observed| {
-            observed.accounted.member_work == 1
+            // The wait before this one already saw `member_work == 1` (the
+            // session's own operation), so that count alone does not tell
+            // the two states apart: wait for the one this row is about,
+            // where the only work is the retiring member.
+            observed.accounted.member_work == 1 && observed.accounted.member_work_seating_only == 1
         })
         .await;
     eprintln!("ROW a member being retired: {}", words(&retiring));

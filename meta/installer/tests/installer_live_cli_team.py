@@ -221,6 +221,12 @@ def main():
         version = meta_forge(work, server_url, "version", "version", "--json")
         check(version.returncode == 0 and json.loads(version.stdout)["result"]["server"]["compatible"],
               "version: the running Forge is this release")
+        reported = json.loads(version.stdout)["result"]
+        check(reported["server"].get("differs") == [] and "guide_runtime" in reported["server"]["capabilities"]
+              and reported["cli"]["guide_runtime"]["version"]
+              and reported["cli"]["agent_team_runtime"]["version"]
+              == reported["server"]["capabilities"]["agent_team_runtime"]["version"],
+              "version: this folder and the server are one build (Forge, agent team runtime, guide runtime)")
         doctor = meta_forge(work, server_url, "doctor", "doctor")
         check("ok\tserver" in doctor.stdout, "doctor: the server answers")
 

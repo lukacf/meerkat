@@ -97,19 +97,425 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# Root-package files that crates embed through include macros; see
-# compileData() in scripts/generate-bazel-rust-builds.mjs.
+# Root-package files that crates embed through include macros (see
+# compileData() in scripts/generate-bazel-rust-builds.mjs) or that a
+# test reads (readerDataLabels(), from scripts/ci-non-rust-readers.json).
 exports_files(
     [
+        ".cargo/config.toml",
+        ".github/actions/setup-buildbuddy-ci/action.yml",
+        ".github/workflows/buildbuddy.yml",
+        ".github/workflows/ci.yml",
+        "BUILD.bazel",
+        "CHANGELOG.md",
+        "Cargo.toml",
+        "MODULE.bazel",
+        "Makefile",
+        "artifacts/schemas/version.json",
+        "clippy.toml",
+        "docs/api/rpc.mdx",
         "docs/cli/commands.mdx",
         "docs/docs.json",
         "docs/examples/mobpack.mdx",
         "docs/examples/wasm.mdx",
         "docs/guides/mobpack.mdx",
         "docs/guides/mobs.mdx",
+        "docs/reference/machine-authority.mdx",
         "docs/reference/mob-architecture.mdx",
+        "examples/034-codemob-mcp/src/tools/consult.rs",
+        "scripts/buildbuddy-bazel-poc",
+        "scripts/buildbuddy-dev",
+        "scripts/buildbuddy-doctor",
+        "scripts/buildbuddy-e2e-smoke-flow-runtime-shard-test",
+        "scripts/ci-cargo-lanes.mjs",
+        "scripts/deprecated_backend_scan.sh",
+        "scripts/generate-bazel-rust-builds.mjs",
+        "scripts/machine-authority-changed",
+        "scripts/repo-cargo",
+        "scripts/run-build-backend-lane",
+        "scripts/test-ci-nextest-archive.sh",
+        "scripts/tests/xtask_scripts_dogma_gates.sh",
+        "sdks/python/meerkat/generated/types.py",
+        "sdks/python/pyproject.toml",
+        "sdks/typescript/package.json",
+        "sdks/typescript/src/generated/types.ts",
+        "sdks/web/package.json",
+        "specs/compositions/meerkat_mob_seam/model.tla",
+        "specs/machines/detached_job/exclusivity-ci.cfg",
+        "specs/machines/meerkat_machine/contract.md",
+        "specs/machines/meerkat_machine/exclusivity-ci.cfg",
+        "specs/machines/meerkat_machine/exclusivity.tla",
+        "specs/machines/meerkat_machine/model.tla",
+        "specs/machines/mob_machine/exclusivity-ci.cfg",
+        "specs/machines/mob_machine/exclusivity.tla",
+        "specs/machines/mob_machine/model.tla",
+        "tests/fixtures/live_smoke/support.rs",
+        "tests/live_smoke/README.md",
         "tests/live_smoke/browser/harness/gpt-live-peer-e2e.mjs",
+        "tools/sdk-builder/build.py",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# Directories of the root package that a test reads whole, by the
+# readers inventory (scripts/ci-non-rust-readers.json).
+filegroup(
+    name = "reader_dir_claude_skills",
+    srcs = glob(
+        [".claude/skills/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_claude_skills_meerkat_platform",
+    srcs = glob(
+        [".claude/skills/meerkat-platform/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_github_actions_setup_buildbuddy_ci",
+    srcs = glob(
+        [".github/actions/setup-buildbuddy-ci/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_github_actions_setup_rust_ci",
+    srcs = glob(
+        [".github/actions/setup-rust-ci/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_github_workflows",
+    srcs = glob(
+        [".github/workflows/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_artifacts",
+    srcs = glob(
+        ["artifacts/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_ci",
+    srcs = glob(
+        ["ci/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_docs",
+    srcs = glob(
+        ["docs/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_docs_internal",
+    srcs = glob(
+        ["docs/internal/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_sdks",
+    srcs = glob(
+        ["sdks/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_sdks_python_meerkat",
+    srcs = glob(
+        ["sdks/python/meerkat/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_sdks_typescript_src",
+    srcs = glob(
+        ["sdks/typescript/src/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines",
+    srcs = glob(
+        ["specs/machines/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_detached_job",
+    srcs = glob(
+        ["specs/machines/detached_job/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_meerkat_machine",
+    srcs = glob(
+        ["specs/machines/meerkat_machine/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_specs_machines_mob_machine",
+    srcs = glob(
+        ["specs/machines/mob_machine/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_tests_live_smoke_browser",
+    srcs = glob(
+        ["tests/live_smoke/browser/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "reader_dir_tools_sdk_codegen",
+    srcs = glob(
+        ["tools/sdk-codegen/**"],
+        exclude = [
+            "**/node_modules/**",
+            "**/*.log",
+            "**/secrets.env",
+            "**/*credential*.json",
+            "**/*credentials*.json",
+            "**/*service-account*.json",
+            "**/*service_account*.json",
+            "**/BUILD",
+            "**/BUILD.bazel",
+        ],
+        allow_empty = True,
+    ),
     visibility = ["//visibility:public"],
 )
 
@@ -638,6 +1044,7 @@ test_suite(
         "//crates/meerkat-capabilities:meerkat_capabilities_unit_test",
         "//crates/meerkat-cli:auth_binding_single_parser_test",
         "//crates/meerkat-cli:cli_auth_flow_test",
+        "//crates/meerkat-cli:compaction_near_notice_config_test",
         "//crates/meerkat-cli:config_documents_owner_only_test",
         "//crates/meerkat-cli:confinement_report_test",
         "//crates/meerkat-cli:connector_client_fence_test",
@@ -909,6 +1316,7 @@ test_suite(
         "//crates/meerkat-mob:journal_values_nested_to_the_bound_test",
         "//crates/meerkat-mob:kickoff_spawn_teardown_quiesce_test",
         "//crates/meerkat-mob:long_run_conformance_test",
+        "//crates/meerkat-mob:meerkat_mob_failed_cleanup_unit_test",
         "//crates/meerkat-mob:meerkat_mob_unit_test",
         "//crates/meerkat-mob:member_build_sections_test",
         "//crates/meerkat-mob:member_revival_rebinding_test",
@@ -972,6 +1380,7 @@ test_suite(
         "//crates/meerkat-rpc:notification_sink_per_connection_test",
         "//crates/meerkat-rpc:realm_config_ingress_test",
         "//crates/meerkat-rpc:realm_mcp_original_session_test",
+        "//crates/meerkat-rpc:refused_effect_turn_contract_test",
         "//crates/meerkat-rpc:regression_rpc_test",
         "//crates/meerkat-rpc:rpc_auth_methods_test",
         "//crates/meerkat-rpc:runtime_backed_ingress_test",

@@ -353,7 +353,11 @@ impl UnifiedRuntimeBuilder {
     ///
     /// Composes over [`meerkat_config`](Self::meerkat_config): this
     /// declaration replaces that config's compaction slot and leaves every
-    /// other field alone. Invalid declarations (a zero threshold) surface as
+    /// other field alone. One key of the slot is kept from that config when
+    /// the declaration does not state it: `near_notice`, the switch for the
+    /// notice that a compaction is near (see
+    /// [`crate::compaction_policy::apply_compaction_policy`]). Invalid
+    /// declarations (a zero threshold) surface as
     /// a build-time `ConflictingConfiguration` error, never as a silently
     /// ignored knob.
     pub fn compaction(mut self, policy: meerkat_core::config::CompactionRuntimeConfig) -> Self {
@@ -674,6 +678,10 @@ impl UnifiedRuntimeBuilder {
 
     /// Build an optional tool bundle from the configured provider's durable
     /// document capability. Profiles select its name through rust_bundles.
+    /// A candidate launch (a supplied mob spec that does not speak for its
+    /// composition) builds the bundle over a document store that refuses
+    /// every call, and does not open the document store of its state
+    /// directory for it.
     #[cfg(feature = "extension-state")]
     pub fn register_tool_bundle_factory(
         mut self,
@@ -3375,6 +3383,21 @@ impl UnifiedRuntimeBuilder {
     /// Validate retained identity authority before opening optional document
     /// storage or constructing a dispatcher. With no factory, leave every
     /// extension capability inactive.
+    ///
+    /// A candidate launch does not open the document store for its tool
+    /// bundles: none is made in the state directory, none is stepped and no
+    /// holder of a mob id is recorded or replaced. Its bundles are built all
+    /// the same, over a store that refuses every call
+    /// ([`crate::extension_state::CandidateLaunchDocumentStore`]), so it
+    /// lists the tools the authoritative launch lists, and each of its mobs
+    /// binds without extension authority.
+    ///
+    /// This is the one place a candidate could open the store. Only a
+    /// supplied mob spec makes a launch a candidate (the spec the builder
+    /// resolves itself always speaks for its composition), and `build()`
+    /// refuses a supplied spec together with a storage provider, with a host
+    /// store realm and with a document binding: a candidate has tool bundle
+    /// factories only, over the state directory of `persistent_state()`.
     #[cfg(feature = "extension-state")]
     async fn materialize_extension_factories(
         &mut self,
@@ -3396,33 +3419,61 @@ impl UnifiedRuntimeBuilder {
             )
         })?;
         let realm = extension_realm(spec, &state_dir)?;
-        let opened = match self.extension_store.take() {
-            Some(opened) => opened,
-            None => {
-                crate::storage_provider::DiskMetaStorageProvider
-                    .open_extension_state(
-                        &crate::storage_provider::MetaRealmOpenContext::for_state_dir(state_dir),
+        let store: Arc<dyn crate::extension_state::documents::ExtensionDocumentStore> =
+            if spec.composition_authority.speaks_for_composition() {
+                let opened = match self.extension_store.take() {
+                    Some(opened) => opened,
+                    None => {
+                        crate::storage_provider::DiskMetaStorageProvider
+                            .open_extension_state(
+                                &crate::storage_provider::MetaRealmOpenContext::for_state_dir(
+                                    state_dir,
+                                ),
+                            )
+                            .await?
+                    }
+                };
+                if opened.durability.domain != "extension-state"
+                    || opened.durability.class != meerkat_core::DurabilityClass::Durable
+                    || opened.durability.resolution
+                        != meerkat_core::DurabilityResolution::Persistent
+                {
+                    return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
+                        "extension provider must declare persistent extension-state storage".into(),
+                    ));
+                }
+                self.provider_slot_census
+                    .push(crate::storage_health::StorageSlotSummary {
+                        durability: crate::storage_health::StorageSlotDurability::Declared(
+                            opened.durability,
+                        ),
+                        backend: "configured extension-state provider".into(),
+                        detail: None,
+                        degraded: false,
+                    });
+                opened.store
+            } else {
+                tracing::warn!(
+                    tool_bundles = self.tool_bundle_factories.len(),
+                    "candidate launch census: the extension document store is not opened for \
+                     this launch's tool bundles; they are built over a store that refuses every \
+                     call, each mob binds without extension authority, and the authoritative \
+                     launch opens the store, making it where the state directory holds none"
+                );
+                self.provider_slot_census.push(
+                    crate::storage_health::StorageSlotSummary::unverified(
+                        "extension-state",
+                        meerkat_core::DurabilityClass::Durable,
+                        crate::extension_state::CANDIDATE_LAUNCH_BACKEND,
                     )
-                    .await?
-            }
-        };
-        if opened.durability.domain != "extension-state"
-            || opened.durability.class != meerkat_core::DurabilityClass::Durable
-            || opened.durability.resolution != meerkat_core::DurabilityResolution::Persistent
-        {
-            return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
-                "extension provider must declare persistent extension-state storage".into(),
-            ));
-        }
-        self.provider_slot_census
-            .push(crate::storage_health::StorageSlotSummary {
-                durability: crate::storage_health::StorageSlotDurability::Declared(
-                    opened.durability,
-                ),
-                backend: "configured extension-state provider".into(),
-                detail: None,
-                degraded: false,
-            });
+                    .with_detail(
+                        "a candidate launch does not open the extension document store for its \
+                         tool bundles: they are built over a store that refuses every call, and \
+                         the authoritative launch opens the store",
+                    ),
+                );
+                Arc::new(crate::extension_state::CandidateLaunchDocumentStore)
+            };
         let registry = NativeAuthorityRegistry::new(
             realm.as_str().to_string(),
             spec.definition.id.to_string(),
@@ -3431,7 +3482,7 @@ impl UnifiedRuntimeBuilder {
             // roster (build() refuses one without it).
             self.roster_provider.is_some(),
             self.access_controller.clone(),
-            Arc::clone(&opened.store),
+            store,
         );
         // Every document service writes through the registry's ordering of
         // mob id changes.

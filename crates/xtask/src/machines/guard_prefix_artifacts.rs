@@ -67,6 +67,8 @@ struct ProfileDigest {
     admitted_transitions: BTreeMap<String, Vec<String>>,
     domain_recipes: BTreeMap<String, String>,
     binding_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dead_bindings: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +117,7 @@ fn candidate_from_admission(
         admitted_transitions,
         domain_recipes,
         binding_orders,
+        dead_bindings,
     ) = match admission {
         Some(admission) => (
             admission.model,
@@ -123,11 +126,13 @@ fn candidate_from_admission(
             admission.transitions,
             admission.domain_recipes,
             admission.binding_orders,
+            admission.dead_bindings,
         ),
         None => (
             incoming.to_owned(),
             None,
             Disposition::Original,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -144,6 +149,7 @@ fn candidate_from_admission(
         admitted_transitions,
         domain_recipes,
         binding_orders,
+        dead_bindings,
     };
     Candidate { output, digest }
 }
@@ -374,7 +380,8 @@ fn prepare_in<'a>(
         "admitted_transitions": expected.digest.admitted_transitions,
         "domain_recipes": expected.digest.domain_recipes,
         "binding_orders": expected.digest.binding_orders,
-        "evaluation_scope": "exhaustive safety Next; per-tuple guard and Checked argument order unchanged",
+        "dead_bindings": expected.digest.dead_bindings,
+        "evaluation_scope": "exhaustive safety Next; guard and Checked argument order unchanged; certified dead_bindings select one in-domain representative and preserve the generated TLA state/Checked relation and error presence, not tuple multiplicity or runtime emitted-effect payload equivalence",
         "diagnostic_order": "when distinct parameter tuples are invalid, their first reported diagnostic may differ",
         "digests": expected.digest,
     });
@@ -584,6 +591,12 @@ mod tests {
             .binding_orders
             .insert("unjustified".into(), vec!["x".into()]);
         assert!(ensure_deterministic(&first, &changed_proof).is_err());
+        let mut changed_dead_proof = first.clone();
+        changed_dead_proof
+            .digest
+            .dead_bindings
+            .insert("unjustified".into(), vec!["x".into()]);
+        assert!(ensure_deterministic(&first, &changed_dead_proof).is_err());
     }
 
     #[test]

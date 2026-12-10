@@ -42,8 +42,7 @@ where
     /// Mint execution from this Agent's private accepted invocation owner.
     /// Display readers and caller-supplied result metadata cannot mint it.
     pub fn tool_application_executor(&self) -> ToolApplicationExecutor {
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         let owner = self.tool_application_observations.execution_owner();
         ToolApplicationExecutor {
             execution: Arc::new(AppExecution {
@@ -105,8 +104,7 @@ where
             outcome.result = Err(error.with_settlement_failures(failures));
         }
         if dirty {
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
         }
         ToolApplicationSettlement {
             result: outcome.result,

@@ -1,8 +1,9 @@
 """Record what Meta Forge pins of a published Meta release.
 
 Forge pins a published Meta release by digest in three places: the agent-team
-runtime (launchkit/public_meta_runtime.py: the client wheel's SHA-256 and the
-model catalog), the release fixture the installer's tests read
+runtime (launchkit/public_meta_runtime.py: the client wheel's SHA-256, the
+model catalog, and the gateway archives a package can install, for every
+target), the release fixture the installer's tests read
 (tests/fixtures/meta_release_<version>/: the release's manifests, the sizes of
 its binaries and the storage reports its meta_gateway writes) and the Guide
 rows of Forge's release inputs (release/). The catalog and the storage reports
@@ -11,17 +12,22 @@ come from running the release's own binaries.
 This script records all of it on a GitHub-hosted runner, for the dispatch-only
 workflow .github/workflows/meta-installer-record.yml, and writes one folder
 that the workflow uploads as an artifact. It pushes nothing. In the checkout it
-is run from it changes one file: the recorded model catalog is put beside
-launchkit's own, so that the starter agent team can be compiled for the
-release in the same run.
+is run from it changes two files: the recorded gateway archives and the
+recorded model catalog are put beside launchkit's own modules, so that the
+starter agent team can be compiled for the release in the same run.
 
 Every download is checked first, and nothing downloaded is run before all of
 them have passed:
 
-- the release's four manifest files; index.json names the tag and the version;
+- the release's four manifest files; index.json names the tag and the version
+  and lists both archives;
 - the rpc gateway and the console gateway archive of the target, each against
   the one row of checksums.sha256 that names it, each holding exactly one
   regular member of the expected name;
+- the two gateways' archives of the four targets a package installs for: each
+  of the eight is named by exactly one row of the release's two checksum
+  manifests. Only the two of the recorded target are downloaded; of the others
+  the release's rows are recorded;
 - the meerkat-meta wheel, from the index's record of the release, against the
   digest the tree at this ref pins (SDK_WHEEL_SHA256);
 - the release commit: Meta's and Core's tag of the version name one commit.
@@ -69,6 +75,10 @@ TARGET = "x86_64-unknown-linux-gnu"
 FORGE_TARGET = "linux-x86_64"
 BINARIES = {"rpc_gateway": "meta-rpc-gateway", "meta_gateway": "meta-gateway"}
 MANIFESTS = ("checksums.sha256", "checksums-trailing.sha256", "index.json", "index-trailing.json")
+CHECKSUM_MANIFESTS = ("checksums.sha256", "checksums-trailing.sha256")
+# The targets a package's install_gateway.py can ask a gateway for.
+GATEWAY_TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", TARGET)
+GATEWAY_ARCHIVES_FORMAT = "forge-public-meta-gateway-archives-v1"
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_INDEX_BYTES = 4 * 1024 * 1024
 MAX_WHEEL_BYTES = 32 * 1024 * 1024
@@ -142,10 +152,10 @@ def require_hosted(environ):
                       "only: dispatch .github/workflows/meta-installer-record.yml." + NOTHING_RUN)
 
 
-def open_https(url):
+def open_https(url, opener=urllib.request.urlopen):
     """Open a public https URL; a redirect that leaves https is refused."""
     request = urllib.request.Request(url, headers={"User-Agent": "meta-forge-record/1", "Accept": "*/*"})
-    response = urllib.request.urlopen(request, timeout=60)  # noqa: S310 - https only, checked by the caller
+    response = opener(request, timeout=60)  # noqa: S310 - https only, checked by the caller
     if not response.geturl().startswith("https://"):
         response.close()
         raise OSError("redirected off https")
@@ -182,6 +192,34 @@ def listed_digest(manifest, name):
     if len(found) != 1 or DIGEST.fullmatch(found[0]) is None:
         raise Refused(f"The release's checksums.sha256 must name {name} exactly once." + NOTHING_RUN)
     return found[0]
+
+
+def gateway_archives(version, manifests):
+    """The gateway archives a package can install, each by the digest of the one checksum row that names it.
+
+    `manifests` holds the bytes of the release's two checksum manifests by name. Two gateways for four
+    targets make eight archives; a row's name is read as a package's installer reads it. No archive of
+    another target is downloaded: the rows are the release's own statement of their bytes.
+    """
+    rows = {}
+    for manifest in CHECKSUM_MANIFESTS:
+        for line in manifests[manifest].decode("ascii", "replace").splitlines():
+            row = line.split()
+            if len(row) == 2:
+                rows.setdefault(row[1].lstrip("*"), []).append(row[0])
+    archives = {}
+    for prefix in BINARIES.values():
+        for target in GATEWAY_TARGETS:
+            archive = f"{prefix}-{version}-{target}.tar.gz"
+            digests = rows.get(archive, [])
+            if len(digests) != 1 or DIGEST.fullmatch(digests[0]) is None:
+                raise Refused(f"The release's checksum manifests must name {archive} in exactly one row, by its "
+                              "SHA-256." + NOTHING_RUN)
+            archives[archive] = digests[0]
+    return {"format": GATEWAY_ARCHIVES_FORMAT, "version": version,
+            "source": {"release": f"{REPOSITORY}/releases/download/meta-v{version}",
+                       "manifests": list(CHECKSUM_MANIFESTS)},
+            "archives": dict(sorted(archives.items()))}
 
 
 def extract_member(archive, name, destination, limit):
@@ -267,10 +305,14 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         index = None
     if not isinstance(index, dict) or index.get("tag") != tag or index.get("version") != version:
         raise Refused("The release's index.json does not name this tag and version." + NOTHING_RUN)
+    listed = index.get("artifacts")
     checksums = (downloads / "checksums.sha256").read_bytes()
     binaries = {}
     for binary, prefix in BINARIES.items():
         archive = f"{prefix}-{version}-{TARGET}.tar.gz"
+        # The index carries no digests: it says what the release holds, the checksum manifest says which bytes.
+        if not isinstance(listed, list) or listed.count(archive) != 1:
+            raise Refused(f"The release's index.json must list {archive} exactly once." + NOTHING_RUN)
         expected = listed_digest(checksums, archive)
         size, digest = download(base + archive, downloads / archive, MAX_ARCHIVE_BYTES, open_url)
         if digest != expected:
@@ -280,6 +322,7 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         binaries[binary] = {"archive": archive, "url": base + archive, "archive_size": size,
                             "archive_sha256": digest, "size": member_size, "sha256": member_digest,
                             "archive_path": downloads / archive, "path": binaries_folder / binary}
+    gateways = gateway_archives(version, {name: (downloads / name).read_bytes() for name in CHECKSUM_MANIFESTS})
     download(INDEX.format(version=version), downloads / "index-record.json", MAX_INDEX_BYTES, open_url)
     wheel = index_wheel((downloads / "index-record.json").read_bytes(), version)
     if wheel["sha256"] != pins["wheel_sha256"]:
@@ -295,7 +338,7 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         raise Refused(f"Meta's and Core's tag of {version} do not name one release commit." + NOTHING_RUN)
     return {"tag": tag, "version": version, "target": TARGET, "release": f"{REPOSITORY}/releases/tag/{tag}",
             "commit": commits["meta"], "assets": assets, "manifests": {name: downloads / name for name in MANIFESTS},
-            "binaries": binaries, "wheel": wheel}
+            "binaries": binaries, "gateway_archives": gateways, "wheel": wheel}
 
 
 def clean_environment(environ=None):
@@ -345,9 +388,7 @@ class HostedSteps:
         live.export(team)
         team.chmod(0o755)
         live.run(team, logs, "team-install", ["bash", "install.sh", "--non-interactive"], 1200)
-        for binary, entry in inputs["binaries"].items():
-            if file_digest(team / ".bin" / binary) != entry["sha256"]:
-                raise Refused(f"install.sh installed another .bin/{binary} than the release binary checked here.")
+        require_installed_binaries(team, inputs["binaries"])
         live.use_placeholder_key(team)
         tool, release_tool = team / ".bin/meta_gateway", team / ".bin/meta_gateway.release"
         tool.rename(release_tool)
@@ -377,6 +418,17 @@ def file_digest(path):
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def require_installed_binaries(team, binaries):
+    """The package's own installer downloaded the release's binaries again: they are the ones checked here."""
+    for binary, entry in binaries.items():
+        try:
+            installed = file_digest(Path(team) / ".bin" / binary)
+        except OSError:
+            installed = None
+        if installed != entry["sha256"]:
+            raise Refused(f"install.sh installed another .bin/{binary} than the release binary checked here.")
 
 
 def runner_roots(work):
@@ -466,7 +518,9 @@ def record(tag, output, *, environ=None, installer=INSTALLER, pins=None, open_ur
     steps = HostedSteps() if steps is None else steps
     suffix = version.replace(".", "_")
     catalog_name = f"meta_model_catalog_{suffix}.json"
+    gateways_name = f"meta_gateway_archives_{suffix}.json"
     catalog_place = f"installer/launchkit/{catalog_name}"
+    gateways_place = f"installer/launchkit/{gateways_name}"
     fixture_place = f"installer/tests/fixtures/meta_release_{suffix}"
     with tempfile.TemporaryDirectory(prefix="meta-release-record-") as temporary:
         work = Path(temporary)
@@ -477,11 +531,20 @@ def record(tag, output, *, environ=None, installer=INSTALLER, pins=None, open_ur
         staged = work / "record"
         (staged / fixture_place / "storage-reports").mkdir(parents=True)
         (staged / catalog_place).parent.mkdir(parents=True)
+        (staged / gateways_place).write_text(
+            json.dumps(inputs["gateway_archives"], indent=2, ensure_ascii=True) + "\n")
+        # launchkit reads what is recorded of the pinned release from beside its own modules: the gateway
+        # archives and the catalog. Each is put there before the step that may read it, and what the tree
+        # held there before is what the record says.
+        states = {}
+
+        def beside_launchkit(place, name):
+            states[place] = tree_state(installer / "launchkit" / name, (staged / place).read_bytes())
+            shutil.copyfile(staged / place, installer / "launchkit" / name)
+
+        beside_launchkit(gateways_place, gateways_name)
         steps.catalog(inputs, work, staged / catalog_place, logs)
-        tree_catalog = installer / "launchkit" / catalog_name
-        states = {catalog_place: tree_state(tree_catalog, (staged / catalog_place).read_bytes())}
-        # The compiler reads the pinned release's catalog from beside its own module.
-        shutil.copyfile(staged / catalog_place, tree_catalog)
+        beside_launchkit(catalog_place, catalog_name)
         snapshot = steps.boot(inputs, work, logs)
         reports = storage_reports(inputs, snapshot, work, steps.tool)
         for name in MANIFESTS:

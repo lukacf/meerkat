@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a
+  `[&str; 5]`), and names the new key `near_notice` (see Added). Rust code
+  that writes the array type, takes the constant where an array is expected
+  or destructures it no longer compiles until it reads a `&[&str]`, and a
+  loop over the constant by value now yields `&&str` where it yielded
+  `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
+  added later changes the list and not the constant's type.
+
 ### Added
 
 - The gateway writes a line for each member its start leaves broken, with
@@ -72,6 +82,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
+
+- **A host can switch Meerkat's near-compaction notice off for its
+  members.** A member whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself can now declare `near_notice: false` in its
+  compaction policy: `runtime_options.compaction` of `rpc_gateway`, the
+  `compaction` key of `meta_gateway`, and
+  `UnifiedRuntimeBuilder::compaction` for a Rust host. No notice is given
+  then, and nothing else changes: members are offered `memory_handover` as
+  before, a recorded handover is carried through every compaction, and the
+  policy's other keys mean what they meant. A host that states the key in
+  the Meerkat host config its gateway starts from (`[compaction]
+  near_notice`, through `meerkat_config_path`, which the SDK builders set
+  with `meerkat_config` and `meerkatConfig`) is heard as well. Where both
+  are given, the switch is kept from the host config when the policy does
+  not state it; every other key is the policy's, as before (a policy
+  replaces the host config's `[compaction]` section, an empty policy
+  included, so a policy that states only `near_notice` resets the other
+  keys too). A policy that does not state the key, on a host config that
+  does not either, behaves as before. The key takes effect for the members
+  built after the gateway starts with it. It needs Meerkat Core of this
+  release. (#3507)
+
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -291,6 +324,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   again at a start that finds the member idle. A normal stop and start
   alone does not help. This stands on runs of a gateway built from the
   0.9.22 tag, after a normal stop. The repair is planned.
+
+### Upgrade notes
+
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
 
 ## [0.9.22] - 2026-12-10
 

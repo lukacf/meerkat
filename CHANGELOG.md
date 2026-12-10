@@ -235,20 +235,24 @@ them.
   stored, and the new registration still held the wait as running, so its
   next stored end took the job's end out of the row again: the end of an
   awaited job was acknowledged and then lost. Both removals now seal the
-  registry before the registration leaves and join its persistence worker
-  before the session can register again. A sealed registry keeps what it
-  held readable, stores nothing and refuses every change of an operation
-  (see Breaking). That also holds for a registry sealed by a durability
-  reload: inside a run that the reload is tearing down, a shell job call
-  (a start, or a status, list or cancel call that has an ended job's end
-  still to apply), `mob_wait_ready` and `await_job` can now be refused
-  where they were answered. A run that goes on belongs to a registration
-  that stands, whose registry is open, so none of its calls is answered
-  differently. A delivery that meets a registry that is no longer its
-  session's is not acknowledged on that registry's word. The stock
-  delivery hosts ask the runtime for the registry of the session's
-  registration now and tell the job's end to the wait held there, at most
-  three times (`JobAwaitDeliverySink::with_registration_now`, with the new
+  registry before the registration leaves, which takes its persistence
+  worker's producer, and wait for that worker to end before the session
+  can register again. A caller that drops an archive's lease release or
+  terminal convergence during that wait lets the session register sooner;
+  the worker has nothing left to write by then. A sealed registry keeps
+  what it held readable, stores nothing and refuses every change of an
+  operation (see Breaking). That also holds for a registry sealed by a
+  durability reload: inside a run that the reload is tearing down, a
+  shell job call (a start, or a status, list or cancel call that has an
+  ended job's end still to apply), `mob_wait_ready` and `await_job` can
+  now be refused where they were answered. A run that goes on belongs to
+  a registration that stands, whose registry is open, so none of its
+  calls is answered differently. A delivery that meets a registry that is
+  no longer its session's is not acknowledged on that registry's word.
+  The stock delivery hosts ask the runtime for the registry of the
+  session's registration now and tell the job's end to the wait held
+  there, at most three times
+  (`JobAwaitDeliverySink::with_registration_now`, with the new
   `SessionOperationsSource`). While the session shows no other registry, a
   delivery routed with an unregistered registration goes on as before,
   since an unregistered registry holds no running wait. One routed with a

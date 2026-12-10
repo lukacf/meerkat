@@ -37,6 +37,23 @@ them.
 
 ### Breaking
 
+- **Rust hosts that write `GeminiProviderTag` in full, or match it field by
+  field:** `meerkat_core::lifecycle::run_primitive::GeminiProviderTag` gains
+  the public field `resolved_thinking_level`, an
+  `Option<GeminiResolvedThinkingLevel>`: the request-local thinking level
+  that the provider-neutral `reasoning_effort` writes on one request's own
+  copy of the tag for `xhigh` on Gemini 4 Hydrogen (see Added). A struct
+  literal that names every field no longer compiles until it names the new
+  one (`resolved_thinking_level: None`) or ends in `..Default::default()`,
+  and a pattern that names every field needs the new one or `..`; a literal
+  or a pattern that already ends that way is unaffected. Nothing serialized
+  changes: the field is never written to a wire form, a stored form or a
+  schema, a serialized tag that names it is refused as an unknown field, and
+  `GeminiThinkingLevel` keeps its four values. A custom LLM client that
+  reports a generateContent route on the Gemini API or on Vertex AI is
+  handed the level in this field and is the one to send it as
+  `thinkingLevel`; a client that reports no route is never handed it.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -45,6 +62,19 @@ them.
   `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
   reason for a name the session already holds a load of from another source
   (see Fixed). The enum is in no wire schema and in no SDK type.
+
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` keep their signatures and return
+  the undrained runtime events oldest first, as before, but a driver now
+  keeps at most the newest 256 undrained events. With more than 256 events
+  undrained, a drain returns the newest 256 and the older ones are gone: a
+  caller that needs every event drains before more than 256 are undrained.
+  An operation of the driver that fails and rolls its state back still
+  removes the events it recorded; it does not bring back an event the bound
+  dropped in between. The doc comments of both methods state the bound.
+  Until now the record grew without bound for the life of a session, by
+  about 3 KiB a turn, and nothing in a stock host reads it.
 
 ### Added
 
@@ -56,6 +86,48 @@ them.
   written, and that, once the member host records again, the member's
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
+
+- Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
+  four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
+  default) and xhigh. A session, a turn or a mob profile that sets the
+  provider-neutral `reasoning_effort` to `xhigh` on that model is now sent
+  with `thinkingLevel: "xhigh"` on the Gemini API and on Vertex AI, and the
+  run reports the level as it reports any other. For Vertex AI the level is
+  documented for the model on Google Cloud's model page, while the API
+  reference's list of the field's values does not name it, and it is not
+  confirmed by a live request. If Google Cloud does not take the value, it
+  answers the request with an HTTP 400, which ends the turn as a provider
+  error that is not retried (`llm_failure`, `-32010` on JSON-RPC, with the
+  reason `llm_provider_error`, `provider_error_kind` `invalid_request` and
+  Google's message); choosing `high` avoids it. The level is chosen with
+  `reasoning_effort` only, on every surface that takes that setting (CLI,
+  JSON-RPC, REST, MCP, the Python, TypeScript and Web SDKs, mob profiles);
+  `models/catalog` lists it among the model's `reasoning_effort_levels`.
+  The Gemini `provider_tag` is not a way to choose it: its `thinking_level`
+  keeps the values `minimal`, `low`, `medium` and `high`, a tag that names
+  `xhigh` is still rejected when it is read, and the model's parameter
+  schema lists no `xhigh` for the tag. On the Code Assist backend, for
+  which Google publishes no thinking levels, `xhigh` on the model stays
+  refused as `unsupported_level` with `low`, `medium` and `high`. On GitHub
+  Copilot the level is never sent: the refusal's reason and list come from
+  the account's entry for the model, as for every level on that route
+  (`unsupported_level` with the levels the entry states among `low`,
+  `medium` and `high`; `supported_levels_unknown` or
+  `supported_levels_unavailable` when the entry states none or the
+  account's list is not loaded). A model fallback of a session at `xhigh`
+  skips a `gemini-4-hydrogen` target on either of those two routes. A turn
+  reasoning preference of `xhigh` is applied on the Gemini API and on
+  Vertex AI and recorded as not applied elsewhere. A turn that prefers
+  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
+  without it; the requests that follow on the target, in the same turn and
+  in later ones, are judged on the target's own route.
+  Nothing changes for a session that names no level (it sends no
+  thinking config, and the model thinks at its default) or for any other
+  Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
+  keeps `low`, `medium` and `high`. For Rust hosts,
+  `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
+  and `GoogleBackendKind::documents_extended_thinking_levels` are new in
+  `meerkat-core` (see Breaking for the tag's new field).
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -80,6 +152,10 @@ them.
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
+
+- Generated TLA `OperationSource` samples now include optional `realm_id`
+  and `job_id` fields used by recovery helpers, preserving existing sample
+  order and counts.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
@@ -291,6 +367,17 @@ them.
   as the entry above says), and on `held_by_another_source` the model
   should not retry the name. A session that had not loaded the name loads
   the other source's tool as usual.
+
+### Upgrade notes
+
+- Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
+  or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`
+  `xhigh` is a form the releases before this one read and refuse: on
+  Google's own routes they answer `unsupported_level` with `supported`
+  `low`, `medium` and `high` when such a session is created or resumed and
+  when such a member is built. Nothing stored changes shape, and nothing
+  needs converting: where a rollback must stay possible, set the level of
+  those sessions and profiles to `high`, or clear it, before rolling back.
 
 ## [0.9.22] - 2026-12-10
 

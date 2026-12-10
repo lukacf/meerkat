@@ -180,12 +180,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   While it is owed the member compacts every third model request, and a
   turn on a short conversation can fail with "compaction is irreducible at
   the configured retention".
-  One case of taking the threshold off leaves a member without a seat: a
-  member that is retired with no build composed for a successor (an agent
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
   placed on another host, a member that holds no session, a member whose
   session is kept in memory only, a composition whose session bridge does
-  not say whether a session outlives its member), whose seat after the
-  retire the host refuses to compose. It holds no seat until its next
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
   delivery wakes it. For that time a compaction call for the identity fails
   with nothing seated, a session kept in a store reads archived, and a
   gateway restart ends the mobs the session owns, as a restart between the

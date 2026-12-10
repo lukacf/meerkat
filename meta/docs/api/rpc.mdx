@@ -10135,15 +10135,18 @@ restart forgets that it is owed while the threshold stays on the seat. A
 `meta/compact_member` that completes clears the threshold, and for an agent
 the host's configuration declares so does `meta/respawn`.
 
-Two cases leave a member without a seat. The first is a member that is
-retired with no build composed for a successor, whichever rebuild asks: an
-agent placed on another host, a member that holds no session, a member whose
-session is kept in memory only, and a member of a composition whose session
-bridge does not say whether a session outlives its member. Its build is
-composed by the seat after the retire, so a host that refuses it then, or a
-seat Meerkat refuses, leaves the identity without a member until its next
+Two cases leave a member without a seat. The first is a member that was
+retired to take the threshold off and whose seat after the retire is not
+made. For a member that is retired with no build composed for a successor,
+whichever rebuild asks (an agent placed on another host, a member that holds
+no session, a member whose session is kept in memory only, and a member of a
+composition whose session bridge does not say whether a session outlives its
+member), the build is composed by the seat after the retire, so a host that
+refuses it then leaves the identity without a member until its next
 delivery. For every other agent the host's configuration declares the build
-is composed before the retire, and a host that refuses it costs no seat. The
+is composed before the retire, and a host that refuses it costs no seat. For
+either, a seat Meerkat refuses after the retire leaves the identity without
+a member in the same way. The
 second case is the last one above, where the wake seated nothing. In both
 the threshold is off, the answer is the plain failure, and the gateway logs
 a warning. While the member holds no seat, a

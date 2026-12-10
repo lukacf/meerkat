@@ -48,7 +48,6 @@ exports_files(
 
     [
         "src/artifacts.rs",
-        "src/render.rs",
     ],
 
     visibility = [
@@ -69,6 +68,8 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -99,6 +100,8 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = [
@@ -137,6 +140,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -191,6 +196,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -249,6 +256,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -307,6 +316,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -365,6 +376,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -423,6 +436,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -481,6 +496,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -544,6 +561,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -604,6 +623,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -666,6 +687,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",
@@ -728,6 +751,8 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "src/artifacts.rs",
+        "src/artifacts_tests.rs",
     ] + [
         "//crates/meerkat-machine-kernels:src/generated/meerkat.rs",
         "//crates/meerkat-machine-kernels:src/generated/mob.rs",

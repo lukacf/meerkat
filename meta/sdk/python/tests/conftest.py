@@ -60,6 +60,12 @@ _GATEWAY_CASES = {
         "test_python_agent_memory_imports_legacy_markdown_and_forgets",
         "test_python_agent_memory_defaults_to_sqlite_store",
     ),
+    "test_decision_presentations_real_gateway.py": (
+        "test_a_presentation_given_as_a_mapping_is_recorded_by_the_gateway",
+        "test_a_typed_presentation_built_from_the_rendering_is_recorded_by_the_gateway",
+        "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
+        "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
+    ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
         "test_an_apply_and_the_read_say_that_this_run_declared_the_table",
@@ -72,7 +78,8 @@ _GATEWAY_CASES = {
 
 def pytest_addoption(parser):
     parser.addoption("--require-gateway-cases", action="store_true",
-                     help="Require all named memory and work-order cases against META_GATEWAY_BIN")
+                     help="Require all named memory, decision presentation and work-order cases "
+                          "against META_GATEWAY_BIN")
 
 
 def pytest_configure(config):

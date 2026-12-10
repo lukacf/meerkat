@@ -34,90 +34,129 @@ pub(crate) fn render_machine_guard_prefix_admission(
     actual_companion: &str,
     actual_cfg: &str,
 ) -> Result<Option<MachineGuardPrefixAdmission>, CompositionTlaError> {
-    use super::guard_prefix_domains::DomainResolver;
+    CanonicalGuardPrefixInputs::new(schema)?.admit(actual_model, actual_companion, actual_cfg)
+}
 
-    let canonical = render_machine_verification_artifacts(schema)?;
-    if actual_model != canonical.model || actual_companion != canonical.exclusivity_model {
-        return Ok(None);
+/// One invocation's canonical inputs, inseparable from the schema that rendered them.
+/// No shared or persistent cache: every admission still creates fresh proof state.
+pub(crate) struct CanonicalGuardPrefixInputs<'a> {
+    schema: &'a MachineSchema,
+    canonical: MachineVerificationArtifacts,
+}
+
+impl<'a> CanonicalGuardPrefixInputs<'a> {
+    pub(crate) fn new(schema: &'a MachineSchema) -> Result<Self, CompositionTlaError> {
+        Ok(Self {
+            schema,
+            canonical: render_machine_verification_artifacts(schema)?,
+        })
     }
-    let profile = if actual_cfg == canonical.exclusivity_ci_cfg {
-        "ci"
-    } else if actual_cfg == canonical.exclusivity_deep_cfg {
-        "deep"
-    } else {
-        return Ok(None);
-    };
-    let mut compiler = MachineTlaCompiler::new(schema);
-    let mut resolver = DomainResolver::new(actual_model, actual_cfg);
-    let mut transitions = BTreeMap::new();
-    for transition in &schema.transitions {
-        let binding_types = compiler.binding_type_map(transition);
-        let forced = transition_forced_bool_literals(transition, &binding_types);
-        let mut domains = Vec::new();
-        let admitted = transition.on.bindings().iter().all(|binding| {
-            let Some(ty) = binding_types.get(binding.as_str()) else {
-                return false;
-            };
-            let Some(expected) = guard_prefix_domain_kind(ty, &compiler.named_bindings) else {
-                return false;
-            };
-            let mut domain = compiler.binding_domain_for_binding(
-                trigger_input_variant(transition),
-                binding.as_str(),
-                ty,
-            );
-            if !forced.contains_key(binding.as_str())
-                && transition_uses_tlc_representative_payload(schema, transition)
-            {
-                domain = tlc_representative_domain(domain);
-            }
-            let Some(proved) = resolver.resolve(&domain) else {
-                return false;
-            };
-            if !proved.nonempty || !guard_prefix_kind_matches(&proved.kind, &expected) {
-                return false;
-            }
-            // These checks remain after the quantifiers in the emitted action.
-            // Only a proved-true membership can be crossed by an early guard.
-            if let Some(value) = forced.get(binding.as_str())
-                && proved.bool_values & if *value { 2 } else { 1 } == 0
-            {
-                return false;
-            }
-            domains.push(domain);
-            true
-        });
-        if admitted {
-            compiler
-                .guard_prefix_admitted
-                .insert(transition.name.to_string());
-            compiler.guard_binding_orders.insert(
-                transition.name.to_string(),
-                compiler.dependency_binding_order(transition),
-            );
-            if compiler.guard_prefix_cuts(transition).is_empty() {
+
+    pub(crate) fn matches(
+        &self,
+        model: &str,
+        companion: &str,
+        ci_config: &str,
+        deep_config: &str,
+    ) -> bool {
+        self.canonical.model == model
+            && self.canonical.exclusivity_model == companion
+            && self.canonical.exclusivity_ci_cfg == ci_config
+            && self.canonical.exclusivity_deep_cfg == deep_config
+    }
+
+    pub(crate) fn admit(
+        &self,
+        actual_model: &str,
+        actual_companion: &str,
+        actual_cfg: &str,
+    ) -> Result<Option<MachineGuardPrefixAdmission>, CompositionTlaError> {
+        use super::guard_prefix_domains::DomainResolver;
+
+        let schema = self.schema;
+        let canonical = &self.canonical;
+        if actual_model != canonical.model || actual_companion != canonical.exclusivity_model {
+            return Ok(None);
+        }
+        let profile = if actual_cfg == canonical.exclusivity_ci_cfg {
+            "ci"
+        } else if actual_cfg == canonical.exclusivity_deep_cfg {
+            "deep"
+        } else {
+            return Ok(None);
+        };
+        let mut compiler = MachineTlaCompiler::new(schema);
+        let mut resolver = DomainResolver::new(actual_model, actual_cfg);
+        let mut transitions = BTreeMap::new();
+        for transition in &schema.transitions {
+            let binding_types = compiler.binding_type_map(transition);
+            let forced = transition_forced_bool_literals(transition, &binding_types);
+            let mut domains = Vec::new();
+            let admitted = transition.on.bindings().iter().all(|binding| {
+                let Some(ty) = binding_types.get(binding.as_str()) else {
+                    return false;
+                };
+                let Some(expected) = guard_prefix_domain_kind(ty, &compiler.named_bindings) else {
+                    return false;
+                };
+                let mut domain = compiler.binding_domain_for_binding(
+                    trigger_input_variant(transition),
+                    binding.as_str(),
+                    ty,
+                );
+                if !forced.contains_key(binding.as_str())
+                    && transition_uses_tlc_representative_payload(schema, transition)
+                {
+                    domain = tlc_representative_domain(domain);
+                }
+                let Some(proved) = resolver.resolve(&domain) else {
+                    return false;
+                };
+                if !proved.nonempty || !guard_prefix_kind_matches(&proved.kind, &expected) {
+                    return false;
+                }
+                // These checks remain after the quantifiers in the emitted action.
+                // Only a proved-true membership can be crossed by an early guard.
+                if let Some(value) = forced.get(binding.as_str())
+                    && proved.bool_values & if *value { 2 } else { 1 } == 0
+                {
+                    return false;
+                }
+                domains.push(domain);
+                true
+            });
+            if admitted {
                 compiler
                     .guard_prefix_admitted
-                    .remove(transition.name.as_str());
-                compiler
-                    .guard_binding_orders
-                    .remove(transition.name.as_str());
-            } else {
-                transitions.insert(transition.name.to_string(), domains);
+                    .insert(transition.name.to_string());
+                compiler.guard_binding_orders.insert(
+                    transition.name.to_string(),
+                    compiler.dependency_binding_order(transition),
+                );
+                if compiler.guard_prefix_cuts(transition).is_empty() {
+                    compiler
+                        .guard_prefix_admitted
+                        .remove(transition.name.as_str());
+                    compiler
+                        .guard_binding_orders
+                        .remove(transition.name.as_str());
+                } else {
+                    transitions.insert(transition.name.to_string(), domains);
+                }
             }
         }
+        if transitions.is_empty() {
+            return Ok(None);
+        }
+        let names = ExclusivityNames::new(schema, actual_model);
+        Ok(Some(MachineGuardPrefixAdmission {
+            model: compiler.render_exclusivity(&names)?,
+            profile,
+            transitions,
+            domain_recipes: resolver.used_recipes,
+            binding_orders: compiler.guard_binding_orders.clone(),
+        }))
     }
-    if transitions.is_empty() {
-        return Ok(None);
-    }
-    let names = ExclusivityNames::new(schema, actual_model);
-    Ok(Some(MachineGuardPrefixAdmission {
-        model: compiler.render_exclusivity(&names)?,
-        profile,
-        transitions,
-        domain_recipes: resolver.used_recipes,
-        binding_orders: compiler.guard_binding_orders.clone(),
-    }))
 }
 
 fn guard_prefix_domain_kind(

@@ -3,9 +3,6 @@
 
 #[cfg(feature = "machine-authority")]
 mod private_machine_codegen;
-#[cfg(all(test, feature = "machine-authority"))]
-#[path = "private_machine_render_tests.rs"]
-mod render;
 
 pub mod audit_generated_headers;
 pub mod authority_language;

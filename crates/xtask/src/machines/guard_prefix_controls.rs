@@ -33,7 +33,7 @@ fn x_is_zero() -> Expr {
 
 /// The successor stores BOTH payload values. Graph comparison therefore detects
 /// changed domains, argument order, dropped bindings and altered updates.
-fn fixture() -> MachineSchema {
+pub(super) fn fixture() -> MachineSchema {
     let mut schema = dsl_schedule_lifecycle_machine();
     schema.machine = MachineId::parse("GuardPrefixProbeMachine").expect("machine");
     schema.tlc_model = None;

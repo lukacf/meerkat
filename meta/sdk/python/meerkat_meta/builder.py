@@ -9,13 +9,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
-from ._transport import PersistentTransport
+from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
 from .errors import GatewayStartupCleanupError, GatewayTransportConflictError, RpcError
 from .identity_first_models import IdentityBootstrapMode, RoleMigrationDeclaration
 from .live import ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig
 from .models import AuthBindingRef, NativeRealm, ToolArtifactRef
 
 _log = logging.getLogger("meerkat_meta")
+
+# The shortest console log retention a gateway takes: one hour.
+CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000
 
 if TYPE_CHECKING:
     # Named by the annotation of `MetaBuilder.build`, which imports it when
@@ -36,6 +39,7 @@ class MetaBuilderConfig:
     runtime_store: Any | None = None
     console_read_only: bool | None = None
     console_list_nested_mobs: bool | None = None
+    console_log_retention_ms: int | None = None
     console_fetch_timeout_ms: int | None = None
     console_require_app_auth: bool | None = None
     console_config_path: str | None = None
@@ -102,6 +106,10 @@ class MetaBuilderConfig:
     experimental_live_config: ExperimentalLiveGatewayConfig | None = None
     openai_live_config: OpenAiLiveGatewayConfig | None = None
     console_voice_config: OpenAiLiveGatewayConfig | None = None
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing. Last, so that it moves no earlier field's place.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
 
 
 class MetaBuilder:
@@ -1026,6 +1034,32 @@ class MetaBuilder:
         self._config.console_list_nested_mobs = bool(listed)
         return self
 
+    def console_log(self, *, retention_ms: int) -> MetaBuilder:
+        """Declare how long the console log keeps the frames retention removes.
+
+        Emitted as ``runtime_options.console_log = {"retention_ms": N}``, a
+        whole number of milliseconds, at least 3600000 (one hour). The
+        gateway then removes, at its start and every hour, the console log's
+        frames older than that from the old end of the log, and keeps the
+        frames a person looks back for however old they are: send records,
+        private replies, agent lifecycle records, app locators and the
+        record of each removal. Without this call nothing is sent and the
+        console log keeps every frame. A gateway older than the option
+        refuses the launch as an unsupported runtime option. Mirrors the
+        TypeScript builder's ``consoleLog``.
+        """
+        if isinstance(retention_ms, bool) or not isinstance(retention_ms, int):
+            raise ValueError(
+                "console_log retention_ms must be a whole number of milliseconds"
+            )
+        if retention_ms < CONSOLE_LOG_MIN_RETENTION_MS:
+            raise ValueError(
+                "console_log retention_ms must be at least "
+                f"{CONSOLE_LOG_MIN_RETENTION_MS} (one hour)"
+            )
+        self._config.console_log_retention_ms = retention_ms
+        return self
+
     def console_auth_required(self, required: bool) -> MetaBuilder:
         """Set whether console routes require app authentication.
 
@@ -1222,7 +1256,10 @@ class MetaBuilder:
         exiting, or the reader failing. Set a deadline only when the host has
         its own startup budget: running out raises
         ``InitOutcomeUnknownError``, because the gateway may already have
-        changed native state, and the gateway is asked to shut down.
+        changed native state, and the gateway is asked to shut down. The
+        deadline is noticed on the event loop that runs ``connect()``: if
+        that loop is busy when it passes, an init that has settled by the
+        time the loop is free again is reported as it settled.
         """
         if seconds is not None and (
             isinstance(seconds, bool)
@@ -1232,6 +1269,48 @@ class MetaBuilder:
         ):
             raise ValueError("init_deadline must be a positive finite number of seconds or None")
         self._config.init_deadline = None if seconds is None else float(seconds)
+        return self
+
+    def on_init_progress(
+        self, handler: Callable[[InitProgress], None] | None
+    ) -> MetaBuilder:
+        """Observe the gateway's startup phases while ``connect()`` waits.
+
+        A gateway that accepted ``meta/init`` names each startup phase as it
+        enters it (``storage`` ... ``restore`` ... ``serve``, and ``cleanup``
+        before a failed settlement). ``handler`` is called once per phase
+        with an :class:`InitProgress` (``init_id`` and ``phase``, as the
+        gateway sent them), in the gateway's order, on the event loop that
+        runs ``connect()``. Every call happens before ``connect()`` returns
+        or raises, and none after it::
+
+            def started(progress: InitProgress) -> None:
+                print(f"gateway: {progress.phase}")
+
+            rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
+
+        If the wait ends with ``InitOutcomeUnknownError``, the error's
+        ``last_phase`` is the last phase the handler was given.
+
+        The handler only observes. Its return value is ignored; an exception
+        it raises is logged as a warning and dropped, and the init goes on.
+        It must be a plain function: a coroutine function, or an object whose
+        ``__call__`` is one, is refused, since nothing would await it, and a
+        coroutine that a plain function returns is closed without running,
+        with a warning. ``None`` removes it. An older gateway that answers
+        ``meta/init`` with one final response sends no phases, so the handler
+        is never called.
+
+        Keep it short. The gateway asks for no answer to a progress line, so
+        it never waits for the handler itself. A handler that blocks does
+        hold up the event loop it runs on, which also runs the provider
+        callbacks the gateway makes during startup (one that arrives
+        meanwhile starts only when the handler returns, while the gateway's
+        bound on it keeps running) and notices ``init_deadline`` (a deadline
+        that passes meanwhile is noticed when the handler returns, and an
+        init that has settled by then is reported as it settled).
+        """
+        self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self
 
     def modules(self, module_specs: list[dict[str, Any]]) -> MetaBuilder:

@@ -6505,6 +6505,200 @@ mod scoped_tool_grants {
         }
     }
 
+    /// A host's tools with an exact catalog, for the discovery rows below:
+    /// each may wait behind the deferred catalog, or none does.
+    struct DeskTools {
+        tools: Arc<[Arc<ToolDef>]>,
+        may_wait: bool,
+    }
+
+    impl DeskTools {
+        fn source() -> meerkat_core::types::ToolProvenance {
+            meerkat_core::types::ToolProvenance {
+                kind: meerkat_core::types::ToolSourceKind::Callback,
+                source_id: "order-desk-host".into(),
+                artifact: None,
+            }
+        }
+
+        fn of(names: &[&str], may_wait: bool) -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(Self {
+                tools: names
+                    .iter()
+                    .map(|name| {
+                        let mut tool = ToolDef::new(
+                            *name,
+                            format!("{name} of the order desk"),
+                            json!({"type": "object"}),
+                        );
+                        tool.provenance = Some(Self::source());
+                        Arc::new(tool)
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                may_wait,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for DeskTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+            meerkat_core::ToolCatalogCapabilities {
+                exact_catalog: true,
+                may_require_catalog_control_plane: false,
+            }
+        }
+
+        fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+            self.tools
+                .iter()
+                .map(|tool| {
+                    if self.may_wait {
+                        meerkat_core::ToolCatalogEntry::session_deferred(
+                            Arc::clone(tool),
+                            true,
+                            Self::source(),
+                        )
+                    } else {
+                        meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }
+
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            Err(ToolError::not_found(call.name))
+        }
+    }
+
+    const GATED: &str = "orders_refund";
+
+    /// A runtime-backed build whose gate names one of a host's four
+    /// deferrable tools and whose host states `discovery`. Before a grant,
+    /// the tools in `beside` are offered (the choice is in force), those in
+    /// `waiting` are not, and the gated tool is not offered either: the
+    /// session's filters hide a gated name before they look at whether it
+    /// may wait. A grant then opens it, and it is offered without a load.
+    async fn a_gated_tool_is_offered_only_once_a_grant_opens_it(
+        label: &str,
+        discovery: meerkat_core::ToolDiscovery,
+        beside: &[&str],
+        waiting: &[&str],
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session = Session::new();
+        let session_id = session.id().clone();
+        let mut build = gated_runtime_build(
+            &machine,
+            session,
+            meerkat_core::SessionBuildIntent::Mint,
+            Some(GrantGatedTools::default().with_tool(GATED)),
+        )
+        .await;
+        // One external tool that never waits gives the build a base with an
+        // exact catalog; the four that may wait are the host's own. Four, so
+        // that two are left behind the catalog when two are pinned: the
+        // catalog does not defer a single small tool.
+        build.external_tools = Some(DeskTools::of(&["desk_status"], false));
+        build.host_tools = Some(DeskTools::of(
+            &["orders_lookup", GATED, "stock_count", "stock_reserve"],
+            true,
+        ));
+        build.tool_discovery = discovery;
+        let RuntimeBuildModeGrants(grants) = RuntimeBuildModeGrants::of(&build);
+        let agent = temp_factory(&temp)
+            .build_agent(build, &Config::default())
+            .await
+            .expect("a gated build with a discovery choice builds");
+
+        let (base, visible) = names(&agent);
+        assert!(
+            base.iter().any(|name| name == GATED),
+            "{label}: the gated tool is mounted: {base:?}"
+        );
+        for name in beside {
+            assert!(
+                visible.contains(*name),
+                "{label}: {name} is offered, so the choice is in force: {visible:?}"
+            );
+        }
+        for name in waiting {
+            assert!(
+                !visible.contains(*name),
+                "{label}: {name} waits: {visible:?}"
+            );
+        }
+        assert!(
+            !visible.contains(GATED),
+            "{label}: the gated tool is not offered while its gate is closed: {visible:?}"
+        );
+
+        machine
+            .grant_tool(
+                ToolGrantRequest {
+                    subject: ToolGrantSubject::session(session_id),
+                    target: ToolGrantTarget::Tool {
+                        name: ToolName::from(GATED),
+                    },
+                    issuer: ToolGrantIssuer::operator(),
+                    reason: None,
+                    window: ToolGrantWindow::For(std::time::Duration::from_mins(10)),
+                    run_scope: None,
+                },
+                None,
+            )
+            .await
+            .expect("grant");
+        let view = GatedToolView::new(BTreeSet::from([ToolName::from(GATED)]), BTreeMap::new());
+        let open = grants.open_names(&view, None).await.expect("grants read");
+        agent
+            .tool_scope()
+            .apply_tool_grant_open_set(open.into_inner().into_iter().collect())
+            .expect("the open set applies");
+        let (_, visible) = names(&agent);
+        assert!(
+            visible.contains(GATED),
+            "{label}: the grant opens it, and it is offered without a load: {visible:?}"
+        );
+    }
+
+    /// Tool discovery opens no gate: a gated tool that the build's host pins
+    /// inline is offered only once a grant opens it, while the pinned tool
+    /// beside it that has no gate is offered from the start.
+    #[tokio::test]
+    async fn a_pinned_gated_tool_is_offered_only_once_a_grant_opens_it() {
+        let mut pinned = meerkat_core::ToolDiscovery::default();
+        pinned.inline.insert(GATED);
+        pinned.inline.insert("orders_lookup");
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "pinned",
+            pinned,
+            &["orders_lookup"],
+            &["stock_count", "stock_reserve"],
+        )
+        .await;
+    }
+
+    /// The same under mode `inline`: every tool that has no gate is offered
+    /// from the start, and the gated tool only once a grant opens it.
+    #[tokio::test]
+    async fn a_gated_tool_under_mode_inline_is_offered_only_once_a_grant_opens_it() {
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "mode inline",
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Inline)),
+            &["orders_lookup", "stock_count", "stock_reserve"],
+            &[],
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn explicit_disable_and_grant_gate_conflict_fails_typed() {
         let temp = tempfile::tempdir().unwrap();

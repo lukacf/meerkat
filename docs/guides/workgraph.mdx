@@ -303,7 +303,7 @@ schedule that fires its deadline.
 
 **Version note for bare agent names.** In 0.9.21 a deadline wake owed to
 an item holder named only by an agent name stayed `owed`, even after a
-restart. On main after 0.9.21, the host can resolve that name to one eligible
+restart. In 0.9.22, the host can resolve that name to one eligible
 member in the mob that owns the realm, within seven days of the deadline.
 A host without a name resolver cannot deliver it. On upgrade, the same rule
 applies to wakes already owed: a recent one can arrive late. Check the
@@ -331,11 +331,15 @@ What you receive when the wait ends:
   the host wakes the member of that mob the name names, if it can name it
   within seven days after the deadline. The claim decides who the holder
   is: the member the claim names is woken, not the member that made the
-  call. A name no member of that mob has, and a member of another mob, are
-  not woken: such a wake ends as `undeliverable` seven days after the
-  deadline. Where a mob host states which members it wakes as holders, a
-  name or a member owner key that names none of them is not woken and ends
-  in the same way. A holder that is a principal or a label is not woken
+  call. A claim that names the session of a mob member names that member:
+  the host reads whose session it is from its own record of the session,
+  and wakes the member, in the realm of its mob, in the session the member
+  is in then. A name no member of that mob has, and a member of another
+  mob, are not woken: such a wake ends as `undeliverable` seven days after
+  the deadline. Where a mob host states which members it wakes as holders,
+  a name, a member owner key or the key of a member's session that names
+  none of them is not woken and ends in the same way. A holder that is a
+  principal or a label is not woken
   either, and its wake stays `owed`. If the work still matters when your
   deadline wake
   comes, read the wait with `workgraph_wait_status`, and ask the holder

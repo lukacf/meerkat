@@ -9451,6 +9451,8 @@ fn registered_runtime_authority_from_converged_record_id(
         .live_bridge_recovery()
         .restore_into(&mut recovered_state)
         .map_err(|reason| RuntimeDriverError::RecoveryCorruption { reason })?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::recovery_candidate_test_support::transform_candidate(session_id, &mut recovered_state);
     authority =
         crate::meerkat_machine::dsl::MeerkatMachineAuthority::recover_from_state(recovered_state)
             .map_err(|error| RuntimeDriverError::RecoveryCorruption {

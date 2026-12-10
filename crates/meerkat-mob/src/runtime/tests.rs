@@ -55,6 +55,10 @@ mod member_wake_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod operation_owner_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_handover;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_resume;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;
@@ -65,7 +69,11 @@ mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod readiness_bound_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod released_member_wake;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod remote_turn_and_unreadable_record_restart;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod respawn_abandonment_replay_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -96,6 +104,8 @@ mod store_owned_identity_rows;
 /// before and after that session's end, as this tree behaves today.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod survivor_dispatch_doors_today;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod tool_discovery_carry_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -1914,6 +1924,8 @@ struct CreateSessionRecord {
     /// The build's mob operator authority, once the member build hook has
     /// run.
     mob_tool_authority_context: Option<meerkat_core::service::MobToolAuthorityContext>,
+    /// The build's tool discovery choice.
+    tool_discovery: meerkat_core::ToolDiscovery,
 }
 
 /// A host's member build hook: it edits a create request before the session
@@ -2009,6 +2021,20 @@ fn test_resume_authority_from_atomic_snapshot(
     Ok(SessionResumeAuthority {
         observation: Some(observation),
     })
+}
+
+/// The refusal a session service gives a create past its session limit, as
+/// the service's own registry makes it: a registry of one place, taken once
+/// and asked again.
+fn session_limit_refusal() -> SessionError {
+    let registry = meerkat_session::staged_registry::StagedSessionRegistry::bounded(1);
+    let _taken = registry
+        .reserve_capacity()
+        .expect("the registry's one place is free");
+    match registry.reserve_capacity() {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("a full registry refuses the next place"),
+    }
 }
 
 /// The rejection a persistent owner issues for a session that is archived
@@ -3461,6 +3487,12 @@ impl MockSessionService {
     /// session) fail with the session error `make` builds.
     async fn fail_session_mints_with(&self, make: fn() -> SessionError) {
         *self.create_mint_fail_error.write().await = Some(make);
+    }
+
+    /// Let creates that mint a new session succeed again
+    /// ([`Self::fail_session_mints_with`]).
+    async fn stop_failing_session_mints(&self) {
+        *self.create_mint_fail_error.write().await = None;
     }
     /// as the facade reports a provider credential its build could not get:
     /// the typed provider-auth session error of `kind`.
@@ -5224,6 +5256,11 @@ impl MockSessionService {
                     .build
                     .as_ref()
                     .and_then(|build| build.mob_tool_authority_context.clone()),
+                tool_discovery: req
+                    .build
+                    .as_ref()
+                    .map(|build| build.tool_discovery.clone())
+                    .unwrap_or_default(),
             });
 
         let mcp_server_names: Vec<String> = req
@@ -9813,6 +9850,7 @@ fn sample_definition() -> MobDefinition {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec![],
                 mcp_servers: vec![],
                 rust_bundles: vec![],
@@ -29880,6 +29918,7 @@ async fn a_mounted_rust_bundle_carries_its_identity_into_a_witnessed_ceiling() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -29995,6 +30034,7 @@ async fn a_rust_bundle_keeps_a_tools_explicit_owner() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -30161,6 +30201,7 @@ async fn a_live_rust_bundle_attributes_tools_it_adds_later() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -30408,6 +30449,7 @@ async fn profile_tools_mcp_allowlist_scopes_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30486,6 +30528,7 @@ async fn profile_tools_mcp_empty_passes_all_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30527,6 +30570,7 @@ async fn profile_tools_mob_true_grants_operator_dispatcher_without_persisted_aut
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30575,6 +30619,7 @@ async fn profile_tools_mob_false_keeps_operator_dispatcher_off() {
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30628,6 +30673,7 @@ async fn profile_tools_mob_true_rejects_deserialized_operator_authority_projecti
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30656,6 +30702,7 @@ async fn test_visible_mob_operator_reads_still_require_exact_scope() {
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30705,6 +30752,7 @@ async fn test_visible_mob_operator_tools_deny_before_arg_validation_when_scope_m
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30753,6 +30801,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members. ---
     let denied_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30802,6 +30851,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members then admits and yields an empty batch. ---
     let allowed_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30880,6 +30930,7 @@ async fn forker_without_manage_scope_observes_and_retires_only_its_own_children(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30998,6 +31049,7 @@ async fn forker_force_cancels_only_running_members_it_owns() {
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -31100,6 +31152,7 @@ async fn owned_member_tool_dispatcher(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -33624,6 +33677,7 @@ async fn test_visible_mob_operator_tools_emit_identity_native_member_payloads() 
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -69848,6 +69902,151 @@ async fn test_plain_text_step_output_can_skip_json_parsing() {
         }),
         "completed start ledger entry should persist plain-text output in the canonical aggregate shape"
     );
+}
+
+/// A member that answers a JSON step with text in which an object uses a
+/// key that begins with `$serde_json::private::` gets the step's output
+/// fault, the one malformed JSON gets: the run fails, the fault names the
+/// namespace, and the run record holds no value with such a key and reads
+/// back.
+#[tokio::test]
+async fn a_json_step_output_with_a_key_the_json_layer_reserves_is_the_steps_output_fault() {
+    // The dollar sign as a `u` escape, built here so that this file holds no
+    // such escape itself.
+    let escaped_dollar = ["\\", "u", "0024"].concat();
+    for (case, answer) in [
+        (
+            "the key behind another key",
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "the key behind another key, its first character written as an escape",
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+        ),
+        (
+            "the key behind another key inside an array",
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                .to_string(),
+        ),
+        (
+            "another key of the namespace inside a code fence",
+            "```json\n{\"item\":\"private-notes\",\"$serde_json::private::Other\":1}\n```"
+                .to_string(),
+        ),
+        // The JSON layer reads an object whose one key is its own key for
+        // raw values as the JSON that key's string holds: the text is the
+        // fault, not that JSON.
+        (
+            "the key alone, its string JSON",
+            r#"{"$serde_json::private::RawValue":"{\"approved\":true}"}"#.to_string(),
+        ),
+        (
+            "the key alone in a nested object, inside a code fence",
+            "```json\n{\"verdict\":{\"$serde_json::private::RawValue\":\"{\\\"approved\\\":true}\"}}\n```"
+                .to_string(),
+        ),
+        (
+            "the key first with another key",
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+        ),
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "reserved-key-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(&answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(
+            terminal.status,
+            MobRunStatus::Failed,
+            "{case}: the step has an output fault; its ledger holds {:?}",
+            terminal.step_ledger
+        );
+        assert!(
+            terminal.failure_ledger.iter().any(|entry| {
+                entry.reason.contains("malformed JSON output")
+                    && entry
+                        .reason
+                        .contains("a key that begins with `$serde_json::private::`")
+            }),
+            "{case}: the step's output fault names the namespace: {:?}",
+            terminal.failure_ledger
+        );
+
+        let written = serde_json::to_string(&terminal).expect("the run record is written");
+        let read_back: serde_json::Value = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record reads back: {error}"));
+        assert!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&read_back).is_none(),
+            "{case}: the run record holds no value with such a key: {written}"
+        );
+        let _: crate::run::MobRun = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record decodes: {error}"));
+    }
+}
+
+/// A JSON step output that only resembles such a key is taken as before:
+/// shorter prefixes of the namespace, another case, and the key's text
+/// inside a string value.
+#[tokio::test]
+async fn a_json_step_output_that_only_resembles_a_reserved_key_is_taken() {
+    for answer in [
+        r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+        r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+        r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "resembling-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(terminal.status, MobRunStatus::Completed, "{answer}");
+        let value: serde_json::Value = serde_json::from_str(answer).expect("the answer is JSON");
+        assert!(
+            terminal.step_ledger.iter().any(|entry| {
+                entry.step_id == "start"
+                    && entry.status == StepRunStatus::Completed
+                    && entry.output == Some(serde_json::json!({ "w-1": value }))
+            }),
+            "{answer}: the output is kept as the member wrote it: {:?}",
+            terminal.step_ledger
+        );
+    }
 }
 
 #[tokio::test]
@@ -109939,6 +110138,7 @@ mod member_history;
 mod member_instruction_gates;
 /// A member's recorded progress, read without the actor, and the lane limits.
 mod member_recorded_progress;
+mod operator_catalog_discovery;
 /// Operator-instruction target records on a dormant member's session over a
 /// host-store realm: recorded store-only, without a wake.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

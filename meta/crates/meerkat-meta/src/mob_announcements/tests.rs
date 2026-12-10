@@ -11985,6 +11985,51 @@ fn a_version_two_store_unlike_the_frozen_one_is_refused() {
     );
 }
 
+/// A candidate launch makes no mob announcement store. Over a state
+/// directory that holds none it is given a store in memory, which answers
+/// as an empty store and leaves the directory as it was. The launch that
+/// speaks for its composition makes the database there, and a candidate
+/// then opens that database as every launch does.
+#[tokio::test]
+async fn a_candidate_launch_makes_no_announcement_store_where_the_directory_holds_none() {
+    use super::storage::{StateDirectoryStore, open_state_directory_store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mob_announcements.sqlite3");
+    let names_in_the_directory = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (candidate, kept) = open_state_directory_store(path.clone(), false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::InMemoryOfACandidate);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+    assert!(candidate.lineage().await.unwrap().is_empty());
+    assert!(candidate.backlogs(16).await.unwrap().is_empty());
+    drop(candidate);
+    assert_eq!(
+        names_in_the_directory(),
+        Vec::<String>::new(),
+        "a candidate launch made nothing in the directory"
+    );
+
+    // The control: the launch that speaks for its composition makes the
+    // database.
+    let (speaking, kept) = open_state_directory_store(path.clone(), true).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    drop(speaking);
+    assert!(path.exists(), "the launch that speaks made the database");
+
+    // A candidate opens a database that is there.
+    let (candidate, kept) = open_state_directory_store(path, false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Announcement sources through the store and the service.
 // ---------------------------------------------------------------------------

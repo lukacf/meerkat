@@ -1423,6 +1423,9 @@ mod live_context_preparation;
 mod llm_reconfigure;
 mod mcp_attachment;
 mod mcp_observation;
+/// Scoped fault injection at the real cold-recovery candidate boundary.
+#[cfg(any(test, feature = "test-support"))]
+pub mod recovery_candidate_test_support;
 pub use mcp_observation::McpObservationRefusal;
 mod admitted_original;
 pub use admitted_original::{
@@ -16390,3 +16393,6 @@ impl Drop for LiveChannelCloseInFlightGuard {
         self.registry.ended.notify_waiters();
     }
 }
+
+#[cfg(all(test, feature = "sqlite-store"))]
+mod supervisor_rotation_durable_recovery_tests;

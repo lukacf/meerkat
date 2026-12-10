@@ -305,7 +305,10 @@ space_reading() {
 # reads them: the smoke and the checks before it read the staged copies. The
 # readings above measured why (Nightly run 46215863656): 47 per-crate
 # directories of 82655 MiB beside 25 MiB of staged archives, 2308 MiB free
-# when the smoke started, and the smoke ended for lack of space.
+# when the smoke started, and the smoke ended for lack of space. Each crate's
+# build output is by now removed as its archive is written
+# (drop_own_package_build below), so what is left here is the archives and
+# whatever such a removal left behind.
 #
 # What is removed is one directory, the one this run created for them under
 # its own temporary directory, and only when all of this holds: the caller
@@ -326,7 +329,7 @@ space_reading() {
 # the status its checks give it.
 drop_own_package_targets() {
     if [[ -z "$own_target_root" ]]; then
-        echo "package build directories: kept (they are in the caller's CARGO_TARGET_DIR, which this check never removes from)"
+        echo "package build directories: kept (they are in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
         return 0
     fi
     if [[ -z "$tmp_dir" || ! -d "$tmp_dir" || "$own_target_root" != "$tmp_dir/targets" ||
@@ -338,6 +341,53 @@ drop_own_package_targets() {
         echo "package build directories: removed before the link smoke (this run's own, under its temporary directory)"
     else
         echo "package build directories: could not all be removed; the link smoke runs beside what is left"
+    fi
+    return 0
+}
+
+# Removes one crate's package build output as soon as its archive is written,
+# when the per-crate directories are this run's own. The checks after the
+# last package build read each crate's archive and nothing else of its
+# directory, and the build output of every release crate does not fit beside
+# each other on a hosted runner: Nightly run 47021155144 (2026-12-03) ended
+# its last package build with "No space left on device", with 366 MiB free of
+# 147718 MiB and 84596 MiB in the 47 per-crate directories, and run
+# 46796249279 the night before passed with 1430 MiB left.
+#
+# What is removed is every entry of the crate's own directory but `package`,
+# and every entry of `package` but the crate's archives: the build output,
+# the unpacked sources the package build compiled, and the link into the
+# checkout (as a link: `rm -rf` follows none). What stays is the archive.
+# Only when all of this holds, as for the removal before the link smoke: the
+# caller named no CARGO_TARGET_DIR, the per-crate directories are exactly
+# "targets" under this run's `mktemp -d` directory, and the crate's directory
+# is a directory of its own name there, not a symbolic link (through a link
+# the second step below would reach the directory the link names). With a
+# caller's CARGO_TARGET_DIR this removal does not run: a persistent target
+# keeps its build output for the next run.
+#
+# It runs after a package build that passed. The removal decides nothing:
+# when something is still there afterwards it prints one line for the crate
+# (no path), and the package result stands.
+drop_own_package_build() {
+    local crate="$1" target_dir="$2" left=""
+    [[ -n "$OWN_TARGET_ROOT" && -n "$RUN_TMP_DIR" && -d "$RUN_TMP_DIR" &&
+        "$OWN_TARGET_ROOT" == "$RUN_TMP_DIR/targets" && "$TARGET_ROOT" == "$OWN_TARGET_ROOT" &&
+        ! -L "$OWN_TARGET_ROOT" && -d "$OWN_TARGET_ROOT" ]] || return 0
+    [[ -n "$crate" && "$crate" != */* && "$crate" != .* && "$target_dir" == "$OWN_TARGET_ROOT/$crate" &&
+        ! -L "$target_dir" && -d "$target_dir" ]] || return 0
+    find "$target_dir" -mindepth 1 -maxdepth 1 ! -name package -exec rm -rf -- {} + || true
+    if [[ -d "$target_dir/package" && ! -L "$target_dir/package" ]]; then
+        find "$target_dir/package" -mindepth 1 -maxdepth 1 \
+            ! \( -type f -name "$crate-[0-9]*.crate" \) -exec rm -rf -- {} + || true
+    fi
+    left="$(find "$target_dir" -mindepth 1 -maxdepth 1 ! -name package -print -quit 2>/dev/null)" || left=""
+    if [[ -z "$left" && -d "$target_dir/package" && ! -L "$target_dir/package" ]]; then
+        left="$(find "$target_dir/package" -mindepth 1 -maxdepth 1 \
+            ! \( -type f -name "$crate-[0-9]*.crate" \) -print -quit 2>/dev/null)" || left=""
+    fi
+    if [[ -n "$left" ]]; then
+        printf '  %-34sBUILD OUTPUT NOT ALL REMOVED\n' "$crate"
     fi
     return 0
 }
@@ -362,19 +412,36 @@ run_package() {
         CARGO_TARGET_DIR="$target_dir" RUST_LANE_ID="$lane_id" \
             "$CARGO" package -p "$crate" --locked --allow-dirty --config "$cfg" > "$log_file" 2>&1; then
         printf '%s:ok\n' "$crate" > "$result_file"
+        drop_own_package_build "$crate" "$target_dir"
     else
         printf '%s:fail\n' "$crate" > "$result_file"
     fi
 }
 
+# What the package jobs' own shells read of this one.
+OWN_TARGET_ROOT="$own_target_root"
+RUN_TMP_DIR="$tmp_dir"
 export ROOT
 export CARGO
 export LOG_DIR
 export TARGET_ROOT
 export LANE_PREFIX
+export OWN_TARGET_ROOT
+export RUN_TMP_DIR
+export -f drop_own_package_build
 export -f run_package
 
 space_reading "packaging start"
+
+# Whose the build output is, said once before the first package build (the
+# per-crate removal itself says nothing unless something is left).
+if [[ -z "$own_target_root" ]]; then
+    echo "package build output: kept (it is in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
+elif [[ "$own_target_root" == "$tmp_dir/targets" && "$TARGET_ROOT" == "$own_target_root" ]]; then
+    echo "package build output: each crate's is removed once its archive is written (this run's own, under its temporary directory)"
+else
+    echo "package build output: kept (not this run's own temporary directory)"
+fi
 
 # $1 expands in the child shell.
 # shellcheck disable=SC2016

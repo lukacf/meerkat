@@ -46,6 +46,10 @@ mod provenance_search_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_store_revision_tests;
 mod query_error;
+mod retention;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod retention_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
@@ -103,6 +107,11 @@ use crate::unified_runtime::{ConsoleEventStore, UnifiedRuntime};
 
 pub use query_error::{ConsoleTimelineQueryError, ConsoleTimelineQueryResult};
 pub(crate) use query_error::{OperationServesTheDefaultMobAlone, StoreServesTheDefaultMobAlone};
+pub use retention::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+    retention_keeps,
+};
 pub(crate) use send_recovery::{
     ConsoleSendRecovery, INTERACTIVE_SEND_READ_BOUND, NativeSendObservation, ScopedReservation,
     SendDispatchClaim, governed_delivery_key, governed_input_id,
@@ -443,6 +452,10 @@ struct AggregatorInner {
     /// first read, and again only after its entry is dropped, and kept
     /// current by [`append_frame`] (see [`last_activity`]).
     last_activity: Arc<last_activity::LastActivityCache>,
+    /// The retention the host declared for this console log, shared with
+    /// every policy view (see [`retention`]). A log that declares none
+    /// keeps every frame.
+    log_retention: Arc<retention::LogRetentionState>,
     /// Test seam: replaces the runtime's admission evidence for sends.
     #[cfg(test)]
     send_admission_override: std::sync::Mutex<Option<Arc<dyn send_recovery::SendAdmissionReader>>>,
@@ -1602,6 +1615,7 @@ impl MetaConsoleAggregator {
                     delta_compaction::StreamedBlocks::default(),
                 )),
                 last_activity: Arc::new(last_activity::LastActivityCache::default()),
+                log_retention: Arc::new(retention::LogRetentionState::default()),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
             }),
@@ -1733,6 +1747,7 @@ impl MetaConsoleAggregator {
                 send_dispatch_claims: owner.send_dispatch_claims.clone(),
                 streamed_blocks: owner.streamed_blocks.clone(),
                 last_activity: owner.last_activity.clone(),
+                log_retention: owner.log_retention.clone(),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
             }),
@@ -3635,7 +3650,17 @@ impl MetaConsoleAggregator {
             .projection_owner
             .as_deref()
             .unwrap_or(&self.inner);
-        owner.last_activity.clear(owner.store.as_ref()).await?;
+        {
+            // A step of a retention run and this clear take turns, and the
+            // clear counts itself before it empties the log. So a run the
+            // clear overtakes ends without touching the log that follows,
+            // and the next run walks from the old end, whether the clear
+            // then completes, fails or is dropped part-way: no cursor a run
+            // kept names a frame of the log that follows.
+            let _turn = owner.log_retention.turn().await;
+            owner.log_retention.log_cleared();
+            owner.last_activity.clear(owner.store.as_ref()).await?;
+        }
         owner
             .notice_observations
             .lock()
@@ -11075,6 +11100,10 @@ where
             }
             break;
         }
+        // A log that declares a retention stores no removable transcript row
+        // older than its cutoff: a run removed such a row, or will remove
+        // it, and the session still holds the message.
+        let history_cutoff_ms = retention::history_cutoff_ms(&inner, current_time_ms());
         for (idx, message) in messages.iter().enumerate() {
             let absolute_offset = base_offset + idx;
             let frames = frames_from_session_history_message_with_namespace(
@@ -11097,6 +11126,11 @@ where
                 // history holds the message; the call, its arguments and its
                 // outcome stand in this member's own frames.
                 if frame.identity != record.identity {
+                    continue;
+                }
+                if history_cutoff_ms.is_some_and(|cutoff| frame.timestamp_ms < cutoff)
+                    && !retention::retention_keeps_kind(&frame.kind, Some(&frame.source.kind))
+                {
                     continue;
                 }
                 // The frame is of the registration's own mob: stamped

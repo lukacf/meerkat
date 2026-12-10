@@ -18,7 +18,7 @@ use crate::private_owners::{
 
 /// Whether `met` comes to hold ([`eventually`]); `what` is printed when it
 /// never does.
-async fn comes(what: &str, met: impl Fn() -> bool) -> bool {
+pub(super) async fn comes(what: &str, met: impl Fn() -> bool) -> bool {
     let came = eventually(|| {
         let met = met();
         async move { met.then_some(()) }
@@ -59,7 +59,7 @@ async fn journal_followed(launch: &Launch, probe: &str) {
 /// mob's journal hands an end over in line, so while this follower holds
 /// one the reader shows the record no later row of the journal. It keeps
 /// the member of every end it is handed.
-struct HeldReader {
+pub(super) struct HeldReader {
     at: &'static str,
     reached: tokio::sync::Notify,
     released: tokio::sync::Semaphore,
@@ -81,7 +81,7 @@ impl PrivateMemberEndFollower for HeldReader {
 impl HeldReader {
     /// Installed over `launch`: its reader will be held at the end of the
     /// member `at`.
-    async fn at(launch: &Launch, at: &'static str) -> Arc<Self> {
+    pub(super) async fn at(launch: &Launch, at: &'static str) -> Arc<Self> {
         let reader = Arc::new(Self {
             at,
             reached: tokio::sync::Notify::new(),
@@ -97,7 +97,7 @@ impl HeldReader {
     }
 
     /// Whether the reader comes to be held.
-    async fn holds(&self) -> bool {
+    pub(super) async fn holds(&self) -> bool {
         tokio::time::timeout(NEVER, self.reached.notified())
             .await
             .is_ok()
@@ -115,7 +115,7 @@ impl HeldReader {
 
     /// Release the reader, and wait until it has followed the journal as
     /// far as a member seated under `probe` now.
-    async fn release(&self, launch: &Launch, probe: &str) {
+    pub(super) async fn release(&self, launch: &Launch, probe: &str) {
         self.released.add_permits(64);
         journal_followed(launch, probe).await;
     }
@@ -139,7 +139,7 @@ async fn seat_shared(launch: &Launch, name: &str) -> bool {
 
 /// The host seats an ephemeral member private to a person under `name`:
 /// whether it did.
-async fn seat_private(launch: &Launch, name: &str) -> bool {
+pub(super) async fn seat_private(launch: &Launch, name: &str) -> bool {
     let seated = launch
         .mob()
         .handle()
@@ -153,7 +153,7 @@ async fn seat_private(launch: &Launch, name: &str) -> bool {
 
 /// The host retires `name`, and the roster stops holding it: whether both
 /// came.
-async fn ends(launch: &Launch, name: &str) -> bool {
+pub(super) async fn ends(launch: &Launch, name: &str) -> bool {
     let retired = launch.retire(name).await;
     if let Err(unsettled) = &retired {
         eprintln!("ROW: the retirement of {name} did not end: {unsettled:?}");
@@ -893,8 +893,9 @@ async fn a_fire_is_kept_while_the_journal_cannot_be_read_and_answered_once_it_ca
 }
 
 /// One read of a mob's journal for a fire takes a bounded number of rows.
-/// Where more rows than that lie between the newest seating the record has
-/// noted under the name and the member that holds it now, the fire is kept:
+/// Where more rows than that lie between the row up to which the launch's
+/// reader has shown the record the journal and the member that holds the
+/// name now, the fire is kept:
 /// nothing is delivered to the later member, and the schedule is neither
 /// ended nor dropped. The read goes on from where it stopped at the next
 /// ask, and the fire is then answered as before: it ends the schedule as
@@ -1268,9 +1269,11 @@ async fn record_of(journal: &Rows) -> crate::private_owners::PrivateOwners {
 /// How far the record has read a name's seatings, against the generation a
 /// roster holds a member at. It has not read that far where the newest
 /// seating it noted is of an earlier generation, a move of the member where
-/// it sits counted. It has where it noted that generation or a later one,
-/// and nothing says it has not where it noted no seating under the name or
-/// the newest seating's row carried no generation.
+/// it sits counted, and where it noted no seating under the name at all:
+/// the roster holds a member there, so the journal holds that member's
+/// seating. It has where it noted that generation or a later one, and
+/// nothing says it has not where the newest seating's row carried no
+/// generation.
 #[tokio::test]
 async fn the_record_tells_whether_it_has_read_up_to_the_member_a_roster_holds() {
     use crate::private_owners::HolderStep;
@@ -1289,8 +1292,13 @@ async fn the_record_tells_whether_it_has_read_up_to_the_member_a_roster_holds() 
     };
 
     assert!(
-        !not_read_up_to(vec![], 1).await,
-        "no seating is noted under the name: nothing says a row is still to be read"
+        not_read_up_to(vec![], 1).await,
+        "nothing is noted under the name a roster holds a member under: that member's \
+         seating is a row the record has not read"
+    );
+    assert!(
+        not_read_up_to(vec![HolderStep::Retired], 1).await,
+        "an end alone is noted under the name: no seating is, so the member's is unread"
     );
     assert!(
         !not_read_up_to(vec![seated_at(Some(0))], 0).await,
@@ -1484,6 +1492,191 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
         *without.asked_from.lock().unwrap(),
         vec![1, 2, 2],
         "the next read for the name starts at the cursor the last one reached"
+    );
+}
+
+/// A seating private to a person, of an ephemeral member.
+fn seated_privately() -> crate::private_owners::HolderStep {
+    crate::private_owners::HolderStep::Seated {
+        owner: Some("console-caller:v1:aa".to_owned()),
+        ephemeral: true,
+        seated_as: crate::private_owners::SeatedAs::default(),
+        generation: Some(meerkat_mob::Generation::new(0)),
+    }
+}
+
+/// A read of a journal on for a name to the journal's end, which is what a
+/// reader asks for that finds no member under the name. It notes what the
+/// journal holds of the name past what the record was shown, a seating and
+/// an end alike, also under a name the record has noted nothing under, and
+/// nothing of another name. Every call asks the journal: nothing but a call
+/// says where it ends. It takes a bounded number of pages at a call and goes
+/// on from where it stopped at the next, and it fails as the journal fails.
+#[tokio::test]
+async fn a_read_of_the_journal_on_to_its_end_notes_a_seating_and_an_end_the_record_was_not_shown() {
+    use crate::private_owners::{HolderStep, HolderThen, ReadOn};
+
+    const NAME: &str = "desk";
+    const OTHER: &str = "mark";
+
+    // The record was shown the journal's first row alone: nothing is noted
+    // under the name, whose private member was seated and has ended since.
+    // Another name's private member has ended since as well.
+    let journal = Rows::of(
+        512,
+        vec![
+            (OTHER, seated_privately()),
+            (NAME, seated_privately()),
+            (NAME, HolderStep::Retired),
+            (OTHER, HolderStep::Retired),
+        ],
+    );
+    // A moment between the private member's seating and its end, by the
+    // times the rows carry, and one after the other name's seating.
+    let while_seated = 250;
+    let while_the_other_was_seated = 150;
+    let owners = record_of(&journal.first(1)).await;
+    assert!(
+        !owners.name_seatings().contains_key(NAME),
+        "the record has noted nothing under the name"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::NoEndedPrivateMember,
+        "asked as it stands, the record knows no private member under the name"
+    );
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&journal, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::Read),
+        "the journal is read on to its end"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::EndedPrivateMember,
+        "the seating and the end the journal holds are noted: the record says an ended \
+         private member held the name then"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, OTHER, while_the_other_was_seated),
+        HolderThen::NoEndedPrivateMember,
+        "nothing is noted of another name: the end of its member, which the journal holds \
+         too, is not"
+    );
+    let noted = owners.name_seatings_noted();
+    assert_eq!(
+        *journal.asked_from.lock().unwrap(),
+        vec![0, 4],
+        "a name with nothing noted under it is read from the journal's first row here (the \
+         journal names no mob, so no mark is kept for it), up to the journal's end"
+    );
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&journal, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::Read)
+    );
+    assert_eq!(
+        (
+            journal.asked_from.lock().unwrap()[2..].to_vec(),
+            owners.name_seatings_noted()
+        ),
+        (vec![4], noted),
+        "the next read asks the journal again, from where the last one ended, and notes \
+         nothing where the journal gained nothing"
+    );
+
+    // The record was shown the private member's seating, and not its end.
+    let owners = record_of(&journal.first(2)).await;
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::NoEndedPrivateMember,
+        "the record has not seen the private member end"
+    );
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&journal, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::Read)
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::EndedPrivateMember,
+        "the end the journal holds is noted"
+    );
+    assert_eq!(
+        *journal.asked_from.lock().unwrap().last().unwrap(),
+        4,
+        "the read ended where the journal ends"
+    );
+
+    // One row to a page: a call takes four pages, the next goes on.
+    let long = Rows::of(
+        1,
+        vec![
+            (NAME, seated_privately()),
+            (OTHER, seated_at(Some(0))),
+            (OTHER, HolderStep::Retired),
+            (OTHER, seated_at(Some(1))),
+            (OTHER, HolderStep::Retired),
+            (NAME, HolderStep::Retired),
+        ],
+    );
+    // By the times those rows carry: after the seating, before the end.
+    let while_seated = 150;
+    let owners = record_of(&long.first(1)).await;
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&long, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::More),
+        "more rows before the journal's end than one read takes: the read is not done"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::NoEndedPrivateMember,
+        "the end lies past the pages the first call took"
+    );
+    assert_eq!(*long.asked_from.lock().unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&long, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::Read),
+        "the next call goes on from where the first stopped, to the journal's end"
+    );
+    assert_eq!(*long.asked_from.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, while_seated),
+        HolderThen::EndedPrivateMember
+    );
+
+    // A journal that fails, then answers.
+    let owners = record_of(&journal.first(2)).await;
+    owners.fail_reads_on_in_tests(1);
+    assert!(
+        owners
+            .read_on_to_the_end_in_tests(&journal, UNIT_MOB, NAME)
+            .await
+            .is_err(),
+        "a journal that cannot be read fails the read"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, 250),
+        HolderThen::NoEndedPrivateMember,
+        "nothing is noted by the read that failed"
+    );
+    assert_eq!(
+        owners
+            .read_on_to_the_end_in_tests(&journal, UNIT_MOB, NAME)
+            .await,
+        Ok(ReadOn::Read),
+        "the read after the failed one is the journal's own"
+    );
+    assert_eq!(
+        owners.holder_then(UNIT_MOB, NAME, 250),
+        HolderThen::EndedPrivateMember
     );
 }
 

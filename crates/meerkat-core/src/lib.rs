@@ -206,6 +206,7 @@ mod tool_arguments_refusal;
 pub mod tool_bundle;
 pub mod tool_catalog;
 pub mod tool_consequence_policy;
+pub mod tool_discovery;
 pub mod tool_execution;
 pub mod tool_execution_policy;
 pub mod tool_grant;
@@ -590,7 +591,9 @@ pub use reasoning_effort::{
     UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
     supported_reasoning_levels,
 };
-pub use reserved_json_key::ReservedJsonKey;
+pub use reserved_json_key::{
+    JsonEntryFault, JsonEntryWalk, MAX_JSON_NESTING, RESERVED_JSON_KEY_NAMESPACE,
+};
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
     LlmRetrySchedule, MIN_MODEL_STREAM_INACTIVITY_TIMEOUT, RetryPolicy, select_retry_delay,
@@ -771,6 +774,7 @@ pub use tool_consequence_policy::{
     ToolConsequenceObservationOutcome, ToolConsequenceObserver, ToolConsequencePolicyRegistry,
     ToolConsequencePolicySnapshot, ToolConsequenceRequest, ToolConsequenceVerdict,
 };
+pub use tool_discovery::{ToolDiscovery, ToolDiscoveryMode};
 pub use tool_execution::{
     BuiltinToolOperation, CatalogOperation, CoreDispatchDeadline, DeadlineChainError,
     DeadlineChainExtensionError, DetachedToolExecutionPolicy, EphemeralToolBindingFingerprint,

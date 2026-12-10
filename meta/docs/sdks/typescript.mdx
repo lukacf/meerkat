@@ -367,7 +367,7 @@ and `decisionsDecide(decisionId, {approve, presentedDigest, reason,
 attestation})`. Each resolves to the gateway's result object.
 
 ```typescript
-import { Meta } from "@rkat/meta-sdk";
+import { DecisionPresentation, Meta } from "@rkat/meta-sdk";
 
 const rt = await Meta.builder()
   .mob("config/mob.toml")
@@ -402,14 +402,12 @@ await mob.decisionsDecide(decisionId, {
     scope: "chat-session-1",
     eventRef: "chat:event-1",
     observedAtMs,
-    presentation: {
-      audience: { kind: "approver", approver_id: decision.approver_id },
-      subject_digest: subjectDigest,
-      parts_shown: rendering.parts,
-      channel_ref: "chat:owners",
-      message_ref: "chat:message-1",
-      at_ms: shownAtMs,
-    },
+    presentation: DecisionPresentation.fromRendering(rendering, {
+      audience: { kind: "approver", approverId: decision.approver_id },
+      channelRef: "chat:owners",
+      messageRef: "chat:message-1",
+      atMs: shownAtMs,
+    }),
   },
 });
 ```
@@ -418,12 +416,80 @@ The approver map of `config/access.toml` lists `U123` on the `chat` ingress
 for the decision's approver id. An attested decide is accepted only for a
 decision that was presented to its approver: by the `presentation` the
 attestation carries, as here; by one recorded before with
-`decisionsPresent(decisionId, presentation)`, which takes the same object;
+`decisionsPresent(decisionId, presentation)`, which takes the same value;
 or by the gateway's own showing to the stdio operator (its `presented`
 notice), where the approver map lists the operator for that approver id.
-With none of these, the decide is refused `presentation_incomplete`. The
-keys of a presentation are the gateway's own (snake_case) and are listed
-under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+With none of these, the decide is refused `presentation_incomplete`.
+
+### Typed presentations
+
+A `DecisionPresentation` says what the host showed. It is built from a
+`DecisionPresentationOptions` object in camelCase: the `audience`
+(`{ kind: "approver", approverId }` or `{ kind: "reviewer", reviewer }`), the
+`subjectDigest`, the `partsShown` (each `{ index, count, partDigest }`), the
+`channelRef`, the `messageRef` and the time `atMs`, with the two options
+`maxPartBytes` and `link` (`{ reference, servedDigest }`), which are left out
+of the request when they are not given or `null`. `toDict()` returns the
+request object the gateway reads, in the gateway's own snake_case names; they
+are listed under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+
+`DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+messageRef, atMs, link })` builds the presentation of a rendering that was
+shown whole, from the answer of `decisionsRendering`. The answer's
+`subject_digest`, its `max_part_bytes` and its `parts` are carried over as
+they are, and none of the three is taken beside the answer, so they cannot
+disagree with what was read. It adds nothing to the answer: one that holds no
+part builds a presentation that shows none. For a summary that showed no
+part, build the presentation with the constructor, `partsShown: []` and its
+`link`.
+
+The typed value is checked when it is built, before anything is sent, and
+cannot be changed afterwards. Each fault is a `TypeError` whose message
+begins with the member at fault as a camelCase path from the presentation,
+such as `partsShown[0].partDigest`; for a value `fromRendering` read it is
+the answer's own member under `rendering`, such as
+`rendering.parts[1].part_digest`. Refused are a member that is missing,
+unknown or of the wrong type; an integer outside the range the request
+carries; a digest that is not `sha256:` and 64 lowercase hex digits; an empty
+`approverId`, `reviewer`, `channelRef`, `messageRef` or link `reference` (a
+text of spaces is not empty); and a `maxPartBytes` of `0`.
+
+A time above 2^53 - 1 milliseconds (`Number.MAX_SAFE_INTEGER`) cannot be
+given as a number, so `atMs` stops there. That is the bound of a JavaScript
+number, not a rule of the gateway; the Python form takes the gateway's whole
+range.
+
+Everything else is the gateway's to say, and it answers with an `RpcError`
+(`-32602`). The length and the characters of a text, and the form of a
+reviewer's principal key, are refused with no `data` and a message such as
+`invalid decision request: invalid reference`. A presentation that does not
+count for the held decision (another audience, another digest, parts that are
+not the rendering's, a time of `0`) is refused with the decision's own
+refusal in the error's data:
+
+```typescript
+import { RpcError } from "@rkat/meta-sdk";
+
+type Refused = { kind?: string; decision_refusal?: { kind: string } };
+
+try {
+  await mob.decisionsPresent(decisionId, presentation);
+} catch (error) {
+  const data = error instanceof RpcError ? (error.data as Refused | undefined) : undefined;
+  if (data?.kind !== "decision_refused") throw error;
+  console.log(data.decision_refusal?.kind); // presentation_incomplete, wrong_audience, ...
+}
+```
+
+A record in the gateway's own request shape is accepted as before by
+`decisionsPresent` and as a `DecisionAttestation`'s `presentation`. It is
+sent as it is, with none of these checks. The calls take the typed path for
+an instance of `DecisionPresentation` only: a camelCase object that was not
+passed through its constructor is such a record, and the gateway refuses its
+members. `DecisionAttestation.presentation` is therefore a
+`DecisionPresentation` or a record: code that reads it back from an
+attestation it built narrows it first (`presentation instanceof
+DecisionPresentation`).
 
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
@@ -494,8 +560,9 @@ and is not the identity's generation.
 any other value; unset, the gateway's 16 applies. Set it well above the
 number of agent sessions (members, helpers and scheduled runs included) that
 can be in a turn, or built and waiting for their first turn, at one moment:
-past it a member's first wake leaves the member broken, and a live member's
-turn is dropped. See
+past it a start leaves members broken, a send that wakes a member is refused
+for a retry (from 0.9.22; up to 0.9.21 it left the member broken), and a
+live member's turn is dropped. See
 [Session limit](/reference/configuration#session-limit).
 
 ## Waiting for a turn
@@ -549,7 +616,7 @@ retiring or deleted identity, or gateway shutdown) rejects with the typed
 
 ## Token usage on completion events
 
-The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+The typed `usage` fields below are in Meta 0.9.22. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
 
 The `usage` of `run_completed` is the session's total to date, not this
 run's share, and the `usage` of `turn_completed` is one model call's
@@ -997,7 +1064,8 @@ return another id, and clearing the field changes nothing: the build stays on
 the session it was given. Leave it as it arrived unless the build is to
 resume a session. A builder can leave `additionalInstructions` empty when
 `resumeSessionId` is set: a resumed build ignores them, and the gateway logs
-a warning each time they are returned.
+a warning each time they are returned. To update the existing conversation instead, see
+[Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation).
 
 ## Durable detached tools
 
@@ -1082,10 +1150,15 @@ key; its type is `ToolDiscovery`.
   that may wait are two or more, or together hold 160 bytes of name,
   description and schema. One short opted-in tool is sent with every
   request.
-- **A member whose profile mounts the mob tools has no deferred catalog.**
-  With `mob = true` under the profile's `tools`, the member is sent every
-  tool with every request, opted in or not, and is offered no
-  `tool_catalog_search`.
+- **Mob members opt in through their profile.** A member whose profile
+  mounts the mob tools has no deferred catalog unless its
+  `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+  Without that profile setting it is sent every permitted tool with every
+  request, even when a callback tool is marked for deferred discovery, and
+  is offered no `tool_catalog_search`. With the profile setting, eligible
+  MCP tools and callbacks can wait under the thresholds above; permitted
+  mob and comms tools stay inline. Deferred discovery for Meta announcement
+  tools and remote/upcall members is not supported in 0.9.22.
 - **A build decides.** The catalog's two control tools are composed when a
   member is built. A live member that was built while none of its tools
   could wait is sent a tool that opts in later with every request, until
@@ -1244,11 +1317,11 @@ could not be stored, the record write stands and the result's
 `reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
 [RPC reference](/api/rpc#review-by-times) lists the tokens).
 
-A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. On main after 0.9.21, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. In 0.9.22, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
 
-On main after 0.9.21, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
+In 0.9.22, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).
 
-On main after 0.9.21, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
+In 0.9.22, who decides the steward's promotion gates and how long one stays open is `agentMemory({ steward: { promotionGate: { requestedApprover: "archivist", approvalTimeoutMs: 1_800_000 } } })`, and `handle.pendingAgentMemoryPromotions({ realm })` lists the promotions that wait, each with its gate (`requestedApprover`, `deadlineAtMs`), the steward's rationale and the source whole. The texts are untrusted content: show them as data. See [Promotion gates](/concepts/memory#promotion-gates).
 
 ## Type definitions
 
@@ -1428,6 +1501,130 @@ export interface RosterContext {
   readonly previousIdentities: readonly string[];
 }
 ```
+
+## Member hosts
+
+A mob can place agents on other machines, each running a member host
+(`rkat mob host`; see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+A handle binds, lists and revokes the member hosts of its mob while the mob
+runs: the mob is not recreated, and its agents keep their sessions.
+
+```typescript
+import { readFileSync } from "node:fs";
+
+const mob = rt.mobHandle();                // or rt.mob(mobId)
+
+// The file the member host wrote (rkat mob host --descriptor-out). It holds
+// the host's one-time bootstrap token: read it when you bind, keep no copy.
+const descriptor = JSON.parse(readFileSync("worker-west.host.json", "utf8"));
+const bound = await mob.bindHost(descriptor);
+console.log(bound.hostId, bound.capabilities.engineVersion);
+
+for (const host of await mob.hosts()) {
+  console.log(host.hostId, host.bindPhase, host.materializedMemberCount);
+}
+
+const revoked = await mob.revokeHost(bound.hostId);
+console.log(revoked.releasedMembers);      // the agents the host ended
+```
+
+| Method | Resolves | Description |
+|--------|----------|-------------|
+| `hosts()` | `MobHostStatus[]` | The member hosts the mob tracks (`meta/mob_hosts/list`): one entry for each host a bind was started for. Asks no host anything and changes nothing. A mob no host was bound to answers an empty array |
+| `bindHost(descriptor)` | `MobBindHostResult` | Bind a member host (`meta/mob_hosts/bind`). `descriptor` is the object of the host's binding descriptor file. The result's `hostId` is the `placement` of an agent to be placed on the host, with the host's declared `capabilities` and the binding's `authorityEpoch` |
+| `revokeHost(hostId)` | `MobRevokeHostResult` | Revoke a member host (`meta/mob_hosts/revoke`). A bound host is told first and ends the agents the mob placed on it; `releasedMembers` names them, and their placement stays recorded. A host that is only `requested` is cleared without a word to any host |
+
+A `MobHostStatus` has `hostId`, `bindPhase` (`"bound"` or `"requested"`;
+`bound` is true for the first) and `materializedMemberCount`. A bound host
+also has `endpoint`, `authorityEpoch` and `capabilities` (a
+`MobHostCapabilities`: the protocol range, the engine version and what the
+host can run), and once the mob has observed it `controlReachability`,
+`lastSeenMs` and `freshnessReason`. A requested host, whose bind is open,
+was refused or is unfinished, has `null` for all of them.
+
+- **The token.** The descriptor holds the host's one-time bootstrap token.
+  The SDK sends it once, in the bind request, and keeps nothing of it: no
+  property, no cache, no log line, and no error quotes it. An argument that
+  is not an object (the file's text, for one) is refused with a `TypeError`
+  that quotes nothing. The host writes a new descriptor once a bind has used
+  its token, so read the file again for a later bind.
+- **Access.** The calls reach what the gateway's own connection may already
+  do with the mob and no more. What the mob answers rejects with the
+  `RpcError` the gateway answered, with the mob's code, data and message. A
+  candidate launch refuses `bindHost` and `revokeHost` with
+  `AnnouncementRefusedError` (`-32047`, `kind` `candidate_launch`) and still
+  answers `hosts()`. The Console serves none of the three.
+- **A refusal changes nothing on the host, and the mob keeps running.** Its
+  agents and their sessions are as they were. Read `code` and `data`:
+  - `-32026` with `data` `{host: hostId}`: the request made no connection to
+    the host's address, and nothing was sent. After a bind the host is
+    listed as `requested` until `revokeHost` clears it; bind again once the
+    host listens, with the descriptor it then holds, or with the descriptor
+    that names the right address. After a revoke the host stays `bound` and
+    the revoke is owed: a bind of that host is refused until it has gone
+    through, so send the same `revokeHost` again once the host serves
+    again. A gateway that is started again sends the owed revoke itself,
+    and tries again while nothing takes a connection at the host's address
+    (started while the host is down, it still lists it `bound`, with the
+    revoke still owed).
+  - `-32026` with `data` `{timeout_ms}` and no host: the mob could not send
+    the request within its wait. Nothing was sent, and the mob holds what it
+    holds after the refusal above.
+  - `-32602` with no data, for a bind the host rejected: the token is not
+    the host's or was already used, or another mob of the same id holds the
+    host. The host is listed as `requested`; `revokeHost` clears it.
+  - `-32028`: the host has since ended the binding the mob's `requested`
+    entry was made against. `revokeHost` the entry, then bind again.
+  - Binding a host that is already bound to this mob answers the same
+    binding.
+- **Waits.** The gateway waits for the member host before it answers, so the
+  transport waits at least 90 seconds for a bind and 150 for a revoke (and
+  its own request timeout when that is longer). The mob takes no other
+  command while it waits: a `send` to a member is answered only when the
+  bind or the revoke has ended, and `hosts()`, the roster and the status
+  still answer. A caller whose wait ends first reads `hosts()` to learn what
+  the mob holds.
+- **An outcome that is not known** is not a refusal. When the host's address
+  took a bind or a revoke and no usable answer came, the call rejects with
+  `MobHostOutcomeUncertainError` (an `RpcError`, `-32602`): `command` is
+  `"bind_host"` or `"revoke_host"`, `hostId` names the host and
+  `actorStopped` is `true`. The mob's actor has stopped: `hosts()` and
+  `listMembers()` still answer, sends and host changes are refused, and
+  `shutdown()` rejects because the gateway cannot complete its own. Start
+  the gateway again. After a bind the mob runs, the host is listed as
+  `requested`, and a bind of the same host at the same address, with the
+  descriptor it holds now, settles it. After a revoke the gateway sends the
+  revoke again itself: once the host answers it, the host leaves the
+  listing; while nothing listens at the host's address, the mob runs and the
+  revoke stays owed; while the host takes connections and does not answer,
+  the mob does not run. See
+  [When the outcome is not known](/api/rpc#when-the-outcome-is-not-known)
+  for what to do when the host is gone or hangs.
+
+```typescript
+import { MobHostOutcomeUncertainError, RpcError } from "@rkat/meta-sdk";
+
+try {
+  await mob.bindHost(descriptor);
+} catch (error) {
+  if (error instanceof MobHostOutcomeUncertainError) {
+    // Not a refusal: the mob stopped. Restart the gateway, then bind again.
+  } else if (error instanceof RpcError && error.code === -32026) {
+    // Nothing listens at the descriptor's address; nothing was sent.
+  }
+  throw error;
+}
+```
+
+A binding is the mob's durable state: a gateway started again on the same
+state directory lists the hosts as the mob left them.
+
+The three methods need a gateway that serves them (`meta/capabilities` lists
+them): upgrade the gateway before the SDKs that call them. The parsers
+`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+`parseMobBindHostResult` and `parseMobRevokeHostResult` are exported for a
+host that reads the wire itself.
 
 ## More than one mob on a gateway
 
@@ -2279,6 +2476,8 @@ The builder exposes no `roleMigrations(...)` setter and sends no `role_migration
 
 The builder forwards `consoleConfig(path)` as `runtime_options.console_config_path`, which lets the bundled console consume the same `console_config` contract projected by `/console/experience`. The console default is fail-closed: with neither `auth(...)` nor `consoleAuthRequired(false)` the gateway trusts no signing key and refuses every console request with 401 (it logs a startup warning naming this). `consoleAuthRequired(false)` is the explicit opt-out; use it only for a local or host-protected console. The Python twin is `.console_auth_required(False)`.
 
+In 0.9.22, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
+
 `DurableAgentSpec` carries the two per-identity knobs the Rust type deserializes: `runtimeModeOverride` (`"autonomous_host"` or `"turn_driven"`; `null` defers to the profile's `runtime_mode`, whose meerkat default is `autonomous_host`) and `initialMessage` (the first turn a fresh `autonomous_host` member runs on: a string or `DispatchContentBlock[]`, Rust `ContentInput`; `null` leaves meerkat's fallback spawn prompt). Both are omitted from the roster payload when unset. `durableAgentSpecToDict` and `parseDurableAgentSpec` translate them (`runtime_mode_override`, `initial_message`). The Python twins are `runtime_mode_override` and `initial_message` on `DurableAgentSpec`.
 
 The gateway binds `127.0.0.1` on an ephemeral port by default. `httpListen("0.0.0.0:8080")`, `allowRemote()` and `httpPublicBaseUrl(url)` are the exposure knobs (`runtime_options.http_listen`, `allow_remote`, `http_public_base_url`): a non-loopback bind is refused at init unless `auth(...)` enforces console auth or `allowRemote()` acknowledges the exposure, and the advertised base is read back as `runtime.rustHttpPublicBaseUrl` while `runtime.rustHttpBaseUrl` stays the same-host form the SDK itself dials. See [Deployment](/guides/deployment).
@@ -2454,6 +2653,45 @@ The wait ends only when one of these happens:
 `reason`. That makes a stuck or interrupted init diagnosable. The gateway may
 already have changed native state, so the SDK never retries it automatically
 and asks the gateway to shut down.
+
+To see the phases while `connect()` waits, give the builder an observer:
+
+```ts
+import { Meta, type InitProgress } from "@rkat/meta-sdk";
+
+const rt = await Meta.builder()
+  .mob("mob.toml")
+  .onInitProgress((progress: InitProgress) => console.log(`gateway: ${progress.phase}`))
+  .build();
+```
+
+`onInitProgress(handler)` calls the handler once for each phase the gateway
+names: `storage`, `owner_publication`, `prepare`, `roster`,
+`register_owners`, `activate`, `restore`, `schedules`, `serve`, and `cleanup`
+before a failed settlement. Each call gets an `InitProgress` with `initId` and
+`phase` exactly as the gateway sent them, in the gateway's order. A later
+gateway may name more phases, so treat a name you do not know as one more
+phase. Every call happens before `connect()` resolves or rejects, and none
+afterwards. If the wait ends with `InitOutcomeUnknownError`, the error's
+`lastPhase` is the last phase the handler was given.
+
+The handler only observes. Its return value is ignored; what it throws, or a
+promise it returns that rejects, is reported with `console.warn` and dropped,
+and the init goes on. `null` removes it. A config built without the builder
+takes the same value as `initProgressHandler`. An older gateway that answers
+`meta/init` once sends no phases and never calls it. A phase says where a
+start is, not how far through that phase it is.
+
+Keep the handler short. The gateway asks for no answer to a progress line, so
+it never waits for the handler itself. A handler that blocks does hold up
+your process's event loop, and that loop does two more things during startup.
+It runs the provider callbacks the gateway makes (roster, topology, session
+builder, customizer): one that arrives while the handler is at work starts
+only when the handler returns, and the gateway's 130 s bound on it keeps
+running meanwhile. And it notices your own `initDeadline`: a deadline that
+passes while the handler is at work is noticed when the handler returns, and
+an init that has settled by then is reported as it settled, not as
+`InitOutcomeUnknownError`.
 
 Provider callbacks that run during startup must not call ordinary runtime
 RPCs on the same runtime. Ordinary dispatch starts only after init settles,

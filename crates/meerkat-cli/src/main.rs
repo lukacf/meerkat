@@ -3030,6 +3030,12 @@ enum ConfigCommands {
         with_generation: bool,
     },
     /// Replace the config with the provided content
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not this
+    /// write states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a write or by hand.
     Set {
         /// Path to a TOML or JSON config file
         #[arg(
@@ -3049,6 +3055,12 @@ enum ConfigCommands {
         expected_generation: Option<u64>,
     },
     /// Apply a JSON merge patch to the config
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not the
+    /// patch states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a patch or by hand.
     Patch {
         /// Path to a JSON patch file
         #[arg(value_name = "FILE", required_unless_present = "json")]
@@ -6984,6 +6996,12 @@ async fn handle_config_set(
         }
     };
 
+    // A skill resource declaration that is wrong without a look at the file
+    // system is refused here; the failure names its configuration key and
+    // the reason code, and nothing is written.
+    meerkat::validate_skill_resource_declarations(&config)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to persist config: {e}")))?;
+
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
@@ -7086,6 +7104,16 @@ async fn handle_config_patch(
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
+    // The document the patch would commit. A skill resource declaration in
+    // it that is wrong without a look at the file system is refused here;
+    // the failure names its configuration key and the reason code, and
+    // nothing is written.
+    let preview = runtime
+        .patch_preview(&ConfigDelta(patch_value.clone()))
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
+    meerkat::validate_skill_resource_declarations(&preview)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     let snapshot = runtime
         .patch(ConfigDelta(patch_value), expected_generation)
         .await
@@ -17140,6 +17168,8 @@ async fn run_agent_with_llm_override(
             model_fallback: None,
             tool_access_policy: help_tool_access_policy,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,

@@ -803,7 +803,11 @@ audiences rows take the two binaries by those names only and are skipped
 where one is not named; with the switch they fail instead, so such a lane
 cannot pass without running them. The names are the rows' own: a lane never
 sets `MEERKAT_BIN_PATH` for a whole suite, because the client under test
-reads it in every row that gives it no binary. Each lane's job and steps run
+reads it in every row that gives it no binary. The suites' skill resources
+rows drive the same `rkat-rpc` with a scripted model and need no fixture: the
+same step names the binary to them (`MEERKAT_SKILL_RESOURCES_RPC`) and sets
+their switch (`MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS=1`), and the self-test
+holds the lanes to both. Each lane's job and steps run
 on the conditions the self-test writes down, and the job does not continue on
 an error. The release workflow's validation job runs the suites without those
 rows, and the self-test names it with the reason. A new job that runs a suite
@@ -910,9 +914,10 @@ unless an Actions policy allows it, and this repository has none: such a
 workflow ends every run as a startup failure with no job and no stated
 reason. `pull_request` is the event to use. A pull request from a branch of
 this repository can be given a write token there; one from a fork gets a
-read-only token whatever the workflow asks for. One workflow of the tree is
-still started by that event and does not start; the lint script names it as
-its one exception, prints it as a note, and fails once that workflow no
+read-only token whatever the workflow asks for. No workflow of the tree is
+started by that event. Should one have to be (with an Actions policy that
+allows the event for that file), the lint script can name it as its one
+exception: it then prints that file as a note, and fails once the file no
 longer names the event.
 
 Two more of the target's checks read lines, not YAML, and each as a closed
@@ -1206,9 +1211,12 @@ checkout: the published `meerkat-meta` 0.9.18 archive omits the `tests/`
 directory and the test-only source files named in its package manifest.
 
 In the release workflows of Meta and Connect the release-mode build runs
-through `scripts/run-memory-limited`: it tops swap up to 16 GiB, runs the
-build in a control group that may hold the runner's memory less 2 GiB, so
-that a build that outgrows a hosted runner pages or fails with its log and
+through `scripts/run-memory-limited`. So do the Windows cross-build of the
+release binaries and three nightly lanes, each of which can need more memory
+than a hosted runner has: the workspace unit lane, clippy across all targets
+and the release packaging dry-run. The script tops swap up to 16 GiB, runs
+the build in a control group that may hold the runner's memory less 2 GiB,
+so that a build that outgrows a hosted runner pages or fails with its log and
 does not take the runner with it, and prints a memory reading into the
 step's log every 60 seconds and once more when the build has ended
 (`scripts/sample-build-memory`). Where the swap cannot be topped up it sets
@@ -1217,6 +1225,22 @@ reason: the limit takes 2 GiB of the runner's memory from the build, and
 only the swap makes up for it.
 `scripts/test_run_memory_limited.py` holds the script's contract and runs
 with the release doctor's contract test on every pull request.
+
+Meta's gateway build legs run without that limit (the Linux legs build in a
+container, where it cannot be set), so they only read: a step before the
+build starts a sampler, and the step after it stops the sampler and prints
+one reading for each minute, the reading for the moment the build ended and
+a summary of the extremes, also when the build failed. The Linux legs use
+`scripts/sample-build-memory` and the macOS legs
+`scripts/sample-build-memory-macos`, which reads `vm_stat`, `sysctl`, `ps`
+and `df` and whose contract is `scripts/test_sample_build_memory_macos.py`.
+Neither step can fail a leg or hold it beyond its own limit of a few
+minutes, and the stop is one the sampler cannot refuse. A reading names a
+process by its name (the kernel's name for it on Linux, at most 15
+characters; the file name of its program on macOS), a compiler by its crate
+and, on Linux, a process that a compiler started by that crate as well
+(`cc for meerkat_meta`), never by a command line. The Windows leg is not
+read.
 
 `rkat`'s docs-examples test parses
 `crates/meerkat-cli/tests/fixtures/doc_examples.txt`, which the package

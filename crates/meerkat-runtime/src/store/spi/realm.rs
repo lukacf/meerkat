@@ -16,7 +16,8 @@
 //! Adapters add a realm gate on top (shared for single-scope calls,
 //! exclusive for cross-scope reads); the realm itself never serializes two
 //! scopes' commits. A commit that settles slowly counts in
-//! `SpiRealm::slow_settles` while it does, so an exclusive waiter can step
+//! `SpiRealm::slow_settles` while it does, and so does one that waits for a
+//! stopped writer before its first batch, so an exclusive waiter can step
 //! out of such a gate's queue instead of holding back every later call.
 //!
 //! # Fencing
@@ -81,6 +82,12 @@
 //!   self-fence window plus the re-acquire's own timeouts,
 //!   [`SelfFence::dispatch_window`]). In the steady state this is a local
 //!   clock read: no store I/O is added to a round.
+//!   A commit checks once more before its first batch
+//!   ([`SpiRealm::commit`]). Memory changed by then, so a failure there
+//!   poisons the call's scopes; a re-acquire that fails without showing
+//!   another writer is therefore waited out first, the commit checking
+//!   again when a re-acquire resumes the writer and once per renew interval
+//!   otherwise, for at most the commit retry budget.
 //!   Every per-round commit of a run (commits A and B) is such a mutation,
 //!   so a writer past its window dispatches no tool and makes no model call
 //!   after its next commit point.
@@ -948,6 +955,9 @@ pub struct SpiRealm {
     fence_gate: tokio::sync::RwLock<()>,
     /// How many commits settle slowly now ([`Self::slow_settles`]).
     slow_settles: tokio::sync::watch::Sender<usize>,
+    /// Tells the commits that wait for a stopped writer that a re-acquire
+    /// resumed it ([`Self::lease_before_first_batch`]).
+    resumed: tokio::sync::Notify,
     /// Serializes re-acquires.
     renew_gate: Mutex<()>,
     /// The re-acquire [`Self::ensure_lease`] runs on a task of its own, while
@@ -1122,9 +1132,10 @@ pub(crate) fn commit_retry_pause(commit_id: &CommitId, attempt: u32) -> Duration
 }
 
 /// One commit counted in [`SpiRealm::slow_settles`] for as long as it lives.
-/// It is a local of the settle's own future, so the count falls on every way
-/// a settle ends: landed, refused (the caller poisons), fenced out, past its
-/// retry budget, or dropped mid-settle (a cancelled call).
+/// It is a local of the future that counts it, a settle or a commit's wait
+/// for a stopped writer, so the count falls on every way that future ends:
+/// landed, refused (the caller poisons), fenced out, past its retry budget,
+/// or dropped part way (a cancelled call).
 struct SlowSettle<'a>(&'a tokio::sync::watch::Sender<usize>);
 
 impl<'a> SlowSettle<'a> {
@@ -1281,6 +1292,7 @@ impl SpiRealm {
             lease_start: StdMutex::new(started),
             fence_gate: tokio::sync::RwLock::new(()),
             slow_settles: tokio::sync::watch::Sender::new(0),
+            resumed: tokio::sync::Notify::new(),
             renew_gate: Mutex::new(()),
             reacquire_in_flight: StdMutex::new(None),
             known_heads: StdMutex::new(None),
@@ -1668,7 +1680,10 @@ impl SpiRealm {
     /// its first retryable answer (`Unavailable`, or `Indeterminate` before
     /// its head is read), or from the moment its first host call outlasts the
     /// host's declared longest commit ([`FenceTiming::max_commit_latency`]),
-    /// until its settle ends, however it ends. An adapter whose calls hold a
+    /// until its settle ends, however it ends. A commit that waits for a
+    /// stopped writer before its first batch counts from its first failed
+    /// lease check until that wait ends
+    /// ([`Self::lease_before_first_batch`]). An adapter whose calls hold a
     /// gate until their commits settle waits outside that gate's queue while
     /// one counts, so one slow settle does not hold back every other call
     /// behind a queued exclusive waiter.
@@ -1806,6 +1821,75 @@ impl SpiRealm {
         }
         self.window_closed();
         self.shared_reacquire()?.await
+    }
+
+    /// [`Self::ensure_lease`] for a commit whose memory side changed and
+    /// that has sent nothing yet ([`Self::commit`]). A failure here can only
+    /// poison the commit's scopes, and a re-acquire that fails without
+    /// showing another writer says nothing about a batch that never left.
+    /// So a failed check is waited out: the commit checks again as soon as
+    /// a re-acquire resumes the writer, and once per renew interval
+    /// otherwise (each check joins the attempt in flight or starts one), for
+    /// at most the commit retry budget after its first failed check. A
+    /// check in flight when the budget ends is still waited for. A writer
+    /// whose window is open costs the one check, as before.
+    ///
+    /// While it waits the commit holds its scopes and its adapter's gate,
+    /// and no share of the fence gate, which the re-acquire takes whole. It
+    /// counts as a slow settle from its first failed check
+    /// ([`Self::slow_settles`]), so an exclusive waiter on that gate stays
+    /// out of its queue and holds no other call back.
+    ///
+    /// # Errors
+    /// [`SpiError::RealmPoisoned`] at the check that finds the realm lost,
+    /// and the last check's failure once the budget ended with the writer
+    /// still stopped. The caller poisons the commit's scopes for either, as
+    /// for any failure after memory changed.
+    async fn lease_before_first_batch(&self) -> Result<(), SpiError> {
+        let mut failure = match self.ensure_lease().await {
+            Ok(()) => return Ok(()),
+            Err(lost @ SpiError::RealmPoisoned(_)) => return Err(lost),
+            Err(failure) => failure,
+        };
+        tracing::warn!(
+            error = %failure,
+            "host store commit changed memory and sent nothing; it waits for a re-acquire to \
+             resume the writer"
+        );
+        let deadline = Instant::now() + self.config.commit_retry_budget;
+        let retry_after = self.timing.renew_interval();
+        // A local of this future: the count falls however the wait ends, a
+        // dropped call included.
+        let _slow = SlowSettle::count(&self.slow_settles);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    error = %failure,
+                    budget = ?self.config.commit_retry_budget,
+                    "host store commit sent nothing and no re-acquire resumed the writer within \
+                     its retry budget; the commit fails"
+                );
+                return Err(failure);
+            }
+            {
+                // Listening before the window is read: a writer resumed
+                // since the failed check, or during the pause, ends it.
+                let mut resumed = std::pin::pin!(self.resumed.notified());
+                resumed.as_mut().enable();
+                if !self.lease_is_live() {
+                    tokio::select! {
+                        () = &mut resumed => {}
+                        () = tokio::time::sleep(retry_after.min(deadline - now)) => {}
+                    }
+                }
+            }
+            failure = match self.ensure_lease().await {
+                Ok(()) => return Ok(()),
+                Err(lost @ SpiError::RealmPoisoned(_)) => return Err(lost),
+                Err(failure) => failure,
+            };
+        }
     }
 
     /// The re-acquire every caller of a stopped writer waits on: the one in
@@ -1975,6 +2059,9 @@ impl SpiRealm {
                         token = %grant.token,
                         "host store writer re-acquired the fence and resumes"
                     );
+                    // The window is open again: a commit that waited for it
+                    // goes on now, not at its own next check.
+                    self.resumed.notify_waiters();
                     return Ok(());
                 }
                 FenceEffect::WriterStopped {
@@ -2825,11 +2912,11 @@ impl SpiRealm {
     ///
     /// A scope that is free is taken at once. A call that has to wait is
     /// counted in the realm's hand-over record while it is queued
-    /// ([`super::handoff`]), so the scope's holder lets it go on the release
+    /// (`super::handoff`), so the scope's holder lets it go on the release
     /// thread. Dropping this future leaves the queues it joined the same way.
     /// A wait that lasts is reported with what the record says of the scope
     /// then: the store call that holds it, when that call gave its name
-    /// ([`Self::lock_scopes_for`]), or that it was let go and is not taken
+    /// (`Self::lock_scopes_for`), or that it was let go and is not taken
     /// yet.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         self.lock_scopes_as(None, ids).await
@@ -3269,12 +3356,19 @@ impl SpiRealm {
     /// Commit one call's changes to its locked scopes as ONE batch (plus the
     /// chunk batches that must land first), before the call answers.
     ///
+    /// The lease is checked once more before the first batch. A writer that
+    /// stopped since the call's own check is waited for there, for at most
+    /// the commit retry budget: nothing was sent yet, so a re-acquire that
+    /// fails without showing another writer does not cost the call its
+    /// scopes while a later one may still resume the writer.
+    ///
     /// # Errors
     /// The memory side already changed, so every failure poisons what may
     /// now differ from the host: a failed or unknown batch poisons the
     /// scopes it would have changed (not the ones only locked to read), a
     /// failure before any batch was sent poisons every scope whose delta
-    /// names an entry, and a fence loss poisons the realm.
+    /// names an entry (a writer still stopped when that wait ends is one),
+    /// and a fence loss poisons the realm.
     pub async fn commit(
         &self,
         scopes: &mut [&mut ScopeState],
@@ -3359,8 +3453,10 @@ impl SpiRealm {
     }
 
     async fn write_plans(&self, plans: &mut [ScopePlan]) -> Result<(), SpiError> {
-        // Self-fence again: the call may have outlived the window.
-        self.ensure_lease().await?;
+        // Self-fence again: the call may have outlived the window. Memory
+        // changed and nothing was sent yet, so a stopped writer is waited
+        // for before the call's scopes are given up.
+        self.lease_before_first_batch().await?;
         // Every batch of this call carries one token.
         let _commits = self.fence_gate.read().await;
         self.fit_batch(plans)?;

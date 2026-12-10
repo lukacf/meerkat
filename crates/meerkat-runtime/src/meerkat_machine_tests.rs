@@ -45560,6 +45560,192 @@ async fn request_deferred_tools_updates_machine_owned_visibility_state() {
     assert_eq!(state.staged_revision, revision.0);
 }
 
+/// A session's runtime registration can outlive the task that built its
+/// agent, and the next build of that session then starts on the registration
+/// as the earlier build left it. A tool the session loaded from the catalog
+/// does not refuse that build: neither one that holds the tool inline, so
+/// that no tool of it waits, nor one that mounts no tool of that name. The
+/// registration keeps the load.
+#[tokio::test]
+async fn a_build_on_a_kept_registration_is_not_refused_for_a_loaded_deferred_tool() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let bindings = adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("bindings should prepare");
+    let owner = bindings.tool_visibility_owner().clone();
+    let visible = runtime_deferred_tool("visible", "test");
+    let deferred_tool = runtime_deferred_tool("deferred_tool", "test");
+    let earlier: Arc<[Arc<meerkat_core::ToolDef>]> =
+        vec![Arc::clone(&visible), Arc::clone(&deferred_tool)].into();
+    let names = |list: &[&str]| -> std::collections::BTreeSet<meerkat_core::ToolName> {
+        list.iter()
+            .map(|name| meerkat_core::ToolName::from(*name))
+            .collect()
+    };
+    {
+        let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+            Arc::clone(&earlier),
+            std::collections::HashSet::new(),
+            [meerkat_core::ToolName::from("deferred_tool")]
+                .into_iter()
+                .collect(),
+            owner.clone(),
+        )
+        .expect("the earlier build installs its catalogs");
+        scope
+            .add_requested_deferred_authorities(&[deferred_load_authority(
+                "deferred_tool",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: deferred_tool.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        scope
+            .apply_staged(Arc::clone(&earlier))
+            .expect("the boundary applies the load");
+    }
+    let loaded = || {
+        owner
+            .visibility_state()
+            .expect("owner state should be readable")
+            .active_requested_deferred_names
+    };
+    assert_eq!(
+        loaded(),
+        names(&["deferred_tool"]),
+        "the registration holds the load"
+    );
+
+    let inline = meerkat_core::ToolScope::new_with_visibility_owner(
+        Arc::clone(&earlier),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+        owner.clone(),
+    )
+    .expect("a build that holds the loaded tool inline is not refused");
+    assert_eq!(
+        inline
+            .visible_tool_names()
+            .expect("visible names should read"),
+        names(&["deferred_tool", "visible"])
+    );
+    drop(inline);
+
+    let unmounted = meerkat_core::ToolScope::new_with_visibility_owner(
+        vec![Arc::clone(&visible)].into(),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+        owner.clone(),
+    )
+    .expect("a build without the loaded tool is not refused");
+    assert_eq!(
+        unmounted
+            .visible_tool_names()
+            .expect("visible names should read"),
+        names(&["visible"]),
+        "a name no tool of the build carries is not offered"
+    );
+    assert_eq!(
+        loaded(),
+        names(&["deferred_tool"]),
+        "the registration still holds the load"
+    );
+}
+
+/// The scope reads the machine's own deferred tool authority catalog from a
+/// registration's visibility owner: the names the machine backs a deferred
+/// request for, as the last replacement left them. A tool is in it from the
+/// boundary that mounts it, and a request for a name it does not hold is the
+/// one the machine refuses.
+#[tokio::test]
+async fn the_registration_owner_reads_the_machines_deferred_authority_catalog() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let bindings = adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("bindings should prepare");
+    let owner = bindings.tool_visibility_owner().clone();
+    let deferred_tool = runtime_deferred_tool("deferred_tool", "test");
+    let late_tool = runtime_deferred_tool("late_tool", "test");
+    let witnessed = |tool: &Arc<meerkat_core::ToolDef>| meerkat_core::ToolVisibilityWitness {
+        last_seen_provenance: tool.provenance.clone(),
+    };
+    let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+        vec![Arc::clone(&deferred_tool)].into(),
+        std::collections::HashSet::new(),
+        [meerkat_core::ToolName::from("deferred_tool")]
+            .into_iter()
+            .collect(),
+        owner,
+    )
+    .expect("the build installs its catalogs");
+    let backed = || {
+        scope
+            .deferred_authority_catalog()
+            .expect("the machine's catalog reads")
+            .expect("a machine owner keeps a catalog")
+    };
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([(
+            meerkat_core::ToolName::from("deferred_tool"),
+            witnessed(&deferred_tool),
+        )]),
+        "the build backs the tool that waits at the build"
+    );
+
+    let refused = scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect_err("the machine refuses a request for a name it does not back");
+    assert!(
+        refused.to_string().contains("RequestDeferredTools"),
+        "the refusal is the machine's: {refused}"
+    );
+
+    let promoted = scope
+        .promote_staged_visibility()
+        .expect("the boundary promotes the staged loads");
+    scope
+        .apply_staged_projection(
+            vec![Arc::clone(&deferred_tool), Arc::clone(&late_tool)].into(),
+            std::collections::HashSet::new(),
+            [
+                meerkat_core::ToolName::from("deferred_tool"),
+                meerkat_core::ToolName::from("late_tool"),
+            ]
+            .into_iter()
+            .collect(),
+            &promoted,
+        )
+        .expect("the boundary mounts the late tool");
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([
+            (
+                meerkat_core::ToolName::from("deferred_tool"),
+                witnessed(&deferred_tool),
+            ),
+            (
+                meerkat_core::ToolName::from("late_tool"),
+                witnessed(&late_tool),
+            ),
+        ]),
+        "the boundary that mounts a tool backs it"
+    );
+    scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect("the machine takes the request after the boundary");
+}
+
 #[tokio::test]
 async fn machine_requested_deferred_names_rejects_name_only_staging() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());

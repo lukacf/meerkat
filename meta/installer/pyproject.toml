@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.34,<1",
-  "meerkat-meta==0.9.21",
+  "meerkat-meta==0.9.22",
   "httpx>=0.28,<1",
   "mcp==1.30.0",
   "jsonschema>=4.26,<5",
@@ -31,3 +31,7 @@ launchkit = ["*.json", "visualization_references/*", "templates/**/*", "template
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+# Source checkouts get the command line as a console script; packages run ./meta-forge.
+[project.scripts]
+meta-forge = "launchkit.cli:main"

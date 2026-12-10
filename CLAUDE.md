@@ -874,8 +874,7 @@ release's product does not depend on (`require_ci_green`):
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
-  the event to use; the one workflow still started by it is the lint's one
-  named exception). That configuration may hold no ignore: the lint fails
+  the event to use). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
   workflow file. The events of `on:` and the configuration are read as
   lines, so each has one spelling and any other fails: an event as a plain
@@ -1185,17 +1184,20 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  `integration` 150, `mcp-confinement-positive` 50 and `published-floor` 180
   (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
   `closure-check` 90 (120 for a
-  product's all-target part), `clippy` and
-  `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
-  meerkat-meta and lints every target 300 on every event) and `main-unit`
+  product's all-target part), `rustdoc` 90, `clippy` 120 (a pull request's
+  Clippy 90; a Clippy row that names
+  meerkat-meta and lints every target 300 on every event), `closure-tests`
+  180 and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate, and the published
+  version bump, which recompiles every workspace crate, the published
   floor's for the first push after a Core release, when no cache holds the
-  registry copies of the new version yet.
+  registry copies of the new version yet, and the rustdoc job's for a
+  product's row, which compiles the product's whole dependency graph
+  (55m57s on one push, cancelled at 60 minutes on the next).
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows
@@ -1240,8 +1242,10 @@ release's product does not depend on (`require_ci_green`):
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
-  lanes and plan errors), so a release whose product depends on none of the
-  rows that did not succeed can still use a failed run, or one that
+  lanes and plan errors), and each row of the plan that the attempt's job
+  listing lacks as a row that did not run, so a release whose product
+  depends on none of the rows that did not succeed or did not run can still
+  use a failed run, or one that
   concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git
@@ -1291,14 +1295,19 @@ actions in the digest-pinned `MEERKAT_BUILDBUDDY_CI_IMAGE` and the next run is
 warm. Every change of `MEERKAT_BUILDBUDDY_CI_IMAGE` starts that cache cold
 again: the image digest is part of the platform's action keys. The full
 nightly set is:
-`workspace-unit` (`make test-unit`), `workspace-int` (the integration-fast
+`workspace-unit` (`make test-unit` with one Cargo job, through
+`scripts/run-memory-limited`), `workspace-int` (the integration-fast
 tests of `make test-int` as rows, planned by `workspace-int-plan` and
 accounted for by `workspace-int-aggregate`),
 `e2e-fast`, `dense-topology` (`mob-dense-topology.yml`),
 `machine-verify` (bounded TLC, including every non-skipped composition
-witness with its completion proof), `machine-verify-deep` (`make
+witness with its completion proof, under a 2400 s per-run cap,
+`TLC_RUN_CAP_SECS`, and a 150-minute job limit; the manual job of
+`cargo.yml` has the same two values, and the xtask row
+`cargo_diagnostic_workflow_preserves_the_full_gate_set` holds them equal),
+`machine-verify-deep` (`make
 machine-verify-deep-compositions`: Deep TLC over the compositions that fit
-the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
+the 900 s per-run cap, xtask's default; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
 the whole domains of the restore inputs its CI profile samples),
 `machine-verify-exclusivity` (`make machine-verify-exclusivity`, a lane apart
@@ -1315,11 +1324,17 @@ ignored real-shell rows against the one Nushell release
 row that needs Nushell and finds no `nu` fails; no gate reads its result),
 `gcp-buildbuddy`
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
-existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
+existing `lint` (clippy `--all-targets`, with two Cargo jobs, through
+`scripts/run-memory-limited`), `lint-feature-matrix`,
 `test-feature-matrix`, `test-minimal`, `test-surface-modularity`,
 `stack-budget-release`, `e2e-system`, `test-sdk-web`, `wasm-contract`,
-`check-rust-release-packaging`, the cargo-deny sweep, the Meta docs mirror
-lag check (`meta-docs-lag`), and two jobs no gate reads: `example-standalone`
+`check-rust-release-packaging` (through `scripts/run-memory-limited`, with
+`CARGO_TARGET_DIR` unset: the check then builds under a temporary directory
+of its own and removes each crate's build output once its archive is
+written; with a caller's `CARGO_TARGET_DIR` that removal does not run), the
+cargo-deny sweep, the Meta docs mirror
+lag check (`meta-docs-lag`: it reads main's tree, and while the publication
+workflow is disabled it reports the lag as a notice and passes), and two jobs no gate reads: `example-standalone`
 (the standalone example workspaces 034 and 035) and `meta-example-006` (Meta
 example pack 006's keyless script).
 
@@ -1370,7 +1385,13 @@ their lane passes; the trailing ones are added afterwards, add-only, with the
 complete manifest and the Homebrew formula.
 The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
 (two on a 16 GB hosted runner) and runs through `scripts/run-memory-limited`,
-as the published-floor builds of the Meta and Connect release workflows do:
+as the published-floor builds of the Meta and Connect release workflows and
+three nightly jobs do (`workspace-unit`, `lint` and
+`check-rust-release-packaging`, each after `sccache --stop-server`, so that
+no compile runs in a server outside the limit; the xtask row
+`nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly`
+holds that line, and that none of the three steps or their jobs continues
+on error):
 the script tops swap up to 16 GiB, moves the build into a control group that
 may hold the machine's memory less 2 GiB, so that a build that outgrows the
 runner pages or fails with its log and does not take the runner with it, and
@@ -1476,6 +1497,7 @@ Installed via `make install-hooks`. Two stages:
 
 **On commit** (`pre-commit`):
 - `repo-cargo fmt --all`
+- `node scripts/fmt-included-sources.mjs` (rustfmt of the Rust sources a crate mounts with `include!`, which `cargo fmt` never visits: it goes from each crate's root through `mod` declarations only. The script names those sources and stops, before it formats anything, when a mounted source is missing from its list or a listed one is mounted no more. It runs when the commit touches a Rust source, the root `Cargo.toml` or the script; `make fmt` runs it too)
 - `node scripts/precommit-build-hook.mjs` (runs `scripts/generate-bazel-rust-builds.mjs` to regenerate Bazel rust build metadata when the staged changes, deletions included, touch Cargo metadata, a Rust source under `crates/` or `tests/`, or a generator input; about 5 s. It refuses the commit while a Rust file under `crates/` or `tests/` is not in the index, since the generator would read it from disk)
 - `scripts/sync-meerkat-dogma-skill-docs.sh` (syncs dogma docs into the skill)
 - `scripts/gpt-live-scrub-provider-stream check` (on a staged `tests/integration/fixtures/gpt_live_replay/*.jsonl`: a recorded gpt-live provider stream must be scrubbed of credentials, SDP, host details and voice audio)
@@ -1485,6 +1507,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - Secret detection (gitleaks)
 - Trailing whitespace, end-of-file, YAML/TOML validation, merge conflict check, large file check
 - `repo-cargo fmt --all -- --check`
+- `node scripts/fmt-included-sources.mjs --check` (the same check for the Rust sources mounted with `include!`, on a push that touches a Rust source, the root `Cargo.toml` or the script; `make fmt-check` runs it too, and `scripts/fmt-included-sources-selftest.mjs`, in `make ci-lanes-selftest`, holds the script's list check to its contract)
 - `scripts/sync-meerkat-dogma-skill-docs.sh --check` (verify-only, on every push: a skill copy of the dogma docs that differs from the canonical ones fails the push)
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
@@ -1505,7 +1528,7 @@ the deterministic gate's lib tests under
 the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
-- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build and the published-floor builds of Meta and Connect run)
+- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build, the published-floor builds of Meta and Connect and three nightly jobs run)
 
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current

@@ -26,6 +26,13 @@
 //   below, and the job does not continue on an error: two steps that agree
 //   on a condition that never holds would run nothing.
 //
+// The suites' skill resources rows
+// (sdks/python/tests/test_skill_resources_session.py and
+// sdks/typescript/tests/skill_resources_session.test.js) drive the same
+// rkat-rpc with a scripted model and need no fixture. They take the binary
+// by a name of their own and are skipped where it is not named, so the same
+// suites step names it to them and sets their switch.
+//
 // Every job of every workflow that runs an SDK suite is either one of those
 // or named below as a job that runs the suites without the rows, with its
 // reason: a new copy of the suites cannot skip the rows unseen. A job runs
@@ -53,22 +60,43 @@ const ROW_FILES = [
   "sdks/python/tests/test_workgraph_named_audiences_record_reader.py",
   "sdks/typescript/tests/workgraph_named_audiences_record_reader.test.js",
 ];
+// The skill resources rows: the same rkat-rpc under their own name, and
+// their own switch.
+const SKILL_RPC = "MEERKAT_SKILL_RESOURCES_RPC";
+const SKILL_REQUIRE = "MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS";
+const SKILL_ROW_FILES = [
+  "sdks/python/tests/test_skill_resources_session.py",
+  "sdks/typescript/tests/skill_resources_session.test.js",
+];
+// Every switch that turns a skipped row into a failure.
+const SWITCHES = [REQUIRE, SKILL_REQUIRE];
 
 // The build step's body and the suites step's body, apart from a condition.
 const BUILD_STEP = [
   `        run: ./scripts/repo-cargo build -p meerkat-rpc --bin rkat-rpc -p surface-build-fixtures --bin ${FIXTURE_BIN}`,
 ];
-const SUITES_STEP = [
-  "        env:",
-  `          ${REQUIRE}: "1"`,
-  "        run: |",
-  `          target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"`,
-  `          [[ -n "\${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }`,
-  `          export ${RPC}="\${target_dir}/debug/rkat-rpc"`,
-  `          export ${SCENE}="\${target_dir}/debug/${FIXTURE_BIN}"`,
+const REQUIRE_LINE = `          ${REQUIRE}: "1"`;
+const SKILL_REQUIRE_LINE = `          ${SKILL_REQUIRE}: "1"`;
+const TARGET_CHECK_LINE = `          [[ -n "\${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }`;
+const RPC_LINE = `          export ${RPC}="\${target_dir}/debug/rkat-rpc"`;
+const SCENE_LINE = `          export ${SCENE}="\${target_dir}/debug/${FIXTURE_BIN}"`;
+const SKILL_RPC_LINE = `          export ${SKILL_RPC}="\${${RPC}}"`;
+const BINARY_CHECK_LINES = [
   `          for binary in "\${${RPC}}" "\${${SCENE}}"; do`,
   `            [[ -x "\${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need \${binary}, which the build step did not leave"; exit 1; }`,
   "          done",
+];
+const SUITES_STEP = [
+  "        env:",
+  REQUIRE_LINE,
+  SKILL_REQUIRE_LINE,
+  "        run: |",
+  `          target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"`,
+  TARGET_CHECK_LINE,
+  RPC_LINE,
+  SCENE_LINE,
+  SKILL_RPC_LINE,
+  ...BINARY_CHECK_LINES,
   "          make -j2 test-sdk-python test-sdk-typescript",
 ];
 
@@ -197,7 +225,7 @@ function laneFaults(workflow, { job, jobCondition, stepCondition }) {
   }
   if (!same(condition(suites[0]), stepCondition)) faults.push("the suites step does not run on the lane's condition");
   if (!same(withoutCondition(suites[0]), SUITES_STEP)) {
-    faults.push("the suites step does not name both binaries, stop on a missing one and set the switch that fails a skipped row");
+    faults.push("the suites step does not name every binary, stop on a missing one and set the switches that fail a skipped row");
   }
   // The job's own keys: the lines above its steps.
   const steplessAt = jobLines.indexOf("    steps:");
@@ -232,6 +260,17 @@ for (const file of ROW_FILES) {
     assert.ok(!text.includes(`"${name}"`), `${file} takes no binary from ${name}`);
   }
 }
+// The skill resources rows read their own two names, never the client's own
+// and never the audiences rows'.
+for (const file of SKILL_ROW_FILES) {
+  const text = readFileSync(resolve(root, file), "utf8");
+  for (const name of [SKILL_RPC, SKILL_REQUIRE]) {
+    assert.ok(text.includes(name), `${file} reads ${name}`);
+  }
+  for (const name of [...CLIENT_BINARY_NAMES, RPC, SCENE, REQUIRE]) {
+    assert.ok(!text.includes(`"${name}"`), `${file} takes nothing from ${name}`);
+  }
+}
 // The fixture is a binary of the fixtures crate by its place: Cargo takes a
 // file under src/bin as a binary of that name. The crate's manifest names no
 // entry for it (the module lock records the manifest's bytes).
@@ -263,7 +302,7 @@ for (const lane of LANES_WITH_THE_ROWS) {
   for (const lane of found) {
     assert.ok(
       listed.has(lane),
-      `${lane} runs an SDK suite: it must build and name the named audiences rows' binaries and set ${REQUIRE}, or be named as a lane without the rows`,
+      `${lane} runs an SDK suite: it must build and name the rows' binaries and set ${SWITCHES.join(" and ")}, or be named as a lane without the rows`,
     );
   }
   for (const lane of listed) {
@@ -272,10 +311,12 @@ for (const lane of LANES_WITH_THE_ROWS) {
   for (const [lane, reason] of LANES_WITHOUT_THE_ROWS) {
     assert.ok(reason.length > 0, `${lane} has a reason`);
     const [file, job] = lane.split(" ");
-    assert.ok(
-      !jobsOf(read(file)).get(job).some((line) => line.includes(REQUIRE)),
-      `${lane} sets ${REQUIRE}: it belongs with the lanes that run the rows`,
-    );
+    for (const name of SWITCHES) {
+      assert.ok(
+        !jobsOf(read(file)).get(job).some((line) => line.includes(name)),
+        `${lane} sets ${name}: it belongs with the lanes that run the rows`,
+      );
+    }
   }
   const actionsDir = resolve(root, ".github/actions");
   for (const action of readdirSync(actionsDir).sort()) {
@@ -308,7 +349,9 @@ for (const lane of LANES_WITH_THE_ROWS) {
   assert.deepEqual([...found].sort(), [...SCRIPTS_WITHOUT_THE_ROWS.keys()].sort(), "the scripts that run the SDK suites' Make targets are the named ones");
   for (const [script, reason] of SCRIPTS_WITHOUT_THE_ROWS) {
     assert.ok(reason.length > 0, `${script} has a reason`);
-    assert.ok(!readFileSync(resolve(root, script), "utf8").includes(REQUIRE), `${script} sets ${REQUIRE}: it must then build and name both binaries`);
+    for (const name of SWITCHES) {
+      assert.ok(!readFileSync(resolve(root, script), "utf8").includes(name), `${script} sets ${name}: it must then build and name the rows' binaries`);
+    }
   }
 }
 
@@ -318,7 +361,7 @@ for (const lane of LANES_WITH_THE_ROWS) {
   const workflow = read("ci.yml");
   const lane = LANES_WITH_THE_ROWS[0];
   const buildLine = BUILD_STEP[0];
-  const suitesHead = `${PUSH_ONLY}\n${SUITES_STEP[0]}\n${SUITES_STEP[1]}\n`;
+  const suitesHead = `${PUSH_ONLY}\n${SUITES_STEP[0]}\n${REQUIRE_LINE}\n`;
   const never = "        if: ${{ false }}";
   const mutations = [
     ["the fixture is not built", (text) => text.replace(buildLine, "        run: ./scripts/repo-cargo build -p meerkat-rpc")],
@@ -330,15 +373,19 @@ for (const lane of LANES_WITH_THE_ROWS) {
           `        run: |\n          ./scripts/repo-cargo build -p meerkat-rpc\n          ./scripts/repo-cargo build -p surface-build-fixtures --bin ${FIXTURE_BIN}`,
         ),
     ],
-    ["the switch is not set", (text) => text.replace(`${SUITES_STEP[0]}\n${SUITES_STEP[1]}\n`, "")],
-    ["the switch is off", (text) => text.replace(SUITES_STEP[1], `          ${REQUIRE}: "0"`)],
-    ["the fixture is not named", (text) => text.replace(`${SUITES_STEP[6]}\n`, "")],
-    ["rkat-rpc is not named", (text) => text.replace(`${SUITES_STEP[5]}\n`, "")],
-    ["a missing binary does not stop the step", (text) => text.replace(`${SUITES_STEP[7]}\n${SUITES_STEP[8]}\n${SUITES_STEP[9]}\n`, "")],
-    ["a wrapper that names no target directory does not stop the step", (text) => text.replace(`${SUITES_STEP[4]}\n`, "")],
+    ["the switch is not set", (text) => text.replace(`${REQUIRE_LINE}\n`, "")],
+    ["the switch is off", (text) => text.replace(REQUIRE_LINE, `          ${REQUIRE}: "0"`)],
+    ["the skill resources rows' switch is not set", (text) => text.replace(`${SKILL_REQUIRE_LINE}\n`, "")],
+    ["the skill resources rows' switch is off", (text) => text.replace(SKILL_REQUIRE_LINE, `          ${SKILL_REQUIRE}: "0"`)],
+    ["neither switch is set", (text) => text.replace(`${SUITES_STEP[0]}\n${REQUIRE_LINE}\n${SKILL_REQUIRE_LINE}\n`, "")],
+    ["the fixture is not named", (text) => text.replace(`${SCENE_LINE}\n`, "")],
+    ["rkat-rpc is not named", (text) => text.replace(`${RPC_LINE}\n`, "")],
+    ["rkat-rpc is not named to the skill resources rows", (text) => text.replace(`${SKILL_RPC_LINE}\n`, "")],
+    ["a missing binary does not stop the step", (text) => text.replace(`${BINARY_CHECK_LINES.join("\n")}\n`, "")],
+    ["a wrapper that names no target directory does not stop the step", (text) => text.replace(`${TARGET_CHECK_LINE}\n`, "")],
     [
       "the client's own binary variable is set for the whole suites",
-      (text) => text.replace(`${SUITES_STEP[1]}\n`, `${SUITES_STEP[1]}\n          MEERKAT_BIN_PATH: /usr/local/bin/rkat-rpc\n`),
+      (text) => text.replace(`${REQUIRE_LINE}\n`, `${REQUIRE_LINE}\n          MEERKAT_BIN_PATH: /usr/local/bin/rkat-rpc\n`),
     ],
     [
       "the client's own binary variable is set above the jobs",
@@ -350,7 +397,7 @@ for (const lane of LANES_WITH_THE_ROWS) {
     ],
     [
       "both steps run on a condition that never holds",
-      (text) => text.replace(`${PUSH_ONLY}\n${buildLine}`, `${never}\n${buildLine}`).replace(suitesHead, `${never}\n${SUITES_STEP[0]}\n${SUITES_STEP[1]}\n`),
+      (text) => text.replace(`${PUSH_ONLY}\n${buildLine}`, `${never}\n${buildLine}`).replace(suitesHead, `${never}\n${SUITES_STEP[0]}\n${REQUIRE_LINE}\n`),
     ],
     ["the job runs on a condition that never holds", (text) => text.replace(lane.jobCondition, "    if: ${{ false }}")],
     ["the job continues on an error", (text) => text.replace(lane.jobCondition, `${lane.jobCondition}\n    continue-on-error: true`)],

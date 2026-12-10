@@ -376,14 +376,23 @@ deferred schemas:
   it answers `access_denied`.
 - `tool_catalog_load {names: [...]}`. Accepted names become callable at the
   next boundary. Rejections: `unknown_key`, `not_deferred_eligible`,
-  `not_filterable`, `temporarily_unavailable`.
+  `not_filterable`, `temporarily_unavailable` (also for a name its source
+  brought after this model request was built: load it again in the next
+  step), `held_by_another_source` (the session holds a load of that name
+  from another source: the name cannot be loaded in this session, do not
+  retry it).
 
 A deferred tool called before it is loaded fails `access_denied` ("Tool
 '<name>' is not allowed by policy"). Both control tools are read-only.
 
-A session that mounts the mob tools (a mob member whose profile sets
-`mob = true`) never switches to the deferred catalog: every tool definition is
-in every request and there are no control tools.
+A mob member whose profile sets `mob = true` has no deferred catalog unless
+its `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+Marking an SDK callback tool deferred does not opt the member in. With the
+profile setting, eligible MCP tools and callbacks can wait under the same
+thresholds; permitted mob and comms tools stay inline. Without it, the
+member's tool definitions, requests and absence of catalog controls stay
+unchanged. Meta announcement and remote/upcall tool compositions remain
+unsupported for deferred discovery.
 
 ## MCP Apps
 

@@ -38,7 +38,7 @@ rewrite, or failed memory projection leaves the original transcript intact.
 ### When compaction rebuilds the memory index
 
 With the HNSW semantic memory store, 0.9.21 rebuilt the session's index
-from the database when finalizing a compaction. On main after 0.9.21, if
+from the database when finalizing a compaction. In 0.9.22, if
 the loaded index still matches the session's rows, finalization embeds and
 adds only the new entries. If the index is not loaded, finalization normally
 leaves it unloaded; the first search still pays the cost of building it.

@@ -1612,6 +1612,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
+- `live_closed_channels_are_revoked_and_unbound`
 - `live_close_settlement_deferral_is_for_closed_channels`
 - `live_close_replay_running_channel_is_bound_or_revoked`
 - `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
@@ -1635,6 +1636,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_context_recovery_is_exact_and_channel_scoped`
 - `runtime_epoch_requires_registered_session`
 - `runtime_binding_identity_is_typed`
+- `finite_pending_switch_excludes_active_turn`
 - `running_has_current_run`
 - `deferred_stop_requires_active_runtime_phase`
 - `unregister_drain_obligations_require_draining`
@@ -1667,6 +1669,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `supervisor_publish_pending_consistency`
 - `supervisor_rotation_receipt_consistency`
 - `supervisor_rotation_terminal_receipts_closed_shape`
+- `supervisor_rotation_pending_excludes_terminal_receipt`
 - `supervisor_rotation_phase_shape`
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
@@ -3333,6 +3336,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3346,6 +3351,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3359,6 +3366,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -8552,6 +8561,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationOperationIdle`
@@ -8562,6 +8572,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationOperationAttached`
@@ -8572,6 +8583,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationOperationRunning`
@@ -8582,6 +8594,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Running`
 
 ### `RecoverSupervisorRotationOperationRetired`
@@ -8592,6 +8605,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationOperationStopped`
@@ -8602,6 +8616,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationOperationDestroyed`
@@ -8612,6 +8627,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_incomplete_rotation`
   - `supervisor_unbound`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
 - To: `Destroyed`
 
 ### `RecoverSupervisorRotationTerminalReceiptInitializing`
@@ -8621,6 +8637,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationTerminalReceiptIdle`
@@ -8630,6 +8647,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationTerminalReceiptAttached`
@@ -8639,6 +8657,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationTerminalReceiptRunning`
@@ -8648,6 +8667,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Running`
 
 ### `RecoverSupervisorRotationTerminalReceiptRetired`
@@ -8657,6 +8677,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationTerminalReceiptStopped`
@@ -8666,6 +8687,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationTerminalReceiptDestroyed`
@@ -8675,6 +8697,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Destroyed`
 
 ### `EnsureSessionWithExecutorIdle`

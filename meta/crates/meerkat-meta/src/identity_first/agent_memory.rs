@@ -6522,7 +6522,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    /// The clock is paused: it reaches the recall's bound before the slow
+    /// provider's answer however late the row's thread runs. On the real
+    /// clock a thread not run until the provider has answered would take
+    /// the answer (the bound polls the recall first) and see a memory
+    /// injected.
+    #[tokio::test(start_paused = true)]
     async fn runtime_injector_skips_recall_timeouts_by_default() -> Result<(), Box<dyn Error>> {
         let injector = AgentMemoryRuntimeInjector::new(
             Arc::new(SlowProvider),

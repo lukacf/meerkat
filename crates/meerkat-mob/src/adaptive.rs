@@ -358,6 +358,15 @@ pub struct FinishResult {
 /// that carries it anyway is parsed and judged by the member's build like
 /// any other provider params. And so is the `reasoning_effort` resume
 /// override that makes a profile decide that level on resume.
+///
+/// A profile's tool discovery sub-table (`tools.discovery`), with the
+/// definitions only it brings in, is left out too, and unlike every key
+/// above a decision that carries it anyway is refused, not parsed and
+/// judged: the choice is the host's to state, so an inline profile that
+/// states one is neither built with it nor built with it dropped in
+/// silence ([`AdaptiveError::InvalidAdaptiveIdentity`], field
+/// `inline profile tools.discovery`). A profile template is the host's
+/// own and keeps its sub-table.
 #[cfg(feature = "schema")]
 pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
     let mut schema = serde_json::to_value(schemars::schema_for!(LayerDecision))?;
@@ -379,7 +388,7 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
     }
     // Nor the tool bundle opt-in, which the released schema does not carry,
     // nor the member tool grant gate and its definition, nor a profile's web
-    // search switch.
+    // search switch, nor its tool discovery sub-table and its definitions.
     if let Some(properties) = schema
         .pointer_mut("/$defs/ToolConfig/properties")
         .and_then(serde_json::Value::as_object_mut)
@@ -387,12 +396,15 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
         properties.remove("bundles");
         properties.remove("grant_gated");
         properties.remove("web_search");
+        properties.remove("discovery");
     }
     if let Some(definitions) = schema
         .pointer_mut("/$defs")
         .and_then(serde_json::Value::as_object_mut)
     {
         definitions.remove("GrantGatedTools");
+        definitions.remove("ToolDiscoveryConfig");
+        definitions.remove("ToolDiscoveryMode");
     }
     // The gate's tool names were the only reference to the tool name
     // definitions the released schema does not carry (the set first, since
@@ -3238,6 +3250,7 @@ fn compile_profiles(
                         profile: name.to_string(),
                     });
                 }
+                refuse_inline_profile_tool_discovery(name, inline)?;
                 inline.as_ref().clone()
             }
         };
@@ -3274,6 +3287,27 @@ fn refuse_layer_profile_auth_binding(
             value: name.to_string(),
             reason: "an adaptive layer profile names no auth binding; its members resolve \
                      their realm's binding"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// A profile's tool discovery choice is its host's to state. An inline
+/// profile of a layer decision is written by the planning model, so one
+/// that carries the `tools.discovery` sub-table is refused: it is neither
+/// built with the choice nor built with the sub-table dropped in silence.
+/// A profile template is the host's own and keeps its choice.
+fn refuse_inline_profile_tool_discovery(
+    name: &ProfileName,
+    profile: &Profile,
+) -> Result<(), AdaptiveError> {
+    if !profile.tools.discovery.is_unset() {
+        return Err(AdaptiveError::InvalidAdaptiveIdentity {
+            field: "inline profile tools.discovery",
+            value: name.to_string(),
+            reason: "an inline profile of a layer decision states no tool discovery choice; \
+                     the choice is the host's, in a profile template"
                 .to_string(),
         });
     }
@@ -3907,6 +3941,55 @@ mod tests {
         );
     }
 
+    /// A profile's `tools.discovery` sub-table and its definitions are left
+    /// out of the pinned schema, which the released schema does not carry.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn layer_decision_schema_leaves_the_tool_discovery_sub_table_out() {
+        let names = |schema: &serde_json::Value, pointer: &str| {
+            schema
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_object)
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let pinned = layer_decision_schema().expect("canonical schema serializes");
+        let derived =
+            serde_json::to_value(schemars::schema_for!(LayerDecision)).expect("derived schema");
+        let properties = "/$defs/ToolConfig/properties";
+        assert!(
+            !names(&pinned, properties)
+                .iter()
+                .any(|name| name == "discovery"),
+            "{:?}",
+            names(&pinned, properties)
+        );
+        // The derived schema carries the field; the pin is what removes it.
+        assert!(
+            names(&derived, properties)
+                .iter()
+                .any(|name| name == "discovery"),
+            "{:?}",
+            names(&derived, properties)
+        );
+        for definition in ["ToolDiscoveryConfig", "ToolDiscoveryMode"] {
+            assert!(
+                !names(&pinned, "/$defs")
+                    .iter()
+                    .any(|name| name == definition),
+                "{definition} is left out of the pinned schema"
+            );
+            assert!(
+                names(&derived, "/$defs")
+                    .iter()
+                    .any(|name| name == definition),
+                "{definition} is in the derived schema"
+            );
+        }
+    }
+
     /// A stdio MCP server's working directory is left out of the pinned
     /// schema, which the released schema does not carry. (Fails-old: the
     /// derived property reached the schema and changed the pin.)
@@ -4044,6 +4127,81 @@ mod tests {
         let error = compile_layer(&plan, &context, &compile_policy())
             .expect_err("a collector template with a binding is refused");
         assert_eq!(refused_profile(error), "collector");
+    }
+
+    /// A profile's tool discovery choice is its host's to state. An inline
+    /// profile of a layer decision is written by the planning model, so one
+    /// that carries `tools.discovery` (a mode, or a pinned name) is refused
+    /// with the key named, and no layer is compiled from it. A profile
+    /// template is the host's own: the layer compiled from it holds its
+    /// choice.
+    #[test]
+    fn an_adaptive_layer_refuses_an_inline_profile_that_states_a_tool_discovery_choice() {
+        let mut policy = compile_policy();
+        policy.allow_inline_profiles = true;
+        // The inline profile as a planning output carries it: the profile's
+        // JSON with the sub-table under its tools.
+        let inline_stating = |discovery: &serde_json::Value| {
+            let mut written = serde_json::to_value(profile()).expect("a profile serializes");
+            written["tools"]["discovery"] = discovery.clone();
+            serde_json::from_value::<LayerProfile>(serde_json::json!({ "inline": written }))
+                .expect("the planning output's inline profile is read")
+        };
+        let with_verifier = |layer_profile: LayerProfile| {
+            let mut plan = layer_plan();
+            plan.profiles
+                .insert(ProfileName::from("verifier"), layer_profile);
+            plan
+        };
+
+        // Control: an inline profile that states no choice compiles.
+        compile_layer(
+            &with_verifier(LayerProfile::Inline {
+                inline: Box::new(profile()),
+            }),
+            &compile_context(),
+            &policy,
+        )
+        .expect("an inline profile without the sub-table compiles");
+
+        for discovery in [
+            serde_json::json!({ "mode": "deferred" }),
+            serde_json::json!({ "mode": "inline" }),
+            serde_json::json!({ "inline": ["orders_lookup"] }),
+            serde_json::json!({ "mode": "deferred", "inline": ["orders_lookup"] }),
+        ] {
+            let plan = with_verifier(inline_stating(&discovery));
+            match compile_layer(&plan, &compile_context(), &policy) {
+                Err(AdaptiveError::InvalidAdaptiveIdentity {
+                    field: "inline profile tools.discovery",
+                    value,
+                    ..
+                }) => assert_eq!(value, "verifier", "{discovery}"),
+                Err(other) => panic!("{discovery}: expected the discovery refusal, got {other}"),
+                Ok(_) => panic!("{discovery}: a layer was compiled from the inline profile"),
+            }
+        }
+
+        // The host's own template keeps its choice, and the compiled layer's
+        // profile holds it.
+        let mut context = compile_context();
+        let template = context
+            .profile_templates
+            .get_mut(&ProfileName::from("verifier"))
+            .expect("the verifier template");
+        template.tools.discovery.mode = Some(meerkat_core::ToolDiscoveryMode::Deferred);
+        template.tools.discovery.inline = vec!["orders_lookup".to_string()];
+        let stated = template.tools.discovery.clone();
+        let compiled = compile_layer(&layer_plan(), &context, &compile_policy())
+            .expect("a template that states a discovery choice compiles");
+        assert_eq!(
+            compiled.definition.profiles[&ProfileName::from("verifier")]
+                .as_inline()
+                .expect("an inline binding")
+                .tools
+                .discovery,
+            stated
+        );
     }
 
     /// The 12-hour OpenAI prompt-cache TTL is left out of the pinned schema,

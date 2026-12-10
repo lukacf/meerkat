@@ -34,6 +34,42 @@ use std::time::Duration;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EmptyToolDispatcher;
 
+impl EmptyToolDispatcher {
+    /// Build an empty source for the host's explicit discovery choice.
+    /// Unset and inline modes keep the legacy unit dispatcher's capabilities.
+    pub fn for_tool_discovery(
+        discovery: &meerkat_core::ToolDiscovery,
+    ) -> Arc<dyn AgentToolDispatcher> {
+        if discovery.asks_for_deferral() {
+            Arc::new(DeferredEmptyToolDispatcher)
+        } else {
+            Arc::new(Self)
+        }
+    }
+}
+
+/// A known-empty source selected only by an explicit deferred build.
+struct DeferredEmptyToolDispatcher;
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl AgentToolDispatcher for DeferredEmptyToolDispatcher {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        EmptyToolDispatcher.tools()
+    }
+
+    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        EmptyToolDispatcher.dispatch(call).await
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for EmptyToolDispatcher {
@@ -435,6 +471,92 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn empty_catalog_is_exact_only_for_explicit_deferred_discovery() {
+        use meerkat_core::{ToolDiscovery, ToolDiscoveryMode};
+        let legacy = EmptyToolDispatcher;
+        assert_eq!(legacy.tool_catalog_capabilities(), Default::default());
+        assert!(legacy.tools().is_empty());
+        assert!(legacy.tool_catalog().is_empty());
+        let args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        let call = ToolCallView {
+            id: "empty-catalog",
+            name: "missing",
+            args: &args,
+        };
+        assert!(matches!(legacy.dispatch(call).await,
+            Err(ToolError::NotFound { name }) if name == "missing"));
+        let mut pins_only = ToolDiscovery::default();
+        pins_only.inline.insert("missing");
+        for (label, discovery, expected_exact) in [
+            ("unset", ToolDiscovery::default(), false),
+            (
+                "inline",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
+                false,
+            ),
+            (
+                "deferred",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Deferred)),
+                true,
+            ),
+            ("pin without mode", pins_only, false),
+        ] {
+            let leaf = EmptyToolDispatcher::for_tool_discovery(&discovery);
+            let capabilities = leaf.tool_catalog_capabilities();
+            assert_eq!(capabilities.exact_catalog, expected_exact, "{label}");
+            assert!(!capabilities.may_require_catalog_control_plane, "{label}");
+            let tools = leaf.tools();
+            let catalog = leaf.tool_catalog();
+            assert_eq!(
+                tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                catalog
+                    .iter()
+                    .map(|entry| entry.tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                "the empty source states the same ordered names for {label}"
+            );
+            assert!(tools.is_empty(), "{label}");
+            assert!(catalog.is_empty(), "{label}");
+            assert!(leaf.pending_catalog_sources().is_empty(), "{label}");
+            assert!(
+                matches!(
+                    leaf.execution_binding_fingerprint("missing"),
+                    Err(meerkat_core::ToolExecutionResolutionError::NotFound { .. })
+                ),
+                "{label}"
+            );
+            assert!(
+                matches!(leaf.dispatch(call).await,
+                Err(ToolError::NotFound { name }) if name == "missing"),
+                "{label}"
+            );
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(leaf)
+                .build()
+                .expect("compose the selected empty source");
+            assert_eq!(
+                gateway.tool_catalog_capabilities().exact_catalog,
+                expected_exact,
+                "{label}"
+            );
+            assert!(gateway.tools().is_empty(), "{label}");
+            assert!(gateway.tool_catalog().is_empty(), "{label}");
+            assert!(
+                !meerkat_core::agent::should_compose_tool_catalog_control_plane(&gateway),
+                "an empty source alone needs no catalog tools for {label}"
+            );
+            assert!(
+                matches!(gateway.dispatch(call).await,
+                Err(ToolError::NotFound { name }) if name == "missing"),
+                "{label}"
+            );
+        }
+    }
 
     struct MutableExactDispatcher {
         tool_names: Mutex<Vec<&'static str>>,

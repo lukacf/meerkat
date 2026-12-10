@@ -7017,6 +7017,37 @@ impl MobHandle {
         ))
     }
 
+    /// The production member-session operator and the generated default member
+    /// authority it was composed with. Exposed only for cross-crate factory tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn session_bound_member_operator_tools_for_test(
+        &self,
+        tool_discovery: meerkat_core::ToolDiscovery,
+    ) -> Result<
+        (
+            std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
+            meerkat_core::service::MobToolAuthorityContext,
+        ),
+        MobError,
+    > {
+        let authority = crate::build::default_member_mob_operator_authority(
+            &self.definition,
+            &self.definition.id,
+            self.live_incarnation(),
+        )?
+        .ok_or_else(|| {
+            MobError::Internal("a member with mob tools has an operator authority".to_string())
+        })?;
+        let dispatcher = super::tools::MobOperatorToolDispatcher::for_member_session(
+            self.clone(),
+            true,
+            authority.clone(),
+        )
+        .with_tool_discovery(tool_discovery);
+        Ok((std::sync::Arc::new(dispatcher), authority))
+    }
+
     /// Rebind a clone of this handle onto `authority` (phase 5, ADJ-P5-10).
     ///
     /// This is the PRODUCTION principal-binding seam: local single-user
@@ -15745,6 +15776,8 @@ impl MobHandle {
         tool_name: &str,
         authority_context: &MobToolAuthorityContext,
     ) -> Result<(), MobError> {
+        #[cfg(any(test, feature = "test-support"))]
+        run_operator_action_provenance_test_gate(&self.definition().id).await;
         match self
             .execute_machine_command(MobMachineCommand::RecordOperatorActionProvenance {
                 tool_name: tool_name.to_string(),
@@ -20915,6 +20948,35 @@ impl MobHandle {
         assert!(
             replaced.is_none(),
             "idle observation test gate already armed for this mob"
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Hold the next operator provenance append of mob `mob_id`
+    /// ([`Self::record_operator_action_provenance`]) before it reaches the
+    /// mob's actor: what an append that waits behind a busy actor looks like
+    /// to its caller. The receiver resolves when an append reaches the gate;
+    /// sending on (or dropping) the returned sender lets it go on. Nothing
+    /// else of the mob is held. Exposed only by test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_operator_action_provenance_test_gate(
+        mob_id: MobId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        // Keyed by mob: concurrently running tests each hold their own
+        // mob's append.
+        let replaced = OPERATOR_ACTION_PROVENANCE_TEST_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mob_id, (entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "operator action provenance test gate already armed for this mob"
         );
         (entered_rx, release_tx)
     }
@@ -28022,6 +28084,25 @@ static IDLE_OBSERVATION_TEST_GATE: std::sync::Mutex<
 #[cfg(any(test, feature = "test-support"))]
 async fn run_idle_observation_test_gate(mob_id: &MobId) {
     let armed = IDLE_OBSERVATION_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(mob_id);
+    if let Some((entered_tx, release_rx)) = armed {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
+
+/// Armed gates of [`MobHandle::arm_operator_action_provenance_test_gate`],
+/// one per mob.
+#[cfg(any(test, feature = "test-support"))]
+static OPERATOR_ACTION_PROVENANCE_TEST_GATE: std::sync::Mutex<
+    std::collections::BTreeMap<MobId, MemberStatusReadTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-support"))]
+async fn run_operator_action_provenance_test_gate(mob_id: &MobId) {
+    let armed = OPERATOR_ACTION_PROVENANCE_TEST_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(mob_id);

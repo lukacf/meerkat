@@ -6,6 +6,85 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
+- `DecisionPresentation`, with `DecisionApproverAudience`,
+  `DecisionReviewerAudience` (the alias `DecisionAudience` names the two),
+  `DecisionCanonicalPart` and `DecisionPresentationLink`: what a host showed
+  of a durable decision, as a typed value. `MobHandle.decisions_present` and
+  `DecisionAttestation.presentation` take it beside the mapping they took
+  before; `to_dict()` gives the request object.
+  - `DecisionPresentation.from_rendering(rendering, audience=, channel_ref=,
+    message_ref=, at_ms=, link=None)` builds the presentation of a rendering
+    that was shown whole from the answer of `decisions_rendering`. The
+    answer's `subject_digest`, `max_part_bytes` and `parts` are carried over
+    as they are, and none of the three is taken beside the answer. It adds
+    nothing: an answer that holds no part builds a presentation that shows
+    none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. A member of the wrong type raises
+    `TypeError`. An integer outside the width the request carries, a digest
+    that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approver_id`, `reviewer`, `channel_ref`, `message_ref` or link
+    `reference`, and a `max_part_bytes` of `0` raise `ValueError`. The
+    message begins with the member at fault.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data["decision_refusal"]["kind"]`).
+  - A mapping is sent as it is, with none of these checks.
+- `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
+  observes the gateway's startup phases while `connect()` waits. The handler
+  is called once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement) with an `InitProgress` holding `init_id` and `phase` as the
+  gateway sent them. Calls come in the gateway's order, on the event loop
+  that runs `connect()`, all before `connect()` returns or raises.
+  - The handler only observes. Its return value is ignored and an exception
+    it raises is logged as a warning and dropped. The gateway asks for no
+    answer to a progress line, so it never waits for the handler itself.
+  - Keep it short: a handler that blocks holds up the event loop that runs
+    `connect()`. That loop also runs the provider callbacks the gateway
+    makes during startup, so one that arrives meanwhile starts only when the
+    handler returns, while the gateway's bound on it keeps running. It also
+    notices `init_deadline`: a deadline that passes meanwhile is noticed
+    when the handler returns, and an init that has settled by then is
+    reported as it settled, not as `InitOutcomeUnknownError`.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's
+    `last_phase` is the last phase the handler was given.
+  - It is a plain function: a coroutine function, or an object whose
+    `__call__` is one, is refused with `TypeError`, since nothing would
+    await it, and a coroutine that a plain function returns is closed
+    without running, with a warning. `None` removes it. A config built
+    without the builder takes the same value as
+    `MetaBuilderConfig.init_progress_handler`, and `connect()` refuses a
+    value that is no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | dict[str, Any] | None`. Passing a `dict` is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `isinstance(attestation.presentation, dict)`: without that a type checker
+  reports the read of a `dict` member.
+
+### Fixed
+
+- `init_deadline(seconds)` no longer fails an init that the gateway settled
+  while the event loop that runs `connect()` was busy. The deadline is
+  noticed on that loop. Held by other work (blocking code in a task of the
+  host, or an `on_init_progress` handler), the loop noticed it late, after
+  the settlement had arrived, and `connect()` still raised
+  `InitOutcomeUnknownError` and asked the gateway to shut down. An init that
+  has settled by the time the deadline is noticed is now reported as it
+  settled, `ready` or `failed`.
+
+## 0.9.22
+
+### Added
+
 - `RunCompleted` and `TurnCompleted` gain an optional `usage` field.
   `RunCompleted.usage` is the session's total to date, not this run's
   share: a `CumulativeUsage` (`input_tokens`, `output_tokens` and the
@@ -100,6 +179,42 @@ All notable changes to the Python SDK are documented here.
   start, and it names the listed agents only: a stored agent the roster no
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bind_host(descriptor)` and
+  `MobHandle.revoke_host(host_id)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` returns a `MobHostStatus` for each host a bind was started
+    for: `host_id`, `bind_phase` (`"bound"` or `"requested"`, also
+    `MOB_HOST_BIND_PHASE_BOUND` and `MOB_HOST_BIND_PHASE_REQUESTED`),
+    `bound`, `materialized_member_count`, and for a bound host `endpoint`,
+    `authority_epoch`, `capabilities` (a `MobHostCapabilities`) and what
+    the mob observed of it (`control_reachability`, `last_seen_ms`,
+    `freshness_reason`).
+  - `bind_host` takes the object of the binding descriptor file the member
+    host wrote and returns a `MobBindHostResult` (`host_id`, `capabilities`,
+    `authority_epoch`); `host_id` is the `placement` of an agent to be
+    placed on the host. `revoke_host` returns a `MobRevokeHostResult`
+    (`host_id`, `released_members`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    attribute, no cache, no log record, no exception.
+  - What the mob answers is raised as the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke is raised as
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is raised when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `host_id` and `actor_stopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke.
 - `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
   `gating_acknowledge()` raise it when the gateway refuses a request for an
   open question set or alert that is at fault in one field (`-32602` with

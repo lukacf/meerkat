@@ -284,7 +284,7 @@ Both reads report it as `retention`.
 
 A message or notice delivered during a run can be appended at a round
 boundary. In 0.9.21, background history reads asked the runtime store about
-every recorded append again. On main after 0.9.21, only unresolved appends
+every recorded append again. In 0.9.22, only unresolved appends
 need that lookup. Once a read sees a terminal input whose completion is
 finalized, its notice stays settled while the runtime remains registered
 and the member holds that session. A later failed lookup does not make it

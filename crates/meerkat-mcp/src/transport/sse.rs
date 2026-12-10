@@ -105,9 +105,11 @@ impl<C: SseClient> Transport<RoleClient> for SseClientTransport<C> {
                         // decoded. This transport decodes the data of every
                         // event, whatever its kind, so it asks every event:
                         // one that uses a key in the namespace the JSON
-                        // layer reserves for itself is not decoded.
+                        // layer reserves for itself, or whose arrays and
+                        // objects nest deeper than the bound on nesting, is
+                        // not decoded.
                         let refused =
-                            meerkat_core::ReservedJsonKey::in_request_bytes(data.as_bytes())
+                            meerkat_core::JsonEntryFault::in_request_bytes(data.as_bytes())
                                 .is_some();
                         let decoded = if refused {
                             None

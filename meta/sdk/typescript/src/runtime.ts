@@ -28,9 +28,11 @@ import {
 import {
   type DecisionDecideOptions,
   type DecisionListOptions,
+  type DecisionPresentation,
   decisionDecideParams,
   decisionIngressesOption,
   decisionListParams,
+  decisionPresentationWire,
   refuseInsideToolCallback,
 } from "./decisions.js";
 import {
@@ -94,6 +96,7 @@ import {
   SYSTEM_ROW_PRUNE_REFUSED_KIND,
   TRANSCRIPT_REVISION_CONFLICT_KIND,
   TOOL_GRANT_REQUEST_REFUSED_KIND,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
   REALM_MCP_OUTCOME_UNKNOWN_KIND,
   REALM_MCP_REFUSED_KIND,
   REALM_MCP_UNAVAILABLE_KIND,
@@ -121,6 +124,7 @@ import {
   ToolGrantRequestRefusedError,
   DecisionFieldInvalidError,
   parseDecisionFieldRefusal,
+  MobHostOutcomeUncertainError,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -190,6 +194,7 @@ import {
   PersistentTransport,
   type TransportTermination,
   buildJsonRpcRequest,
+  checkedInitProgressHandler,
 } from "./transport.js";
 import { parseSseStream, type SseEvent } from "./sse.js";
 import {
@@ -502,14 +507,20 @@ import {
   MOB_ADDRESSING,
   MOB_STANDING,
   parseHostedMob,
+  parseMobBindHostResult,
   parseMobDestroyResult,
+  parseMobHosts,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobRevokeHostResult,
   parseMobStanding,
   type HostedMob,
+  type MobBindHostResult,
   type MobDestroyResult,
+  type MobHostStatus,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobRevokeHostResult,
   type MobStanding,
 } from "./types.js";
 
@@ -656,6 +667,15 @@ const COMPACT_MEMBER_DEFAULT_TIMEOUT_MS = 60_000;
  * in-place rebuilds of the member and the transcript reads around them).
  */
 const COMPACT_MEMBER_TRANSPORT_HEADROOM_MS = 30_000;
+/**
+ * A bind or a revoke of a member host has the gateway wait for the host's
+ * answer before it answers: up to a minute for a bind, and up to two for a
+ * revoke, which has the host end the members placed on it first. The
+ * transport is told to wait at least this long for the answer: a caller that
+ * gives up first cannot tell a change that committed from one that did not.
+ */
+const MOB_HOST_BIND_TRANSPORT_FLOOR_MS = 90_000;
+const MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS = 150_000;
 // Backoff between exact-ticket observation retries after an admitted
 // delivery's wait failed for a transport or RPC reason; bounded by the
 // caller's remaining deadline.
@@ -1766,6 +1786,9 @@ function rpcErrorFromPayload(
   if (code === -32602 && dataKind === REALM_MCP_REFUSED_KIND) {
     return new RealmMcpRefusedError(message, rid, method, err.data);
   }
+  if (code === -32602 && dataKind === MOB_HOST_OUTCOME_UNCERTAIN_KIND) {
+    return new MobHostOutcomeUncertainError(message, rid, method, err.data);
+  }
   if (code === CAPABILITY_UNAVAILABLE_CODE) {
     return new CapabilityUnavailableError(message, rid, method, err.data);
   }
@@ -2114,6 +2137,9 @@ export class MetaRuntime {
   }
 
   private async _bootstrap(): Promise<void> {
+    // An init progress observer a config was given directly is refused here,
+    // before anything is spawned: a refusal costs nothing to clean up.
+    checkedInitProgressHandler(this._config.initProgressHandler);
     if (this._config.gatewayBin) {
       const transport = this._makeGatewayTransport(this._config.gatewayBin);
       this._transport = transport;
@@ -2228,6 +2254,10 @@ export class MetaRuntime {
     params.init_id = initId;
     const watch = transport.openInitWatch(initId);
     try {
+      // The observer is attached to the watch the transport returned, before
+      // the request is written: no phase can precede it.
+      const progressHandler = this._config.initProgressHandler ?? null;
+      if (progressHandler !== null) watch.observeProgress(progressHandler);
       return await this._initWithWatch(transport, watch, params);
     } finally {
       transport.closeInitWatch(watch);
@@ -2409,6 +2439,11 @@ export class MetaRuntime {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;
     }
+    if (this._config.consoleLogRetentionMs !== null) {
+      runtimeOptions.console_log = {
+        retention_ms: this._config.consoleLogRetentionMs,
+      };
+    }
     if (this._config.httpListen) {
       runtimeOptions.http_listen = this._config.httpListen;
     }
@@ -2492,6 +2527,19 @@ export class MetaRuntime {
       );
     }
     return this._rpcUnchecked(method, params, options);
+  }
+
+  /**
+   * How long the transport waits for the answer of a request that names no
+   * wait of its own, in milliseconds; `undefined` when the transport does
+   * not say (or there is none).
+   *
+   * @internal
+   */
+  _transportRequestTimeoutMs(): number | undefined {
+    const configured = (this._transport as { requestTimeoutMs?: unknown } | null)
+      ?.requestTimeoutMs;
+    return typeof configured === "number" && Number.isFinite(configured) ? configured : undefined;
   }
 
   private async _rpcUnchecked(
@@ -6087,14 +6135,18 @@ export class MobHandle {
    * Record what the host presenter showed on its channel: the audience, the
    * subject digest, the parts shown, the channel and message references, and
    * the host clock reading `at_ms`.
+   *
+   * `presentation` is a `DecisionPresentation`, which was checked when it was
+   * built, or a record in the gateway's own request shape, which is sent as
+   * it is and read by the gateway alone.
    */
   async decisionsPresent(
     decisionId: string,
-    presentation: Record<string, unknown>,
+    presentation: DecisionPresentation | Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return (await this._runtime._rpc("meta/decisions/present", {
       decision_id: decisionId,
-      presentation,
+      presentation: decisionPresentationWire(presentation),
     })) as Record<string, unknown>;
   }
 
@@ -8355,6 +8407,149 @@ export class MobHandle {
   /** Remove the label set for `runId`. */
   async deleteRunLabels(runId: string): Promise<void> {
     await this._runtime._rpc("meta/run_labels/delete", { run_id: runId });
+  }
+
+  // -- Member hosts: bind, list and revoke on the running mob ------------
+
+  /**
+   * How long the transport waits for the answer of a bind or a revoke: its
+   * own request timeout, and never less than `floorMs`, the time the gateway
+   * may wait for the member host and a margin.
+   */
+  private _hostAnswerTransportTimeoutMs(floorMs: number): number {
+    const configured = this._runtime._transportRequestTimeoutMs();
+    return configured !== undefined && configured > floorMs ? configured : floorMs;
+  }
+
+  /**
+   * List the member hosts this mob tracks (`meta/mob_hosts/list`).
+   *
+   * One {@link MobHostStatus} for each host a bind was started for: a bound
+   * host with its endpoint, authority epoch and declared capabilities, and a
+   * host whose bind is open, was refused or is unfinished
+   * (`bindPhase === "requested"`) with none of them. The read asks no host
+   * anything, changes nothing, and is served by a candidate launch. A mob no
+   * host was bound to answers an empty list.
+   */
+  async hosts(): Promise<MobHostStatus[]> {
+    return parseMobHosts(await this._runtime._rpc("meta/mob_hosts/list", {}));
+  }
+
+  /**
+   * Bind a member host to this running mob (`meta/mob_hosts/bind`).
+   *
+   * `descriptor` is the binding descriptor the member host wrote when it
+   * started (`rkat mob host --descriptor-out`), as the object its JSON
+   * holds: `kind` (`"host"`), `address`, `identity`, `bootstrap_token` and,
+   * for a host that serves live channels, `live_endpoint`. The mob and its
+   * members are left as they are: nothing is stopped, recreated or built
+   * again. The answer's `hostId` is the `placement` of an agent to be placed
+   * on the host, and what {@link revokeHost} takes.
+   *
+   * The descriptor holds the host's one-time bootstrap token. It is sent
+   * once, in this request, and nothing of it is kept: no property, no cache,
+   * no log line. Read it from the host's file when you call this and do not
+   * store it elsewhere.
+   *
+   * The call reaches what the gateway's own connection may do and no more.
+   * What the mob answers is thrown as the `RpcError` the gateway answered,
+   * with the mob's code, data and message. A candidate launch refuses every
+   * bind (`-32047`, `kind` `candidate_launch`).
+   *
+   * A refusal binds nothing, and the mob keeps running. `-32026` with `data`
+   * `{host: hostId}`: the bind made no connection to the descriptor's
+   * address and nothing was sent. `-32602` with no data: the host rejected
+   * it (a token that is not the host's or that an earlier bind used, or a
+   * host another mob of the same id holds). `-32028`: the host has since
+   * ended the binding the mob's entry was made against. After each the host
+   * is listed as `requested`, and {@link revokeHost} clears it. The host
+   * writes a new descriptor once a bind has used its token, so read the file
+   * again for a bind after a revoke. Binding a host that is already bound to
+   * this mob answers the same binding.
+   *
+   * An outcome that is not known is not a refusal: when the host's address
+   * took the bind and no usable answer came, this throws
+   * `MobHostOutcomeUncertainError`, the mob's actor has stopped, and the
+   * gateway has to be started again before the mob takes any work. A bind of
+   * the same host at the same address then settles it.
+   *
+   * The gateway waits for the member host before it answers, so the
+   * transport waits at least 90 seconds for this answer. A caller whose wait
+   * ends first reads {@link hosts} to learn what the mob holds.
+   */
+  async bindHost(descriptor: Readonly<Record<string, unknown>>): Promise<MobBindHostResult> {
+    if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
+      // Nothing of the argument is quoted: a caller may have passed the
+      // descriptor's text, which holds the token.
+      throw new TypeError(
+        "descriptor must be the object of a member host's binding descriptor " +
+          "(parse the file's JSON first)",
+      );
+    }
+    return parseMobBindHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/bind",
+        { descriptor: { ...descriptor } },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_BIND_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
+  }
+
+  /**
+   * Revoke a member host of this running mob (`meta/mob_hosts/revoke`).
+   *
+   * `hostId` is the host's id, as {@link bindHost} and {@link hosts} answer
+   * it. A bound host is told first and ends the members the mob placed on
+   * it; the answer names them (`releasedMembers`). Their placement stays
+   * recorded: the mob does not move them to another host. A host that is
+   * only `requested` is cleared without a word to any host. The mob's other
+   * members are left as they are.
+   *
+   * A candidate launch refuses every revoke (`-32047`, `kind`
+   * `candidate_launch`), and what the mob answers is thrown as the `RpcError`
+   * the gateway answered.
+   *
+   * A bound host that is down cannot be revoked: the mob ends a binding only
+   * with the host's answer. The revoke is refused `-32026` with `data`
+   * `{host: hostId}`, nothing was sent, the host stays `bound` and the mob
+   * keeps running. The revoke is then owed: a bind of that host is refused
+   * until it has gone through. Call this again once the host serves at its
+   * address again. A gateway that is started again sends the owed revoke
+   * itself, and tries again while nothing takes a connection at the host's
+   * address: started while the host is down, it still lists the host as
+   * bound, and the revoke is still owed.
+   *
+   * When the host's address took the revoke and no usable answer came, the
+   * outcome is not known and this throws `MobHostOutcomeUncertainError`: the
+   * mob's actor has stopped. The gateway that is started again sends the
+   * revoke again itself, and the mob runs once the host answers it or
+   * nothing listens at the host's address. While the host takes connections
+   * and does not answer, the mob does not run.
+   *
+   * The gateway waits for a bound host to end its members before it answers,
+   * so the transport waits at least 150 seconds for this answer. A caller
+   * whose wait ends first reads {@link hosts} to learn whether the mob still
+   * tracks the host.
+   */
+  async revokeHost(hostId: string): Promise<MobRevokeHostResult> {
+    if (typeof hostId !== "string" || hostId === "") {
+      throw new TypeError("hostId must be a non-empty string: a host's id");
+    }
+    return parseMobRevokeHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/revoke",
+        { host_id: hostId },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
   }
 }
 

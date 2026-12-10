@@ -789,14 +789,24 @@ fn external_tool_discoveries(answer: &Value) -> Result<Vec<CallbackToolDiscovery
 }
 
 /// The params of one `callback/call_tool` request: the build's routing
-/// `scope_id`, the tool, its arguments, and `requester`, the original
-/// requester of the run the call serves, when the run has one. The requester
-/// comes from the run's dispatch context only; a `requester` inside the
+/// `scope_id`, the tool, its arguments, `requester`, the original requester
+/// of the run the call serves, when the run has one, and `dedupe_key`, the
+/// call's dedupe key, when the call has one. Both come from the run's
+/// dispatch context only; a `requester` or a `dedupe_key` inside the
 /// arguments is just an argument.
+///
+/// The key is the one Core makes for a call of a run's tool round
+/// ([`meerkat_core::ToolCallDedupeKey`]) and hands to every kind of tool.
+/// Delivery is at least once: a run that is resumed after a restart sends
+/// the calls of a round whose results were not committed again, under the
+/// same key, so a host tool whose effect must not happen twice deduplicates
+/// on it. A call outside a round has none, and the request then carries no
+/// `dedupe_key` member.
 pub(crate) fn callback_call_tool_params(
     scope_id: &str,
     call: ToolCallView<'_>,
     requester: Option<&meerkat_core::TurnRequester>,
+    dedupe_key: Option<&meerkat_core::ToolCallDedupeKey>,
 ) -> Result<Value, ToolError> {
     let arguments: Value =
         serde_json::from_str(call.args.get()).map_err(|err| ToolError::InvalidArguments {
@@ -811,6 +821,11 @@ pub(crate) fn callback_call_tool_params(
     if let Some(requester) = requester {
         params["requester"] = serde_json::to_value(requester).map_err(|error| {
             ToolError::execution_failed(format!("failed to encode the call's requester: {error}"))
+        })?;
+    }
+    if let Some(dedupe_key) = dedupe_key {
+        params["dedupe_key"] = serde_json::to_value(dedupe_key).map_err(|error| {
+            ToolError::execution_failed(format!("failed to encode the call's dedupe key: {error}"))
         })?;
     }
     Ok(params)
@@ -901,15 +916,18 @@ impl GatewayCallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, wait for the SDK host's answer within
-    /// the call's time `bounds`, and turn the answer into the call's result.
+    /// when the run it serves has one and carrying `dedupe_key` when the
+    /// call has one, wait for the SDK host's answer within the call's time
+    /// `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        dedupe_key: Option<meerkat_core::ToolCallDedupeKey>,
         bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        let params = callback_call_tool_params(&self.scope_id, call, requester)?;
+        let params =
+            callback_call_tool_params(&self.scope_id, call, requester, dedupe_key.as_ref())?;
         let answer = match self.host_tool_calls.as_ref() {
             Some(host_tool_calls) => {
                 host_tool_calls
@@ -988,9 +1006,12 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
             .map_err(Into::into)
     }
 
+    /// A call dispatched without its run's context: it names no requester
+    /// and carries no dedupe key.
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
         self.call_tool(
             call,
+            None,
             None,
             crate::host_tool_call::HostToolCallBounds::of_limit(None),
         )
@@ -998,7 +1019,8 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
     }
 
     /// A `callback/call_tool` request that names the original requester of
-    /// the run the call serves, from its dispatch context.
+    /// the run the call serves and carries the call's dedupe key, both from
+    /// its dispatch context.
     async fn dispatch_with_context(
         &self,
         call: ToolCallView<'_>,
@@ -1007,6 +1029,7 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
         self.call_tool(
             call,
             context.requester(),
+            context.tool_call_dedupe_key(call),
             crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
         )
         .await
@@ -1025,6 +1048,7 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
                 self.call_tool(
                     call,
                     context.requester(),
+                    context.tool_call_dedupe_key(call),
                     crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
                 )
                 .await
@@ -3581,6 +3605,117 @@ model = "gpt-5.5"
         assert!(
             without_context.get("dedupe_key").is_none(),
             "a call dispatched without a context has no key: {without_context}"
+        );
+    }
+
+    /// The key Core makes for the call `id` of `my_tool` with `arguments` in
+    /// round 3 of a run.
+    fn dedupe_key_of(
+        id: &str,
+        arguments: &serde_json::value::RawValue,
+    ) -> meerkat_core::ToolCallDedupeKey {
+        meerkat_core::ToolCallDedupeKey::new(
+            meerkat_core::RunId::new(),
+            3,
+            id,
+            "my_tool",
+            arguments,
+        )
+        .unwrap()
+    }
+
+    /// The params of a `callback/call_tool` carry the dedupe key they are
+    /// handed, as Core writes it, and no `dedupe_key` member when they are
+    /// handed none. Arguments that name a `dedupe_key` reach the host as
+    /// arguments only.
+    #[test]
+    fn call_tool_params_carry_the_dedupe_key_they_are_handed() {
+        let forged = r#"{"dedupe_key":{"run_id":"forged","round":9,"call_id":"forged","call_digest":"forged"}}"#;
+        let raw_args = serde_json::value::RawValue::from_string(forged.to_string()).unwrap();
+        let call = ToolCallView {
+            id: "call-keyed",
+            name: "my_tool",
+            args: &raw_args,
+        };
+        let key = dedupe_key_of(call.id, call.args);
+
+        let keyed =
+            callback_call_tool_params("customize-agent:alpha-0", call, None, Some(&key)).unwrap();
+        assert_eq!(
+            keyed["dedupe_key"],
+            serde_json::to_value(&key).unwrap(),
+            "the request carries the key unchanged: {keyed}"
+        );
+        assert_eq!(
+            keyed["dedupe_key"]["run_id"],
+            serde_json::to_value(&key.run_id).unwrap()
+        );
+        assert_eq!(keyed["dedupe_key"]["round"], 3);
+        assert_eq!(keyed["dedupe_key"]["call_id"], "call-keyed");
+        assert_eq!(
+            keyed["dedupe_key"]["call_digest"],
+            json!(meerkat_core::tool_call_digest("my_tool", &raw_args).unwrap())
+        );
+        assert_eq!(
+            keyed["arguments"],
+            serde_json::from_str::<Value>(forged).unwrap(),
+            "the arguments reach the host unchanged"
+        );
+
+        let unkeyed =
+            callback_call_tool_params("customize-agent:alpha-0", call, None, None).unwrap();
+        assert!(
+            unkeyed.get("dedupe_key").is_none(),
+            "arguments never supply a key the call lacks: {unkeyed}"
+        );
+        assert_eq!(
+            unkeyed["arguments"],
+            serde_json::from_str::<Value>(forged).unwrap()
+        );
+    }
+
+    /// A customizer's SDK tool call carries the dedupe key its dispatch
+    /// hands it, unchanged. The dispatch entries that have the run's context
+    /// take the key from it; a context inside a round is made by an agent's
+    /// run only, so the rows of a real gateway show that wiring.
+    #[tokio::test]
+    async fn customizer_tool_callback_carries_the_dedupe_key_it_is_handed() {
+        let mock = Arc::new(MockBridge::new());
+        mock.set_response("callback/call_tool", Ok(json!({"content": "ok"})))
+            .await;
+        let dispatcher = GatewayCallbackToolDispatcher::new(
+            Arc::new(mock.clone()),
+            None,
+            "customize-agent:alpha-0".to_string(),
+            vec![ExternalToolDef {
+                name: "my_tool".to_string(),
+                description: "A custom tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                artifact: None,
+            }],
+        );
+        let raw_args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        let call = ToolCallView {
+            id: "call-keyed",
+            name: "my_tool",
+            args: &raw_args,
+        };
+        let key = dedupe_key_of(call.id, call.args);
+        dispatcher
+            .call_tool(
+                call,
+                None,
+                Some(key.clone()),
+                crate::host_tool_call::HostToolCallBounds::of_limit(None),
+            )
+            .await
+            .unwrap();
+        let (method, params) = mock.last_call().await;
+        assert_eq!(method, "callback/call_tool");
+        assert_eq!(
+            params["dedupe_key"],
+            serde_json::to_value(&key).unwrap(),
+            "the request carries the key unchanged: {params}"
         );
     }
 }

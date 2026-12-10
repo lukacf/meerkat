@@ -613,6 +613,13 @@ Core delivers the key to every kind of tool, unchanged:
   with the Web runtime's `register_tool_callback` gets it as a JSON string
   in its second argument, which `parseToolCallDedupeKey` reads. A missing
   or malformed key is no key; the call still runs.
+- A host tool served through Meerkat Meta's gateway receives it the same
+  way: as `dedupe_key`, an object with the four fields, in the gateway's
+  `callback/call_tool` request. Meta's SDKs hand it to the tool's handler
+  on its call object, typed: `call.dedupe_key` in Python and
+  `call.dedupeKey` in TypeScript (see the pages of Meta's
+  [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript)
+  SDKs). A missing or malformed key is no key there too.
 
 A call made outside a run's tool round carries no key, such as a call the
 host dispatches itself between rounds. Neither does a callback tool that

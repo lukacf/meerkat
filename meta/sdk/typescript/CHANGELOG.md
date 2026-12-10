@@ -37,6 +37,18 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
+  handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
+  `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,
+  `call_digest`). A run that is resumed after a restart sends a call again
+  under the same key; a tool whose effect must not happen twice deduplicates
+  on all four members. The member is optional, so an object a host built to
+  the interface as it was still type-checks. A call has no `dedupeKey` when
+  it was made outside a run's tool round, under a gateway that sends no key,
+  and where the key that arrived is not complete: the key never fails a
+  call. `ToolCallDedupeKey` and `parseToolCallDedupeKey`, which reads the
+  `dedupe_key` object of a `callback/call_tool` request, are exported. A
+  handler that takes fewer arguments is called as before.
 
 ### Changed
 

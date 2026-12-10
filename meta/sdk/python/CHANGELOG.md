@@ -31,6 +31,17 @@ All notable changes to the Python SDK are documented here.
     principal key, and whether the presentation counts for the held decision
     (`data["decision_refusal"]["kind"]`).
   - A mapping is sent as it is, with none of these checks.
+- `HostToolCall.dedupe_key`: the dedupe key of a host tool call, for a
+  handler that declares a `call` parameter. It is a `ToolCallDedupeKey`
+  (`run_id`, `round`, `call_id`, `call_digest`), frozen, so two keys of one
+  call are equal and hash alike. A run that is resumed after a restart sends
+  a call again under the same key; a tool whose effect must not happen twice
+  deduplicates on all four fields. It is `None` for a call made outside a
+  run's tool round, under a gateway that sends no key, and where the key
+  that arrived is not complete: the key never fails a call.
+  `ToolCallDedupeKey` is exported, and `ToolCallDedupeKey.from_wire` reads
+  the `dedupe_key` object of a `callback/call_tool` request. A handler that
+  does not declare `call` is called as before.
 
 ### Changed
 

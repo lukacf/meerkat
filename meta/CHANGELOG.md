@@ -27,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: the handler of a host tool reads the dedupe
+  key of its call. In Python a handler that declares a `call` parameter
+  reads `call.dedupe_key`, a `ToolCallDedupeKey` (`run_id`, `round`,
+  `call_id`, `call_digest`): two keys of one call are equal and hash alike.
+  In TypeScript the handler's third argument has `call.dedupeKey`, a
+  `ToolCallDedupeKey` (`runId`, `round`, `callId`, `callDigest`). The key is
+  absent (`None` in Python, no member in TypeScript) for a call made outside
+  a run's tool round, under a gateway that sends none, and where the key
+  that arrived is not complete; an absent key never fails a call. Both SDKs
+  export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
+  and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
+  object itself. A handler that does not take the call is served as before.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -59,6 +71,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- A host tool call carries its dedupe key. Meerkat makes a dedupe key for
+  every tool call of a run's tool round (the run, the round, the call's id,
+  and a digest of the tool's name and the call's arguments) and hands it to
+  every kind of tool, but the gateway's `callback/call_tool` request did not
+  carry it. A run that is resumed after a restart sends the calls of a round
+  whose results were not committed to the host again, and the host had
+  nothing to tell such a request from a new call, so a tool whose effect
+  must not happen twice could not skip it. The request now carries
+  `dedupe_key`, the same at the first sending of a call and at every later
+  one, for a tool of the session builder and of the agent customizer alike.
+  A call made outside a run's tool round has no key, and its request has no
+  `dedupe_key` member. A host tool that runs as a detached job gets none
+  either: the gateway deduplicates the job's submission in the job store.
+  A host that checks the request's params against a closed set of names
+  must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
+  deduplicate, and the call is still sent again.
 
 ### Known issues
 

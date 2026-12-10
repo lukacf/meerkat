@@ -16598,12 +16598,14 @@ impl CallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, wait for the SDK host's answer within
-    /// the call's time `bounds`, and turn the answer into the call's result.
+    /// when the run it serves has one and carrying `dedupe_key` when the
+    /// call has one, wait for the SDK host's answer within the call's time
+    /// `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        dedupe_key: Option<meerkat_core::ToolCallDedupeKey>,
         bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         use crate::host_tool_call::HostToolCalls as _;
@@ -16612,6 +16614,7 @@ impl CallbackToolDispatcher {
             &self.scope_id,
             call,
             requester,
+            dedupe_key.as_ref(),
         )?;
         match self
             .bridge
@@ -17217,9 +17220,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
             .map_err(Into::into)
     }
 
+    /// A call dispatched without its run's context: it names no requester
+    /// and carries no dedupe key.
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
         self.call_tool(
             call,
+            None,
             None,
             crate::host_tool_call::HostToolCallBounds::of_limit(None),
         )
@@ -17227,7 +17233,8 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
     }
 
     /// A `callback/call_tool` request that names the original requester of
-    /// the run the call serves, from its dispatch context.
+    /// the run the call serves and carries the call's dedupe key, both from
+    /// its dispatch context.
     async fn dispatch_with_context(
         &self,
         call: ToolCallView<'_>,
@@ -17236,6 +17243,7 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         self.call_tool(
             call,
             context.requester(),
+            context.tool_call_dedupe_key(call),
             crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
         )
         .await
@@ -17253,6 +17261,7 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
                 self.call_tool(
                     call,
                     context.requester(),
+                    context.tool_call_dedupe_key(call),
                     crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
                 )
                 .await
@@ -31501,6 +31510,62 @@ mob = true
                 "a call outside a round carries no key: {params}"
             );
         }
+    }
+
+    /// A session builder's host tool call carries the dedupe key its
+    /// dispatch hands it, unchanged, as Core writes it.
+    #[tokio::test]
+    async fn a_host_tool_callback_carries_the_dedupe_key_it_is_handed() {
+        let (stdout_tx, stdout_rx) = mpsc::channel(8);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let (log, responder) = answer_sdk_host(stdout_rx, bridge.clone(), inheritance_host_tools());
+        let dispatcher = CallbackToolDispatcher::new(
+            bridge,
+            "build-1".to_string(),
+            vec![CallbackToolSpec::parse(&json!({"name": HOST_TOOL})).expect("tool spec")],
+            None,
+        );
+        let arguments = serde_json::value::RawValue::from_string(r#"{"day":"today"}"#.to_string())
+            .expect("arguments");
+        let call = ToolCallView {
+            id: "call-keyed",
+            name: HOST_TOOL,
+            args: &arguments,
+        };
+        let key = meerkat_core::ToolCallDedupeKey::new(
+            meerkat_core::RunId::new(),
+            3,
+            call.id,
+            call.name,
+            call.args,
+        )
+        .expect("dedupe key");
+        tokio::time::timeout(
+            BOUND,
+            dispatcher.call_tool(
+                call,
+                None,
+                Some(key.clone()),
+                crate::host_tool_call::HostToolCallBounds::of_limit(None),
+            ),
+        )
+        .await
+        .expect("the call is answered within the bound")
+        .expect("the call is answered");
+        responder.abort();
+        let calls = log.calls.lock().expect("call log").clone();
+        assert_eq!(calls.len(), 1, "one host tool call: {calls:?}");
+        assert_eq!(
+            calls[0]["dedupe_key"],
+            serde_json::to_value(&key).expect("key json"),
+            "the request carries the key unchanged: {calls:?}"
+        );
+        assert_eq!(calls[0]["dedupe_key"]["round"], 3);
+        assert_eq!(calls[0]["dedupe_key"]["call_id"], "call-keyed");
+        assert_eq!(
+            calls[0]["dedupe_key"]["call_digest"],
+            json!(meerkat_core::tool_call_digest(HOST_TOOL, &arguments).expect("call digest"))
+        );
     }
 
     /// The person of the rows that run a console member for a requester.

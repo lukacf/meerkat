@@ -9610,8 +9610,36 @@ table is in [Error hook and logging](/guides/unified-runtime#error-hook-and-logg
 A host tool call is the callback request `callback/call_tool`: the gateway
 asks the host to run one of its tools for an agent and waits for the answer.
 Its params are the build's `scope_id`, the `tool`, its `arguments`, the run's
-`requester` when it has one, and `time_limit_ms`: what the call has left,
-in milliseconds, at the moment the request is written.
+`requester` when it has one, the call's `dedupe_key` when it has one, and
+`time_limit_ms`: what the call has left, in milliseconds, at the moment the
+request is written.
+
+`dedupe_key` is the key Meerkat makes for a call of a run's tool round and
+hands to every kind of tool (see
+[The dedupe key](https://docs.rkat.ai/guides/durable-runs#the-dedupe-key)):
+
+```json
+"dedupe_key": {
+  "run_id": "0199f3a2-5c1d-7e4b-9a10-3f6d2b8c4e71",
+  "round": 2,
+  "call_id": "toolu_01JX4PQ8V2",
+  "call_digest": "e979128b57a17e7b86ca9fb7cc3fef6e145fefecccb9cfdd01ff1de0736f8403"
+}
+```
+
+`run_id` is the run, `round` the zero-based index of the tool round within
+the run, `call_id` the call's id as the model gave it, and `call_digest` the
+lowercase hex SHA-256 of the tool's name and the call's arguments in
+canonical JSON. Delivery is at least once: a run that is resumed after a
+restart sends the calls of a round whose results were not committed again,
+each as a new request with a new `id` and the same `dedupe_key`. A tool
+whose effect must not happen twice deduplicates on all four members. A call
+made outside a run's tool round has no key, and its request has no
+`dedupe_key` member. A host that checks the params against a closed set of
+names must allow `dedupe_key`, as it must allow `time_limit_ms`. A host tool
+that runs as a detached job gets no key: the gateway deduplicates the job's
+submission in the job store, so a call that is sent again finds the job it
+already admitted.
 
 A call's time counts from the dispatch of the agent's call, the wait for a
 dispatch slot included (`tools.max_concurrent`). A call is sent only while it
@@ -9663,8 +9691,8 @@ sends no notification. The SDKs act on it themselves: see
 [How long a tool call may take](/sdks/python#how-long-a-tool-call-may-take).
 An SDK of an earlier release does not act on the notification (the Python
 SDK logs a warning that it does not know the method) and ignores the
-`time_limit_ms` member; its handler is then cancelled by the SDK's own
-125-second wait, as before.
+`time_limit_ms` and `dedupe_key` members; its handler is then cancelled by
+the SDK's own 125-second wait, as before.
 
 ---
 

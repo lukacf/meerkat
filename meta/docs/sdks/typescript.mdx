@@ -1193,7 +1193,8 @@ agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
 configuration the gateway was given) ends a call sooner when it is shorter.
 It never extends the limit. So every call names what it has left, and a tool
 handler's optional third argument is the call (`HostToolCall`: `tool`,
-`timeLimitMs`, `signal`):
+`timeLimitMs`, `signal`, and `dedupeKey`, which
+[A tool call that is sent again](#a-tool-call-that-is-sent-again) describes):
 
 ```typescript
 import { HostToolCallCutError } from "@rkat/meta-sdk";
@@ -1248,6 +1249,58 @@ The reasons are the values of `HOST_TOOL_CALL_CUT_REASONS`; a reason a newer
 gateway sends is kept as it came. A cut is pre-commit, like every
 cancellation: observe the signal before committing an effect. Work that must
 outlast the limit is a [detached tool](#durable-detached-tools).
+
+## A tool call that is sent again
+
+Delivery of a tool call is at least once. When a run is interrupted in the
+middle of a tool round, for one because the gateway crashed or was killed,
+the run is resumed and the round's calls are sent to the host again: each as
+a new `callback/call_tool` request, for which the handler runs again (see
+[Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
+in Meerkat's durable runs guide). The handler of the first request may have
+finished its effect, may still be at work, or may never have started.
+
+So that a tool can tell, every call an agent's run makes in a tool round
+carries a dedupe key, and a call that is sent again carries the same key as
+the first time. A handler reads it on the call, its third argument, as
+`call.dedupeKey`, a `ToolCallDedupeKey`:
+
+| Member | On the wire | Meaning |
+|--------|-------------|---------|
+| `runId` | `run_id` | The run the call belongs to |
+| `round` | `round` | The zero-based index of the tool round within the run |
+| `callId` | `call_id` | The call's id, as the model gave it |
+| `callDigest` | `call_digest` | Lowercase hex SHA-256 of the tool's name and the call's arguments in canonical JSON |
+
+A tool whose effect must not happen twice deduplicates on all four members:
+it records the key with the effect, and answers a call whose key it has
+recorded from that record:
+
+```typescript
+draft.registerTool("charge", async (args, _requester, call) => {
+  const key = call?.dedupeKey;
+  if (key !== undefined) {
+    const receipt = await receipts.find(key);
+    if (receipt !== undefined) return receipt; // this call, sent again
+  }
+  // Charge and record the receipt under the key in one transaction, or
+  // pass the key on as the payment provider's idempotency key.
+  return chargeAndRecord(args, key);
+});
+```
+
+Nothing else in a request says whether it is the first sending of its call
+or a later one: the key is the same in both, and the host's own record
+tells them apart.
+
+A call without a key has no `dedupeKey` member: a call made outside a run's
+tool round, and every call of a gateway that sends none (the gateway sends
+the key from Meta 0.9.23 on). A key that is not complete is left out too:
+the key never fails a call. `parseToolCallDedupeKey` reads the wire object
+for a host that takes requests off the wire itself. A
+[detached tool](#durable-detached-tools) gets no key: the gateway
+deduplicates its submission in the job store, so a call that is sent again
+finds the job it already admitted.
 
 ## Who a tool call serves
 

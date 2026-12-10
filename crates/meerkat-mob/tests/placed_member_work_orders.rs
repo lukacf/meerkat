@@ -18,10 +18,12 @@
 //!
 //! The last section replaces the scripted peer with a real member host: two
 //! rows let a placed member's own model call the tool, so the request is
-//! the one the host's forwarding dispatcher writes, one row holds that a
-//! retirement removes the member's stored spec from both hosts, two rows
-//! drive the host alone to hold what a host started without the choice
-//! builds and revives, and one row holds what the controlling host records
+//! the one the host's forwarding dispatcher writes, and read what the
+//! host's build offers that model; one row holds that a member that was not
+//! given the tools is offered none of them on the same host; one row holds
+//! that a retirement removes the member's stored spec from both hosts; two
+//! rows drive the host alone to hold what a host started without the choice
+//! builds and revives; and one row holds what the controlling host records
 //! when such a host refuses its revival of a member that was given the
 //! tools.
 
@@ -1276,10 +1278,14 @@ async fn without_a_work_graph_a_declared_placed_member_is_refused_at_its_spawn()
 /// stream taken while no call is set answers plain text, and the first
 /// stream after [`LateBoundToolCall::set`] emits exactly that call. The row
 /// learns the order's id only after the member is seated and offered work,
-/// so the call cannot be written before the member is built.
+/// so the call cannot be written before the member is built. It also keeps
+/// the names of the tools the member's model was offered, as the host's
+/// build composed them.
 struct LateBoundToolCall {
     call: std::sync::Mutex<Option<(String, Value)>>,
     made: std::sync::atomic::AtomicUsize,
+    asked: std::sync::atomic::AtomicUsize,
+    offered: std::sync::Mutex<Vec<String>>,
 }
 
 impl LateBoundToolCall {
@@ -1287,6 +1293,8 @@ impl LateBoundToolCall {
         Arc::new(Self {
             call: std::sync::Mutex::new(None),
             made: std::sync::atomic::AtomicUsize::new(0),
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            offered: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1301,6 +1309,32 @@ impl LateBoundToolCall {
     /// How many tool calls the member's model made.
     fn made(&self) -> usize {
         self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many requests the member's model was sent.
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The names of the tools the member's model was offered in the last
+    /// request it was sent, sorted.
+    fn offered(&self) -> Vec<String> {
+        let mut names = self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        names.sort();
+        names
+    }
+
+    /// Of [`Self::offered`], the WorkGraph tools: the item tools and every
+    /// order tool carry the `workgraph_` prefix.
+    fn offered_workgraph_tools(&self) -> Vec<String> {
+        self.offered()
+            .into_iter()
+            .filter(|name| name.starts_with("workgraph_"))
+            .collect()
     }
 }
 
@@ -1317,6 +1351,15 @@ impl meerkat_client::LlmClient for LateBoundToolCall {
         &'a self,
         request: &'a meerkat_client::LlmRequest,
     ) -> meerkat_client::types::LlmStream<'a> {
+        *self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str().to_string())
+            .collect();
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let usage = meerkat_client::LlmEvent::UsageUpdate {
             usage: meerkat_core::TurnUsage::host_declared(
                 meerkat_core::Provider::Anthropic,
@@ -1452,6 +1495,18 @@ async fn a_member_of_the_profile_accepts_on_a_real_host(
     );
     assert_eq!(model.made(), 1, "the member's model made the one call");
     assert_eq!(
+        model.offered_workgraph_tools(),
+        vec![
+            "workgraph_order_accept",
+            "workgraph_order_decline",
+            "workgraph_order_get",
+            "workgraph_order_pending",
+        ],
+        "the host's build offers the member's model the four work order tools of a placed \
+         member and no other WorkGraph tool: {:?}",
+        model.offered()
+    );
+    assert_eq!(
         controlling
             .storage_metadata
             .list_member_operator_requests(&controlling.mob_id)
@@ -1503,6 +1558,75 @@ async fn a_member_without_operator_tools_accepts_an_offer_by_its_own_tool_call()
         spec.overlay.work_orders,
         "the work order tools are the controlling host's choice for the placement"
     );
+}
+
+/// A member host that serves the work order tools offers them to the
+/// members that were given them and to no other. The controlling host names
+/// another profile; a member of a profile it did not name is built on the
+/// same host with its operator tools, and its model is offered no work
+/// order tool and no other WorkGraph tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_was_not_given_the_tools_is_offered_none_of_them() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let model = LateBoundToolCall::new();
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions {
+        member_llm_client: Some(model.clone()),
+        ..HostFixtureOptions::named("orders-unnamed-host")
+            .with_member_build()
+            .with_member_work_orders()
+    })
+    .await
+    .expect("the member host starts");
+    let workgraph = host_workgraph();
+    let controlling = create_controlling_mob_with_builder("orders-unnamed", move |builder| {
+        builder
+            .with_workgraph_service(Some(workgraph))
+            .with_placed_member_work_order_tools(["quiet-worker"])
+    })
+    .await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("the placed spawn commits on the real host");
+    let spec = fixture
+        .host_binding_record(controlling.mob_id.as_ref())
+        .await
+        .materialized
+        .get(PLACED)
+        .cloned()
+        .expect("the host's row of the placed member")
+        .spec;
+    assert!(
+        spec.profile.tools.mob && !spec.overlay.work_orders,
+        "this member has the operator tools and was not given the work order tools"
+    );
+
+    controlling
+        .handle
+        .member(&meerkat_mob::AgentIdentity::from(PLACED))
+        .await
+        .expect("the placed member's handle")
+        .send("say ok", meerkat_core::HandlingMode::Queue)
+        .await
+        .expect("the member's turn is delivered to its host");
+    wait_until("the member's model to be asked", || async {
+        model.asked() > 0
+    })
+    .await;
+
+    let offered = model.offered();
+    assert!(
+        offered.iter().any(|name| name == "list_members"),
+        "the host's build offers the member its operator tools: {offered:?}"
+    );
+    assert_eq!(
+        model.offered_workgraph_tools(),
+        Vec::<String>::new(),
+        "a member that was not given the tools is offered no work order tool: {offered:?}"
+    );
+
+    fixture.shutdown().await;
 }
 
 /// Whether `value` names a member `name` at any depth.

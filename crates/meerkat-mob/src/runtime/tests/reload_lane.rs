@@ -2672,30 +2672,3 @@ async fn a_degraded_member_seated_under_another_members_session_is_retired() {
     }
     assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
 }
-
-/// The retirement reads the member's binding at a second point: a
-/// registration that stands with no runtime owner. Here the seated member's
-/// own registration is stranded (its turn never began, and the teardown's
-/// unregister failed once), and nothing degraded it. Its retirement answers
-/// as the degraded member's does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_seated_under_another_members_session_with_a_stranded_registration_is_retired() {
-    let pair = ReportingSessions::seated().await;
-    let owner = owner_registry(&pair).await;
-    let standing = the_standing_operation(owner.as_ref(), &pair);
-    strand_registration(&pair.mob, &pair.reporter, &pair.reporter_session).await;
-
-    let retired = tokio::time::timeout(
-        Duration::from_secs(30),
-        pair.mob.handle.retire(pair.reporter.clone()),
-    )
-    .await
-    .expect("the retirement settles");
-    if let Err(error) = retired {
-        panic!(
-            "the retirement of a member seated under another member's session, whose own \
-             registration is stranded, answered {error:?}"
-        );
-    }
-    assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
-}

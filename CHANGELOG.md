@@ -101,21 +101,24 @@ them.
   with the cause
   `the restore of this mob store ended without registering its mob`,
   although the store was fine, and the second load's own completion was
-  then refused. The same held when the record had moved on to a re-attempt,
-  and an earlier attempt's late failure quarantined the store under the
-  class that failure carried (`resume_refused`, for one), though no order
-  of the product is known in which an attempt fails that late. By reading
-  the source, one operation leads to the first: redefining a stopped mob
+  then refused. One operation leads there: redefining a stopped mob
   (`MobMcpState::mob_redefine`, which unloads its mob with no quiet time
-  and takes the next load itself) while another request, or the start, is
-  loading that mob; the redefinition could end with its new definition
-  committed and the mob quarantined. A load's or a re-attempt's result is
-  now booked only for the attempt the record admitted last; an earlier
-  attempt's result is returned to its caller and changes nothing. Affected:
-  0.9.18 through 0.9.22. This does not bring back a mob that is already
-  quarantined this way in a running process: a lookup of the mob by id
-  re-attempts its restore, as for any store that could not serve. No error
-  code, wire shape or public type changes.
+  and takes the next load itself) while another load of that mob, a
+  request's or the start's, has made the mob managed and has not booked its
+  result yet. The redefinition then answered
+  `MobMcpRedefineError::LoadFailed` with its new definition committed, and
+  the mob was listed as quarantined until the next lookup of it by id,
+  which re-attempts the restore and served the mob with the new definition.
+  The same booking held when the record had moved on to a re-attempt, and
+  an earlier attempt's late failure would have quarantined the store under
+  the class that failure carried (`resume_refused`, for one); no order of
+  the product is known in which an attempt fails that late. A load's or a
+  re-attempt's result is now booked only for the attempt the record
+  admitted last; an earlier attempt's result is returned to its caller and
+  changes nothing. Affected: 0.9.18 through 0.9.22. This does not bring
+  back a mob that is already quarantined this way in a running process: a
+  lookup of the mob by id re-attempts its restore, as for any store that
+  could not serve. No error code, wire shape or public type changes.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

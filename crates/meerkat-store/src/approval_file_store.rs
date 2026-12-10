@@ -248,7 +248,7 @@ impl FileApprovalStore {
         // of the store meets a held lock for as long as it takes. It is owed
         // unless the store is visibly settled without a record; what this
         // open owes is decided again under the lock.
-        if !store.settled_without_a_record() {
+        if !store.visibly_settled_without_a_record() {
             std::fs::create_dir_all(store.parent_dir()).map_err(io_error)?;
             store.establish_parent_chain()?;
         }
@@ -300,15 +300,23 @@ impl FileApprovalStore {
         // - after a record was acknowledged: the record is on disk, and
         //   every open of a store that holds one walks and runs both
         //   barriers.
-        if !existing {
+        let history = if existing {
+            // One read under the lock serves the decision and the history:
+            // no other owner writes the store while the lock is held.
+            let read = store.read_all_records();
+            let settled =
+                !store.marker_path.exists() && matches!(&read, Ok(records) if records.is_empty());
+            if !settled {
+                store.ensure_parent_chain()?;
+                // Existing history is accepted only once it is durable.
+                store.establish_durability_locked()?;
+            }
+            read?
+        } else {
             store.ensure_parent_chain()?;
             store.create_empty_store()?;
-        } else if !store.settled_without_a_record() {
-            store.ensure_parent_chain()?;
-            // Existing history is accepted only once it is durable.
-            store.establish_durability_locked()?;
-        }
-        let history = store.read_all_records()?;
+            store.read_all_records()?
+        };
         *store.opened.lock().map_err(|_| poisoned())? = Some(history);
         Ok(store)
     }
@@ -444,11 +452,17 @@ impl FileApprovalStore {
         self.establish_parent_chain()
     }
 
-    /// Whether the store file is there, holds no record, and has no marker
-    /// of an unfinished commit beside it: a store that owes no barrier. A
-    /// missing store file and bytes that cannot be read are not settled.
-    fn settled_without_a_record(&self) -> bool {
+    /// Whether the store, looked at without its lock, is settled without a
+    /// record: the store file is there, holds no record, and has no marker
+    /// of an unfinished commit beside it. A missing store file and bytes
+    /// that cannot be read are not settled. A store file too long to be one
+    /// without a record is taken to hold one and is not read for this.
+    fn visibly_settled_without_a_record(&self) -> bool {
+        /// Longer than any store file that holds no record.
+        const NO_RECORD_MAX_LEN: u64 = 256;
         !self.marker_path.exists()
+            && std::fs::metadata(&self.path)
+                .is_ok_and(|metadata| metadata.len() <= NO_RECORD_MAX_LEN)
             && matches!(self.read_all_records(), Ok(records) if records.is_empty())
     }
 
@@ -1354,6 +1368,38 @@ mod tests {
         );
         assert_eq!(std::fs::read(&settled).expect("store bytes"), empty);
         assert_eq!(sync.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The look an open takes before its lock reads only a store file short
+    /// enough to be one without a record. A longer file is taken to hold a
+    /// record there, so a store that holds records is read once per open,
+    /// under the lock. Where a long file holds none after all, the look errs
+    /// on the side of the walk, and the decision under the lock stands.
+    #[test]
+    fn a_long_store_file_is_not_read_before_the_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = std::fs::canonicalize(temp.path()).expect("real temp root");
+        let directory = real_root.join("realm");
+        let path = directory.join("approvals.json");
+        let mut padded = settled_empty_store(&path);
+        padded.extend(std::iter::repeat_n(b' ', 1024));
+        std::fs::write(&path, &padded).expect("an empty store, padded");
+
+        let sync = Arc::new(CountedSync::default());
+        let store = FileApprovalStore::open_with_sync(path.clone(), sync.clone())
+            .expect("open the padded store");
+        let calls = std::mem::take(&mut *sync.calls.lock().expect("calls"));
+        assert!(
+            !calls.is_empty() && calls.iter().all(|call| *call == "dir"),
+            "the walk, and no barrier for a store that holds no record: {calls:?}"
+        );
+        let synced = std::mem::take(&mut *sync.dir_paths.lock().expect("directory paths"));
+        assert!(
+            !synced.contains(&directory),
+            "the store's own directory owes no barrier: {synced:?}"
+        );
+        assert!(store.load_all().expect("history read at open").is_empty());
+        assert_eq!(std::fs::read(&path).expect("store bytes"), padded);
     }
 
     /// The writer of the empty store refuses to stand in for a store file

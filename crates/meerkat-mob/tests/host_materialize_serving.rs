@@ -4281,6 +4281,10 @@ async fn a_launch_that_leaves_no_skill_out_is_built_the_same_on_a_carrier_as_on_
         !on_no_carrier.carried,
         "setup: the first member's build was handed no carrier"
     );
+    assert!(
+        on_a_carrier.carried,
+        "setup: the second member's build was handed a carrier, as a launch hands it one"
+    );
     assert_eq!(
         requests
             .lock()

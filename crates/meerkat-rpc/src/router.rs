@@ -16015,6 +16015,203 @@ mod tests {
         );
     }
 
+    /// Fails its first provider call with a refusal that is not retried and
+    /// answers "ok" to every later one.
+    #[derive(Default)]
+    struct FailsItsFirstCallLlmClient {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for FailsItsFirstCallLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Box::pin(stream::iter(vec![Err(LlmError::InvalidRequest {
+                    message: "synthetic provider refusal".to_string(),
+                })]));
+            }
+            Box::pin(stream::iter(vec![
+                Ok(meerkat_client::LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                }),
+                Ok(meerkat_client::LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        meerkat_core::Provider::Anthropic,
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Anthropic
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A router as [`test_router_with_the_plugins_skills`] makes one, whose
+    /// model fails its first call.
+    async fn test_router_whose_first_model_call_fails(
+        plugin: &SkillResourcePlugin,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let llm = Arc::new(FailsItsFirstCallLlmClient::default());
+        let (router, notif_rx, temp) = test_router_reading_the_config_store(llm).await;
+        skill_resource_call(
+            &router,
+            "config/patch",
+            serde_json::json!({ "skills": { "repositories": [plugin.repository()] } }),
+        )
+        .await;
+        (router, notif_rx, temp)
+    }
+
+    /// A caller that takes no events learns which skill the build left out
+    /// although the first turn failed. A failed turn has no run result to
+    /// carry the list and does not use it up: the answer of the second
+    /// turn, the first that ends with a result, names the skill, and the
+    /// third turn's answer does not.
+    #[tokio::test]
+    async fn a_failed_first_turn_leaves_the_skill_left_out_to_the_second_turns_answer() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        let turn = |prompt: &'static str| {
+            make_request(
+                "turn/start",
+                serde_json::json!({
+                    "session_id": created["session_id"],
+                    "prompt": prompt,
+                    "session_events": false,
+                }),
+            )
+        };
+
+        let failed = router
+            .dispatch(turn("hello"))
+            .await
+            .expect("the first turn answers");
+        assert!(
+            failed.error.is_some(),
+            "setup: the first turn fails at its model call: {failed:?}"
+        );
+
+        let second = router
+            .dispatch(turn("again"))
+            .await
+            .expect("the second turn answers");
+        assert!(second.error.is_none(), "the second turn runs: {second:?}");
+        let second = result_value(&second);
+        assert_eq!(second["text"], "ok", "the run went on: {second}");
+        assert_eq!(
+            second["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first answer with a run result names the skill that was left out: {second}"
+        );
+
+        let third = router
+            .dispatch(turn("once more"))
+            .await
+            .expect("the third turn answers");
+        assert!(third.error.is_none(), "the third turn runs: {third:?}");
+        let third = result_value(&third);
+        assert!(
+            third.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {third}"
+        );
+    }
+
+    /// A keep-alive create that takes no events names the skill in the
+    /// answer it writes when its session is built, and that answer settles
+    /// what the build owes. Its first turn runs on and fails here; the next
+    /// turn, which ends with a result, does not name the skill a second
+    /// time.
+    #[cfg(feature = "comms")]
+    #[tokio::test]
+    async fn a_keep_alive_create_that_named_the_skill_left_out_leaves_no_later_answer_to_name_it() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "keep_alive": true,
+                "comms_name": "preload-keep-alive-settled",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(
+            created["turns"], 0,
+            "setup: the create answered when its session was built: {created}"
+        );
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "setup: the create's answer names the skill that was left out: {created}"
+        );
+
+        // The create's own first turn fails at its model call. The next
+        // turn waits for it and is the first that ends with a result.
+        let next = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(next["text"], "ok", "the run went on: {next}");
+        assert!(
+            next.get("skill_resolution_failures").is_none(),
+            "the create's answer named the skill; no later answer names it again: {next}"
+        );
+    }
+
     /// A declaration that is wrong without a look at the file system is
     /// refused at the write as invalid params whose typed data names the
     /// configuration key and a reason code, through `config/patch` and

@@ -46,6 +46,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("mob_machine_members_to_retire", 5),
     ("mob_machine_fresh_rotation_sessions", 2),
     ("mob_machine_placed_cleanup_absent_for_identity", 2),
+    ("mob_machine_placed_kickoff_custody_absent_for_host", 3),
     ("mob_machine_placed_cleanup_obligation", 7),
     ("mob_machine_host_binding_generation_tombstone", 2),
     ("mob_machine_instruction_widest_snapshot_slots", 2),
@@ -175,10 +176,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
     ),
     (
         "mob_machine_placed_kickoff_custody_absent_for_identity",
-        PLACED_CUSTODY_GAP,
-    ),
-    (
-        "mob_machine_placed_kickoff_custody_absent_for_host",
         PLACED_CUSTODY_GAP,
     ),
     (
@@ -1724,6 +1721,9 @@ impl GeneratedMachineKernel {
             "mob_machine_fresh_rotation_sessions" => {
                 self.eval_mob_machine_fresh_rotation_sessions(args, transition_name)
             }
+            "mob_machine_placed_kickoff_custody_absent_for_host" => {
+                self.eval_mob_machine_placed_kickoff_custody_absent_for_host(args, transition_name)
+            }
             "mob_machine_placed_cleanup_absent_for_identity" => {
                 self.eval_mob_machine_placed_cleanup_absent_for_identity(args, transition_name)
             }
@@ -2629,6 +2629,56 @@ impl GeneratedMachineKernel {
                 })
                 .collect(),
         ))
+    }
+
+    /// Revoke a host only after both kickoff custody sets release it. The
+    /// production predicate compares host identities, regardless of the
+    /// obligation's member or binding generation.
+    fn eval_mob_machine_placed_kickoff_custody_absent_for_host(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [pending, resolved, host_id]: [KernelValue; 3] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_placed_kickoff_custody_absent_for_host expects three args",
+            )
+        })?;
+        let pending = pending
+            .into_set()
+            .map_err(|error| self.eval_error(transition_name, error))?;
+        let resolved = resolved
+            .into_set()
+            .map_err(|error| self.eval_error(transition_name, error))?;
+        let host_id = named_or_bare_string_leaf(&host_id, "HostId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_placed_kickoff_custody_absent_for_host expected HostId",
+            )
+        })?;
+        for obligation in pending.iter().chain(&resolved) {
+            if let KernelValue::Named { type_name, .. } = obligation
+                && type_name.as_str() != "PlacedKickoffObligation"
+            {
+                return Err(self.eval_error(
+                    transition_name,
+                    "mob_machine_placed_kickoff_custody_absent_for_host expected PlacedKickoffObligation",
+                ));
+            }
+            let obligation_host = type_path_field(obligation, "host_id")
+                .and_then(|host| named_or_bare_string_leaf(host, "HostId"))
+                .ok_or_else(|| {
+                    self.eval_error(
+                        transition_name,
+                        "mob_machine_placed_kickoff_custody_absent_for_host expected an obligation with HostId",
+                    )
+                })?;
+            if obligation_host == host_id {
+                return Ok(KernelValue::Bool(false));
+            }
+        }
+        Ok(KernelValue::Bool(true))
     }
 
     fn eval_mob_machine_placed_cleanup_absent_for_identity(

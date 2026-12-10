@@ -20591,15 +20591,17 @@ impl MobCliSessionService {
         Self { inner }
     }
 
-    /// Whether this wrapper's list names a session that the inner list
-    /// reports: never. Mob reconciliation requires live comms runtimes
-    /// in-process; persisted snapshots alone are not wire-ready. The listing
-    /// kept the sessions the inner list reported as active, and that list
-    /// reported none, so it has named no session. It names none still: the
-    /// inner list's flag, which now says that a session runs a turn, does
-    /// not answer which sessions a mob's reconciliation should be shown.
-    fn names_to_mobs(_listed: &meerkat_core::service::SessionSummary) -> bool {
-        false
+    /// The sessions of the inner list that this wrapper's list names: none.
+    /// Mob reconciliation requires live comms runtimes in-process; persisted
+    /// snapshots alone are not wire-ready. The listing kept the sessions the
+    /// inner list reported as active, and that list reported none, so it has
+    /// named no session. It names none still: the inner list's flag, which
+    /// now says that a session runs a turn, does not answer which sessions a
+    /// mob's reconciliation should be shown.
+    fn named_to_mobs(
+        _listed: Vec<meerkat_core::service::SessionSummary>,
+    ) -> Vec<meerkat_core::service::SessionSummary> {
+        Vec::new()
     }
 }
 
@@ -20697,8 +20699,7 @@ impl SessionService for MobCliSessionService {
         query: SessionQuery,
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
-        let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(Self::names_to_mobs);
+        let mut summaries = Self::named_to_mobs(self.inner.list(SessionQuery::default()).await?);
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {
@@ -42284,8 +42285,9 @@ default_model = "gpt-5.4"
     #[cfg(all(feature = "mob", feature = "session-store"))]
     #[test]
     fn mob_cli_session_service_names_no_listed_session_running_or_not() {
-        for is_active in [false, true] {
-            let listed = meerkat_core::service::SessionSummary {
+        let listed = [false, true]
+            .into_iter()
+            .map(|is_active| meerkat_core::service::SessionSummary {
                 session_id: SessionId::new(),
                 created_at: std::time::SystemTime::UNIX_EPOCH,
                 updated_at: std::time::SystemTime::UNIX_EPOCH,
@@ -42293,12 +42295,13 @@ default_model = "gpt-5.4"
                 total_tokens: 0,
                 is_active,
                 labels: std::collections::BTreeMap::new(),
-            };
-            assert!(
-                !MobCliSessionService::names_to_mobs(&listed),
-                "a listed session whose entry says is_active {is_active} is not named"
-            );
-        }
+            })
+            .collect::<Vec<_>>();
+        let named = MobCliSessionService::named_to_mobs(listed);
+        assert!(
+            named.is_empty(),
+            "an inner list of a session at rest and a session in a turn names none: {named:?}"
+        );
     }
 
     /// The CLI's persistent mob session wrapper forwards the cold predecessor

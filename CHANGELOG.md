@@ -1032,11 +1032,8 @@ them.
   `SessionRuntime::session_state` and `SessionRuntime::list_sessions` of
   `meerkat-rpc` answer `SessionState::Running` for such a session, where
   they answered `Idle`. `session/read` of a session in a run answers what
-  it answered. One answer is as it was and can differ from the list: a
-  `read` that answers from the session's committed document, because that
-  outranks the live actor (at the end of a turn, or for an actor that is
-  ahead of the store), still answers `is_active: false` while a turn runs.
-  No wire, schema or SDK type changes.
+  it answered, and so does the service's `read`. No wire, schema or SDK
+  type changes.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

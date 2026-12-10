@@ -15101,9 +15101,8 @@ impl SessionRuntime {
             .await
             .map_err(session_error_to_rpc)?;
         if let Some(summary) = summary {
-            // The session's full read, in a run as at rest: `read()` does
-            // not wait for a running turn, and it provides
-            // last_assistant_text.
+            // The session's full read, in a run as at rest: it provides
+            // last_assistant_text, which the summary does not carry.
             match self.service.read(session_id).await {
                 Ok(view) => {
                     let mut info = view.state.into();

@@ -39625,6 +39625,87 @@ mod tests {
         active_turn.await.unwrap().unwrap();
     }
 
+    /// The list and the summary of a stored session say that it is active
+    /// while its turn runs, and that it is not before the turn and after it.
+    #[tokio::test]
+    async fn a_session_in_a_turn_is_listed_and_summarized_as_active() {
+        async fn flags(
+            service: &PersistentSessionService<BlockingRunBuilder>,
+            id: &SessionId,
+        ) -> (Option<bool>, Option<bool>) {
+            let listed = service
+                .list(SessionQuery::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.is_active);
+            let summarized = service
+                .session_summary(id)
+                .await
+                .unwrap()
+                .map(|summary| summary.is_active);
+            (listed, summarized)
+        }
+
+        let builder = BlockingRunBuilder::new();
+        let service = Arc::new(PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(false), Some(false)),
+            "before its turn"
+        );
+
+        let admission = service.reserve_runtime_turn_admission(&id).await.unwrap();
+        let turn_service = Arc::clone(&service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+        });
+        builder.wait_for_entered_runs(1).await;
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(true), Some(true)),
+            "while its turn runs"
+        );
+
+        builder.release_notify.add_permits(1);
+        held_turn.await.unwrap().unwrap();
+        // The session's task says that its turn has ended as the apply
+        // returns or a moment after it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while flags(&service, &id).await != (Some(false), Some(false)) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("after its turn the session is not listed as active");
+    }
+
     /// A member-status observation of a session mid-turn reads the watches
     /// the actor publishes, and so does the authority-arbitrating `read`: it
     /// compares against the transcript authority the session task published

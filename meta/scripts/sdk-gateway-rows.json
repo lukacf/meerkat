@@ -52,10 +52,6 @@
       "class": "not_named_yet",
       "reason": "Needs only a built gateway, and its rows pass as the gateway check runs them. Its gateway has no home of its own and writes each session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."
     },
-    "init-protocol.test.ts": {
-      "class": "not_named_yet",
-      "reason": "One row, \"is handed a real gateway's phases, storage first and serve last\", starts a built gateway and needs nothing else; the other rows start none. It is not named yet."
-    },
     "mob-announcements.test.ts": {
       "class": "not_named_yet",
       "reason": "One row, announcement_sources_round_trip, starts a built gateway and needs nothing else; the other rows start none. The row passes as the gateway check runs it. Its gateway has no home of its own and writes a session's comms key pair under the caller's home, which the check makes for the run and removes only while it is empty: the file is named once its gateway gets a scratch home."

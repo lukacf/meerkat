@@ -1483,7 +1483,7 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
     // call is polled here until the creation of the member's session is
     // reached; the mob's own tasks carry the spawn from there.
     let held = waiting.sessions.hold_session_creations();
-    let mut spawn = std::pin::pin!(waiting.runtime.spawn(SpawnMemberSpec::from_wire(
+    let mut spawn = Box::pin(waiting.runtime.spawn(SpawnMemberSpec::from_wire(
         "worker".to_string(),
         HELD.to_string(),
         None,
@@ -1561,6 +1561,9 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
             .is_ok(),
         "control: the held spawn seats its member"
     );
+    // The call is over, and with it its hold on the launch's runtime, which
+    // the launch's stop takes.
+    drop(spawn);
     let written = tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .expect("the wait ends with the spawn, long before its ceiling")

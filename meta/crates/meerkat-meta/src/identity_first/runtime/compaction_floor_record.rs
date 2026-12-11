@@ -7,8 +7,9 @@
 //! reconciled against Core's member lifecycle journal the same way: the
 //! step that seats the member with the floor reads the journal's head
 //! before it asks Core, the record keeps that head, and a process that
-//! finds the record reads whether Core journaled a seat of the member after
-//! it. A record the journal says never reached Core is dropped; every other
+//! finds the record reads what Core journaled of the member after it: a
+//! seat, or the start of the retirement that seats the member's successor.
+//! A record the journal says never reached Core is dropped; every other
 //! record owes the removal of the floor, which the verb's next call for the
 //! identity or the member's next delivery asks for.
 
@@ -167,15 +168,50 @@ impl IdentityRuntime {
         self.compaction_floor_records_read.load(Ordering::Acquire)
     }
 
+    /// Whether anything of the step `record` was written for reached Core,
+    /// by what Core journaled of `identity`'s member after the head the
+    /// record keeps:
+    ///
+    /// - a seat of the member: the step's successor, which carries the
+    ///   floor, or a seat that came after it;
+    /// - the start of the retirement that carries out a rotation of the
+    ///   incarnation the record names: Core recorded the rotation and
+    ///   finishes it with the successor the step asked for, floor included,
+    ///   after a restart too, so the floor will be on the member's seat
+    ///   although no seat is journaled yet.
+    ///
+    /// A retirement of that incarnation that carries out no rotation is no
+    /// fact of the step: no successor of it is seated with the floor.
+    async fn recorded_floor_step_reach(
+        &self,
+        identity: &AgentIdentity,
+        record: &CompactionFloorRecord,
+    ) -> StepReach {
+        let seat = self
+            .lifecycle_step_reach(identity, record.asked_after, StepFirstFact::Seat)
+            .await;
+        match (seat, record.generation) {
+            (StepReach::NotReached, Some(generation)) => {
+                self.lifecycle_step_reach(
+                    identity,
+                    record.asked_after,
+                    StepFirstFact::RetirementStart { generation },
+                )
+                .await
+            }
+            (reach, _) => reach,
+        }
+    }
+
     /// Once per process, before a door reads `registry` for a removal it
     /// owes (the first delivery, or the first compaction call): read the
     /// compaction floor records a stopped process left in the identity
     /// records' store, and owe the removal of each in `registry`.
     ///
     /// A record is dropped with nothing owed when it names another
-    /// incarnation of the mob, or when Core's journal holds no seat of the
-    /// member after the head the record keeps: the step that would have
-    /// seated the member with the floor never reached Core. A record this
+    /// incarnation of the mob, or when nothing of its step reached Core
+    /// ([`Self::recorded_floor_step_reach`]): the step that would have
+    /// seated the member with the floor was never asked. A record this
     /// process's registry already holds an entry for is left to that
     /// entry. A read that fails is logged and made again at the next door.
     pub(crate) async fn owe_recorded_compaction_floors(&self, registry: &CompactionFloorRegistry) {
@@ -228,8 +264,7 @@ impl IdentityRuntime {
             );
             let never_reached_core = !another_life
                 && matches!(
-                    self.lifecycle_step_reach(&identity, record.asked_after, StepFirstFact::Seat)
-                        .await,
+                    self.recorded_floor_step_reach(&identity, &record).await,
                     StepReach::NotReached
                 );
             if another_life || never_reached_core {

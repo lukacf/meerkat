@@ -406,6 +406,10 @@ pub use runtime::{
     run_rpc_capabilities_boundary_once, session_store_contracts, start_meta_runtime,
     start_meta_runtime_with_options, validate_trusted_oidc_runtime_config,
 };
+
+// On a line of its own: one more name in the list above would re-wrap all of it.
+pub use runtime::CompactionFloorRecord;
+
 pub use storage_doctor::{
     DoctorOptions, MetaStorageMigrator, diagnose_state_dir, diagnose_state_dir_blocking,
     diagnose_state_dir_blocking_with_options, diagnose_state_dir_with_options,

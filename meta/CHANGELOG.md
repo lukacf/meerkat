@@ -408,6 +408,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nothing. Unset or `0` changes nothing; a value that is not a whole number
   of seconds is refused at startup; glibc only. See
   [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
+- For an embedder with a metadata store of its own: `PersistentMetadataStore`
+  has three new provided methods, `set_compaction_floor_record`,
+  `clear_compaction_floor_record` and `compaction_floor_records`, with the
+  record type `CompactionFloorRecord`. `meta/compact_member` writes the
+  record before its first rebuild asks Meerkat for the seat with the
+  temporary threshold, and the gateway removes it once the threshold is off
+  and no removal is owed, so that a restart of the gateway no longer
+  forgets the threshold where the store keeps the record (see Fixed). The
+  stock stores implement the three: the SQLite store and the host store
+  keep the record across restarts; the in-memory store, and a SQLite store
+  opened in memory, keep it for the life of the process. A store outside
+  Meta compiles as it is and keeps no record until it implements them.
+  `set_compaction_floor_record` answers how long the record is kept (a
+  `RecordRetention`, or `None` from a store that keeps none, which is what
+  the provided method answers); a write that fails refuses the rebuild
+  before Meerkat is asked. Over a store that keeps no record across a
+  restart, the verb's answer says that a restart forgets an owed removal.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -1243,14 +1260,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and a session bridge of the host's own answers the new provided method
   `SessionBridge::member_session_holds_work` (its default is that it cannot
   say, so no delivery tries the removal).
-  Not changed: a gateway restart forgets that a removal is owed; a gateway
-  that stops while the threshold is on the seat leaves it there with no
-  record, and nothing at a start takes it off; no RPC method reads whether a
-  seat carries the threshold, or how an operation ended after an early
-  answer (the gateway's log has it); and a member that an earlier release
-  left with the threshold keeps it through the upgrade. The
-  `meta/compact_member` section of the RPC reference lists the answers and
-  what clears the threshold.
+  Across a gateway restart: the gateway writes a record of the threshold to
+  the realm's metadata store before the first rebuild asks for the seat
+  that carries it, and removes it once the threshold is off and no removal
+  is owed. Over a durable metadata store (`rpc_gateway` over a state
+  directory or a host store realm, `meta_gateway` with persistent sessions)
+  the record outlives the gateway: the next one reads it before its first
+  delivery or compaction call and owes the removal, which the member's next
+  delivery that finds it without work, or the next `meta/compact_member`
+  for the identity, makes. That holds for a removal that was owed when the
+  gateway stopped and for a gateway that stopped while the threshold was on
+  the seat. A record whose step never reached Meerkat is dropped with
+  nothing asked, and a gateway that stopped after a removal and before its
+  record was removed costs the member one more seat without the threshold.
+  A record that cannot be written refuses the first rebuild with nothing
+  asked of Meerkat (`compact_member_rebuild_failed` at stage
+  `floor_install`), and so do the records a stopped gateway left while they
+  cannot be read. Over a launch that keeps its metadata in memory, and
+  over an embedder's store without the three record methods (see Added), a
+  restart forgets as through 0.9.22: the threshold stays on the seat with
+  no record of it, nothing at a start takes it off, and an answer that
+  leaves the removal owed says so, with "a gateway restart forgets that its
+  removal is owed" before the words.
+  Not changed: no RPC method reads whether a seat carries the threshold, or
+  how an operation ended after an early answer (the gateway's log has it);
+  and a member that an earlier release left with the threshold keeps it
+  through the upgrade. The `meta/compact_member` section of the RPC
+  reference lists the answers and what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

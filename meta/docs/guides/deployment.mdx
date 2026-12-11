@@ -311,13 +311,13 @@ variable at `60`: the first return gave 981 MiB of 2,895 MiB back in 215 ms,
 three fifths of what the C library held free. The gateway then worked on for
 eight minutes on what the burst had left behind and touched about 500 MiB of
 the returned memory again each minute, and each minute the return handed
-that back: seven returns. At rest the level then rose by 189 MiB and stood at
-1,997 MiB, under an eighth of what the last return had left, and memory was
-not returned again in the twelve minutes that followed. The next burst takes
-the memory back within a few turns: the return lowers the level between
-bursts, not the next peak, and a gateway that is never idle returns nothing.
-glibc only. The other figures, what was not measured, and the calls for a
-Rust host that builds its own runtime are in
+that back: seven returns in all. At rest the level then rose by 189 MiB and
+stood at 1,997 MiB, under an eighth of what the last return had left, and
+memory was not returned again in the twelve minutes that followed. The next
+burst takes the memory back within a few turns: the return lowers the level
+between bursts, not the next peak, and a gateway that is never idle returns
+nothing. glibc only. The other figures, what was not measured, and the calls
+for a Rust host that builds its own runtime are in
 [Idle Memory Return](https://docs.rkat.ai/guides/deploying#idle-memory-return).
 
 ## Resume behaviour (`meta_gateway`)

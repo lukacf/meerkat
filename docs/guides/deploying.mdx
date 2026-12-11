@@ -437,17 +437,17 @@ variable at `60`. The memory is the resident anonymous memory of the process
   hold live data.
 - The call takes about 0.2 ms per MiB returned (0.17 to 0.32 in these runs).
   By that arithmetic, which was not run, a host with 17 GiB held free gets
-  7 to 10 GiB back in one and a half to two seconds.
+  6 to 10 GiB back in one and a quarter to two seconds.
 - With 4 sessions that return was the only one: the level stood at 215 MiB
   after 600 idle seconds.
 - With 128 sessions the gateway went on working for eight minutes after its
   last reply, on what the burst had left behind (in these runs its Console
   projection catching up), and each minute that work touched about 500 MiB
   of the returned memory again. The idle return handed it back each minute:
-  seven returns, 4,107 MiB in all, the level swinging between 1,810 to
-  1,970 MiB after a return and 2,340 to 2,370 MiB before the next. A build
-  that returned once per idle stretch left 2,001 MiB, saw the level climb
-  to 2,660 MiB during that work and kept it there.
+  seven returns, 4,107 MiB in all, the level swinging between 1,808 and
+  1,970 MiB after a return and between 2,341 and 2,370 MiB before the next.
+  A build that returned once per idle stretch left 2,001 MiB, saw the level
+  climb to 2,660 MiB during that work and kept it there.
 - When that work had ended, the level rose by 189 MiB within eight minutes
   and then stood at 1,997 MiB to the end of the 1,200 idle seconds. That is
   less than an eighth of the 1,808 MiB the last return had left, so memory

@@ -354,9 +354,9 @@ them.
   215 ms, three fifths of what the C library held free. The gateway then
   worked on for eight minutes on what the burst had left behind and
   touched about 500 MiB of the returned memory again each minute, and each
-  minute the return handed that back: seven returns. At rest the level
-  then rose by 189 MiB and stood at 1,997 MiB, under an eighth of what the
-  last return had left, and memory was not returned again in the twelve
+  minute the return handed that back: seven returns in all. At rest the
+  level then rose by 189 MiB and stood at 1,997 MiB, under an eighth of what
+  the last return had left, and memory was not returned again in the twelve
   minutes that followed. The next burst takes the memory back within a few
   turns, so the return lowers the level between bursts and not the next
   peak, and a host that is never idle returns nothing. glibc only: on any

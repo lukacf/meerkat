@@ -236,13 +236,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   first return gave 981 MiB of 2,895 MiB back in 215 ms. The gateway then
   worked on for eight minutes on what the burst had left behind and touched
   about 500 MiB of the returned memory again each minute, and each minute
-  the return handed that back: seven returns. At rest the level then rose
-  by 189 MiB and stood there, under an eighth of what the last return had
-  left, and memory was not returned again. The next burst takes the memory
-  back within a few turns, so the return lowers the level between bursts
-  and not the next peak, and a gateway that is never idle returns nothing.
-  Unset or `0` changes nothing; a value that is not a whole number of
-  seconds is refused at startup; glibc only. See
+  the return handed that back: seven returns in all. At rest the level then
+  rose by 189 MiB and stood there, under an eighth of what the last return
+  had left, and memory was not returned again. The next burst takes the
+  memory back within a few turns, so the return lowers the level between
+  bursts and not the next peak, and a gateway that is never idle returns
+  nothing. Unset or `0` changes nothing; a value that is not a whole number
+  of seconds is refused at startup; glibc only. See
   [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk

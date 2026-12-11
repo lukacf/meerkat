@@ -143,17 +143,21 @@ mod tests {
     #[test]
     fn a_host_may_stop_declaring_member_work_orders_when_no_member_placed_there_was_admitted_under_it()
      {
-        for (case, state) in [
-            ("no member is placed anywhere", placements(&[])),
+        // Each state is built inside the loop: an array of whole machine
+        // states is larger than a test's stack frame should hold.
+        let cases: [(&str, &[(&str, &str, bool)]); 3] = [
+            ("no member is placed anywhere", &[]),
             (
                 "the member placed there requires nothing",
-                placements(&[("worker", "host-b", false)]),
+                &[("worker", "host-b", false)],
             ),
             (
                 "the member admitted under the declaration is placed on another host",
-                placements(&[("worker", "host-c", true), ("other", "host-b", false)]),
+                &[("worker", "host-c", true), ("other", "host-b", false)],
             ),
-        ] {
+        ];
+        for (case, members) in cases {
+            let state = placements(members);
             enforce_member_work_orders_contract(&state, &host("host-b"), &report(false))
                 .unwrap_or_else(|violation| panic!("{case}: {violation:?}"));
         }

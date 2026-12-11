@@ -7341,8 +7341,13 @@ fn unmasked_resume_divergence(
 /// retirement it asks for when its first rebuild fails; the removal a later
 /// call or a delivery finishes; a reset; a respawn of an identity the host's
 /// roster declares). A process that ends mid-verb therefore leaves the member
-/// compacting at the floor after the next boot, with no entry here, and
-/// nothing at a start takes the floor off.
+/// compacting at the floor after the next boot, with no entry here. The
+/// runtime that holds this registry covers that: before it asks for the seat
+/// that carries a floor it writes a record of the floor to the realm's
+/// metadata store, and the next process reads those records once, before its
+/// first delivery or compaction call, and owes each removal here
+/// (`owe_removal`). Over a metadata store that keeps no such record across
+/// a restart, nothing at a start takes the floor off.
 #[derive(Debug, Default)]
 pub struct CompactionFloorRegistry {
     floors: std::sync::Mutex<std::collections::BTreeMap<String, CompactionFloorEntry>>,

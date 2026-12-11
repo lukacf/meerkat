@@ -39960,10 +39960,22 @@ mod tests {
         async fn preference_fallback_agent(
             client: &Arc<PreferenceFallbackClient>,
         ) -> crate::agent::Agent<PreferenceFallbackClient, FullToolDispatcher, NoopStore> {
+            preference_fallback_agent_built_with(client, None).await
+        }
+
+        /// The same agent, built with `build_channel` as its default event
+        /// channel when one is given.
+        async fn preference_fallback_agent_built_with(
+            client: &Arc<PreferenceFallbackClient>,
+            build_channel: Option<mpsc::Sender<crate::AgentEvent>>,
+        ) -> crate::agent::Agent<PreferenceFallbackClient, FullToolDispatcher, NoopStore> {
             use crate::retry::RetryPolicy;
 
             let mut session = explicit_hot_swap_session("primary");
             let mut builder = AgentBuilder::new();
+            if let Some(build_channel) = build_channel {
+                builder = builder.with_default_event_tx(build_channel);
+            }
             if let Some(params) = client.session_params() {
                 let mut metadata = session
                     .session_metadata()
@@ -40693,6 +40705,124 @@ mod tests {
                 Vec::new(),
                 "nothing is reported for a request that was never sent"
             );
+        }
+
+        /// The steps of a model fallback that `events` hold, in order: the
+        /// three fallback events and the fallback attempt's preference
+        /// report.
+        fn fallback_steps(events: &[crate::AgentEvent]) -> Vec<&'static str> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    crate::AgentEvent::ModelFallbackSkipped { .. } => Some("skipped"),
+                    crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                    crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    } => Some("the attempt's preference report"),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The two ways a staged fallback ends, with the steps each tells:
+        /// committed, and refused before its commit.
+        const FALLBACK_ENDINGS: [(bool, &[&str]); 2] = [
+            (
+                false,
+                &["staged", "committed", "the attempt's preference report"],
+            ),
+            (true, &["staged", "skipped"]),
+        ];
+
+        /// One fallback turn, with the turn preference `high`, of an agent
+        /// that is built with `build_channel` as its default event channel
+        /// and run with `run_channel`. With `refused` the staged switch is
+        /// refused before its commit and the turn fails with the original
+        /// failure; without it the turn runs on the target.
+        async fn run_fallback_turn_on(
+            build_channel: mpsc::Sender<crate::AgentEvent>,
+            run_channel: mpsc::Sender<crate::AgentEvent>,
+            refused: bool,
+        ) {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            client
+                .refuse_before_commit
+                .store(refused, std::sync::atomic::Ordering::SeqCst);
+            let mut agent =
+                preference_fallback_agent_built_with(&client, Some(build_channel)).await;
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::High,
+            )));
+            let result = agent
+                .run_with_events("trigger fallback".to_string().into(), run_channel)
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                !refused,
+                "refused before the commit: {refused}: the turn runs on the target, or fails \
+                 with the original failure"
+            );
+        }
+
+        /// Where the steps of a model fallback are told when an agent is run
+        /// with a channel it was not built with: on the run's channel, every
+        /// one of them, and the build's channel carries none. A fallback that
+        /// is committed tells the staged switch, the commit and the attempt's
+        /// preference report. A switch that is refused before its commit
+        /// tells the staged switch and the skipped target.
+        #[tokio::test]
+        async fn the_steps_of_a_fallback_are_told_on_the_channel_the_run_was_started_with() {
+            for (refused, steps) in FALLBACK_ENDINGS {
+                let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                run_fallback_turn_on(build_tx, run_tx, refused).await;
+                let on_the_run = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+                let on_the_build =
+                    std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+                assert_eq!(
+                    fallback_steps(&on_the_run),
+                    steps,
+                    "refused before the commit: {refused}: the run's channel"
+                );
+                assert_eq!(
+                    fallback_steps(&on_the_build),
+                    Vec::<&str>::new(),
+                    "refused before the commit: {refused}: the build's channel"
+                );
+            }
+        }
+
+        /// An agent that is built and run with one channel, as a session
+        /// service builds and runs its agents, reads each step of a fallback
+        /// once and in the order it always had.
+        #[tokio::test]
+        async fn one_channel_reads_each_step_of_a_fallback_once_and_in_order() {
+            for (refused, steps) in FALLBACK_ENDINGS {
+                let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                run_fallback_turn_on(tx.clone(), tx, refused).await;
+                let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+                assert_eq!(
+                    fallback_steps(&events),
+                    steps,
+                    "refused before the commit: {refused}"
+                );
+            }
         }
 
         /// A fallback's admission is handed the request without the turn's
@@ -43377,6 +43507,111 @@ mod tests {
             }
             other => panic!("expected Anthropic fallback extraction params, got {other:?}"),
         }
+    }
+
+    /// A structured-output extraction request's fallback attempt takes no
+    /// turn preference. A turn's reasoning preference belongs to the turn's
+    /// own requests; extraction keeps its baseline, at its first request and
+    /// at the retry a fallback sends alike. Here the turn's own request
+    /// succeeds, the extraction request fails and falls back, and the retry
+    /// on the target validates the structured output: no preference is
+    /// reported for that attempt and its request carries no preferred level.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_extraction_requests_fallback_attempt_takes_no_reasoning_preference() {
+        use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+        use crate::model_profile::capabilities::EffortLevel;
+        use crate::retry::RetryPolicy;
+
+        let schema = crate::types::OutputSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "answer": { "type": "string" }
+            },
+            "required": ["answer"]
+        }))
+        .unwrap();
+
+        let registry = Arc::new(extraction_fallback_registry());
+        let target_profile = registry
+            .profile_witness_for_provider(crate::Provider::Anthropic, "claude-backup")
+            .expect("same-registry fallback profile");
+        let client = Arc::new(ExtractionFallbackOverrideClient::with_target_profile(
+            target_profile,
+        ));
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new().max_tokens_per_turn(1024),
+            explicit_hot_swap_session("gpt-primary"),
+        )
+        .output_schema(schema)
+        .with_effective_model_registry(Arc::clone(&registry))
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+        let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+            tx: tap_tx,
+            truncated: std::sync::atomic::AtomicBool::new(false),
+        });
+        agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+            EffortLevel::High,
+        )));
+
+        let result = agent
+            .run("extract after fallback".to_string().into())
+            .await
+            .expect("the extraction retry on the target validates the structured output");
+        let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.structured_output.unwrap()["answer"], "42");
+        assert_eq!(
+            model_routing.commits().len(),
+            1,
+            "the extraction request fell back once"
+        );
+        let attempt_reports = tapped
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            attempt_reports, 0,
+            "no preference is reported for the extraction request's fallback attempt"
+        );
+        let seen_params = client.seen_provider_params();
+        assert_eq!(
+            seen_params.len(),
+            3,
+            "the turn's request, the failed extraction request and its retry on the target"
+        );
+        assert_eq!(
+            crate::reasoning_effort::explicit_provider_effort(seen_params[2].as_ref()),
+            None,
+            "the retry on the target carries no preferred level"
+        );
     }
 
     /// A model fallback attempt under a `DisableAll` provider-native tool

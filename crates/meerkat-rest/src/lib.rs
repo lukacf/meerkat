@@ -23743,6 +23743,115 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         );
     }
 
+    /// A required sign-in reads alike wherever it is met. The turn error of
+    /// a session's own binding and the one of its model fallback target get
+    /// the same answer: the two differ in the binding they name and its
+    /// provider, nowhere else. A turn held on a fallback target that has no
+    /// usable credential keeps the failed turn's answer too, with its own
+    /// typed reason in the details.
+    #[tokio::test]
+    async fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+        let session_id = SessionId::new();
+        let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
+        let answer_for = |turn_error: meerkat_core::TurnErrorMetadata| {
+            completion_outcome_to_api_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: "LLM failure terminal turn".to_string(),
+                    error: turn_error,
+                },
+                &session_id,
+                &realm,
+                false,
+            )
+            .expect_err("a failed turn is an API error")
+        };
+        let sign_in_required = |provider: &str, binding: &str| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                format!("LLM error ({provider}): Authentication failed: user reauth required"),
+            );
+            turn_error.provider = Some(provider.to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(
+                serde_json::from_value(json!({
+                    "reason_type": "auth_reauth_required",
+                    "binding_key": format!("global/{binding}"),
+                    "message": format!(
+                        "provider authentication failed: provider={provider} \
+                         kind=user_reauth_required binding=global/{binding}"
+                    ),
+                }))
+                .expect("the reason is a released one"),
+            );
+            turn_error
+        };
+
+        let (own_status, own) =
+            api_error_status_and_payload(answer_for(sign_in_required("openai", "own_sign_in")))
+                .await;
+        let (target_status, target) =
+            api_error_status_and_payload(answer_for(sign_in_required("anthropic", "fallback_key")))
+                .await;
+        println!("REST, a fallback target that needs a new sign-in: {target_status} {target}");
+        assert_eq!(
+            (own_status, target_status),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::INTERNAL_SERVER_ERROR
+            )
+        );
+        assert_eq!(target["code"], json!("TURN_ABANDONED"));
+        assert_eq!(
+            target["details"]["error"]["reason"]["binding_key"],
+            json!("global/fallback_key"),
+            "the target's answer names the target's binding: {target}"
+        );
+        let renamed: serde_json::Value = serde_json::from_str(
+            &target
+                .to_string()
+                .replace("fallback_key", "own_sign_in")
+                .replace("anthropic", "openai"),
+        )
+        .expect("the renamed answer is JSON");
+        assert_eq!(
+            renamed, own,
+            "the two answers differ in the binding and its provider only"
+        );
+
+        let mut held = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::FatalFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "fallback-origin session requires explicit model reconfiguration",
+        );
+        held.provider = Some("anthropic".to_string());
+        held.model = Some("claude-sonnet-4-5".to_string());
+        held.retryable = Some(false);
+        held.reason = Some(
+            serde_json::from_value(json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "reason": "auth_unavailable",
+            }))
+            .expect("the reason is a released one"),
+        );
+        let (held_status, held) = api_error_status_and_payload(answer_for(held)).await;
+        println!("REST, a turn held on a fallback target: {held_status} {held}");
+        assert_eq!(held_status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(held["code"], json!("TURN_ABANDONED"));
+        assert_eq!(
+            held["details"]["error"]["kind"],
+            json!("fatal_failure"),
+            "{held}"
+        );
+        assert_eq!(
+            held["details"]["error"]["reason"]["reason_type"],
+            json!("model_fallback_resume_held"),
+            "{held}"
+        );
+    }
+
     #[test]
     fn create_session_error_to_api_surfaces_cancelled_as_request_cancelled() {
         let err = create_session_error_to_api(SessionError::Agent(

@@ -52956,6 +52956,110 @@ mod tests {
         );
     }
 
+    /// A required sign-in reads alike wherever it is met. The turn error of
+    /// a session's own binding and the one of its model fallback target
+    /// answer the same code and the same data: the two answers differ in
+    /// the binding they name and its provider, nowhere else. A turn held on
+    /// a fallback target that has no usable credential keeps the answer a
+    /// held turn has: the internal code and its own typed reason.
+    #[test]
+    fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let session_id = SessionId::new();
+        let answer_for = |turn_error: meerkat_core::TurnErrorMetadata| {
+            completion_outcome_to_rpc_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: "LLM failure terminal turn".into(),
+                    error: turn_error,
+                },
+                &session_id,
+            )
+            .expect_err("a failed turn maps to an RPC error")
+        };
+        let sign_in_required = |provider: &str, binding: &str| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                format!("LLM error ({provider}): Authentication failed: user reauth required"),
+            );
+            turn_error.provider = Some(provider.to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+                binding_key: format!("global/{binding}"),
+                message: format!(
+                    "provider authentication failed: provider={provider} \
+                     kind=user_reauth_required binding=global/{binding}"
+                ),
+            });
+            answer_for(turn_error)
+        };
+        let document = |answer: &RpcError| {
+            serde_json::json!({
+                "code": answer.code,
+                "message": answer.message,
+                "data": answer.data,
+            })
+        };
+
+        let own = sign_in_required("openai", "own_sign_in");
+        let target = sign_in_required("anthropic", "fallback_key");
+        assert_eq!(
+            (own.code, target.code),
+            (error::PROVIDER_ERROR, error::PROVIDER_ERROR),
+            "both answer the provider failure code"
+        );
+        let target_document = document(&target);
+        assert_eq!(
+            target_document["data"]["error"]["reason"]["binding_key"], "global/fallback_key",
+            "the target's answer names the target's binding: {target_document}"
+        );
+        let renamed: serde_json::Value = serde_json::from_str(
+            &target_document
+                .to_string()
+                .replace("fallback_key", "own_sign_in")
+                .replace("anthropic", "openai"),
+        )
+        .expect("the renamed answer is JSON");
+        assert_eq!(
+            renamed,
+            document(&own),
+            "the two answers differ in the binding and its provider only"
+        );
+
+        let mut held = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::FatalFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "fallback-origin session requires explicit model reconfiguration",
+        );
+        held.provider = Some("anthropic".to_string());
+        held.model = Some("claude-sonnet-4-5".to_string());
+        held.retryable = Some(false);
+        held.reason = Some(AgentErrorReason::ModelFallbackResumeHeld {
+            provider: meerkat_core::Provider::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        });
+        let held = answer_for(held);
+        let held_document = document(&held);
+        println!("JSON-RPC, a turn held on a fallback target: {held_document}");
+        assert_eq!(
+            held.code,
+            error::INTERNAL_ERROR,
+            "a held fallback target keeps the internal code: {held_document}"
+        );
+        assert_eq!(
+            held_document["data"]["error"]["reason"],
+            serde_json::json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "reason": "auth_unavailable",
+            }),
+            "and its own typed reason: {held_document}"
+        );
+    }
+
     /// A turn abandoned because its session's build refused the scoped tool
     /// grant gate carries the typed refusal as its error's reason, and answers
     /// exactly what the session error path answers for it: invalid params

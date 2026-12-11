@@ -14,9 +14,7 @@
 //! Waking and leaves its record, or that writes the record, shows up here.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use meerkat_machine_schema::{
-    Expr, MachineSchema, TransitionSchema, Update, canonical_machine_schemas,
-};
+use meerkat_machine_schema::{Expr, MachineSchema, Update, canonical_machine_schemas};
 
 const RECORD: &str = "member_wake_retrying";
 const RESIDENCY: &str = "member_materialization";

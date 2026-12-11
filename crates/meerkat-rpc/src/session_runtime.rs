@@ -52967,10 +52967,10 @@ mod tests {
         use meerkat_core::event::AgentErrorReason;
 
         let session_id = SessionId::new();
-        let answer_for = |turn_error: meerkat_core::TurnErrorMetadata| {
+        let answer_for = |reason: &str, turn_error: meerkat_core::TurnErrorMetadata| {
             completion_outcome_to_rpc_result(
                 meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
-                    reason: "LLM failure terminal turn".into(),
+                    reason: reason.into(),
                     error: turn_error,
                 },
                 &session_id,
@@ -52992,7 +52992,7 @@ mod tests {
                      kind=user_reauth_required binding=global/{binding}"
                 ),
             });
-            answer_for(turn_error)
+            answer_for("LLM failure terminal turn", turn_error)
         };
         let document = |answer: &RpcError| {
             serde_json::json!({
@@ -53040,7 +53040,7 @@ mod tests {
             model: "claude-sonnet-4-5".to_string(),
             reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
         });
-        let held = answer_for(held);
+        let held = answer_for("fatal turn failure", held);
         let held_document = document(&held);
         println!("JSON-RPC, a turn held on a fallback target: {held_document}");
         assert_eq!(

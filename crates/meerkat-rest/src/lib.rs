@@ -23753,10 +23753,10 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
     async fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
         let session_id = SessionId::new();
         let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
-        let answer_for = |turn_error: meerkat_core::TurnErrorMetadata| {
+        let answer_for = |reason: &str, turn_error: meerkat_core::TurnErrorMetadata| {
             completion_outcome_to_api_result(
                 meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
-                    reason: "LLM failure terminal turn".to_string(),
+                    reason: reason.to_string(),
                     error: turn_error,
                 },
                 &session_id,
@@ -23787,12 +23787,11 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
             turn_error
         };
 
-        let (own_status, own) =
-            api_error_status_and_payload(answer_for(sign_in_required("openai", "own_sign_in")))
-                .await;
-        let (target_status, target) =
-            api_error_status_and_payload(answer_for(sign_in_required("anthropic", "fallback_key")))
-                .await;
+        let failed = "LLM failure terminal turn";
+        let own_answer = answer_for(failed, sign_in_required("openai", "own_sign_in"));
+        let (own_status, own) = api_error_status_and_payload(own_answer).await;
+        let target_answer = answer_for(failed, sign_in_required("anthropic", "fallback_key"));
+        let (target_status, target) = api_error_status_and_payload(target_answer).await;
         println!("REST, a fallback target that needs a new sign-in: {target_status} {target}");
         assert_eq!(
             (own_status, target_status),
@@ -23836,7 +23835,8 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
             }))
             .expect("the reason is a released one"),
         );
-        let (held_status, held) = api_error_status_and_payload(answer_for(held)).await;
+        let held_answer = answer_for("fatal turn failure", held);
+        let (held_status, held) = api_error_status_and_payload(held_answer).await;
         println!("REST, a turn held on a fallback target: {held_status} {held}");
         assert_eq!(held_status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(held["code"], json!("TURN_ABANDONED"));

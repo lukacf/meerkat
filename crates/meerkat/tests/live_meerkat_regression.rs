@@ -290,6 +290,76 @@ mod image_generation_substrate {
         }
     }
 
+    /// Hands the image request on and prints how the provider's answer was
+    /// read, so that a run that commits no image still says why: the tool
+    /// result carries the terminal class, not the HTTP status behind it, and
+    /// one run should tell a refused request body (400) from a tier or a
+    /// model the key is not served (403, 429, 404). It prints the typed
+    /// observation, the image count and the warnings, or the kind of an
+    /// executor error; never a response text, a header or a credential.
+    struct ObservedImageExecutor {
+        inner: Arc<dyn meerkat_llm_core::ImageGenerationExecutor>,
+    }
+
+    /// The kind of an executor error with its numbers and without its text.
+    fn executor_error_kind(error: &LlmError) -> String {
+        match error {
+            LlmError::RateLimited { retry_after_ms } => {
+                format!("rate_limited retry_after_ms={retry_after_ms:?}")
+            }
+            LlmError::ServerOverloaded => "server_overloaded".to_string(),
+            LlmError::NetworkTimeout { duration_ms } => {
+                format!("network_timeout duration_ms={duration_ms}")
+            }
+            LlmError::ConnectionReset => "connection_reset".to_string(),
+            LlmError::ServerError { status, .. } => format!("server_error status={status}"),
+            LlmError::InvalidRequest { .. } => "invalid_request".to_string(),
+            LlmError::AuthenticationFailed { .. } => "authentication_failed".to_string(),
+            LlmError::InvalidApiKey => "invalid_api_key".to_string(),
+            LlmError::ModelNotFound { .. } => "model_not_found".to_string(),
+            LlmError::QuotaExhausted { .. } => "quota_exhausted".to_string(),
+            LlmError::StreamParseError { .. } => "stream_parse_error".to_string(),
+            _ => "another kind".to_string(),
+        }
+    }
+
+    /// The kind of a warning without its text.
+    fn warning_kind(warning: &meerkat_core::ImageGenerationWarning) -> &'static str {
+        use meerkat_core::ImageGenerationWarning as Warning;
+        match warning {
+            Warning::ContinuityDegraded => "continuity_degraded",
+            Warning::UnsupportedArtifactDropped => "unsupported_artifact_dropped",
+            Warning::ProviderReturnedFewerImages { .. } => "provider_returned_fewer_images",
+            Warning::ProviderExecutionFailed { .. } => "provider_execution_failed",
+            Warning::BlobCommitFailed { .. } => "blob_commit_failed",
+            Warning::ProviderTextCaptureFailed { .. } => "provider_text_capture_failed",
+        }
+    }
+
+    #[async_trait]
+    impl meerkat_llm_core::ImageGenerationExecutor for ObservedImageExecutor {
+        async fn execute_image_generation(
+            &self,
+            request: meerkat_llm_core::ProviderImageGenerationRequest,
+        ) -> Result<meerkat_llm_core::ProviderImageGenerationOutput, LlmError> {
+            let model = request.model.clone();
+            let result = self.inner.execute_image_generation(request).await;
+            match &result {
+                Ok(output) => eprintln!(
+                    "[image-substrate] model={model} observation={:?} images={} warnings={:?}",
+                    output.terminal_observation,
+                    output.images.len(),
+                    output.warnings.iter().map(warning_kind).collect::<Vec<_>>()
+                ),
+                Err(error) => eprintln!(
+                    "[image-substrate] model={model} executor error: {}",
+                    executor_error_kind(error)
+                ),
+            }
+            result
+        }
+    }
+
     async fn run_live_generate_image_substrate(
         provider: &str,
         model: &str,
@@ -327,7 +397,7 @@ mod image_generation_substrate {
                 machine: runtime,
                 planner: Arc::new(LiveImagePlanner),
                 blob_store: blob_store.clone(),
-                executor,
+                executor: Arc::new(ObservedImageExecutor { inner: executor }),
             },
             meerkat_core::ToolCategoryOverride::Enable,
         );

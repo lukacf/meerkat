@@ -43101,12 +43101,12 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
-                // The profile's declaration, read above
-                // (`placed_member_work_order_profiles`): the same fact
-                // that puts the work order tools into the member's spec.
-                // The machine refuses the spawn where the host did not
-                // declare member work orders, and records the member as
-                // one admitted with them otherwise.
+                // The choice for the member's profile, read above (the
+                // host's builder or the role's `placed_work_orders` key):
+                // the same fact that puts the work order tools into the
+                // member's spec. The machine refuses the spawn where the
+                // member's host did not declare member work orders, and
+                // records the member as one admitted with them otherwise.
                 member_work_orders_required: placed_work_orders,
             },
             "enqueue_spawn_remote_open",

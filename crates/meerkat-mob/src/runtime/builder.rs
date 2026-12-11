@@ -9647,11 +9647,14 @@ impl MobBuilder {
     /// and `decline`. A placed member can then read the offers made to it
     /// and accept or decline them as itself.
     ///
-    /// Off by default: a mob built without this call places every member as
-    /// before, with no work order tool, no seat for an offer and a spec
-    /// that carries nothing of them. The declaration names profiles of this
-    /// mob's definition; a name that is no profile's declares nothing. It
-    /// needs a WorkGraph service on this mob
+    /// Off by default: a mob built without this call, whose definition sets
+    /// `placed_work_orders` on no profile, places every member as before,
+    /// with no work order tool, no seat for an offer and a spec that carries
+    /// nothing of them. A profile's `placed_work_orders` key makes the same
+    /// choice in the definition, and the two add up: a placed member is
+    /// given the tools when either names its profile. The declaration names
+    /// profiles of this mob's definition; a name that is no profile's
+    /// declares nothing. It needs a WorkGraph service on this mob
     /// ([`MobBuilder::with_workgraph_service`]): without one the placed
     /// spawn of a member of a declared profile is refused before anything
     /// is sent, in the words a local member's build is refused in when its

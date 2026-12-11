@@ -218,10 +218,12 @@ pub(crate) struct MemberResidencyConfig {
     /// order tools (`MobBuilder::with_member_work_order_tools`). Off unless
     /// the host asked.
     pub(crate) member_work_order_tools: bool,
-    /// The profiles whose members get the work order tools where they are
-    /// placed on another host
+    /// The profiles the host's builder names for the work order tools of
+    /// members placed on another host
     /// (`MobBuilder::with_placed_member_work_order_tools`). Empty unless the
-    /// host declared some: no placed member's spec then carries the tools.
+    /// host declared some. A profile's own `placed_work_orders` key gives
+    /// its placed members the tools as well; with neither, no placed
+    /// member's spec carries them.
     pub(crate) placed_member_work_order_profiles:
         std::sync::Arc<std::collections::BTreeSet<crate::ids::ProfileName>>,
     /// Whether this load of the mob holds a WorkGraph service, scoped to

@@ -1151,11 +1151,10 @@ them.
   (`RecoveryRepairBlocked`, "still has an owned teardown coordinator"): a
   registration keeps the record of its last stop after the stop has ended,
   and the reload took any such record for a teardown still in flight. The
-  session stayed unusable in that process. The reload
-  (`MeerkatMachine::recover_or_discard_reload_required_registration_if_current`,
-  which a mob member's `reload_member_registration` reaches) now refuses only
-  for a stop that has not ended: one whose result is in, a failure included,
-  no longer stands in its way. The same holds for a session whose stop was
+  session stayed unusable in that process. A stop now refuses the reload only
+  while it has not ended, at every entry of the reload: one whose result is
+  in, a failure included, no longer stands in its way. The reload's other
+  refusals stand as they were. The same holds for a session whose stop was
   recorded and whose registration needed a reload afterwards.
 
 - A member seated under another member's session is reloaded and retired

@@ -872,22 +872,36 @@ fn provenance_of_a_session_is_told_by_a_members_roster_row_first() {
 
 /// A member whose roster row names no session (its mob placed it on another
 /// host, where its session lives) is the member of the session MobMachine
-/// binds it to, and of that session only: of no other session, and of none
-/// while nothing is bound. So a record that names the session of an earlier
-/// holder of the name is never the member's that holds the name now.
+/// binds it to, and of that session only. So a record that names the session
+/// of an earlier holder of the name is never the member's that holds the
+/// name now.
 #[test]
 fn provenance_of_a_session_is_told_by_the_mobs_binding_where_the_row_names_none() {
-    for (bound, session, is_member) in [
-        (Some("bound-session"), "bound-session", true),
-        (Some("bound-session"), "an-earlier-holders-session", false),
-        (None, "bound-session", false),
+    for (session, is_member) in [
+        ("bound-session", true),
+        ("an-earlier-holders-session", false),
     ] {
-        let found = record_as_member_of_session(member_record(None), bound, session);
+        let found =
+            record_as_member_of_session(member_record(None), Some("bound-session"), session);
         assert_eq!(
             found.is_some(),
             is_member,
-            "a member whose row names no session and whom its mob binds to {bound:?}, asked for \
-             `{session}`"
+            "a member whose row names no session and whom its mob binds to `bound-session`, \
+             asked for `{session}`"
+        );
+    }
+}
+
+/// A peer-only member has neither: its roster row names no session and
+/// MobMachine binds it to none. It is the member of no session, so a record
+/// under its name that names a session is no witness of it, as before.
+#[test]
+fn provenance_of_a_session_is_never_a_peer_only_members() {
+    for session in ["a-session", "another-session"] {
+        assert_eq!(
+            record_as_member_of_session(member_record(None), None, session),
+            None,
+            "a member with no session in its row and none bound, asked for `{session}`"
         );
     }
 }

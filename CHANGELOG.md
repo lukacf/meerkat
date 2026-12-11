@@ -1555,6 +1555,16 @@ them.
 
 ### Fixed
 
+- A mob member whose profile has no WorkGraph tools (`tools.workgraph =
+  false`) is no longer told to use WorkGraph. Every member was given the same
+  stock mob communication text, which names WorkGraph in three places; such a
+  member is now given `mob-communication-core`, the same text without those
+  passages. A member with WorkGraph tools is given `mob-communication`
+  unchanged. The `mob-communication` skill stays registered, and a resumed
+  member keeps the skill it was built with until it is spawned again. The
+  `task-workflow` text that a member with the built-in tools and no WorkGraph
+  tools is given still names WorkGraph, schedules and memory.
+
 - Reject a queued live delegation worker start after its interaction was
   abandoned. The public generated authority returns a typed refusal without
   changing state, including after recovery from the generated state. Valid

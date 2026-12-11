@@ -4419,6 +4419,155 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The skills preloaded for a member of `profile` (role "lead") spawned
+    /// with `launch` as its tool access policy.
+    async fn preloads_for(
+        profile: &Profile,
+        launch: Option<meerkat_core::ops::ToolAccessPolicy>,
+    ) -> Vec<String> {
+        let def = sample_definition();
+        let config = build_agent_config(BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
+            profile,
+            definition: &def,
+            realm_profile_store: None,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: launch,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        })
+        .await
+        .expect("build_agent_config");
+        preloaded_skill_names(&config)
+    }
+
+    fn family_names(family: &str) -> Vec<String> {
+        meerkat::tool_family_switch_names(family)
+            .expect("a built-in tool family")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn lead_profile_with(workgraph: bool, builtins: bool, deny: Vec<String>) -> Profile {
+        let def = sample_definition();
+        let mut profile = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        profile.tools.workgraph = workgraph;
+        profile.tools.builtins = builtins;
+        profile.tools.deny = deny;
+        profile
+    }
+
+    /// R5: a member whose built-in tools are on but whose every task tool is
+    /// denied by name holds no task tool: it is given no task workflow text.
+    #[tokio::test]
+    async fn test_every_task_tool_denied_preloads_no_task_workflow() {
+        let profile = lead_profile_with(false, true, family_names("tasks"));
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec!["mob-communication-core".to_string()],
+        );
+    }
+
+    /// R6: a member whose WorkGraph switch is on but whose every WorkGraph
+    /// tool is denied, by its profile or by its spawn's policy, holds no
+    /// WorkGraph tool: the core text, and no WorkGraph workflow text.
+    #[tokio::test]
+    async fn test_every_workgraph_tool_denied_preloads_the_core_text() {
+        let denied_by_profile = lead_profile_with(true, false, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&denied_by_profile, None).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the profile"
+        );
+
+        let open = lead_profile_with(true, false, Vec::new());
+        let deny_launch = meerkat_core::ops::ToolAccessPolicy::DenyList(
+            family_names("workgraph")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(deny_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the spawn's deny list"
+        );
+
+        let allow_launch = meerkat_core::ops::ToolAccessPolicy::AllowList(
+            family_names("comms")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(allow_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "left out of the spawn's allow list"
+        );
+
+        let with_task_tools = lead_profile_with(true, true, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&with_task_tools, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "WorkGraph denied, task tools held"
+        );
+    }
+
+    /// Controls: a member that still holds one tool of the family keeps the
+    /// texts it is given today.
+    #[tokio::test]
+    async fn test_a_member_holding_one_tool_of_the_family_keeps_its_texts() {
+        let mut workgraph = family_names("workgraph");
+        let kept = workgraph.pop().expect("a WorkGraph tool");
+        let profile = lead_profile_with(true, true, workgraph);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let mut tasks = family_names("tasks");
+        let kept = tasks.pop().expect("a task tool");
+        let profile = lead_profile_with(false, true, tasks);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let profile = lead_profile_with(true, true, vec!["task_create".to_string()]);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "a deny outside the family changes nothing"
+        );
+    }
+
     /// R1: a member without WorkGraph tools is given the mob communication
     /// text without its WorkGraph passages, and not the full text.
     #[tokio::test]

@@ -705,6 +705,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Upgrade notes
 
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
+
 - Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
   gateway, or go back to one. A 0.9.22 gateway does not read the member:
   the request is served, the member is spawned, and its kickoff notices are
@@ -712,13 +719,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notices were sent. A member row that a newer gateway wrote with the
   choice is read by 0.9.22 as an ordinary member row, and that member's
   notices are sent again (see the Core changelog). (#3508)
-
-- Hosts that declare `near_notice` in a compaction policy and later go back
-  to 0.9.22. A 0.9.22 gateway that is handed
-  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
-  `compaction`) refuses to start, naming the unsupported field: remove the
-  key from the policy before the rollback. A 0.9.22 gateway ignores the key
-  in the Meerkat host config, and its members are told again.
 
 - Schedules that create a session: Meerkat's scheduling guide
   (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a

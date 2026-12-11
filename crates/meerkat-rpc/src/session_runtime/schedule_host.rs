@@ -18,7 +18,7 @@ use meerkat_core::SessionId;
 #[cfg(feature = "mob")]
 use meerkat_mob_mcp::MobMcpScheduleHost;
 
-use super::{SessionRuntime, SessionState};
+use super::SessionRuntime;
 
 /// Project a schedule materialization spec into the spec-derived
 /// [`AgentBuildConfig`] fields.
@@ -101,20 +101,29 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             return Ok(TargetProbeOutcome::Ready);
         };
 
-        // Row #98: a store fault on the live session-state read is a typed
-        // failure, not "session absent" -> falling through to load_persisted.
-        if let Some(info) = runtime
-            .session_state(session_id)
-            .await
-            .map_err(rpc_to_schedule)?
-        {
-            return Ok(if info.state == SessionState::Running {
+        // A staged session that is being promoted is busy. A stored session
+        // in a run is answered Ready: this probe never answered Busy for
+        // one, because the state it read never said that a stored session
+        // runs, and the session state saying Running now does not change
+        // what this host delivers.
+        if let Some(staged) = runtime.staged_sessions.project_info(session_id).await {
+            return Ok(if staged.is_promoting {
                 TargetProbeOutcome::Busy {
                     detail: Some(format!("session still running: {session_id}")),
                 }
             } else {
                 TargetProbeOutcome::Ready
             });
+        }
+        // Row #98: a store fault on the live session-state read is a typed
+        // failure, not "session absent" -> falling through to load_persisted.
+        if runtime
+            .session_state(session_id)
+            .await
+            .map_err(rpc_to_schedule)?
+            .is_some()
+        {
+            return Ok(TargetProbeOutcome::Ready);
         }
 
         // Presence and archive state, read body-free: a session another
@@ -1936,6 +1945,153 @@ mod tests {
         );
         let (result, _held) = held.release_and_finish().await;
         assert_eq!(result.expect("the held run completes").text, "held answer");
+    }
+
+    /// A scheduled fire into a session that this runtime is running, its run
+    /// held after a round commit: the probe answers Ready, as it did while
+    /// the state it read never said that a stored session runs. The session
+    /// state says Running there now, and the probe does not follow it, so
+    /// this host delivers what it delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_schedule_fire_into_a_session_in_a_run_of_this_runtime_probes_ready() {
+        use super::super::committed_reads_tests::{HeldRun, mid_run};
+
+        let held = HeldRun::start(true).await;
+        let adapter = RpcScheduleTargetAdapter::new(&held.runtime);
+        let binding = SessionTargetBinding::ResumableSession {
+            session_id: held.session_id.clone(),
+            action: meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("scheduled".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let probe = mid_run(adapter.probe_session_target(&binding)).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "the session in a run of this runtime probes ready: {probe:?}"
+        );
+        let (result, held) = held.release_and_finish().await;
+        assert_eq!(result.expect("the held run completes").text, "held answer");
+        let probe = adapter.probe_session_target(&binding).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "and after its run: {probe:?}"
+        );
+        drop(held);
+    }
+
+    /// A scheduled fire into a session whose first turn is being promoted:
+    /// the probe answers Busy while the promotion is held before it
+    /// dispatches the first turn, where the staged session is marked
+    /// promoting.
+    /// A staged session that no turn has touched probes Ready, and so does
+    /// the session once its first turn has ended.
+    #[tokio::test]
+    async fn rpc_schedule_fire_into_a_session_being_promoted_probes_busy() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-promoting-session",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let runtime = Arc::new(
+            SessionRuntime::new(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let mut build = meerkat::AgentBuildConfig::new("claude-sonnet-4-5");
+        build.llm_client_override = Some(Arc::new(EndsEveryTurn));
+        let staged = runtime
+            .create_session(build, None, None, Vec::new())
+            .await
+            .expect("the session is created");
+        let host = RpcScheduleTargetAdapter::new(&runtime);
+        let binding = SessionTargetBinding::ResumableSession {
+            session_id: staged.clone(),
+            action: meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("scheduled".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let probe = host.probe_session_target(&binding).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "a staged session that no turn has touched: {probe:?}"
+        );
+
+        // The promotion's own pause: after the staged session is marked
+        // promoting, before its first turn is dispatched. (The pause before
+        // the promotion holds the turn while the session is not yet
+        // promoting, and the probe answers Ready there.)
+        let hook = Arc::new(super::super::PendingPromotionPreTurnHook::default());
+        *runtime
+            .pending_promotion_pre_turn_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        let pause = super::super::PrePromotionPause {
+            slot: Arc::clone(&runtime.pending_promotion_pre_turn_hook),
+            hook,
+        };
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
+        let first_turn = {
+            let runtime = Arc::clone(&runtime);
+            let staged = staged.clone();
+            tokio::spawn(async move {
+                runtime
+                    .start_turn_via_runtime(
+                        &staged,
+                        "Hello.".to_string().into(),
+                        Vec::new(),
+                        event_tx,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the first turn reaches the pause inside its promotion");
+        assert!(
+            runtime
+                .staged_sessions
+                .project_info(&staged)
+                .await
+                .is_some_and(|info| info.is_promoting),
+            "the staged session is marked promoting at the pause"
+        );
+        let probe = host.probe_session_target(&binding).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Busy { .. })),
+            "a session being promoted: {probe:?}"
+        );
+
+        pause.release();
+        first_turn
+            .await
+            .expect("the first turn's task")
+            .expect("the first turn ends");
+        let probe = host.probe_session_target(&binding).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "and once its first turn has ended: {probe:?}"
+        );
     }
 
     /// A model that ends every turn at once.

@@ -1021,6 +1021,50 @@ pub struct GatewayRuntimeShutdown {
     pub member_mcp_at_exit: crate::MemberMcpSettlement,
 }
 
+/// What a gateway may say of its runtime's shutdown in its closing log line.
+/// It says "complete" only on a report that attests the runtime's cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatewayRuntimeClosing {
+    /// The runtime reported, and its cleanup completed.
+    CleanupCompleted,
+    /// The runtime reported, every other phase reached its boundary, and its
+    /// durable child mobs are held until this process exits
+    /// ([`UnifiedRuntimeShutdownReport::cleanup_retained_until_process_exit`]).
+    /// Cleanup is not complete; ending the process is what releases them.
+    CleanupRetainedUntilProcessExit,
+    /// The runtime reported, and its cleanup did not complete: the phases
+    /// that did not reach their boundary, each as one fixed word.
+    CleanupNotCompleted {
+        /// `event_drain`, `mob_stop`, `identity_authority_release`,
+        /// `module_shutdown`, `retired_supervisor_cleanup`,
+        /// `member_mcp_settlement` or `child_mob_stand_down`.
+        not_completed: Vec<&'static str>,
+    },
+    /// There is no report: the gateway's horizon cut the observation off, or
+    /// the shutdown task failed. Nothing is attested.
+    ReportAbsent,
+}
+
+impl GatewayRuntimeShutdown {
+    /// What the gateway's closing line may say of the runtime's shutdown, by
+    /// the report the gateway observed.
+    pub fn closing(&self) -> GatewayRuntimeClosing {
+        let Some(report) = &self.report else {
+            return GatewayRuntimeClosing::ReportAbsent;
+        };
+        if report.cleanup_completed() {
+            GatewayRuntimeClosing::CleanupCompleted
+        } else if report.cleanup_retained_until_process_exit() {
+            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
+        } else {
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: report.phases_not_completed(),
+            }
+        }
+    }
+}
+
 async fn ordered_shutdown_tail<
     BeforeRuntime,
     BeforeFuture,
@@ -1140,6 +1184,9 @@ async fn observe_runtime_shutdown(
                 tracing::warn!(
                     drain_timed_out = report.drain.timed_out,
                     mob_stop = ?report.mob_stop,
+                    // What became of the mob's terminal teardown: a skipped
+                    // one is otherwise visible only in the report.
+                    mob_terminal_shutdown = %report.mob_terminal_shutdown.diagnostic_label(),
                     identity_authority_release = ?report.identity_authority_release,
                     orphan_processes = report.module_shutdown.orphan_processes,
                     "gateway runtime shutdown completed without cleanup attestation"
@@ -1178,6 +1225,14 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// is not a whole number of at least 1 is refused as an `InvalidInput` error
 /// naming the variable, before any worker starts.
 ///
+/// The runtime carries meerkat's idle memory return when
+/// `RKAT_IDLE_MEMORY_RETURN_SECS` sets a number of seconds
+/// ([`meerkat_runtime::host_stack::idle_memory_return_from_env`]): a task of
+/// this runtime that hands the memory the C library holds free back to the
+/// system once the gateway's sessions are idle. Unset or 0 starts nothing,
+/// and a value that is not a whole number of seconds is refused like a bad
+/// worker count.
+///
 /// The error is returned rather than handled: the two binaries report a
 /// build failure differently on purpose - `meta_gateway` emits a JSON-RPC
 /// init error on stdout (its parent is an SDK reading the handshake),
@@ -1185,7 +1240,17 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub fn gateway_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let worker_threads = meerkat_runtime::host_stack::worker_threads_from_env()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    gateway_tokio_runtime_with(worker_threads)
+    let idle_memory_return = meerkat_runtime::host_stack::idle_memory_return_from_env()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let runtime = gateway_tokio_runtime_with(worker_threads)?;
+    if let Some(idle_memory_return) = idle_memory_return {
+        // Detached: the task ends with the runtime.
+        drop(meerkat_runtime::idle_memory_return::spawn(
+            runtime.handle(),
+            idle_memory_return,
+        ));
+    }
+    Ok(runtime)
 }
 
 /// [`gateway_tokio_runtime`] with its worker count already resolved; `None`
@@ -1212,7 +1277,12 @@ fn gateway_tokio_runtime_with(
 
 /// Default tracing filter for a gateway binary when `RUST_LOG` is unset:
 /// this crate's own targets at INFO, the binary's own target at INFO,
-/// dependencies at WARN.
+/// dependencies at WARN, and the idle memory return's own target at INFO.
+///
+/// The idle memory return is the one dependency target let through: its
+/// lines are written only by a gateway whose operator turned it on
+/// (`RKAT_IDLE_MEMORY_RETURN_SECS`), and they are the operator's only word
+/// that it is on and what it returned.
 ///
 /// The binary target is a parameter and NOT a shared constant. Collapsing
 /// the two filters into one string would silence whichever binary lost its
@@ -1221,7 +1291,7 @@ fn gateway_tokio_runtime_with(
 /// progress) report at INFO. A 2026-07 production deploy was aborted because
 /// a supervisor read a silent-but-working migration as a hang.
 pub fn default_tracing_filter(binary_target: &str) -> String {
-    format!("warn,meerkat_meta=info,{binary_target}=info")
+    format!("warn,meerkat_meta=info,{binary_target}=info,meerkat_runtime::idle_memory_return=info")
 }
 
 /// Install the gateway tracing subscriber on stderr, then the panic hook.
@@ -4409,21 +4479,69 @@ default_binding = "local"
         Ok(())
     }
 
-    /// Golden envelope for the shared filter builder: the exact strings the
-    /// two binaries carried as their own constants before this module
-    /// existed. This is a byte-level pin, not a behavioural one - each
-    /// binary keeps its own `EnvFilter`-level test proving its target
+    /// Golden envelope for the shared filter builder: the exact strings of
+    /// the two binaries, which carried them as their own constants before
+    /// this module existed. This is a byte-level pin, not a behavioural one -
+    /// each binary keeps its own `EnvFilter`-level test proving its target
     /// actually passes at INFO while dependencies stay at WARN.
     #[test]
     fn default_tracing_filter_reproduces_both_binary_constants() {
         assert_eq!(
             default_tracing_filter("rpc_gateway"),
-            "warn,meerkat_meta=info,rpc_gateway=info"
+            "warn,meerkat_meta=info,rpc_gateway=info,meerkat_runtime::idle_memory_return=info"
         );
         assert_eq!(
             default_tracing_filter("meta_gateway"),
-            "warn,meerkat_meta=info,meta_gateway=info"
+            "warn,meerkat_meta=info,meta_gateway=info,meerkat_runtime::idle_memory_return=info"
         );
+    }
+
+    /// An operator who turned the idle memory return on reads its lines with
+    /// the default filter: the line that says it is on, and each return it
+    /// reports at INFO. Its DEBUG lines (the small returns) stay out, and
+    /// nothing else of that crate is let through below WARN.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn default_tracing_filter_shows_the_idle_memory_returns_own_lines() {
+        use tracing_subscriber::layer::SubscriberExt;
+        for target in ["rpc_gateway", "meta_gateway"] {
+            let filter = tracing_subscriber::EnvFilter::try_new(default_tracing_filter(target))
+                .expect("default filter must parse");
+            let subscriber = tracing_subscriber::registry().with(filter);
+            // A second registered Dispatch keeps callsite interest from being
+            // cached `never` by threads without a subscriber.
+            let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    tracing::enabled!(
+                        target: "meerkat_runtime::idle_memory_return",
+                        tracing::Level::INFO
+                    ),
+                    "the idle memory return's INFO lines must pass the default filter of {target}"
+                );
+                assert!(
+                    !tracing::enabled!(
+                        target: "meerkat_runtime::idle_memory_return",
+                        tracing::Level::DEBUG
+                    ),
+                    "its DEBUG lines stay filtered for {target}"
+                );
+                assert!(
+                    !tracing::enabled!(
+                        target: "meerkat_runtime::ops_lifecycle",
+                        tracing::Level::INFO
+                    ),
+                    "the rest of that crate stays at WARN for {target}"
+                );
+                assert!(
+                    tracing::enabled!(
+                        target: "meerkat_runtime::ops_lifecycle",
+                        tracing::Level::WARN
+                    ),
+                    "dependency warnings still pass for {target}"
+                );
+            });
+        }
     }
 
     /// The filter must keep the crate's own target at INFO for every binary:
@@ -4482,6 +4600,156 @@ default_binding = "local"
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    /// What a gateway's closing line may say of its runtime: "complete" only
+    /// on a report that attests the cleanup. A report whose cleanup did not
+    /// complete names the phases that did not, and no report attests
+    /// nothing.
+    #[tokio::test]
+    async fn the_gateway_closing_says_complete_only_on_a_report_that_attests_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime(
+            "gateway-closing-line",
+        )
+        .await;
+        let report = runtime.shutdown().await;
+        assert!(report.cleanup_completed());
+        assert!(report.phases_not_completed().is_empty());
+        let mut observed = GatewayRuntimeShutdown {
+            report: Some(report),
+            member_mcp_at_exit: crate::MemberMcpSettlement::NothingOwned,
+        };
+        assert_eq!(observed.closing(), GatewayRuntimeClosing::CleanupCompleted);
+
+        // A stop that failed and a drain that timed out: the phases are
+        // named, in the order the shutdown runs them.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.mob_stop = Err(crate::mob_handle_runtime::MobRuntimeError::InvalidInput(
+            "a stand-in for a stop that failed",
+        ));
+        report.drain.timed_out = true;
+        assert!(!report.cleanup_completed());
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["event_drain", "mob_stop"],
+            }
+        );
+
+        // One phase alone is enough.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.drain.timed_out = false;
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["mob_stop"],
+            }
+        );
+
+        // No report: the horizon cut the observation off, or the task failed.
+        observed.report = None;
+        assert_eq!(observed.closing(), GatewayRuntimeClosing::ReportAbsent);
+        Ok(())
+    }
+
+    /// Where the one phase short of its boundary is the stand-down of
+    /// durable child mobs, held until the process exits, the closing line
+    /// may say exactly that: it is neither "complete" nor a cleanup that did
+    /// not complete. With one more phase short it is the phases, the held
+    /// child mobs among them.
+    #[tokio::test]
+    async fn the_gateway_closing_says_child_mobs_are_held_where_that_is_all_that_is_left()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime(
+            "gateway-closing-line-held",
+        )
+        .await;
+        let mut report = runtime.shutdown().await;
+        assert!(report.cleanup_completed());
+        report.child_mob_stand_down =
+            crate::ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+        assert!(!report.cleanup_completed());
+        assert!(report.cleanup_retained_until_process_exit());
+        assert_eq!(report.phases_not_completed(), ["child_mob_stand_down"]);
+        let mut observed = GatewayRuntimeShutdown {
+            report: Some(report),
+            member_mcp_at_exit: crate::MemberMcpSettlement::NothingOwned,
+        };
+        let closing = observed.closing();
+        assert_eq!(
+            closing,
+            GatewayRuntimeClosing::CleanupRetainedUntilProcessExit
+        );
+        assert_ne!(closing, GatewayRuntimeClosing::CleanupCompleted);
+        assert!(
+            !matches!(closing, GatewayRuntimeClosing::CleanupNotCompleted { .. }),
+            "{closing:?}"
+        );
+
+        // Held child mobs and a drain that timed out: no longer the held
+        // child mobs alone.
+        let report = observed.report.as_mut().ok_or("the report")?;
+        report.drain.timed_out = true;
+        assert!(!report.cleanup_retained_until_process_exit());
+        assert_eq!(
+            observed.closing(),
+            GatewayRuntimeClosing::CleanupNotCompleted {
+                not_completed: vec!["event_drain", "child_mob_stand_down"],
+            }
+        );
+        Ok(())
+    }
+
+    /// The warning a gateway logs for a shutdown whose cleanup is not
+    /// attested names what became of the mob's terminal teardown, beside
+    /// the stop's result: a skipped teardown is visible in the one line an
+    /// operator of a shipped gateway reads.
+    #[tokio::test]
+    async fn the_unattested_shutdown_warning_names_the_terminal_teardown_outcome()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime(
+            "gateway-warning-terminal-outcome",
+        )
+        .await;
+        runtime.mob_handle().complete().await?;
+        // A completed mob refuses Stop, so the shutdown skips the teardown.
+        let report = runtime.shutdown().await;
+        assert!(!report.cleanup_completed());
+        assert_eq!(
+            format!("{:?}", report.mob_terminal_shutdown),
+            "SkippedMobStopFailed"
+        );
+
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .finish();
+        // A second registered Dispatch keeps callsite interest from being
+        // cached `never` by threads without a subscriber.
+        let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+        let logged = tracing::subscriber::set_default(subscriber);
+        let observed = observe_runtime_shutdown(
+            tokio::spawn(async move { report }),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        drop(logged);
+
+        assert!(observed.is_some(), "the report is handed on");
+        let log = writer.contents();
+        let warning = log
+            .lines()
+            .find(|line| {
+                line.contains("gateway runtime shutdown completed without cleanup attestation")
+            })
+            .ok_or("the warning of an unattested shutdown was not logged")?;
+        assert!(
+            warning.contains(" mob_terminal_shutdown=skipped_mob_stop_failed"),
+            "{warning}"
+        );
+        Ok(())
     }
 
     /// A panic must leave an ERROR line in the tracing stream naming the

@@ -69,7 +69,8 @@ impl MobActor {
         let outcomes =
             collect_member_readiness_outcomes(readiness, expected, &self.definition.id).await;
         // A boot member's failure is its own (it is Broken); the start goes on.
-        let (outcomes, _) = self.settle_held_member_readiness(outcomes).await;
+        let held = std::mem::take(&mut self.startup_boot_attempts);
+        let (outcomes, _) = self.settle_held_readiness(held, outcomes, true).await;
         let mut settled = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             if let Err(error) = &outcome.result {
@@ -131,7 +132,7 @@ impl MobActor {
         outcomes: Vec<MemberReadinessOutcome>,
     ) -> (Vec<MemberReadinessOutcome>, Option<MobError>) {
         let held = std::mem::take(&mut self.startup_boot_attempts);
-        self.settle_held_readiness(held, outcomes).await
+        self.settle_held_readiness(held, outcomes, false).await
     }
 
     /// [`Self::settle_held_member_readiness`] for one held member alone: an
@@ -148,13 +149,19 @@ impl MobActor {
             .map(|attempt| (identity.clone(), attempt))
             .into_iter()
             .collect();
-        self.settle_held_readiness(held, outcomes).await
+        self.settle_held_readiness(held, outcomes, false).await
     }
 
+    /// `at_start` is the Running start's own readiness pass: there a held
+    /// member whose readiness failed because a host stopped its runtime
+    /// after the start restored it is taken over, as a member stopped before
+    /// its restore is, and left to the recovery the start dispatches right
+    /// after it. Any other pass has no such recovery to hand it to.
     async fn settle_held_readiness(
         &mut self,
         mut held: BTreeMap<AgentIdentity, u64>,
         outcomes: Vec<MemberReadinessOutcome>,
+        at_start: bool,
     ) -> (Vec<MemberReadinessOutcome>, Option<MobError>) {
         let mut rest = Vec::with_capacity(outcomes.len());
         let mut first_failure = None;
@@ -173,9 +180,17 @@ impl MobActor {
                         .await;
                 }
                 (Some(attempt), Err(error)) => {
-                    self.abandon_startup_boot_member(&outcome.entry, attempt, &error)
-                        .await;
-                    first_failure.get_or_insert(error);
+                    if at_start
+                        && self
+                            .take_over_boot_member_stopped_during_the_start(&outcome.entry)
+                            .await
+                    {
+                        self.return_taken_over_boot_member_to_dormant(&outcome.entry, attempt);
+                    } else {
+                        self.abandon_startup_boot_member(&outcome.entry, attempt, &error)
+                            .await;
+                        first_failure.get_or_insert(error);
+                    }
                 }
                 (None, result) => rest.push(MemberReadinessOutcome { result, ..outcome }),
             }
@@ -205,6 +220,55 @@ impl MobActor {
             }
         }
         (rest, first_failure)
+    }
+
+    /// A boot member whose readiness failed at the start: when a host
+    /// stopped its runtime after the start restored it, the start takes that
+    /// stopped registration over, as it takes over one stopped before the
+    /// restore, and records the member for the recovery dispatched right
+    /// after the start. `false` when there is nothing to take over; nothing
+    /// changed then, and the readiness failure stands.
+    async fn take_over_boot_member_stopped_during_the_start(
+        &mut self,
+        entry: &RosterEntry,
+    ) -> bool {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let Some(session_id) = entry.bridge_session_id().cloned() else {
+                return false;
+            };
+            let Some(io) = self.resume_operation_binding_io() else {
+                return false;
+            };
+            match Self::take_over_stopped_member_registration(
+                &io,
+                &entry.agent_identity,
+                &session_id,
+            )
+            .await
+            {
+                Ok(Some(recovery)) => {
+                    self.startup_member_recoveries
+                        .insert(entry.agent_identity.clone(), recovery);
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %entry.agent_identity,
+                        %error,
+                        "the start could not take over a boot member's registration after its readiness failed; the readiness failure stands"
+                    );
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        {
+            let _ = entry;
+            false
+        }
     }
 
     /// Whether this start took over `agent_identity`'s stopped runtime

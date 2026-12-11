@@ -2233,4 +2233,75 @@ describe("long-term agents in the console", () => {
     expect(row.querySelectorAll("button").length).toBe(0);
     second.view.unmount();
   }, 60_000);
+
+  it("a_person_chooses_an_agents_display_group_in_the_new_agent_and_edit_forms", async () => {
+    const family = createScriptedIdentityFamily();
+    const { view } = await openRoster(family);
+
+    // New agent: the Group field offers the sections and takes any name; it
+    // is sent as the label `group`, trimmed.
+    const form = await openNewAgent(view);
+    const field = within(form).getByTestId("identity-field:group") as HTMLInputElement;
+    const offered = Array.from(document.getElementById(field.getAttribute("list") || "")?.querySelectorAll("option") || [])
+      .map((option) => option.getAttribute("value"));
+    expect(offered).toEqual(["Personal", "Coordinators", "Domains", "Internal", "Other"]);
+    fireEvent.click(within(form).getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:group", "  Ops  ");
+    fireEvent.submit(form);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/create")).toEqual([{
+      request_id: expect.stringMatching(/\S/),
+      agents: [{ name: "scout", profile: "worker", labels: { group: "Ops" } }],
+    }]);
+    fireEvent.click(view.getByTestId("identity-cancel"));
+    await gone(view, "identity-new-agent");
+
+    // Edit: the field shows the stored group; the label rows do not list it.
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    let edit = await find(view, "identity-edit:scout");
+    const group = await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 }) as HTMLInputElement;
+    expect(group.value).toBe("Ops");
+    expect(within(edit).queryAllByDisplayValue("group")).toHaveLength(0);
+    let digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+    setField(edit, "identity-field:group", "Coordinators");
+    fireEvent.submit(edit);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/update")).toEqual([{
+      request_id: expect.stringMatching(/\S/),
+      name: "scout",
+      expected_spec_digest: digest,
+      set: { labels: { group: "Coordinators" } },
+    }]);
+    fireEvent.click(view.getByTestId("identity-cancel"));
+
+    // Emptying the field takes the label off.
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    edit = await find(view, "identity-edit:scout");
+    await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
+    digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+    setField(edit, "identity-field:group", "   ");
+    fireEvent.submit(edit);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/update")[1]).toEqual({
+      request_id: expect.stringMatching(/\S/),
+      name: "scout",
+      expected_spec_digest: digest,
+      set: { labels_remove: ["group"] },
+    });
+    fireEvent.click(view.getByTestId("identity-cancel"));
+
+    // Where the host has set console_group, the field does not look like it
+    // decides: its hint names the host's group and says it is read before
+    // the field's value.
+    family.agents.get("scout").labels = { console_group: "Front desk", group: "Ops" };
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    edit = await find(view, "identity-edit:scout");
+    await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
+    expect(within(edit).getByText(/The host has set this agent's group to "Front desk" \(its console_group label\)\. The host's console_group label is read before this field's value\./)).toBeTruthy();
+    expect(within(edit).queryByText(/Optional\. The section the agent is listed in/)).toBeNull();
+  }, 60_000);
 });

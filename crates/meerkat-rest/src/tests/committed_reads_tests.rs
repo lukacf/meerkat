@@ -230,7 +230,7 @@ pub(crate) async fn continue_turn(
     .await
     {
         RequestTerminal::Publish(result) | RequestTerminal::RespondWithoutPublish(result) => {
-            result.map(|Json(response)| response)
+            result.map(|Json(answer)| answer.result)
         }
     }
 }

@@ -71,6 +71,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireUsage": schema_for!(crate::wire::WireUsage),
         "ContractVersion": schema_for!(crate::version::ContractVersion),
         "WireRunResult": schema_for!(crate::wire::WireRunResult),
+        "WireRunAnswer": schema_for!(crate::wire::WireRunAnswer),
+        "WireSkillResolutionFailure": schema_for!(crate::wire::WireSkillResolutionFailure),
         "WireTurnInputOptions": schema_for!(crate::wire::runtime::WireTurnInputOptions),
         "WireCallbackPending": schema_for!(crate::wire::WireCallbackPending),
         "WirePendingToolCall": schema_for!(crate::wire::WirePendingToolCall),
@@ -2793,7 +2795,8 @@ mod tests {
         for expected in [
             "RestCreateSessionRequest",
             "RestPeerResponseTerminalRequest",
-            "WireRunResult",
+            "WireRunAnswer",
+            "WireSkillResolutionFailure",
             "WireError",
             "ConfigEnvelope",
         ] {
@@ -2944,7 +2947,7 @@ mod tests {
             create_session
                 .pointer("/responses/200/content/application~1json/schema/$ref")
                 .and_then(serde_json::Value::as_str),
-            Some("#/components/schemas/WireRunResult")
+            Some("#/components/schemas/WireRunAnswer")
         );
         assert_eq!(
             create_session

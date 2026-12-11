@@ -449,9 +449,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   last projection. Nothing replays from that position after a restart (a
   registration writes everything its event store holds), so a crash loses
   what it lost before: the events its process had not written. A position
-  the live projection could not write is kept and written the next time,
-  where it was dropped, and is warned of as a position, no longer as an
-  event that was not written.
+  the log refuses is kept and written the next time, and is warned of as a
+  position. Before, it was dropped and warned of as an event that was not
+  written, and inside a recovery it ended the replay.
 - Grant gates and identity tools: a member whose profile both denies an
   identity tool and puts it behind a grant (`tools.deny` and
   `tools.grant_gated` name the same identity tool) is now built, and the

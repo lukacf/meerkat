@@ -2127,6 +2127,9 @@ impl MetaConsoleAggregator {
             // caught up, or until its recovery after a lag is about to read
             // it: that recovery is the stored position's only reader, so a
             // write with every event of a backlog is a commit nothing reads.
+            // The recovery works on this slot too: the events it replays
+            // are this task's, and a position the log refuses stays here
+            // until the log takes it.
             let mut position_kept: Option<String> = None;
             loop {
                 tokio::select! {
@@ -2153,15 +2156,13 @@ impl MetaConsoleAggregator {
                                     &error,
                                 ),
                             }
-                            if live_rx.is_empty()
-                                && let Err(error) = hand_over_console_event_position(
+                            if live_rx.is_empty() {
+                                hand_over_console_event_position_or_warn(
                                     &inner,
                                     &runtime_key_for_live,
                                     &mut position_kept,
                                 )
-                                .await
-                            {
-                                warn_position_not_written(&runtime_key_for_live, &error);
+                                .await;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -2174,36 +2175,17 @@ impl MetaConsoleAggregator {
                             // recovery replays, in the new receiver or in
                             // both, never in neither.
                             let newest = live_rx.resubscribe();
-                            // The recovery replays from the position the
-                            // log holds, so the log is handed the one this
-                            // task still keeps first. Where that write
-                            // fails the recovery runs all the same, from
-                            // the position the log already holds.
-                            if let Err(error) = hand_over_console_event_position(
-                                &inner,
-                                &runtime_key_for_live,
-                                &mut position_kept,
-                            )
-                            .await
-                            {
-                                warn_position_not_written(&runtime_key_for_live, &error);
-                            }
                             match recover_lagged_source_events(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 &events_for_live_recovery,
+                                &mut position_kept,
                             )
                             .await
                             {
-                                // The recovery said what was lost, wrote
-                                // what the store still holds and handed
-                                // over the position of the last event it
-                                // wrote: a later one than this task may
-                                // still keep.
-                                Ok(()) => {
-                                    live_rx = newest;
-                                    position_kept = None;
-                                }
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(()) => live_rx = newest,
                                 // The lagged receiver is kept: it still
                                 // holds the events after the one the
                                 // recovery could not write.
@@ -12420,13 +12402,28 @@ fn requested_member_match(
 /// watermark. Where the store no longer holds that position, or the
 /// registration has none (its log took none of its events), the loss is
 /// said in one gap marker and what the store still holds is written after
-/// it. The position of the last event the replay wrote is handed to the log
-/// once, when the replay ends.
+/// it.
+///
+/// `position_kept` is the slot of the registration's live projection: the
+/// position of the last event it wrote, where the log does not have it yet.
+/// The recovery hands it to the log before it reads the stored position,
+/// puts the position of each event it replays into the slot, and hands the
+/// slot over once when the replay ends, also where it ends at an event it
+/// could not write: the next recovery then starts from the last event this
+/// one wrote. A position the log refuses stays in the slot and is said in a
+/// warning of its own. It fails no recovery, and it is handed over the next
+/// time: by the projection when it has caught up, or by the next recovery
+/// before it reads.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     console_events: &ConsoleEventStore,
+    position_kept: &mut Option<String>,
 ) -> ConsoleLogResult<()> {
+    // The replay starts from the position the log holds, so the log is
+    // handed the one the slot still keeps first. Where that write fails the
+    // recovery runs all the same, from the position the log already holds.
+    hand_over_console_event_position_or_warn(&inner, runtime_key, position_kept).await;
     let policy = capture_host_payload_policy(&inner, runtime_key, None)?;
     let watermark = inner
         .store
@@ -12468,16 +12465,15 @@ async fn recover_lagged_source_events(
             console_events.replay_all(None).await.unwrap_or_default()
         }
     };
-    // The replay keeps each event's position and hands the last one to the
-    // log once, when it ends: also where it ends at an event it could not
-    // write, so that the next recovery starts from the last event this one
-    // wrote.
-    let mut position_kept = None;
+    // The replay puts each event's position into the slot, in the place of
+    // the one before it, and the slot is handed to the log once, when the
+    // replay ends: also where it ends at an event it could not write. The
+    // answer is the replay's.
     let mut replayed = Ok(());
     for envelope in held {
         match project_console_event_keeping_its_position(inner.clone(), runtime_key, envelope).await
         {
-            Ok(Some(position)) => position_kept = Some(position),
+            Ok(Some(position)) => *position_kept = Some(position),
             Ok(None) => {}
             Err(error) => {
                 replayed = Err(error);
@@ -12485,9 +12481,8 @@ async fn recover_lagged_source_events(
             }
         }
     }
-    let handed_over =
-        hand_over_console_event_position(&inner, runtime_key, &mut position_kept).await;
-    replayed.and(handed_over)
+    hand_over_console_event_position_or_warn(&inner, runtime_key, position_kept).await;
+    replayed
 }
 
 async fn append_source_gap(
@@ -12815,9 +12810,24 @@ async fn hand_over_console_event_position(
     Ok(())
 }
 
+/// [`hand_over_console_event_position`] for the live projection of a runtime
+/// registered for the default mob and for its recovery after a lag, which
+/// have no caller to answer: a position the log refuses is said in a
+/// warning and stays in `kept`.
+async fn hand_over_console_event_position_or_warn(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    kept: &mut Option<String>,
+) {
+    if let Err(error) = hand_over_console_event_position(inner, runtime_key, kept).await {
+        warn_position_not_written(runtime_key, &error);
+    }
+}
+
 /// A position the live projection of a runtime registered for the default
-/// mob could not hand to the log. Its events are written; the task keeps
-/// the position and hands it over the next time.
+/// mob, or its recovery after a lag, could not hand to the log. Its events
+/// are written; the projection keeps the position and hands it over the
+/// next time.
 fn warn_position_not_written(runtime_key: &str, error: &ConsoleLogError) {
     tracing::warn!(
         runtime_key,

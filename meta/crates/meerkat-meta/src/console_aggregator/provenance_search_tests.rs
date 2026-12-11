@@ -835,3 +835,163 @@ async fn provenance_negative_search_never_masks_live_members_or_a_new_registrati
     runtime.mob_handle().stop().await?;
     Ok(())
 }
+
+/// The record of a member named [`IDENTITY`] whose roster row names
+/// `row_session`.
+fn member_record(row_session: Option<&str>) -> ConsoleIdentityRecord {
+    let mut record = super::tests::identity_record_for_test(IDENTITY);
+    record.runtime_key = RUNTIME.into();
+    record.session_id = row_session.map(str::to_string);
+    record
+}
+
+/// A member whose roster row names a session is the member of that session
+/// and of no other, whatever MobMachine binds it to: the binding is not
+/// asked. A release during a retirement empties the binding and leaves the
+/// row's session, and a record that names it is still that member's; a
+/// session the binding names while the row names another is not the
+/// member's.
+#[test]
+fn provenance_of_a_session_is_told_by_a_members_roster_row_first() {
+    for (bound, session, is_member) in [
+        (None, "row-session", true),
+        (Some("row-session"), "row-session", true),
+        (Some("bound-session"), "row-session", true),
+        (Some("bound-session"), "bound-session", false),
+        (None, "another-session", false),
+    ] {
+        let found = record_as_member_of_session(member_record(Some("row-session")), bound, session);
+        assert_eq!(
+            found.is_some(),
+            is_member,
+            "a member whose row names `row-session` and whom its mob binds to {bound:?}, asked \
+             for `{session}`"
+        );
+    }
+}
+
+/// A member whose roster row names no session (its mob placed it on another
+/// host, where its session lives) is the member of the session MobMachine
+/// binds it to, and of that session only: of no other session, and of none
+/// while nothing is bound. So a record that names the session of an earlier
+/// holder of the name is never the member's that holds the name now.
+#[test]
+fn provenance_of_a_session_is_told_by_the_mobs_binding_where_the_row_names_none() {
+    for (bound, session, is_member) in [
+        (Some("bound-session"), "bound-session", true),
+        (Some("bound-session"), "an-earlier-holders-session", false),
+        (None, "bound-session", false),
+    ] {
+        let found = record_as_member_of_session(member_record(None), bound, session);
+        assert_eq!(
+            found.is_some(),
+            is_member,
+            "a member whose row names no session and whom its mob binds to {bound:?}, asked for \
+             `{session}`"
+        );
+    }
+}
+
+/// The record of a session's member names that session, also where its
+/// roster row names none: a witness is kept and found again by the session
+/// its record names. Nothing else of the record changes.
+#[test]
+fn provenance_record_of_a_sessions_member_names_that_session() {
+    let placed = member_record(None);
+    let found = record_as_member_of_session(placed.clone(), Some("bound-session"), "bound-session");
+    assert_eq!(
+        found
+            .as_ref()
+            .and_then(|record| record.session_id.as_deref()),
+        Some("bound-session"),
+        "the record of the member its mob binds to the session names the session"
+    );
+    assert_eq!(
+        found.map(|record| ConsoleIdentityRecord {
+            session_id: None,
+            ..record
+        }),
+        Some(placed),
+        "the record differs from the member's own by the session alone"
+    );
+
+    let local = member_record(Some("row-session"));
+    assert_eq!(
+        record_as_member_of_session(local.clone(), None, "row-session"),
+        Some(local),
+        "a record whose row names the session is handed back as it is"
+    );
+}
+
+/// A local member's roster row names its session, and that row alone says
+/// which session the member runs on. Where MobMachine binds the member to
+/// another session (a binding moved under the member, as a recovery moves
+/// it), a record that names the row's session is the member's, and a record
+/// that names the bound session is no member's.
+#[tokio::test]
+async fn provenance_of_a_local_member_is_told_by_its_roster_row_whatever_its_mob_binds_it_to()
+-> ConsoleLogResult<()> {
+    let (_temp, runtime, _) = super::tests::build_stress_runtime(0, Duration::ZERO).await;
+    let store = Arc::new(SearchStore::new(true));
+    let (aggregator, entry) = aggregator_with_entry(store, &runtime)?;
+    runtime
+        .spawn(SpawnMemberSpec::from_wire(
+            "worker".into(),
+            "live-worker".into(),
+            Some("Ready.".into()),
+            None,
+            None,
+        ))
+        .await?;
+    let member = meerkat_mob::AgentIdentity::from("live-worker");
+    let row_session = live_session(&entry, "live-worker")
+        .await
+        .ok_or("the spawned member is live with a session")?;
+    let bound_session = SessionId::new();
+    runtime
+        .mob_handle()
+        .rebind_member_session_for_test(&member, bound_session.clone())
+        .await?;
+    assert_eq!(
+        live_session(&entry, "live-worker").await.as_deref(),
+        Some(row_session.as_str()),
+        "the member's roster row still names its session"
+    );
+    assert_eq!(
+        runtime
+            .mob_handle()
+            .resolve_bridge_session_id(&member)
+            .await,
+        Some(bound_session.clone()),
+        "MobMachine binds the member to the other session"
+    );
+
+    let of_row = member_provenance_for_identity(
+        &aggregator.inner,
+        &entry,
+        "live-worker",
+        Some(row_session.as_str()),
+        false,
+    )
+    .await
+    .ok_or("a record that names the session of the member's row is the member's")?;
+    assert_eq!(
+        of_row.identity.session_id.as_deref(),
+        Some(row_session.as_str())
+    );
+    assert!(
+        member_provenance_for_identity(
+            &aggregator.inner,
+            &entry,
+            "live-worker",
+            Some(bound_session.to_string().as_str()),
+            false,
+        )
+        .await
+        .is_none(),
+        "a record that names the session MobMachine binds a local member to is no member's \
+         while the member's row names another"
+    );
+    let _ = runtime.mob_handle().stop().await;
+    Ok(())
+}

@@ -944,6 +944,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   placed spawn). Held by a row of the gateway's own suite and five rows in
   each SDK's member host suite, against a real gateway and a real
   `rkat mob host`.
+- The Console serves the frames of an agent placed on a member host to the
+  people who may view that agent. The Console keeps each frame of an agent
+  with the agent's own attributes (its role, its labels, who spawned it, the
+  person it is private to) and decides by them who is served the frame; a
+  frame kept without them is served to an administrator only on a Console
+  with sign-in, whatever the access configuration says. It found the agent a
+  frame belongs to by the session the frame names, and read each agent's
+  session from the mob roster's member entry alone, which holds none for an
+  agent whose session lives on another host (the guard of the entry above
+  read the same entry). So every frame of a placed agent was kept without
+  the agent's attributes: on a Console with sign-in only an administrator
+  was served a placed agent's conversation, also with access control off,
+  and the person an agent is private to was not served her own agent's
+  frames. The Console now reads the session the mob binds an agent to where
+  the agent's roster entry names none, and compares it with the session the
+  frame names, as it compares a local agent's: a placed agent's frames are
+  kept with its attributes, as this host's own roster holds them, and are
+  served to exactly the people who may view that agent. A frame that names
+  another session, such as the session of an earlier agent of the same
+  name, is still never kept as the agent's that holds the name now, and a
+  local agent's session is read from its roster entry as before. The
+  Console confirms which agent spawned another by the same read. A frame
+  that was stored without the agent's attributes stays as it was stored: it
+  is served to an administrator, and on a Console without sign-in to its
+  operator, as before. Held by rows of the Console's own suite and a row of
+  the Python SDK's member host suite, against a real gateway and a real
+  `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime

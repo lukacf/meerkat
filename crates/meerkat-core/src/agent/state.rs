@@ -36915,12 +36915,16 @@ mod tests {
     /// Fails exactly one call on the primary model, proposes a backup
     /// fallback, and succeeds on any later call regardless of the active
     /// candidate. This isolates skip-and-retry behavior from target health.
+    /// With `refuse_before_commit` set it admits the backup at selection and
+    /// refuses it when it is asked again before the commit.
     struct FallbackSkipProbeClient {
         registry: Arc<crate::ModelRegistry>,
         calls: std::sync::atomic::AtomicUsize,
         active: std::sync::atomic::AtomicUsize,
         commits: Mutex<Vec<(String, String)>>,
         models_at_call: Mutex<Vec<String>>,
+        admissions: std::sync::atomic::AtomicUsize,
+        refuse_before_commit: std::sync::atomic::AtomicBool,
     }
 
     impl FallbackSkipProbeClient {
@@ -36931,6 +36935,8 @@ mod tests {
                 active: std::sync::atomic::AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 models_at_call: Mutex::new(Vec::new()),
+                admissions: std::sync::atomic::AtomicUsize::new(0),
+                refuse_before_commit: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -37015,6 +37021,19 @@ mod tests {
         {
             if self.active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return Err(Vec::new());
+            }
+            let admission = self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if admission > 0
+                && self
+                    .refuse_before_commit
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(vec![crate::AgentLlmFallbackSkippedTarget::new(
+                    Self::identity_for("backup"),
+                    crate::model_fallback::ModelFallbackSkipReason::RequestUnsupported,
+                )]);
             }
             Ok(crate::AgentLlmFallbackSwitch {
                 policy: crate::config::ModelFallbackPolicy {
@@ -40675,6 +40694,35 @@ mod tests {
         }
     }
 
+    /// The model-fallback events among `events`, in order: what was told,
+    /// the target it names, and the reason of a skip.
+    #[cfg(feature = "workspace-tests")]
+    fn fallback_events(
+        events: &[crate::AgentEvent],
+    ) -> Vec<(
+        &'static str,
+        String,
+        Option<crate::model_fallback::ModelFallbackSkipReason>,
+    )> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::AgentEvent::ModelFallbackStaged { target, .. } => {
+                    Some(("staged", target.model.clone(), None))
+                }
+                crate::AgentEvent::ModelFallbackSkipped { target, .. } => Some((
+                    "skipped",
+                    target.identity.model.clone(),
+                    Some(target.reason),
+                )),
+                crate::AgentEvent::ModelFallbackCommitted { target, .. } => {
+                    Some(("committed", target.model.clone(), None))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn assert_sticky_fallback_was_skipped_cleanly(
         session: &crate::Session,
         client: &FallbackSkipProbeClient,
@@ -40721,10 +40769,13 @@ mod tests {
     /// A non-teardown durable refusal at coordinator `begin` must skip the
     /// fallback (with full live compensation) and let the machine-accepted
     /// same-model retry proceed, instead of terminalizing the turn as a
-    /// ConfigError.
+    /// ConfigError. The run's own channel is told: the target that was
+    /// staged is skipped, so a reader of the stream does not see a staged
+    /// fallback and then nothing.
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn non_teardown_begin_refusal_skips_fallback_and_retries_previous_model() {
+        use crate::model_fallback::ModelFallbackSkipReason;
         use crate::retry::RetryPolicy;
 
         let client = Arc::new(FallbackSkipProbeClient::new());
@@ -40760,13 +40811,27 @@ mod tests {
         .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
         .await;
 
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
         let result = agent
-            .run("skip the durable fallback".to_string().into())
+            .run_with_events("skip the durable fallback".to_string().into(), tx)
             .await
             .expect("a non-teardown durable refusal must not terminalize the turn");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
         assert_eq!(result.text, "ok on previous model");
         assert_sticky_fallback_was_skipped_cleanly(&agent.session, &client, &model_routing);
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::AdmissionUnavailable),
+                ),
+            ],
+            "the run's channel says that the staged target was skipped"
+        );
     }
 
     /// The same skip semantics when the durable refusal surfaces from the
@@ -40774,6 +40839,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn non_teardown_wait_refusal_skips_fallback_and_retries_previous_model() {
+        use crate::model_fallback::ModelFallbackSkipReason;
         use crate::retry::RetryPolicy;
 
         let client = Arc::new(FallbackSkipProbeClient::new());
@@ -40809,13 +40875,105 @@ mod tests {
         .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
         .await;
 
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
         let result = agent
-            .run("skip the durable fallback at wait".to_string().into())
+            .run_with_events("skip the durable fallback at wait".to_string().into(), tx)
             .await
             .expect("a non-teardown wait refusal must not terminalize the turn");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
         assert_eq!(result.text, "ok on previous model");
         assert_sticky_fallback_was_skipped_cleanly(&agent.session, &client, &model_routing);
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::AdmissionUnavailable),
+                ),
+            ],
+            "the run's channel says that the staged target was skipped"
+        );
+    }
+
+    /// A staged fallback that its admission before the commit refuses is
+    /// told on the run's own channel, as a skip at selection is. This agent
+    /// is run with a channel it was not built with: a reader of that channel
+    /// sees the staged target, the skip with its reason, and no commit.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_skipped_before_its_commit_is_told_on_the_runs_channel() {
+        use crate::model_fallback::ModelFallbackSkipReason;
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackSkipProbeClient::new());
+        client
+            .refuse_before_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let result = agent
+            .run_with_events(
+                "refuse the fallback before its commit".to_string().into(),
+                tx,
+            )
+            .await
+            .expect("the retry on the previous model answers");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.text, "ok on previous model");
+        assert_eq!(
+            client.models_at_call(),
+            vec!["primary".to_string(), "primary".to_string()],
+            "the retry runs on the previous model"
+        );
+        assert!(
+            client.commits().is_empty(),
+            "no client activation is staged for a target refused before its commit"
+        );
+        assert!(
+            model_routing.commits().is_empty(),
+            "generated authority does not realize a skipped fallback"
+        );
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::RequestUnsupported),
+                ),
+            ],
+            "the run's channel carries the skip of the commit phase"
+        );
     }
 
     /// Teardown-class refusals must remain fatal: the coordinator could not

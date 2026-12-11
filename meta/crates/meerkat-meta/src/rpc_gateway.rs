@@ -7383,7 +7383,7 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         assert_eq!(
             options["session_id"],
             resumed_id.as_str(),
-            "session identity falls back to the resumed session when labels lack it"
+            "the session id is the id of the session the build resumes"
         );
 
         let mint_req = CreateSessionRequest {
@@ -7405,16 +7405,34 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         );
     }
 
+    /// A member's build, as a mob hands it to the gateway's builder: the
+    /// member's typed binding, and peer metadata that holds the labels the
+    /// mob stamped from it.
+    fn member_build(
+        role: &str,
+        member: &str,
+        stamped: meerkat_core::PeerMeta,
+    ) -> meerkat_core::service::SessionBuildOptions {
+        meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(stamped),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "main".to_string(),
+                role: role.to_string(),
+                member: member.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn callback_build_agent_options_include_profile_name_from_spawn_labels() {
-        let build = meerkat_core::service::SessionBuildOptions {
-            peer_meta: Some(
-                meerkat_core::PeerMeta::default()
-                    .with_label("role", "security")
-                    .with_label("agent_identity", "domain:security"),
-            ),
-            ..Default::default()
-        };
+        let build = member_build(
+            "security",
+            "domain:security",
+            meerkat_core::PeerMeta::default()
+                .with_label("role", "security")
+                .with_label("agent_identity", "domain:security"),
+        );
         let req = CreateSessionRequest {
             model: "security-model".to_string(),
             prompt: meerkat_core::ContentInput::Text("noop".to_string()),
@@ -7441,14 +7459,13 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
 
     #[test]
     fn callback_build_agent_options_merge_request_and_spawn_labels() {
-        let build = meerkat_core::service::SessionBuildOptions {
-            peer_meta: Some(
-                meerkat_core::PeerMeta::default()
-                    .with_label("role", "security")
-                    .with_label("agent_identity", "domain:security"),
-            ),
-            ..Default::default()
-        };
+        let build = member_build(
+            "security",
+            "domain:security",
+            meerkat_core::PeerMeta::default()
+                .with_label("role", "security")
+                .with_label("agent_identity", "domain:security"),
+        );
         let mut request_labels = BTreeMap::new();
         request_labels.insert("session_id".to_string(), "session-123".to_string());
         let req = CreateSessionRequest {
@@ -7467,7 +7484,10 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         let options = callback_build_agent_options(&req, "build-test");
 
         assert_eq!(options["profile_name"], "security");
-        assert_eq!(options["session_id"], "session-123");
+        assert!(
+            options["session_id"].is_null(),
+            "a build that carries no session is handed no session id, whatever a label is named: {options}"
+        );
         assert_eq!(options["labels"]["session_id"], "session-123");
         assert_eq!(options["labels"]["agent_identity"], "domain:security");
     }
@@ -7518,12 +7538,13 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         let build = meerkat_core::service::SessionBuildOptions {
             fork_source: Some(source.clone()),
             resume_session: Some(child_session),
-            peer_meta: Some(
+            ..member_build(
+                "domain",
+                "domain:calendar-fork",
                 meerkat_core::PeerMeta::default()
                     .with_label("role", "domain")
                     .with_label("team", "main"),
-            ),
-            ..Default::default()
+            )
         };
 
         let options = callback_build_agent_options(&callback_test_request(Some(build)), "b");
@@ -18754,42 +18775,59 @@ fn callback_member_build_guard(
     })
 }
 
+/// The options a build's `callback/build_agent` request carries.
+///
+/// Three of them are the gateway's own statements about the build, and none
+/// of them is read from a label:
+///
+/// - `profile_name` is the role of the build's typed member binding
+///   (`SessionBuildOptions::mob_member_binding`), which a mob sets on its
+///   member's build and the member's session records from then on. A build
+///   that is no member's is handed none.
+/// - `session_id` is the id of the session the build carries, and
+///   `resume_session_id` the same id on a Resume. A build that carries no
+///   session is handed neither.
+/// - among `labels`, the five keys a mob states for its member
+///   ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`]) are handed on from a
+///   member's build alone, as its mob stamped them on the build's peer
+///   metadata. A label of one of those keys on any other build, or on a
+///   member's request, in any letter case, is not handed on.
+///
+/// Every other label is the session creator's and is handed on as written,
+/// the request's over the peer metadata's.
 fn callback_build_agent_options(req: &CreateSessionRequest, scope_id: &str) -> Value {
-    let request_labels = req.labels.as_ref();
-    let build_labels = req
-        .build
-        .as_ref()
+    let build = req.build.as_ref();
+    let member = build.and_then(|build| build.mob_member_binding.as_ref());
+    let peer_labels = build
         .and_then(|build| build.peer_meta.as_ref())
         .map(|meta| &meta.labels);
     let mut labels = BTreeMap::new();
-    if let Some(build_labels) = build_labels {
+    for written in [peer_labels, req.labels.as_ref()].into_iter().flatten() {
         labels.extend(
-            build_labels
+            written
                 .iter()
+                .filter(|(key, _)| !meerkat_core::is_stamped_mob_member_label_key(key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    if let Some(request_labels) = request_labels {
-        labels.extend(
-            request_labels
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+    if member.is_some()
+        && let Some(stamped) = peer_labels
+    {
+        for key in meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS {
+            if let Some(value) = stamped.get(key) {
+                labels.insert(key.to_string(), value.clone());
+            }
+        }
     }
     let labels = (!labels.is_empty()).then_some(labels);
-    let profile_name = build_labels
-        .and_then(|labels| labels.get("profile_name").or_else(|| labels.get("role")))
-        .or_else(|| {
-            request_labels
-                .and_then(|labels| labels.get("profile_name").or_else(|| labels.get("role")))
-        });
+    let profile_name = member.map(|binding| binding.role.as_str());
     // Mint-vs-resume signal (task #62, a downstream app field ask 2026-08-06): a
     // spawn-level resume is known here via `build.resume_session`, so the
     // host can honor the System-message contract (append standing
     // instructions on MINT, inherit on RESUME) instead of inferring
-    // platform state from its own continuity store. `session_id` keeps its
-    // label-sourced semantics but falls back to the resumed session's id,
-    // which is the identity the older restore-path complaint was missing.
+    // platform state from its own continuity store. `session_id` is the id
+    // of the session the build carries, which is the identity the older
+    // restore-path complaint was missing.
     //
     // Meerkat types which one a carried session is (#1225): a spawn seats a
     // pre-assigned id as an empty Mint carrier, a resume carries the session
@@ -18829,10 +18867,7 @@ fn callback_build_agent_options(req: &CreateSessionRequest, scope_id: &str) -> V
     });
     json!({
         "scope_id": scope_id,
-        "session_id": labels
-            .as_ref()
-            .and_then(|l| l.get("session_id").cloned())
-            .or_else(|| carried_session_id.clone()),
+        "session_id": &carried_session_id,
         "profile_name": profile_name,
         "model": &req.model,
         "prompt": &req.prompt,

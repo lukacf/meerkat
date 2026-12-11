@@ -438,7 +438,7 @@
           "Access-Control-Allow-Credentials": "true",
           "Vary": "Origin, beside any Vary the route sets"
         },
-        "note": "The route answers as it answers its own page: the caller is whoever the request's credential names at this gateway, and this gateway's access rules decide each read and each write. The wildcard origin is never sent."
+        "note": "The route answers as it answers its own page: the caller is whoever the request's credential names at this gateway, and this gateway's access rules decide each read and each write. Every answer carries the headers, a route's own refusal included: its 401 for a request that names no caller, its 403, its 404. A page of a listed origin reads those as it reads them from its own gateway. The wildcard origin is never sent."
       }
     },
     "refusal": {

@@ -10,14 +10,15 @@
 //! kind this release names as removable (the live agent events, the
 //! transcript rows and snapshots the console reads from a session's
 //! history, the console's update and gap markers, a temporary member's
-//! spawn and retirement, memory events). Every other frame stays, however
-//! old: the frames a person looks back for (a send record, a private reply,
-//! an agent lifecycle record, an app locator and the record of each earlier
-//! run), and every frame of a kind this release does not name. A later
-//! release may write a frame it wants kept; a gateway of this release that
-//! is started over its log with a retention still declared removes none of
-//! them. The newest frame of each mob the gateway hosts beside its own
-//! stays too, so the end of that mob's cursors never moves back.
+//! spawn and retirement, the records of a member's kickoff, memory events).
+//! Every other frame stays, however old: the frames a person looks back for
+//! (a send record, a private reply, an agent lifecycle record, an app
+//! locator and the record of each earlier run), and every frame of a kind
+//! this release does not name. A later release may write a frame it wants
+//! kept; a gateway of this release that is started over its log with a
+//! retention still declared removes none of them. The newest frame of each
+//! mob the gateway hosts beside its own stays too, so the end of that mob's
+//! cursors never moves back.
 //!
 //! A run removes from the old end of the log. It walks the frames in the
 //! order they were stored, steps over the kept ones, removes each removable
@@ -91,7 +92,7 @@ pub(super) const SEND_RECORD_FRAME_KIND: &str = "user_input";
 /// retention keeps by name (a private reply, an agent lifecycle record, an
 /// app locator, the record of a run) are simply not here, and neither is a
 /// kind this release does not know.
-const REMOVABLE_CONSOLE_FRAME_KINDS: [&str; 28] = [
+const REMOVABLE_CONSOLE_FRAME_KINDS: [&str; 29] = [
     // Rows the session-history projection writes under a kind of its own.
     "assistant_message",
     "assistant_image",
@@ -108,6 +109,9 @@ const REMOVABLE_CONSOLE_FRAME_KINDS: [&str; 28] = [
     // The spawn and the retirement of a temporary member.
     "member_spawned",
     "member_retired",
+    // The records of a member's kickoff
+    // (`crate::unified_runtime::member_kickoff_frame`).
+    "member_kickoff_updated",
     // Memory events (`crate::memory::events`).
     "memory.conflict.signal",
     "memory.write.quarantined",
@@ -134,7 +138,12 @@ const REMOVABLE_CONSOLE_FRAME_KINDS: [&str; 28] = [
 /// rule. A release that names more kinds as removable raises it, and so
 /// walks the old end again: the frames of those kinds that earlier walks
 /// stepped over lie before every recorded cursor.
-const KEEP_RULE: u64 = 1;
+///
+/// Rule 2 names the records of a member's kickoff as removable. No release
+/// before it wrote a frame of that kind, so the walk it starts over finds
+/// one only in a log that a release with rule 2 wrote and a release with
+/// rule 1 then walked.
+const KEEP_RULE: u64 = 2;
 
 /// The most frames one step of a run removes: one transaction of the log.
 const RETENTION_STEP_FRAMES: usize = 1_000;
@@ -446,7 +455,7 @@ pub struct ConsoleLogRetentionRun {
 /// frame of a kind this release names as removable: a live agent event, a
 /// transcript row or a snapshot the console read from a session's history,
 /// an update or gap marker, a temporary member's spawn or retirement, a
-/// memory event. Every other frame is kept: a send record, a private
+/// record of a member's kickoff, a memory event. Every other frame is kept: a send record, a private
 /// reply, an agent lifecycle record, an app locator, the record of a
 /// retention run, and a frame of any kind this release does not name.
 ///

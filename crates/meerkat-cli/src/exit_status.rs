@@ -194,6 +194,25 @@ pub(crate) fn reasoning_effort_refused_turn(
     }
 }
 
+/// The line stderr shows after the `Error:` line of a failed turn whose
+/// typed reason says that the session's binding needs a new sign-in
+/// (`auth_reauth_required`): the binding, and the command that signs in.
+/// Read from the typed owner that decides the failure's document, never
+/// from display text. `None` for every other failure.
+pub(crate) fn sign_in_hint(error: &anyhow::Error) -> Option<String> {
+    let owner = error.chain().find(|cause| owner_code(*cause).is_some())?;
+    let turn = owner.downcast_ref::<FailedTurn>()?;
+    match turn.error.reason.as_ref()? {
+        meerkat_core::event::AgentErrorReason::AuthReauthRequired { binding_key, .. } => {
+            Some(format!(
+                "Sign-in required for binding {binding_key}. Run `rkat auth login` for its \
+                 provider, then run this command again."
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Write the failure document of `error` as one JSON document on stdout,
 /// when `document` asks for it.
 pub(crate) fn write_failure_document(error: &anyhow::Error, document: FailureDocument) {
@@ -206,7 +225,9 @@ pub(crate) fn write_failure_document(error: &anyhow::Error, document: FailureDoc
     }
 }
 
-/// Report a failed command on stderr and return its exit status. A mob
+/// Report a failed command on stderr and return its exit status. A failed
+/// turn that needs a new sign-in also prints the line that names the binding
+/// and the command ([`sign_in_hint`]). A mob
 /// error that carries a typed console detail also prints one `detail:` line
 /// rendered from the typed fields, never from a display string. After the
 /// stderr lines, `document` decides whether the failure document follows on
@@ -219,6 +240,9 @@ pub(crate) fn report_failure(
         eprintln!("Budget exhausted: {error}");
     } else {
         eprintln!("Error: {error}");
+    }
+    if let Some(hint) = sign_in_hint(error) {
+        eprintln!("{hint}");
     }
     #[cfg(feature = "mob")]
     if let Some(detail) = deciding_mob_wire_detail(error)
@@ -1200,6 +1224,83 @@ mod tests {
             serde_json::json!({ "error": turn_error })
         );
         assert_eq!(failure_exit_status(&error), crate::EXIT_ERROR);
+    }
+
+    /// A running session's turn that ended because its credential needs a
+    /// new sign-in stays a failed turn of the provider class: exit status 1,
+    /// the `PROVIDER_ERROR` document, and the typed turn error unchanged,
+    /// whose reason names the binding to sign in to.
+    #[test]
+    fn a_failed_turn_that_needs_a_new_sign_in_keeps_its_code_and_names_the_binding() {
+        let reason = meerkat_core::event::AgentErrorReason::AuthReauthRequired {
+            binding_key: "global/copilot_openai".to_string(),
+            message: "provider authentication failed: provider=openai \
+                      kind=user_reauth_required binding=global/copilot_openai"
+                .to_string(),
+        };
+        let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::LlmFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "the failure's sentence",
+        );
+        turn_error.provider = Some("openai".to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason = Some(reason.clone());
+
+        let error = abandoned_turn("LLM failure terminal turn", turn_error.clone());
+        let document = failure_document_json(&error);
+        assert_eq!(document["error"]["code"], "PROVIDER_ERROR");
+        assert_eq!(document["error"]["category"], "provider");
+        assert_eq!(
+            document["error"]["details"],
+            serde_json::json!({ "error": turn_error })
+        );
+        assert_eq!(
+            document["error"]["details"]["error"]["reason"],
+            serde_json::to_value(&reason).unwrap()
+        );
+        assert_eq!(failure_exit_status(&error), crate::EXIT_ERROR);
+    }
+
+    /// After the `Error:` line, a failed turn that needs a new sign-in gets
+    /// one more stderr line that names the binding and the command to sign
+    /// in, read from the typed reason. Every other failure gets none.
+    #[test]
+    fn a_failed_turn_that_needs_a_new_sign_in_gets_its_sign_in_hint() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let failed_turn = |reason: AgentErrorReason| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                "the failure's sentence",
+            );
+            turn_error.reason = Some(reason);
+            abandoned_turn("LLM failure terminal turn", turn_error)
+        };
+        let needs_sign_in = failed_turn(AgentErrorReason::AuthReauthRequired {
+            binding_key: "global/copilot_openai".to_string(),
+            message: "the binding's own sentence".to_string(),
+        });
+        assert_eq!(
+            sign_in_hint(&needs_sign_in).as_deref(),
+            Some(
+                "Sign-in required for binding global/copilot_openai. Run `rkat auth login` \
+                 for its provider, then run this command again."
+            )
+        );
+
+        // A shutdown failure joined onto it keeps the line.
+        let mut slot = Some(needs_sign_in);
+        crate::accumulate_anyhow_error(&mut slot, anyhow::anyhow!("drain failed"));
+        let joined = slot.expect("both failures are kept");
+        assert!(sign_in_hint(&joined).is_some(), "{joined}");
+
+        assert_eq!(
+            sign_in_hint(&failed_turn(AgentErrorReason::LlmAuthError)),
+            None
+        );
+        assert_eq!(sign_in_hint(&anyhow::anyhow!("no typed owner")), None);
     }
 
     /// A provider sign-in that needs to be renewed (`user_reauth_required`,

@@ -655,8 +655,13 @@ turbo-s-oracle-gate:
 	@echo "$(GREEN)Checking Turbo S scenarios for soft checks...$(NC)"
 	@scripts/turbo-s-oracle-gate
 
+# The fixture test runs first: on scratch trees the scan must still pass over
+# the credentials file a hosted run's sign-in step writes into the checkout
+# root, and fail, listing file names and no line, on a reference in any other
+# file.
 deprecated-backend-gate:
 	@echo "$(GREEN)Checking for deprecated backend references...$(NC)"
+	@scripts/test-deprecated-backend-scan.sh
 	@scripts/deprecated_backend_scan.sh
 
 # Lint every workflow under .github/workflows, and through them the local

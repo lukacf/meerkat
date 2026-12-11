@@ -24,13 +24,13 @@ const RESOURCE_TOOLS: [&str; 2] = ["skill_list_resources", "skill_read_resource"
 /// A plugin directory: the skills `alpha` and `beta` in
 /// `<plugin>/skills/<skill>/`, each with one reference of its own, and one
 /// document beside them.
-struct Plugin {
+pub(super) struct Plugin {
     _temp: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl Plugin {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("plugin");
         for skill in ["alpha", "beta"] {
@@ -48,7 +48,7 @@ impl Plugin {
         Self { _temp: temp, root }
     }
 
-    fn key(skill: &str) -> Value {
+    pub(super) fn key(skill: &str) -> Value {
         json!({ "source_uuid": SOURCE, "skill_name": skill })
     }
 
@@ -65,23 +65,28 @@ impl Plugin {
         })
     }
 
+    /// The plugin's skills as a configured filesystem repository.
+    pub(super) fn repository(&self) -> Value {
+        json!({
+            "name": "team",
+            "source_uuid": SOURCE,
+            "type": "filesystem",
+            "path": self.root.join("skills"),
+        })
+    }
+
     /// The `skills` section that configures the plugin's repository and
     /// declares `resources`.
     fn skills_section(&self, resources: Value) -> Value {
         json!({
-            "repositories": [{
-                "name": "team",
-                "source_uuid": SOURCE,
-                "type": "filesystem",
-                "path": self.root.join("skills"),
-            }],
+            "repositories": [self.repository()],
             "resources": resources,
         })
     }
 }
 
 /// A server whose model is `llm`, over stores of its own.
-async fn server(llm: &Arc<ToolCallScriptLlmClient>) -> MeerkatMcpState {
+pub(super) async fn server(llm: &Arc<ToolCallScriptLlmClient>) -> MeerkatMcpState {
     let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
     let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
@@ -89,7 +94,7 @@ async fn server(llm: &Arc<ToolCallScriptLlmClient>) -> MeerkatMcpState {
 }
 
 /// The host writes `patch` into the realm's document.
-async fn host_patch(state: &MeerkatMcpState, patch: Value) {
+pub(super) async fn host_patch(state: &MeerkatMcpState, patch: Value) {
     state
         .config_runtime
         .patch(ConfigDelta(patch), None)

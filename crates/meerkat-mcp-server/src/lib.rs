@@ -2962,6 +2962,23 @@ fn maybe_event_channel(
     (Some(tx), Some(rx))
 }
 
+/// The payload of a successful run, before its text-content envelope.
+fn run_result_payload(result: meerkat_core::types::RunResult) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": result.text
+        }],
+        "session_id": result.session_id.to_string(),
+        "turns": result.turns,
+        "tool_calls": result.tool_calls,
+        "structured_output": result.structured_output,
+        "extraction_error": result.extraction_error,
+        "schema_warnings": result.schema_warnings,
+        "skill_diagnostics": result.skill_diagnostics
+    })
+}
+
 /// Format an agent run result (success, callback pending, or error) into an MCP response.
 ///
 /// The `session_id` parameter is the pre-claimed ID, used as fallback when the
@@ -2971,22 +2988,7 @@ fn format_agent_result(
     session_id: &meerkat::SessionId,
 ) -> Result<Value, String> {
     match result {
-        Ok(result) => {
-            let payload = json!({
-                "content": [{
-                    "type": "text",
-                    "text": result.text
-                }],
-                "session_id": result.session_id.to_string(),
-                "turns": result.turns,
-                "tool_calls": result.tool_calls,
-                "structured_output": result.structured_output,
-                "extraction_error": result.extraction_error,
-                "schema_warnings": result.schema_warnings,
-                "skill_diagnostics": result.skill_diagnostics
-            });
-            wrap_tool_payload(payload)
-        }
+        Ok(result) => wrap_tool_payload(run_result_payload(result)),
         Err(SessionError::Agent(meerkat::AgentError::CallbackPending {
             tool_use_id,
             tool_name,
@@ -3135,6 +3137,12 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// - A level refused inside the turn (at the run's start, or between two
 ///   of its requests): the typed refusal, as a build answers it
 ///   ([`reasoning_effort_refused_tool_error`]).
+/// - A provider request that failed on a credential whose sign-in has to be
+///   made again (the reason `auth_reauth_required`, which names the
+///   session's binding): the code (-32603) and the message this failure
+///   always had here, and the turn error as data, `{"error": <turn error>}`,
+///   as JSON-RPC carries it. A host reads the binding from the data and
+///   never from the text.
 ///
 /// `None` for a turn error with any other reason, or none: the turn is
 /// answered from `error` alone, as before. That includes a turn whose build
@@ -3143,13 +3151,19 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// did (the builds this server answers before a turn stay typed, see
 /// [`provider_auth_tool_error`]).
 fn failed_live_turn_tool_error(
-    _error: &SessionError,
+    error: &SessionError,
     turn_error: &meerkat_core::TurnErrorMetadata,
 ) -> Option<ToolCallError> {
     match turn_error.reason.as_ref()? {
         meerkat_core::event::AgentErrorReason::ReasoningEffortRefused { refusal } => {
             reasoning_effort_refused_tool_error(&SessionError::Agent(
                 meerkat::AgentError::ReasoningEffortRefused(refusal.clone()),
+            ))
+        }
+        meerkat_core::event::AgentErrorReason::AuthReauthRequired { .. } => {
+            Some(ToolCallError::internal_with_data(
+                format!("Agent error: {error}"),
+                json!({ "error": turn_error }),
             ))
         }
         _ => None,
@@ -3170,6 +3184,51 @@ fn format_agent_result_tool(
         },
         result => format_agent_result(result, session_id).map_err(ToolCallError::internal),
     }
+}
+
+/// Whether a `meerkat_run` or `meerkat_resume` call took its turn's events:
+/// it asked for them (`stream`) and its transport can deliver them. Such a
+/// call reads a skill its session's build left out from the
+/// `skill_resolution_failed` event; any other call reads it in its answer.
+fn call_took_its_events(stream: bool, notifier: Option<&EventNotifier>) -> bool {
+    stream && notifier.is_some()
+}
+
+/// The answer of a successful `meerkat_run` or `meerkat_resume`: the run
+/// result's payload and, beside it, `skill_resolution_failures`, the skills
+/// the session's build left out, for a call that did not take its turn's
+/// events. With nothing left out, or for a call that took its events, it is
+/// the payload [`format_agent_result`] writes.
+async fn format_run_answer_tool(
+    state: &MeerkatMcpState,
+    result: meerkat_core::types::RunResult,
+    session_id: &meerkat::SessionId,
+    took_its_events: bool,
+) -> Result<Value, ToolCallError> {
+    let skill_resolution_failures: Vec<meerkat_contracts::WireSkillResolutionFailure> =
+        if took_its_events {
+            Vec::new()
+        } else {
+            state
+                .service
+                .build_skill_resolution_failures(session_id)
+                .await
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+    let mut payload = run_result_payload(result);
+    if !skill_resolution_failures.is_empty()
+        && let Value::Object(members) = &mut payload
+    {
+        let failures = serde_json::to_value(&skill_resolution_failures).map_err(|err| {
+            ToolCallError::internal(format!(
+                "Failed to serialize skill resolution failures: {err}"
+            ))
+        })?;
+        members.insert("skill_resolution_failures".to_string(), failures);
+    }
+    wrap_tool_payload(payload).map_err(ToolCallError::internal)
 }
 
 /// The typed tool error of a refused help-session rebuild.
@@ -6218,6 +6277,7 @@ async fn handle_meerkat_run_with_help_tools(
     }
 
     // Set up event forwarding
+    let took_its_events = call_took_its_events(input.stream, notifier.as_ref());
     let (event_tx, event_rx) = maybe_event_channel(input.verbose, input.stream);
     let event_task = event_rx.map(|rx| {
         let stream_notifier = if input.stream { notifier.clone() } else { None };
@@ -6461,7 +6521,9 @@ async fn handle_meerkat_run_with_help_tools(
             })?;
     }
     match result {
-        Ok(run_result) => format_agent_result_tool(Ok(run_result), &session_id),
+        Ok(run_result) => {
+            format_run_answer_tool(state, run_result, &session_id, took_its_events).await
+        }
         Err(err) => {
             if should_attach_runtime {
                 Err(post_commit_session_created_error(&session_id, &err))
@@ -7223,6 +7285,7 @@ async fn handle_meerkat_resume(
     };
 
     // Set up event forwarding
+    let took_its_events = call_took_its_events(input.stream, notifier.as_ref());
     let (event_tx, event_rx) = maybe_event_channel(input.verbose, input.stream);
     let event_task = event_rx.map(|rx| {
         let stream_notifier = if input.stream { notifier.clone() } else { None };
@@ -7540,7 +7603,15 @@ async fn handle_meerkat_resume(
     {
         return Err(typed);
     }
-    format_agent_result_tool(result, &session_id)
+    match result {
+        // A resume that rebuilt the session answers for that build as a
+        // run does; one that ran a later turn of a live session finds no
+        // report to answer.
+        Ok(run_result) => {
+            format_run_answer_tool(state, run_result, &session_id, took_its_events).await
+        }
+        Err(error) => format_agent_result_tool(Err(error), &session_id),
+    }
 }
 
 fn callback_resume_is_already_applied(disposition: StageToolResultsDisposition) -> bool {
@@ -7710,6 +7781,7 @@ mod tests {
     mod compaction_near_notice_config_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
+    mod preload_skill_left_out_tests;
     mod schedule_stored_session_rows;
     mod secret_slot_subject_tests;
     mod skill_resources_config_tests;

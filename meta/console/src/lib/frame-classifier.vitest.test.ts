@@ -380,8 +380,12 @@ describe("words for seeded frames", () => {
     const keys = [kickoff("incident", at + 3), kickoff("dispatch", at), kickoff("orders", at + 7)].map((f) => classifyFrame(f).eventKey);
     expect(new Set(keys).size).toBe(1);
     expect(sentence(kickoff("orders", at))).toBe("shipping's kickoff started");
-    // The member started again (a new comms peer id): another kickoff.
+    // The member started again, in another minute: another kickoff.
     expect(classifyFrame(kickoff("incident", at + 600_000, "5a1d9e07-77aa")).eventKey).not.toBe(keys[0]);
+    // The member, the phase and the minute name a kickoff, and nothing else
+    // does: a notice carries no id of the kickoff it tells of. A member that
+    // was started again within the minute (a new comms peer id) lists once.
+    expect(classifyFrame(kickoff("incident", at + 9, "5a1d9e07-77aa")).eventKey).toBe(keys[0]);
   });
 });
 

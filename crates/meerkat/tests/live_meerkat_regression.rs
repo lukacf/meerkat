@@ -575,6 +575,171 @@ mod image_generation_substrate {
         .await;
     }
 
+    /// The path and the body the Gemini executor sends for the smoke's plan
+    /// of `model`, taken from the real client against a local stand-in. The
+    /// client is built with a made-up key as a constructor argument, and the
+    /// stand-in answers with no candidate.
+    async fn captured_gemini_image_request(model: &str) -> (String, Value) {
+        use axum::{Json, Router, extract::State, http::Uri, routing::post};
+
+        type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+        async fn reply(State(seen): State<Seen>, uri: Uri, Json(body): Json<Value>) -> Json<Value> {
+            seen.lock()
+                .expect("seen lock")
+                .push((uri.path().to_owned(), body));
+            Json(json!({"candidates": []}))
+        }
+
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new().fallback(post(reply)).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the stand-in should bind");
+        let base_url = format!(
+            "http://{}",
+            listener.local_addr().expect("the stand-in's address")
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("the stand-in should serve");
+        });
+
+        let request = live_image_request("gemini", model);
+        let status = SessionModelRoutingStatus::new(ModelId::new(model), None, None, None);
+        let operation_id: ImageOperationId =
+            serde_json::from_str("\"00000000-0000-0000-0000-000000000002\"")
+                .expect("an operation id");
+        let plan = LiveImagePlanner
+            .resolve_image_generation_plan(&status, operation_id, &request)
+            .expect("the smoke's planner should plan a Gemini model");
+        let client =
+            meerkat_client::GeminiClient::new_with_base_url("capture-only".to_string(), base_url);
+        // The stand-in's empty answer is of no interest; only what was sent is.
+        let _ = meerkat_llm_core::ImageGenerationExecutor::execute_image_generation(
+            &client,
+            meerkat_llm_core::ProviderImageGenerationRequest {
+                operation_id,
+                model: plan.provider_model.to_string(),
+                generate_request: request,
+                execution_plan: plan.execution_plan,
+                projected_messages: plan.projected_messages,
+            },
+        )
+        .await;
+        server.abort();
+
+        let mut seen = seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 1, "the executor should send one request");
+        seen.remove(0)
+    }
+
+    /// The captured request is the one the diagnostic posts: the named
+    /// model's `generateContent` route and the image body. Keyless; it talks
+    /// to the local stand-in alone.
+    #[tokio::test]
+    async fn the_captured_gemini_image_request_is_the_generate_content_request() {
+        let (path, body) = captured_gemini_image_request("some-image-model").await;
+        assert_eq!(path, "/v1beta/models/some-image-model:generateContent");
+        assert_eq!(
+            body["generationConfig"]["responseModalities"],
+            json!(["IMAGE"])
+        );
+        assert_eq!(
+            body["generationConfig"]["imageConfig"],
+            json!({"aspectRatio": "1:1", "imageSize": "1K"})
+        );
+        assert!(
+            body["contents"][0]["parts"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("teal square")),
+            "the request carries the smoke's prompt"
+        );
+    }
+
+    /// What Google answers a Gemini image request for one model, in the
+    /// members of a refusal that are safe to print. The smoke above says only
+    /// that a call failed and with which HTTP status; this sends the same
+    /// request once more and prints the status word of the error, the reason
+    /// words of its details, its field violations and its message.
+    ///
+    /// It runs only when `RKAT_GEMINI_IMAGE_DIAGNOSE_MODEL` names a model, and
+    /// it sends ONE request. A printed text is withheld whole when it holds
+    /// the key's value, and is cut at a fixed length; no header and no other
+    /// member of the answer is printed.
+    #[tokio::test]
+    #[ignore = "lane:e2e-smoke"]
+    async fn diagnose_gemini_image_request_refusal() {
+        let Ok(model) = std::env::var("RKAT_GEMINI_IMAGE_DIAGNOSE_MODEL") else {
+            eprintln!(
+                "Skipping Gemini image diagnostic: RKAT_GEMINI_IMAGE_DIAGNOSE_MODEL names no model"
+            );
+            return;
+        };
+        let Some(api_key) = gemini_api_key() else {
+            eprintln!(
+                "Skipping Gemini image diagnostic: missing GEMINI_API_KEY/RKAT_GEMINI_API_KEY/GOOGLE_API_KEY"
+            );
+            return;
+        };
+        let guarded = |text: &str, limit: usize| -> String {
+            if text.contains(api_key.as_str()) {
+                "[withheld]".to_string()
+            } else {
+                text.chars().take(limit).collect()
+            }
+        };
+
+        let (path, body) = captured_gemini_image_request(&model).await;
+        // A transport failure is reported without its text: the error names
+        // nothing this run may print.
+        let Ok(response) = reqwest::Client::new()
+            .post(format!("https://generativelanguage.googleapis.com{path}"))
+            .header("x-goog-api-key", api_key.as_str())
+            .json(&body)
+            .send()
+            .await
+        else {
+            panic!("the diagnostic request was not answered");
+        };
+        let http_status = response.status().as_u16();
+        let answer: Value = response.json().await.unwrap_or(Value::Null);
+        eprintln!("[image-diagnostic] model={model} path={path} http_status={http_status}");
+
+        let error = &answer["error"];
+        if let Some(word) = error["status"].as_str() {
+            eprintln!("[image-diagnostic] error.status={}", guarded(word, 100));
+        }
+        if let Some(message) = error["message"].as_str() {
+            eprintln!("[image-diagnostic] error.message={}", guarded(message, 400));
+        }
+        for detail in error["details"].as_array().into_iter().flatten() {
+            if let Some(reason) = detail["reason"].as_str() {
+                eprintln!("[image-diagnostic] detail.reason={}", guarded(reason, 100));
+            }
+            for violation in detail["fieldViolations"].as_array().into_iter().flatten() {
+                eprintln!(
+                    "[image-diagnostic] field_violation field={} description={}",
+                    guarded(violation["field"].as_str().unwrap_or_default(), 200),
+                    guarded(violation["description"].as_str().unwrap_or_default(), 400),
+                );
+            }
+        }
+        let image_parts = answer["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|candidate| {
+                candidate["content"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|part| part.get("inlineData").is_some())
+            .count();
+        eprintln!("[image-diagnostic] image parts in the answer: {image_parts}");
+    }
+
     #[tokio::test]
     #[ignore = "lane:e2e-smoke"]
     async fn e2e_smoke_openai_generate_image_factory_session_turn() {

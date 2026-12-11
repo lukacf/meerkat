@@ -5309,20 +5309,35 @@ BARE_ARCHIVE_READ = re.compile(
 )
 
 
-def _continued(line: str) -> bool:
-    """A line that a trailing backslash joins to the next one. A comment line
-    is none: its backslash is part of the comment."""
-    return line.rstrip().endswith("\\") and not line.lstrip().startswith("#")
+def _comment_lines(lines: list[str]) -> list[bool]:
+    """For each line of a script, whether it is a comment line: one that
+    starts with `#` where a command can start. Its trailing backslash joins
+    nothing, since the comment ends at the line's end. Right after a line
+    that a trailing backslash continues, a line that starts with `#` is no
+    comment line: bash joins the two before it looks for a comment, so the
+    line is the rest of the one before it, and its own trailing backslash
+    continues it in turn. Where bash starts a comment inside such a joined
+    line after all, the line is still read whole: what is judged may be
+    words bash does not run, never the other way round."""
+    comments: list[bool] = []
+    continued = False
+    for line in lines:
+        comment = line.lstrip().startswith("#") and not continued
+        comments.append(comment)
+        continued = line.rstrip().endswith("\\") and not comment
+    return comments
 
 
 def _logical_command(lines: list[str], index: int) -> str:
     """The command line `index` is part of, as one line: the lines a trailing
-    backslash joins it to, before and after."""
+    backslash joins it to, before and after. A comment line joins nothing."""
+    comments = _comment_lines(lines)
+    joined = [line.rstrip().endswith("\\") and not comment for line, comment in zip(lines, comments)]
     first = index
-    while first > 0 and _continued(lines[first - 1]):
+    while first > 0 and joined[first - 1]:
         first -= 1
     last = index
-    while last + 1 < len(lines) and _continued(lines[last]):
+    while last + 1 < len(lines) and joined[last]:
         last += 1
     return " ".join(line.strip().removesuffix("\\").strip() for line in lines[first : last + 1])
 
@@ -6049,7 +6064,8 @@ def check_archive_shape(text: str) -> list[str]:
     A script's comment lines are stepped over as bash steps over them: a
     comment ends at its line's end, so the line after a comment that ends in
     a backslash is a command, in a publisher's read step as in a packing
-    step (_script_commands, _continued).
+    step; and a line that starts with `#` right after a continued line is
+    the rest of that line, not a comment (_script_commands, _comment_lines).
 
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused

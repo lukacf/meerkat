@@ -801,9 +801,10 @@ them.
   non-exhaustive enum, with the backend's answer inside), raised only where
   the write transaction did not begin, and the admission writes the same
   rows again in place, with no second authentication of the input: at most
-  twice more, and not once its commit outcome deadline has passed. On the
-  SQLite runtime store an attempt waits up to 60 seconds for the database
-  and the deadline is 120 seconds from the start of the write, so there the
+  twice more, and not once its commit outcome deadline has passed (an
+  attempt that starts as the deadline fires can still run). On the SQLite
+  runtime store an attempt waits up to 60 seconds for the database and the
+  deadline is 120 seconds from the start of the write, so there the
   admission gets one further attempt. A database that is busy for 60 to 120
   seconds now admits the input. One that stays busy longer has the
   admission refused at the deadline: after 120 seconds where it was 60, and

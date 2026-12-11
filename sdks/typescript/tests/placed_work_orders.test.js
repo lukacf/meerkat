@@ -3,12 +3,12 @@
  *
  * A mob definition gives a profile's members that are placed on another host
  * the four work order tools with `tools.placed_work_orders`. The typed forms
- * are held by `placed-work-orders-types.test.ts`. The first row holds what
- * the client writes for a spawn's own profile. The other rows start the
- * built `rkat-rpc` and hold that a server takes the key from this client: a
- * realm profile that states it is stored and read back whole, and a
- * definition that states it is accepted. No model is called and no key is
- * read.
+ * are held by `placed-work-orders-types.test.ts`. The first rows hold what
+ * the client writes: a definition's profile and a spawn's own profile. The
+ * other rows start the built `rkat-rpc` and hold that a server takes the key
+ * from this client: a realm profile that states it is stored and read back
+ * whole, and a definition that states it is accepted. No model is called
+ * and no key is read.
  *
  * The binary is the caller's, built from this tree and named exactly. It is
  * the `rkat-rpc` the suite's skill resources rows drive, taken by the name
@@ -32,6 +32,7 @@ const RPC = "MEERKAT_SKILL_RESOURCES_RPC";
 const REQUIRE = "MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS";
 
 const MODEL = "claude-sonnet-4-6";
+const CLAIM_TOKEN = "mct_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 // Names a child process must not inherit: the rows call no model, and a
 // server that found a key could.
@@ -100,6 +101,36 @@ async function withRealm(realm, row) {
 }
 
 describe("a profile's placed_work_orders key, as the client writes it", () => {
+  it("createMob sends a definition's profile with the key as written", async () => {
+    const client = new MeerkatClient();
+    client.requireCapability = () => {};
+    const calls = [];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      return { mob_id: "mob-1", claim_token: CLAIM_TOKEN };
+    };
+
+    await client.createMob({
+      definition: {
+        id: "mob-1",
+        profiles: {
+          keeper: { model: MODEL, tools: { comms: true, placed_work_orders: true } },
+          clerk: { model: MODEL, tools: { comms: true } },
+        },
+      },
+    });
+
+    assert.deepEqual(
+      calls.map((call) => call.method),
+      ["mob/create"],
+    );
+    assert.deepEqual(calls[0].params.definition.profiles, {
+      keeper: { model: MODEL, tools: { comms: true, placed_work_orders: true } },
+      // A tool table that does not set the key sends none.
+      clerk: { model: MODEL, tools: { comms: true } },
+    });
+  });
+
   it("a spawn's own profile carries the key as written", async () => {
     const client = new MeerkatClient();
     const calls = [];

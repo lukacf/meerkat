@@ -40898,7 +40898,7 @@ mod tests {
             .expect("the question answers");
         assert!(
             service.cached_whole_blob_body(&id).is_some(),
-            "a question that read the committed document kept it"
+            "the committed document is kept before the session is forgotten"
         );
 
         service
@@ -40917,6 +40917,60 @@ mod tests {
         assert!(
             service.cached_whole_blob_body(&id).is_some(),
             "the read loaded the document from the store"
+        );
+    }
+
+    /// The service archives a session: neither its committed document nor
+    /// its transcript facts stay among the ones the service keeps.
+    #[tokio::test]
+    async fn the_document_of_an_archived_session_is_not_kept() {
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::clone(&store),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let machine = MeerkatMachine::persistent(Arc::clone(&runtime_store), memory_blob_store())
+            .expect("construct runtime authority");
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("the session is created");
+        let id = created.session_id.clone();
+        committed_content_turn(&service, runtime_store.as_ref(), &id, "a turn").await;
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        let facts_kept = |service: &PersistentSessionService<DummyBuilder>| {
+            service
+                .whole_blob_transcript_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&id)
+        };
+        assert!(
+            service.cached_whole_blob_body(&id).is_some() && facts_kept(&service),
+            "the committed document and its facts are kept before the archive"
+        );
+
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("the session is archived");
+        assert!(
+            service.cached_whole_blob_body(&id).is_none(),
+            "an archived session's document is not kept"
+        );
+        assert!(
+            !facts_kept(&service),
+            "an archived session's transcript facts are not kept"
         );
     }
 

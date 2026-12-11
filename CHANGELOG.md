@@ -769,8 +769,9 @@ them.
   authority the session last published; it asks nothing of the session's
   task. A session that commits, or leaves the service, while the document is
   read is asked about again. The service also remembers the committed
-  transcript's revision and message count of every session whose document it
-  has verified, apart from the documents it keeps and outside their bounds,
+  transcript's revision and message count of the sessions whose document it
+  has verified (16,384 of them at most, the oldest going first), apart from
+  the documents it keeps and outside their bounds,
   so such a read loads no document unless the session's committed document
   has changed since. A session the service forgets (a discard, an archive)
   no longer leaves its committed document among the 64 the service keeps.

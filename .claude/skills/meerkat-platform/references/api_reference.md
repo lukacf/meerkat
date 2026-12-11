@@ -449,8 +449,9 @@ canonical image identity, tombstone, and accounting sidecars stay outside the
 message window.
 
 The `live/*` methods require at least one configured live transport: use
-`rkat-rpc --live-ws <addr>` for WebSocket, or build with the `live-webrtc`
-feature and pass `rkat-rpc --live-webrtc` for WebRTC signaling. A WebRTC
+`rkat-rpc --live-ws <addr>` for WebSocket, or `rkat-rpc --live-webrtc` on a
+binary built with the `live-webrtc` feature for WebRTC signaling (the Linux
+and macOS release binaries are built with it; the Windows one is not). A WebRTC
 client requests `transport: "webrtc"`, creates a local offer, calls the
 returned `answer_method` (currently `live/webrtc/answer`) with the channel id,
 single-use token, and `offer_sdp`, then applies the returned `answer_sdp`.

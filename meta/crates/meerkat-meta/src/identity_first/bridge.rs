@@ -5897,6 +5897,45 @@ pub trait SessionBridge: Send + Sync {
         None
     }
 
+    /// Whether the runtime of this process holds work for `session_id` now:
+    /// an accepted input that is queued, held or running
+    /// (`MeerkatMachine::session_has_active_inputs`), a run it records as
+    /// current (`MeerkatMachine::current_run`), or an operation in the
+    /// session's registry (`MeerkatMachine::ops_lifecycle_registry`) that is
+    /// not terminal: a wait the session bound for a job, a background
+    /// operation, a member seated under the session (a delegate, a helper,
+    /// a member it spawned). A member whose run has ended and that waits
+    /// holds work: its wait ends with the session's registration. A member
+    /// under whose session another member is seated holds work until that
+    /// member has ended.
+    ///
+    /// One operation is left out although it is not terminal: the session's
+    /// own seat. A member that no other session seated has its seat in its
+    /// own session's registry: an operation of kind `MobMemberChild` whose
+    /// source names the session itself as its child
+    /// (`OperationSource::SessionChild`), `Running` for as long as the
+    /// member is seated. Counted as work, it would make every such member
+    /// hold work for as long as it is seated, and no delivery would ever
+    /// take a threshold off. It is left out only while it is `Running`: a
+    /// seat that is being seated or retired counts as work. Every other
+    /// operation of that kind is a member seated under this session, and
+    /// counts as work while it is not terminal.
+    ///
+    /// `None` when this bridge cannot observe it, or when the session's
+    /// operations cannot be listed.
+    ///
+    /// The answer is the runtime's own record at the moment of the read, and
+    /// work can arrive right after it. A session this process's runtime does
+    /// not host holds no work in it, so the answer says nothing of a member
+    /// another host runs: a caller asks it only of a member whose session
+    /// this process hosts or holds dormant.
+    async fn member_session_holds_work(
+        &self,
+        _session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Spawn a new mob member for a freshly-created identity.
     ///
     /// The caller names no runtime id and no session: MobMachine mints both,
@@ -7277,12 +7316,19 @@ fn unmasked_resume_divergence(
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
 /// compaction-threshold authority).
 ///
-/// The registry is in-memory only, and only the verb changes an entry. It
-/// clears the entry once the floor is off the member's seat. It keeps the
-/// entry with the removal owed when the call ended without taking the floor
-/// off although it was entitled to, or when a successor on the same session
-/// replaced the member: the verb's next call for the identity asks for that
-/// removal before anything else. It keeps the entry as it is when the call
+/// The registry is in-memory only. The verb changes an entry, and a
+/// delivery door of the runtime that holds the registry settles an owed
+/// one. The verb clears the entry once the floor is off the member's seat.
+/// It keeps the entry with the removal owed when the call ended without
+/// taking the floor off although it was entitled to, or when a successor
+/// on the same session replaced the member. That removal is asked for by
+/// the member's next delivery that finds it without work, where the
+/// runtime holds this registry
+/// (`IdentityRuntime::try_owed_floor_removal_at_delivery`), and by the
+/// verb's next call for the identity, before anything else. A delivery that
+/// finds it cannot make the removal without retiring the member first, or
+/// cannot read the member's work, leaves it to the verb's next call, and no
+/// later delivery tries it. The verb keeps the entry as it is when the call
 /// ended with no right to rebuild the member (its maintenance turn may still
 /// run): later calls are refused until the process ends. A respawn or a
 /// reset of the identity leaves the entry alone, so an owed removal is still
@@ -7293,8 +7339,8 @@ fn unmasked_resume_divergence(
 /// restart, so a member seated with the floor builds with it until a later
 /// seat is made without it (the verb's restoring rebuild; the seat or the
 /// retirement it asks for when its first rebuild fails; the removal a later
-/// call finishes; a reset; a respawn of an identity the host's roster
-/// declares). A process that ends mid-verb therefore leaves the member
+/// call or a delivery finishes; a reset; a respawn of an identity the host's
+/// roster declares). A process that ends mid-verb therefore leaves the member
 /// compacting at the floor after the next boot, with no entry here, and
 /// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
@@ -7312,13 +7358,20 @@ struct CompactionFloorEntry {
     apply_to_build: bool,
     /// The call that seated the floor ended without taking it off again,
     /// though it was entitled to, or a successor on the same session
-    /// replaced its member: the removal is owed, and the verb's next call
-    /// for the identity asks for it before anything else. An entry that is
+    /// replaced its member: the removal is owed. A delivery that finds the
+    /// member without work asks for it, and the verb's next call for the
+    /// identity asks for it before anything else. An entry that is
     /// neither armed for a build nor owed belongs to a call still in
     /// flight, or to one that ended with no right to rebuild the member
     /// (its turn may still run), and holds the identity until the process
     /// ends.
     removal_owed: bool,
+    /// A delivery door found that it cannot take the owed floor off: the
+    /// removal would retire the member before its next seat is made, or
+    /// the member's work cannot be read
+    /// ([`CompactionFloorRegistry::leave_to_the_verb`]). No later delivery
+    /// tries it; the removal stays owed to the verb's next call.
+    left_to_the_verb: bool,
 }
 
 pub(crate) struct CompactionFloorChange<'a> {
@@ -7344,6 +7397,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7368,6 +7422,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: false,
                     removal_owed: true,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7381,6 +7436,37 @@ impl CompactionFloorRegistry {
             .get(identity.as_str())
             .filter(|entry| entry.removal_owed)
             .map(|entry| entry.floor)
+    }
+
+    /// The floor whose removal is owed ([`Self::owed_removal`]) and that a
+    /// delivery door may still try to take off: `None` once a door left
+    /// the removal to the verb ([`Self::leave_to_the_verb`]).
+    pub(crate) fn owed_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed && !entry.left_to_the_verb)
+            .map(|entry| entry.floor)
+    }
+
+    /// A delivery door found that it cannot take `identity`'s owed floor
+    /// off: later deliveries do not try again. The removal stays owed, and
+    /// the verb's next call for the identity asks for it. An entry that
+    /// owes none stays as it is.
+    pub(crate) fn leave_to_the_verb(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = floors.get_mut(identity.as_str())
+            && entry.removal_owed
+        {
+            entry.left_to_the_verb = true;
+        }
     }
 
     /// The removal `identity`'s entry owed is done: the entry goes. An
@@ -7465,6 +7551,7 @@ impl CompactionFloorRegistry {
                     operation_id: None,
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             )
             .map(|entry| entry.floor)
@@ -9192,10 +9279,18 @@ impl MobSessionBridge {
         &self,
         declared: &DeclaredIdentity,
     ) -> (meerkat_mob::DeclaredEntry, Option<BridgeError>) {
+        // The labels the declaration names, stated to Core with either
+        // build. They are the declaration's wherever Core seats the
+        // identity's member or leaves it on its seat: a member Core keeps
+        // takes them on its roster entry, with no build composed and no
+        // customizer asked, and a seat Core makes from the composed build
+        // carries them over the build's own.
+        let declared_labels = declared_seat_labels(&declared.spec);
         let facts_only = || {
             meerkat_mob::DeclaredEntry::new(lifecycle_facts_spawn_spec(&declared.spec))
                 .with_build(meerkat_mob::DeclaredBuild::FactsOnly)
                 .with_held_creation(declared.held_creation)
+                .with_declared_labels(declared_labels.clone())
         };
         let DeclaredIdentityBuild::Composed(draft) = &declared.build else {
             return (facts_only(), None);
@@ -9214,7 +9309,8 @@ impl MobSessionBridge {
             Ok(spawn_spec) => (
                 meerkat_mob::DeclaredEntry::new(spawn_spec)
                     .with_build(meerkat_mob::DeclaredBuild::Composed)
-                    .with_held_creation(declared.held_creation),
+                    .with_held_creation(declared.held_creation)
+                    .with_declared_labels(declared_labels.clone()),
                 None,
             ),
             Err(error) => {
@@ -9406,6 +9502,30 @@ fn lifecycle_facts_spawn_spec(spec: &DurableAgentSpec) -> SpawnMemberSpec {
         ));
     }
     spawn_spec
+}
+
+/// The label keys a roster seat is marked with
+/// ([`DraftLabels::RosterMarked`]): the seat's lowering writes them over
+/// whatever a spec or a draft names under them, so no declaration states
+/// them.
+const ROSTER_SEAT_MARK_KEYS: [&str; 2] = ["agent_identity", "profile_name"];
+
+/// The labels `spec` names, as a roster declaration states them to Core
+/// ([`meerkat_mob::DeclaredEntry::with_declared_labels`]) and as every
+/// roster seat's lowering sets them over its draft's ([`lower_build_draft`]):
+/// every label of the spec but the two a roster seat is marked with
+/// ([`ROSTER_SEAT_MARK_KEYS`]). A label key the roster declares is the
+/// declaration's: every seat of the identity's member carries them, over
+/// the value the host's build step gave such a key, and a member Core keeps
+/// or restamps takes them on its roster entry. No build is composed and no
+/// customizer is asked for them, and a key only the host's build step adds
+/// stays as the member's seat carries it.
+fn declared_seat_labels(spec: &DurableAgentSpec) -> BTreeMap<String, String> {
+    spec.labels
+        .iter()
+        .filter(|(key, _)| !ROSTER_SEAT_MARK_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// The seat spec of an identity whose record is its row in the mob's
@@ -9988,9 +10108,11 @@ pub(crate) fn build_spawn_spec(
 /// What a lowered draft does with a seat's labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftLabels {
-    /// The seat takes the draft's labels with a roster spawn's marks (the
-    /// `agent_identity` and `profile_name` labels): the seat of an identity
-    /// whose record is its host's roster.
+    /// The seat takes the draft's labels, the labels its roster entry names
+    /// set over them (a declared key is the declaration's at every seat:
+    /// `SpawnMemberSpec::seat_declared_labels`), and a roster spawn's marks
+    /// (the `agent_identity` and `profile_name` labels): the seat of an
+    /// identity whose record is its host's roster.
     RosterMarked,
     /// The seat takes the draft's labels as they are, with none of a roster
     /// spawn's marks: the seat of an identity whose record is its row. Core
@@ -10020,16 +10142,21 @@ fn lower_build_draft(
     }
     let mut labels = draft.labels.clone();
     if marks == DraftLabels::RosterMarked {
+        let [identity_mark, profile_mark] = ROSTER_SEAT_MARK_KEYS;
         labels.insert(
-            "agent_identity".to_string(),
+            identity_mark.to_string(),
             spec.identity.as_str().to_string(),
         );
-        labels.insert(
-            "profile_name".to_string(),
-            spec.profile.as_str().to_string(),
-        );
+        labels.insert(profile_mark.to_string(), spec.profile.as_str().to_string());
     }
     spawn_spec.labels = Some(labels);
+    if marks == DraftLabels::RosterMarked {
+        // A label key the roster entry names is the declaration's at every
+        // seat, also where the host's build step gave the draft another
+        // value for it: the rule Core's declared apply seats by, through
+        // the same call.
+        spawn_spec.seat_declared_labels(&declared_seat_labels(spec));
+    }
     if !draft.additional_instructions.is_empty() {
         spawn_spec.additional_instructions = Some(draft.additional_instructions.clone());
     }
@@ -10314,6 +10441,58 @@ impl SessionBridge for MobSessionBridge {
         machine
             .current_session_registration_witness(session_id)
             .await
+    }
+
+    async fn member_session_holds_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        let machine = crate::mob_handle_runtime::observed_runtime_adapter(
+            self.session_service.as_ref()?.as_ref(),
+        )?;
+        // The inputs first: an input accepted after this read and started
+        // before the next one is the run the next one reads.
+        if machine.session_has_active_inputs(session_id).await
+            || machine.current_run(session_id).await.is_some()
+        {
+            return Some(true);
+        }
+        // A member whose run has ended can still wait. An operation of its
+        // session that is not terminal counts as work: a wait it bound for
+        // a job and a background operation, which end with the session's
+        // registration, and a member seated under the session (a delegate,
+        // a helper, a member it spawned), until that member has ended.
+        //
+        // One operation is left out although it is not terminal: the
+        // session's own seat. A member that no other session seated has
+        // its seat in its own session's registry: an operation of kind
+        // `MobMemberChild` whose source names this session as its child
+        // (`OperationSource::SessionChild` of `session_id`), `Running` for
+        // as long as the member is seated. Counted as work, it would make
+        // every such member hold work for as long as it is seated, and no
+        // delivery would ever take a threshold off. A member seated under
+        // this session is an operation of the same kind and status, and
+        // its source tells it apart: it names another session, or none.
+        // The own seat counts as work while it is not `Running` (being
+        // seated or retired).
+        //
+        // A session the runtime keeps no operations for has none;
+        // operations that cannot be listed are not taken for none.
+        let Some(operations) = machine.ops_lifecycle_registry(session_id).await else {
+            return Some(false);
+        };
+        let operations =
+            meerkat_core::ops_lifecycle::OpsLifecycleRegistry::list_operations(&*operations)
+                .ok()?;
+        let own_seat_source =
+            meerkat_core::ops_lifecycle::OperationSource::session_child(session_id.clone());
+        Some(operations.iter().any(|operation| {
+            let own_seat = operation.kind
+                == meerkat_core::ops_lifecycle::OperationKind::MobMemberChild
+                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running
+                && operation.operation_source.as_ref() == Some(&own_seat_source);
+            !operation.terminal && !own_seat
+        }))
     }
 
     async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {
@@ -13014,6 +13193,18 @@ impl SessionBridge for super::PublicSessionBridge {
         self.member_registration_boxed(session_id)
     }
 
+    fn member_session_holds_work<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Option<bool>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_session_holds_work_boxed(session_id)
+    }
+
     fn create_session<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         identity: &'life1 AgentIdentity,
@@ -14138,6 +14329,13 @@ impl super::PublicSessionBridge {
         Box::pin(async move { self.bridge.member_registration(session_id).await })
     }
 
+    fn member_session_holds_work_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Option<bool>) {
+        Box::pin(async move { self.bridge.member_session_holds_work(session_id).await })
+    }
+
     fn create_session_boxed<'a>(
         &'a self,
         identity: &'a AgentIdentity,
@@ -14890,6 +15088,65 @@ mod tests {
         }
     }
 
+    /// The labels a roster declaration states to Core are the spec's own,
+    /// without the two keys a roster seat is marked with: a declaration
+    /// that names a value for a mark states none for it, and the lowering
+    /// of a roster seat writes exactly those two keys over a draft.
+    #[test]
+    fn declared_seat_labels_leave_out_the_keys_a_roster_seat_is_marked_with() {
+        fn labels(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+        let mut spec = crate::identity_first::DurableAgentSpec {
+            identity: crate::identity_first::AgentIdentity::parse("scout").expect("identity"),
+            profile: meerkat_mob::ProfileName::from("lead"),
+            addressability: crate::identity_first::AgentAddressability::Addressable,
+            display_name: None,
+            labels: labels(&[
+                ("agent_identity", "someone-else"),
+                ("group", "Field"),
+                ("profile_name", "another-profile"),
+            ]),
+            context: None,
+            additional_instructions: Vec::new(),
+            initial_message: None,
+            runtime_mode_override: None,
+            backend: None,
+            binding: None,
+            placement: None,
+        };
+        assert_eq!(
+            super::declared_seat_labels(&spec),
+            labels(&[("group", "Field")]),
+            "a declaration states every label but a roster seat's marks"
+        );
+
+        spec.labels.clear();
+        let draft = crate::identity_first::IdentityRuntime::base_build_draft(&spec);
+        let lowered = super::build_spawn_spec(&spec, &draft, None)
+            .expect("a draft with no model lowers without a profile");
+        assert_eq!(
+            lowered.labels,
+            Some(labels(&[
+                ("agent_identity", "scout"),
+                ("profile_name", "lead"),
+            ])),
+            "a roster seat is lowered with its two marks"
+        );
+        assert_eq!(
+            lowered
+                .labels
+                .iter()
+                .flat_map(|labels| labels.keys().map(String::as_str))
+                .collect::<Vec<_>>(),
+            super::ROSTER_SEAT_MARK_KEYS,
+            "and the marks are the keys a declaration leaves out"
+        );
+    }
+
     /// What a repair may carry across a member disposal, asserted at the owner.
     ///
     /// The integration-level version of this could only observe prompt TEXT,
@@ -15518,6 +15775,48 @@ mod tests {
             spawn.role_name.as_str(),
             "worker",
             "SpawnMemberSpec role remains the authoritative mob profile"
+        );
+    }
+
+    /// A roster seat's labels as the one lowering gives them: the labels
+    /// the roster entry names are set over the draft's
+    /// (`SpawnMemberSpec::seat_declared_labels`), so a key the host's build
+    /// step gave another value reads as declared, a key the draft lacks is
+    /// added, and the build step's own key stays. The two marks are the
+    /// seat's own: a roster entry that names a mark's key does not move it.
+    /// Every roster seat is lowered here: the declared apply's, the create
+    /// of an agent hosted on its first use (`create_session`, the held
+    /// create, the resume of a first-boot row), a respawn's successor and a
+    /// reset's fresh life.
+    #[test]
+    fn a_roster_seat_lowers_the_declared_labels_over_the_drafts() {
+        let labels = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let mut spec = durable_spec();
+        spec.labels = labels(&[
+            ("group", "Research"),
+            ("profile_name", "named by the roster"),
+            ("team", "Research"),
+        ]);
+        let mut draft = draft_with_provider_params(None);
+        draft.labels = labels(&[("built", "yes"), ("group", "Customized")]);
+
+        let seat = build_spawn_spec(&spec, &draft, None).expect("the draft lowers");
+
+        assert_eq!(
+            seat.labels,
+            Some(labels(&[
+                ("agent_identity", "agent:alpha"),
+                ("built", "yes"),
+                ("group", "Research"),
+                ("profile_name", "worker"),
+                ("team", "Research"),
+            ])),
+            "the declared keys as declared, the build step's own key and the two marks"
         );
     }
 

@@ -3740,6 +3740,18 @@ impl SystemNoticeMessage {
             {
                 continue;
             }
+            // A boundary's tool-scope notice states the change in its body,
+            // status text included; its block carries the same change typed,
+            // not more text. The block's text is left out exactly when the
+            // body already holds the block's status text, so the model is
+            // told once. A deferred catalog notice, whose body names each
+            // change and holds no status text, keeps its block's line.
+            if let (Some(body), SystemNoticeBlock::ToolConfig { payload }) = (body, block) {
+                let status = payload.status_text();
+                if !status.trim().is_empty() && body.contains(status.as_str()) {
+                    continue;
+                }
+            }
             let projection = project(block);
             if !projection.trim().is_empty() {
                 parts.push(projection);

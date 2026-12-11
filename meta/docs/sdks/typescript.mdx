@@ -526,6 +526,35 @@ returns no set and `gatingAnswer()` rejects with `RpcError` (`-32602`: the
 `pending_id` was not found). Such a notice is genuine and is not a readable
 question: do not treat it as one.
 
+## Spawning a member from a profile
+
+`MobHandle.spawnProfileMember(profile, meerkatId, options?)` spawns a member
+from a profile of the mob's definition: the member form of
+[`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). No roster row declares
+such a member. It answers a `ProfileMemberSpawnResult`: `accepted`, and
+`meerkatId`, the member the gateway seated.
+
+```typescript
+const spawned = await handle.spawnProfileMember("worker", "worker-7", {
+  initialMessage: "Index the changed files and report.",
+  kickoffNotices: "off",
+});
+const status = await handle.memberStatus(spawned.meerkatId);
+const phase = status.kickoff?.phase;
+```
+
+`kickoffNotices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`memberStatus(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two throws a `TypeError` before anything is
+sent. The option is per spawn and exists on this method only: a long-term
+agent's kickoff notices are sent as before, and so are those of a member
+`ensureMember()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
+
 ## Member restore
 
 Every roster identity is a member of the gateway's mob from ready, and is
@@ -770,6 +799,43 @@ The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
+## Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member are typed members
+of the SDK's event union: `ModelFallbackSkippedEvent`,
+`ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+`ModelFallbackTargetFailedEvent` (`ModelFallbackEvent` is any of the four).
+The SDK delivers the same object as before, an unknown event with the wire
+payload in `data`, so code that reads `data` itself keeps working unchanged;
+the types and the guards `isModelFallbackSkipped`, `isModelFallbackStaged`,
+`isModelFallbackCommitted`, `isModelFallbackTargetFailed` and
+`isModelFallbackEvent` describe it. A guard answers `false` for a payload it
+cannot type, and that event is still delivered.
+
+```typescript
+import { isModelFallbackCommitted, isModelFallbackSkipped } from "@rkat/meta-sdk";
+
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (isModelFallbackSkipped(event)) {
+    const { identity, reason } = event.data.target;
+    console.log(`skipped ${identity.provider}:${identity.model}: ${reason}`);
+  }
+  if (isModelFallbackCommitted(event)) {
+    console.log(`now on ${event.data.target.model} (was ${event.data.previous.model})`);
+  }
+}
+```
+
+`data` holds the wire's fields: `retry` (`retry.plan.attempt` is the number
+of the failed attempt), `previous` and `target` (`provider`, `model`), and
+on a skipped event `target.identity`, `target.reason` and `target.context`.
+`target.reason` is one of `MODEL_FALLBACK_SKIP_REASONS` (typed
+`ModelFallbackSkipReason`), or the wire string of a reason this SDK version
+does not list. A target-failed event carries `previous`, `target` and the
+failure as `error` (`class`, `message`), and no `retry`. What the events and
+the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
 ## Scope-bound dispatch
 
 Capture the identity's scope from `status()`, persist it, and dispatch
@@ -879,8 +945,8 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 
 | Call | Sends | Resolves |
 | --- | --- | --- |
-| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`) | outcome |
-| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`) | outcome |
+| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`) | outcome |
+| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`) | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, { expectedSpecDigest, requestId })` | the agent and the spec digest you read | outcome |
 | `settlePreparation(name, { requestId })` | the agent your host has prepared | outcome |
 | `withdraw({ requestId } \| { operationId })` | exactly one of the two | `IdentityWithdrawn` |
@@ -953,6 +1019,30 @@ would answer.
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `null` when it is the default.
 
+`AgentSpec.displayGroup` names the agent's display group, the section the
+Console lists it in, and `AgentRecord.displayGroup` reads it back (absent
+where the agent has none). On an update, `AgentSet.displayGroup` sets it
+and `clearDisplayGroup: true` takes it off. `displayGroup` writes the label
+`group`: a host whose access rules select agents by that label reads a
+display group as an access attribute too. Apart from that it is display
+only. It is a label change: the change class `descriptive` of your policy,
+unless the policy reserves `group`. A policy that only reserves the key
+refuses the write `reserved_key`; one that names `group` an authority field
+takes the write as an `authority` change, which sets a value the policy
+lists and only under a human decision. A `console_group` that the host's
+declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and throws a `TypeError`, before anything
+is sent, for a value that is not a text, that is empty then, or that holds
+a control character. It throws the same for the member beside a
+`labels.group` that names another group (the same group twice is fine), for
+a set together with a clear, and for a set or a clear that `labels` or
+`labelsRemove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.displayGroup` does.
+
 A create of an agent of a profile whose preparation the policy names
 `required` resolves `pending_preparation`: prepare what the agent needs,
 then `settlePreparation(name, { requestId })` seats it. An agent that
@@ -1006,6 +1096,54 @@ cross-mob delivery between gateways) or in tests that need a provider key.
 The methods for agents created at run time (meta/identity) need a 0.9.15
 gateway: upgrade the gateway before the SDKs that call them.
 
+## The roster as the Console lists it
+
+`rt.listIdentities()` reads every member of the roster in one call, as the
+Console lists it
+([`meta/console/list_identities`](/api/rpc#meta%2Fconsole%2Flist_identities)).
+Each `ConsoleIdentityRecord` names the member's current session, so the
+listing is the identity to session map:
+
+```typescript
+const roster = await rt.listIdentities();
+const sessionOf = new Map(roster.map((member) => [member.identity, member.sessionId]));
+```
+
+| Member | Meaning |
+|---|---|
+| `identity`, `displayName` | The member's name and its display name |
+| `sessionId` | Its current session; `null` when it has none |
+| `memberId` | Core's mob member id of its last binding, as on `IdentityStatus.memberId`; `null` when unknown |
+| `runtimeKey`, `runtimeMemberId` | The key of the runtime that holds the member, and the member's runtime id there (the `agentRuntimeId` of its status) |
+| `visibility`, `addressable` | `addressable`, `hidden`, `retired_readable` or `unreachable`, and whether the member can be addressed |
+| `health` | Its health as the gateway words it (`ready`, for one) |
+| `topologyPeers` | The members it is wired to |
+| `labels` | Its labels as the Console shows them |
+
+`labels` are display data. Under `role` the Console lists the member's role
+in its mob (the name of its profile), whatever label named `role` the member
+carries; an agent with no live member is listed with its profile there,
+unless its declared labels name a role. No label is instruction authority.
+
+The gateway serves the listing on its Console HTTP route alone, and the call
+carries no token. So only a Console the host opened
+(`consoleAuthRequired(false)`) answers it. A Console that requires a
+signed-in caller, which is the default, refuses it, and the call rejects
+with the gateway's error: an `RpcError` with the code `-32600` and the data
+`kind` `unauthenticated`. Before the gateway is started the call rejects
+with `NotConnectedError`. An answer that is no JSON-RPC answer is a
+`TransportError`, as is a route that cannot be reached. The Python SDK's
+`list_identities()` reports the Console's refusal another way: it raises
+`TransportError`, whose text names the status 401 and holds the gateway's
+answer.
+
+The listing is a read model, and for a moment after a change it can lag. An
+answer can predate an agent created a moment before, or hold only that
+agent's member record: its name in place of its display name and of its
+runtime id, and no `memberId`. A caller that lists right after a create
+reads again until the record names its `memberId`. Call the listing once
+around a start or a reconcile, not inside build or tool callbacks.
+
 ## Realm MCP administration
 
 The stdio gateway lets its host administer the installation realm's own MCP
@@ -1049,12 +1187,18 @@ The gateway fills in `SessionBuildOptions` before it calls you:
 
 | Field | Filled in with |
 |-------|----------------|
-| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
-| `labels` | The member's peer labels merged with the request labels |
+| `profileName` | The member's role, from the typed member binding a mob gives its member's build; `null` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `appContext` | The host context attached to the spawn, if any |
-| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `sessionId` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `null` where the build carries no session |
 | `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
 | `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+`profileName`, `sessionId`, `resumeSessionId` and those five labels are the
+gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 From what you return the gateway applies `additionalInstructions` (mint
 builds only; on a resume they are ignored, with a warning in the gateway's
@@ -1917,8 +2061,8 @@ sent. The handle of the launch's own mob reads it before one call only, a
 `queryEvents` whose query names a mob, and refuses that query without it:
 such a gateway would answer the query without an error and for its own mob.
 
-`rt.jobs`, `rt.monitors` and the realm MCP calls are the host's whichever mob
-is named; they stay on the runtime.
+`rt.jobs`, `rt.monitors`, the realm MCP calls and `rt.listIdentities()` are
+the host's whichever mob is named; they stay on the runtime.
 
 **Providers under a host with more than one mob.** The three callbacks that
 build a member name the member's mob: `customizeBuild`'s

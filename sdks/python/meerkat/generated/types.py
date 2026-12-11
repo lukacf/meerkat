@@ -3543,6 +3543,7 @@ class MobSpawnParams:
     context: Optional[Any] = None
     inherited_tool_filter: Optional[WireToolFilter] = None
     initial_message: Optional[WireContentInput] = None
+    kickoff_notices: Optional[WireMobKickoffNotices] = None
     labels: Optional[dict[str, str]] = None
     launch_mode: Optional[WireMemberLaunchMode] = None
     model_override: Optional[str] = None
@@ -3571,6 +3572,7 @@ class MobSpawnSpecParams:
     backend: Optional[WireMobBackendKind] = None
     context: Optional[Any] = None
     initial_message: Optional[WireContentInput] = None
+    kickoff_notices: Optional[WireMobKickoffNotices] = None
     labels: Optional[dict[str, str]] = None
     model_override: Optional[str] = None
     placement: Optional[WireHostRef] = None
@@ -9017,6 +9019,15 @@ WireMemberReloadRefusal = WireMemberReloadRefusalRepairBlocked | WireMemberReloa
 
 # Mob RPC helper wire type for WireMobRuntimeMode.
 WireMobRuntimeMode = Literal['autonomous_host', 'turn_driven']
+
+# Whether a spawned member's kickoff phases are told to its wired peers:
+# `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+#
+# The host states it per spawn. It is recorded with the member, and the
+# member's respawn keeps it. The kickoff itself is the same for both
+# values: the first message runs once, also after a process death, and the
+# member's own status holds the phase.
+WireMobKickoffNotices = Literal['wired_peers', 'off']
 
 # Typed failure cause for one failed `mob/spawn_many` member row.
 MobSpawnManyFailureCause = Literal['profile_not_found', 'member_not_found', 'member_already_exists', 'not_externally_addressable', 'invalid_transition', 'wiring_error', 'bridge_command_rejected', 'member_restore_failed', 'kickoff_wait_timed_out', 'ready_wait_timed_out', 'definition_error', 'flow_not_found', 'flow_failed', 'run_not_found', 'run_canceled', 'flow_turn_timed_out', 'frame_depth_limit_exceeded', 'frame_atomic_persistence_unavailable', 'spec_revision_conflict', 'schema_validation', 'insufficient_targets', 'topology_violation', 'bridge_delivery_rejected', 'supervisor_escalation', 'unsupported_for_mode', 'missing_member_capability', 'reset_barrier', 'storage_error', 'session_error', 'comms_error', 'callback_pending', 'stale_fence_token', 'stale_event_cursor', 'work_not_found', 'internal']

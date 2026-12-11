@@ -11317,6 +11317,7 @@ pub struct State {
     pub member_released_from_owner: std::collections::BTreeSet<AgentIdentity>,
     pub placed_retirement_quiesce:
         std::collections::BTreeMap<AgentRuntimeId, PlacedRetirementQuiesce>,
+    pub member_wake_retrying: std::collections::BTreeMap<AgentIdentity, MemberWakeRetryableKind>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -19273,5 +19274,6 @@ pub fn initial_state() -> State {
         member_operation_owner_ended: Default::default(),
         member_released_from_owner: Default::default(),
         placed_retirement_quiesce: Default::default(),
+        member_wake_retrying: Default::default(),
     }
 }

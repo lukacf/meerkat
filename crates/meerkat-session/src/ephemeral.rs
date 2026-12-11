@@ -3141,6 +3141,50 @@ pub(crate) enum BuildEventPublication {
     ByCaller,
 }
 
+/// The mob member the built session names itself: its typed member binding.
+/// Where the session's own metadata carries none, it is the binding the
+/// build stated (`stated`, the create request's
+/// [`SessionBuildOptions::mob_member_binding`]): a builder that records
+/// nothing of the build on the session it answers still built that session
+/// as the member its creator stated. A binding the session records is the
+/// one answered; where the build stated another mob or another member, that
+/// is logged as a warning and nothing is refused, since the recorded
+/// binding is what the stored session answers once it is no longer live.
+/// `None` for a session built as no member, or the reason when the session
+/// the build answered is not this one or its metadata does not decode.
+fn built_as_member(
+    id: &SessionId,
+    stated: Option<meerkat_core::MobMemberBinding>,
+    snapshot: &Result<meerkat_core::Session, AgentError>,
+) -> Result<Option<meerkat_core::MobMemberBinding>, String> {
+    match snapshot {
+        Ok(session) if session.id() == id => session
+            .try_session_metadata()
+            .map(|metadata| {
+                let recorded = metadata.and_then(|metadata| metadata.mob_member_binding);
+                if let (Some(recorded), Some(stated)) = (&recorded, &stated)
+                    && (recorded.mob_id != stated.mob_id || recorded.member != stated.member)
+                {
+                    tracing::warn!(
+                        session_id = %id,
+                        recorded_mob_id = %recorded.mob_id,
+                        recorded_member = %recorded.member,
+                        stated_mob_id = %stated.mob_id,
+                        stated_member = %stated.member,
+                        "the member binding the built session records is not the one its build \
+                         stated; the recorded binding is the one answered"
+                    );
+                }
+                recorded.or(stated)
+            })
+            .map_err(|error| error.to_string()),
+        Ok(_) => Err(format!(
+            "the member binding for {id} came from a different session"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Handle stored in the sessions map.
 struct SessionHandle {
     /// Exact incarnation identity for this registry entry.  Logical-session
@@ -3178,6 +3222,13 @@ struct SessionHandle {
     created_at: SystemTime,
     /// Key-value labels attached at session creation.
     labels: BTreeMap<String, String>,
+    /// The mob member the session's build made it: the typed member binding
+    /// of the built agent's own session, read before the agent moved into
+    /// its task (where that session's metadata carries none, the binding
+    /// the create request's build stated), or why it could not be read. It
+    /// stands for the actor's life: the store-only writers of a binding
+    /// refuse a live session.
+    built_as_member: Result<Option<meerkat_core::MobMemberBinding>, String>,
     /// Public event injector for pushing external events.
     /// Extracted from the agent before it moves into its task.
     event_injector: Option<Arc<dyn meerkat_core::EventInjector>>,
@@ -9849,6 +9900,40 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         state.is_active
     }
 
+    /// Whether a live session's actor runs a turn: its turn activity as the
+    /// actor last published it, and `false` once the actor has gone (its
+    /// command channel is closed), whatever it published last. What the
+    /// persistent service's list and summary say of a session.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    fn handle_runs_a_turn(handle: &SessionHandle) -> bool {
+        !handle.command_tx.is_closed() && handle.state_rx.borrow().is_active
+    }
+
+    /// Whether the live actor of session `id` runs a turn: `false` when no
+    /// actor is registered for it. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_actor_runs_a_turn(&self, id: &SessionId) -> bool {
+        self.sessions
+            .with_handle(id, Self::handle_runs_a_turn)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The sessions whose live actor runs a turn, in one pass over the
+    /// registry. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn sessions_running_a_turn(&self) -> std::collections::HashSet<SessionId> {
+        self.sessions
+            .read(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, handle)| Self::handle_runs_a_turn(handle))
+                    .map(|(session_id, _)| session_id.clone())
+                    .collect()
+            })
+            .await
+    }
+
     fn claim_start_turn(
         id: &SessionId,
         handle: &SessionHandle,
@@ -10031,6 +10116,12 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         // The agent takes exclusive ownership of the request's tool
         // dispatchers so session-time binding reaches them.
         let mut req = req;
+        // The member the build states this session to be, read before the
+        // builder takes the request.
+        let stated_member = req
+            .build
+            .as_ref()
+            .and_then(|build| build.mob_member_binding.clone());
         let agent = self
             .builder
             .build_agent_taking_tools(&mut req, agent_event_tx.clone())
@@ -10041,6 +10132,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         let session_id = agent.session_id();
         let snapshot = agent.session_clone();
         let allocation_at_insert = origin.for_registration(&session_id, &snapshot);
+        let built_as_member = built_as_member(&session_id, stated_member, &snapshot);
         let tool_restrictions = Arc::new(InstalledToolRestrictions::capture(&session_id, snapshot));
         let llm_identity = agent
             .durable_llm_identity()
@@ -10251,6 +10343,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             turn_admission: Arc::clone(&turn_admission),
             created_at,
             labels,
+            built_as_member,
             event_injector,
             interaction_event_injector,
             comms_runtime,
@@ -10822,6 +10915,24 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 .map(|archived| archived.view.clone())
                 .ok_or_else(|| SessionError::NotFound { id: id.clone() }),
         }
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        // Answered from what the session's build left on its handle, so the
+        // read never waits behind a running turn. Only a live session has
+        // one: an archived session is no longer listed, and is not found.
+        self.sessions
+            .with_handle(id, |handle| handle.built_as_member.clone())
+            .await
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?
+            .map_err(|reason| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "the member binding of session {id} could not be read from its build: {reason}"
+                )))
+            })
     }
 
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
@@ -15019,6 +15130,323 @@ mod runtime_turn_metadata_tests {
         });
     }
 
+    /// The service answers which mob member a session it runs was built as
+    /// from the session its build produced: the typed member binding of a
+    /// session built as a member, none for a session built as no member
+    /// whatever its labels say, and not found for a session it does not run,
+    /// an archived one included.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_mob_member_it_was_built_as() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: "reviewer".to_owned(),
+        };
+        // Both sessions carry the two labels that name the member.
+        let request = |built_as: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(built_as) = built_as {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(built_as).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: Some(BTreeMap::from([
+                    ("mob_id".to_owned(), "alpha".to_owned()),
+                    ("agent_identity".to_owned(), "reviewer".to_owned()),
+                ])),
+            };
+            (id, request)
+        };
+
+        let (members, members_request) = request(Some(&member));
+        service
+            .create_session(members_request)
+            .await
+            .expect("create the session built as the member");
+        let (labelled, labelled_request) = request(None);
+        service
+            .create_session(labelled_request)
+            .await
+            .expect("create the session built as no member");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&members)
+                .await
+                .expect("the member's session answers"),
+            Some(member),
+            "a session built as a member answers its typed binding"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&labelled)
+                .await
+                .expect("the labelled session answers"),
+            None,
+            "a session built as no member answers none, whatever its labels say"
+        );
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&SessionId::new()).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "a session the service does not run is not found"
+        );
+        service.archive(&members).await.expect("archive the member");
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&members).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "an archived session is no longer run, and is not found"
+        );
+    }
+
+    /// A session whose builder records nothing of the build on the session
+    /// it answers is still built as the member its creator stated: where the
+    /// built session's own metadata carries no member binding, the service
+    /// answers the binding the create request's build states. A binding the
+    /// session carries is the one answered.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_member_its_build_stated_where_its_session_records_none() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = |name: &str| meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: name.to_owned(),
+        };
+        let stated = member("reviewer");
+        let recorded = member("recorded");
+        // Every build states `stated`; the session it answers records
+        // `recorded`, or nothing.
+        let request = |recorded: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            build.mob_member_binding = Some(stated.clone());
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(recorded) = recorded {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(recorded).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            };
+            (id, request)
+        };
+
+        let (silent, silent_request) = request(None);
+        service
+            .create_session(silent_request)
+            .await
+            .expect("create the session that records no binding");
+        let (carrying, carrying_request) = request(Some(&recorded));
+        service
+            .create_session(carrying_request)
+            .await
+            .expect("create the session that records a binding");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&silent)
+                .await
+                .expect("the session that records none answers"),
+            Some(stated.clone()),
+            "a session that records no binding answers the one its build stated"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&carrying)
+                .await
+                .expect("the session that records one answers"),
+            Some(recorded),
+            "a binding the session carries is the one answered"
+        );
+    }
+
+    /// The warnings logged on the thread that installs this subscriber that
+    /// carry a recorded member binding, each as its fields by name.
+    #[derive(Clone, Default)]
+    struct BindingWarnings(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+    /// One event's fields by name, each as it is written.
+    #[derive(Default)]
+    struct EventFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for EventFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for BindingWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() == &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            if fields.0.contains_key("recorded_member") {
+                self.0.lock().expect("the warnings lock").push(fields.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A build that states another mob, or another member, than the binding
+    /// the built session records is answered the recorded binding, and one
+    /// warning says so, naming the session and both bindings. A build that
+    /// states the recorded mob and member, whatever role it states, or that
+    /// states none, is answered the recorded binding without a warning.
+    #[test]
+    fn a_build_that_states_another_member_than_its_session_records_is_warned_about() {
+        const ANSWERED: &str = "the recorded binding is the one answered";
+        let id = SessionId::new();
+        let member = |mob: &str, role: &str, name: &str| meerkat_core::MobMemberBinding {
+            mob_id: mob.to_owned(),
+            role: role.to_owned(),
+            member: name.to_owned(),
+        };
+        let recorded = member("alpha", "reviewers", "recorded");
+        let mut session = meerkat_core::Session::with_id(id.clone());
+        session
+            .set_session_metadata(
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                    "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                    "max_tokens": 1024, "tooling": {},
+                    "mob_member_binding": recorded,
+                }))
+                .expect("session metadata"),
+            )
+            .expect("install metadata on the session");
+        let snapshot = Ok(session);
+
+        let warnings = BindingWarnings::default();
+        let capture = tracing::Dispatch::new(warnings.clone());
+        // A second registered dispatcher makes callsite interest come from
+        // every dispatcher, so a callsite another thread reached first under
+        // no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(BindingWarnings::default());
+        let _guard = tracing::dispatcher::set_default(&capture);
+
+        for (case, stated, warned) in [
+            (
+                "another member",
+                Some(member("alpha", "reviewers", "stated")),
+                true,
+            ),
+            (
+                "another mob",
+                Some(member("beta", "reviewers", "recorded")),
+                true,
+            ),
+            (
+                "another role only",
+                Some(member("alpha", "writers", "recorded")),
+                false,
+            ),
+            ("the recorded binding", Some(recorded.clone()), false),
+            ("none", None, false),
+        ] {
+            warnings.0.lock().expect("the warnings lock").clear();
+            let answer = built_as_member(&id, stated.clone(), &snapshot);
+            assert_eq!(
+                answer,
+                Ok(Some(recorded.clone())),
+                "{case}: the recorded binding is the one answered"
+            );
+            let logged = warnings.0.lock().expect("the warnings lock").clone();
+            let expected: Vec<std::collections::BTreeMap<String, String>> = stated
+                .filter(|_| warned)
+                .map(|stated| {
+                    [
+                        ("session_id", id.to_string()),
+                        ("recorded_mob_id", recorded.mob_id.clone()),
+                        ("recorded_member", recorded.member.clone()),
+                        ("stated_mob_id", stated.mob_id),
+                        ("stated_member", stated.member),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect()
+                })
+                .into_iter()
+                .collect();
+            let named: Vec<std::collections::BTreeMap<String, String>> = logged
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter(|(name, _)| name.as_str() != "message")
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(named, expected, "{case}: the warnings logged");
+            assert!(
+                logged.iter().all(|fields| fields
+                    .get("message")
+                    .is_some_and(|message| message.contains(ANSWERED))),
+                "{case}: the warning says which binding is answered: {logged:?}"
+            );
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn export_visibility_preserves_archive_absence_and_exited_actor_faults() {
@@ -18271,6 +18699,15 @@ mod archive_shutdown_drain_tests {
     /// runtime closed and before the command receiver goes, and the task is
     /// asked there, then again once the drop has finished. Both times it has
     /// ended with its runtime: a stopped runtime runs nothing more of it.
+    ///
+    /// The session is asked at the same two moments whether it is active.
+    /// This service's read and list answer what the actor last published,
+    /// so the session reads as active at both, also once its task is gone.
+    /// What the persistent service's list and summary ask, whether the live
+    /// actor runs a turn, answers by the command channel as well: active
+    /// while the runtime still drops the task, whose command channel is
+    /// open, and not active once the task is dropped and the channel is
+    /// closed.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     #[test]
     fn a_session_task_ended_with_its_runtime_while_the_runtime_still_drops_it() {
@@ -18338,12 +18775,38 @@ mod archive_shutdown_drain_tests {
         dropping_rx
             .recv_timeout(WAITER_TIMEOUT)
             .expect("the stopping runtime drops the session task's run");
+        // Whether the session's read and its list entry say that it is
+        // active, in that order (`None` where one does not answer for it),
+        // then whether its live actor runs a turn, asked for the one session
+        // and for all of them.
+        let activity = |service: &Arc<EphemeralSessionService<DrainProbeBuilder>>| {
+            let read = process
+                .block_on(service.read(&session_id))
+                .ok()
+                .map(|view| view.state.is_active);
+            let listed = process
+                .block_on(service.list(meerkat_core::service::SessionQuery::default()))
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .into_iter()
+                        .find(|summary| summary.session_id == session_id)
+                        .map(|summary| summary.is_active)
+                });
+            let actor = process.block_on(service.live_actor_runs_a_turn(&session_id));
+            let among = process
+                .block_on(service.sessions_running_a_turn())
+                .contains(&session_id);
+            ((read, listed), (actor, among))
+        };
         let while_dropping =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_while_dropping = activity(&service);
         drop(release_tx);
         stopping.join().expect("the host's runtime stops");
         let once_dropped =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_once_dropped = activity(&service);
         let turn_result =
             process.block_on(async move { tokio::time::timeout(WAITER_TIMEOUT, turn).await });
         let turn_lost_its_result = matches!(turn_result, Ok(Ok(Err(_))));
@@ -18354,6 +18817,17 @@ mod archive_shutdown_drain_tests {
             "a session task whose runtime stopped has ended with that runtime while the \
              runtime still drops it, before its command receiver goes, as after; the \
              turn's caller lost its result"
+        );
+        assert_eq!(
+            (active_while_dropping, active_once_dropped),
+            (
+                ((Some(true), Some(true)), (true, true)),
+                ((Some(true), Some(true)), (false, false)),
+            ),
+            "a session whose task's runtime stopped inside a turn: its read and its list \
+             entry say active while the runtime still drops the task and once the task is \
+             dropped, as its actor last published; whether its live actor runs a turn, asked \
+             for the one session and for all, says so only while the task is being dropped"
         );
     }
 }

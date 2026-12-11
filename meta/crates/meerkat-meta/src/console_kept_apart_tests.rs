@@ -2781,14 +2781,15 @@ async fn a_member_seated_on_a_stored_session_is_the_member_it_was_built_for() ->
     Ok(())
 }
 
-/// A stored session that is not archived is decided by its stored document
-/// where its served label map names nobody: after a restart, a private
-/// member's session that no member ended is handed out by the resume read
-/// with its member labels, and they name its owner, whether Core's member
-/// history cannot be read, holds no binding of the session, or names nobody
-/// in its newest row.
+/// A stored session that is not archived keeps the labels its member was
+/// built with: after a restart, a private member's session that no member
+/// ended is served with a label map that names its owner, and the resume
+/// read hands out its document with member labels that name the same owner.
+/// The session's own stores name that owner whether Core's member history
+/// cannot be read, holds no binding of the session, or names nobody in its
+/// newest row.
 #[tokio::test]
-async fn a_stored_session_that_is_not_archived_is_decided_by_its_stored_document() -> TestResult {
+async fn a_stored_session_that_is_not_archived_names_its_owner_after_a_restart() -> TestResult {
     const MOB: &str = "kept-apart-seat-on-served-session";
     let state = tempfile::tempdir()?;
     let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
@@ -2826,8 +2827,8 @@ async fn a_stored_session_that_is_not_archived_is_decided_by_its_stored_document
     let served = meerkat_core::service::SessionService::read(service.as_ref(), &session).await?;
     assert_eq!(
         crate::access::private_owner(&served.state.labels),
-        None,
-        "Core serves the session with a label map that names nobody"
+        Some(owner.as_str()),
+        "Core serves the stored session with the labels its member was built with"
     );
     let document =
         match meerkat_mob::MobSessionService::load_session_for_resume(service.as_ref(), &session)

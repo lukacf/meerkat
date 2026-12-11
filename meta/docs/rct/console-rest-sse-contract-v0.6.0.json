@@ -414,7 +414,7 @@
       "routes": "Every route of #/surfaces: the ten of #/surfaces/rest (the blob route among them), the two RPC endpoints and the three streams of #/surfaces/sse. The live WebSocket route is not one of them and answers as before.",
       "request_classes": {
         "no_origin": "The request carries no Origin header: answered as before.",
-        "own_origin": "The Origin's host and port are those of the request's Host header: answered as before.",
+        "own_origin": "The Origin's host and port are those of the request's Host header, where a Host that names no port has the default port of the Origin's scheme: answered as before.",
         "listed_origin": "The Origin equals a listed origin, compared as text with the listed origin in its serialized form (scheme and host in lower case, a default port left out).",
         "unlisted_origin": "Any other Origin, null included: answered as before, with none of the headers below."
       },
@@ -429,7 +429,7 @@
           "Access-Control-Max-Age": "600",
           "Vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
         },
-        "note": "Answered whether access control is on or off: a preflight carries no credential, and no route runs for it."
+        "note": "Answered whether access control is on or off: a preflight carries no credential, and no route runs for it. The headers above are the ones this answer adds: the Allow header a route gives every method it does not serve stays on the answer beside them."
       },
       "answer": {
         "when": "listed_origin, any request that is not a preflight, while access control is on.",

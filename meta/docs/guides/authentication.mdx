@@ -347,9 +347,11 @@ JSON routes, its two RPC endpoints, the blob route and its event streams
   `Access-Control-Allow-Credentials: true` and `Vary: Origin`. The wildcard
   origin is never sent.
 - `authorization` is not among the allowed request headers: a page of a
-  listed origin cannot send a bearer token of its own. Its requests carry
-  what the browser holds for the second gateway, which is the cookie of the
-  sign-in in front of it (below).
+  listed origin cannot send a bearer token in a header, and a write takes
+  one nowhere else. A read or a stream still takes the `auth_token` query
+  parameter from whoever holds a token, as it does for every caller. The
+  requests of the console page carry what the browser holds for the second
+  gateway, which is the cookie of the sign-in in front of it (below).
 
 A request with no `Origin` header, with the gateway's own origin, or with an
 origin that is not listed is answered exactly as before, with none of these

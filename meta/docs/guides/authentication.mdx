@@ -293,8 +293,8 @@ asks each listed gateway, a second gateway, directly from the browser. The
 gateways do not speak to each other, neither learns the other's credentials,
 and a person signs in at each.
 
-A second gateway answers the pages of another origin only for the origins
-its host lists at launch, with `console_allowed_origins`:
+A second gateway lets the pages of another origin read its answers only for
+the origins its host lists at launch, with `console_allowed_origins`:
 
 | Surface | Setting |
 |---------|---------|
@@ -308,7 +308,14 @@ The value is a list of at most 32 origins: `http` or `https`, a host and an
 optional port, with no path (so no trailing slash), query, fragment or
 credentials. A wildcard and `null` are refused, and a value outside the form
 fails the launch. No origin is listed by default, and a gateway that lists
-none answers no request from another origin's page, as before.
+none lets no other origin's page read its answers, as before.
+
+A gateway's own console page needs no listing. A gateway that declares its
+public base URL (`http_public_base_url`) knows that address's page for its
+own, whatever it lists. One that declares none tells its own page by the
+`Host` header alone: behind a front that rewrites that header it cannot tell
+its own page from another's, so do not list its own origin there, or it
+refuses its own page's writes while its access control is off.
 
 Who the caller is, is decided at the second gateway alone, from the
 credential the request itself carries there and by the rules of this page.

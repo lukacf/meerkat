@@ -1599,6 +1599,36 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn emitted_event_schema_matches_committed_artifact() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // repo-cargo names the checkout; Bazel's relative manifest path is
+        // rooted in the workspace runfiles, which carry the artifact as data.
+        let workspace_root = std::env::var_os("MEERKAT_WORKSPACE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("../.."));
+        if manifest_dir.join(".cargo_vcs_info.json").is_file() {
+            eprintln!(
+                "committed schema freshness is repository-only; packaged crate has no artifact"
+            );
+            return;
+        }
+        let committed: serde_json::Value = serde_json::from_slice(
+            &fs::read(workspace_root.join("artifacts/schemas/events.json"))
+                .expect("committed event schema must exist in the checkout or runfiles"),
+        )
+        .expect("committed event schema is JSON");
+        let output_dir = temp_output_dir("event-schema-freshness");
+        emit_all_schemas(&output_dir).expect("emit schemas");
+        let emitted: serde_json::Value =
+            serde_json::from_slice(&fs::read(output_dir.join("events.json")).unwrap()).unwrap();
+        fs::remove_dir_all(&output_dir).unwrap();
+        assert_eq!(
+            emitted, committed,
+            "event schema is stale; run make regen-schemas and commit the artifacts"
+        );
+    }
+
     fn assert_schema_accepts(schema: &serde_json::Value, instance: &serde_json::Value) {
         let validator = jsonschema::validator_for(schema).expect("schema compiles");
         let errors = validator

@@ -679,6 +679,22 @@
         ]
       }
     ],
+    "artifacts/schemas/events.json": [
+      {
+        "package": "meerkat-contracts",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "schema"
+        ],
+        "tests": [
+          "emitted_event_schema_matches_committed_artifact"
+        ],
+        "sources": [
+          "crates/meerkat-contracts/src/emit.rs"
+        ]
+      }
+    ],
     "artifacts/schemas/version.json": [
       {
         "package": "xtask",

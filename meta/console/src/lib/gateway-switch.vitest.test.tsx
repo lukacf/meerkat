@@ -509,6 +509,35 @@ describe("a listed gateway whose access control is off", () => {
     expect(refusedPaths.length).toBeGreaterThan(0);
     expect(refusedPaths.every((path) => path === "/console/timeline/stream"), `refused before the state: ${refusedPaths.join(", ")}`).toBe(true);
   });
+
+  it("leaves in the browser what the browser kept for that gateway: a draft left there is not on the page while the gateway refuses it, and is back when the gateway is shown again", async () => {
+    let off = false;
+    const east = eastGateway();
+    twoGateways(homeGateway(), east);
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (String(input).startsWith(EAST) && off ? refusal() : routed(input, init)))(globalThis.fetch));
+    const DRAFT = "A draft left at the listed gateway";
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    await act(async () => { fireEvent.change(screen.getByTestId("chat-composer:planner"), { target: { value: DRAFT } }); });
+    await settle(900);
+
+    // EAST's access control is switched off: its next answer to the page is the refusal.
+    off = true;
+    act(() => { east.push({ identity: "planner", kind: "state_changed", payload: {} }); });
+    await screen.findByTestId("console-reach-refused", {}, { timeout: 4_000 });
+    expect(screen.queryByDisplayValue(DRAFT)).toBeNull();
+    expect(screen.queryByTestId("chat-composer:planner")).toBeNull();
+
+    // Switched on again, and the person comes back to the tab.
+    off = false;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    await waitFor(() => expect((screen.getByTestId("chat-composer:planner") as HTMLTextAreaElement).value).toBe(DRAFT));
+  });
 });
 
 describe("the look of the page", () => {

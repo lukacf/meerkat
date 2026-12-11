@@ -957,35 +957,6 @@ them.
   the sign-in: a session that runs on it as a model fallback target is
   still held before a request while the renewal is pending.
 
-- A sign-in whose refresh token the token endpoint refuses asks for a new
-  sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
-  credential lifecycle lists as permanent, under an error status and under a
-  success status alike. It is the code GitHub documents for a refresh token
-  that is invalid or expired, with a new sign-in as the remedy; its token
-  endpoint is reported to answer it under a success status. Such a
-  refresh used to be held as temporary: the sign-in stayed due, the same
-  refresh token was sent again at every use, and every turn failed with
-  `llm_auth_error` without saying that a new sign-in was needed. The turn
-  that meets the refusal now fails with the reason `auth_reauth_required`,
-  which names the binding to sign in to, and the refused token is not sent
-  again. A refresh token serves once, so a host can also meet this refusal
-  when another process on the same stored sign-in, which does not share its
-  refresh lock, renewed it first. When the refusal arrives before that
-  process's renewed sign-in is in the credential store, the host takes that
-  sign-in the next time it resolves the stored one and nobody has to sign
-  in: the GitHub Copilot client resolves it at every request, so its next
-  request is served, where such a host used to fail every request as stale
-  until it was restarted. A client that is kept for the session (a ChatGPT,
-  Claude.ai or Google sign-in) asks its lease first and answers
-  `user_reauth_required` until a session is built, as it does for
-  `invalid_grant`. One case is unchanged: when the other process's sign-in
-  is in the store before the refusal arrives, the refusal is not applied
-  and the host's requests fail as stale until it is restarted or a person
-  signs in through it. An MCP server sign-in and a connector sign-in follow
-  the same list: a refresh refused with this code now ends their stored
-  credential, as `invalid_grant` does, where it was tried again at every
-  use.
-
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
@@ -1099,6 +1070,32 @@ them.
   session created with a deferred first turn (`initial_turn: "deferred"`)
   whose first turn fails this way is kept and runs its next turn, where it
   was torn down and the next `turn/start` was answered `session not found`.
+
+- An input is admitted when its session's SQLite runtime store was busy at
+  the moment the admission wrote its rows. Where the write transaction could
+  not begin because another writer held the database for the whole busy
+  wait, nothing was written, yet the session was marked as needing a
+  durability reload (`admission_commit`) and refused every later input until
+  its registration was reloaded. The store now answers that case as a typed
+  fact, `RuntimeStoreError::WriteNotBegun` (a new variant of the
+  non-exhaustive enum, with the backend's answer inside), raised only where
+  the write transaction did not begin, and the admission writes the same
+  rows again in place, with no second authentication of the input: at most
+  twice more, and not once its commit outcome deadline has passed (an
+  attempt that starts as the deadline fires can still run). On the SQLite
+  runtime store an attempt waits up to 60 seconds for the database and the
+  deadline is 120 seconds from the start of the write, so there the
+  admission gets one further attempt. A database that is busy for 60 to 120
+  seconds now admits the input. One that stays busy longer has the
+  admission refused at the deadline: after 120 seconds where it was 60, and
+  with the deadline's retryable refusal and `runtime_admission_deadline`
+  where it was `admission_commit`. As for any admission past its deadline,
+  resubmit the input with the same idempotency key. A store that answers at
+  once gets both further attempts and then marks the session
+  `admission_commit` as before, and every other failed write marks it at
+  once. The driver's other input writes that meet a busy begin fail as
+  before; their reason text now carries `Store write did not begin:` before
+  the store's answer.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -1299,6 +1296,35 @@ them.
   an error status is. This holds for every OAuth token request
   (authorization code and refresh) of every provider. Only the code is kept
   of such an answer.
+
+- A sign-in whose refresh token the token endpoint refuses asks for a new
+  sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
+  credential lifecycle lists as permanent, under an error status and under a
+  success status alike. It is the code GitHub documents for a refresh token
+  that is invalid or expired, with a new sign-in as the remedy; its token
+  endpoint is reported to answer it under a success status. Such a
+  refresh used to be held as temporary: the sign-in stayed due, the same
+  refresh token was sent again at every use, and every turn failed with
+  `llm_auth_error` without saying that a new sign-in was needed. The turn
+  that meets the refusal now fails with the reason `auth_reauth_required`,
+  which names the binding to sign in to, and the refused token is not sent
+  again. A refresh token serves once, so a host can also meet this refusal
+  when another process on the same stored sign-in, which does not share its
+  refresh lock, renewed it first. When the refusal arrives before that
+  process's renewed sign-in is in the credential store, the host takes that
+  sign-in the next time it resolves the stored one and nobody has to sign
+  in: the GitHub Copilot client resolves it at every request, so its next
+  request is served, where such a host used to fail every request as stale
+  until it was restarted. A client that is kept for the session (a ChatGPT,
+  Claude.ai or Google sign-in) asks its lease first and answers
+  `user_reauth_required` until a session is built, as it does for
+  `invalid_grant`. One case is unchanged: when the other process's sign-in
+  is in the store before the refusal arrives, the refusal is not applied
+  and the host's requests fail as stale until it is restarted or a person
+  signs in through it. An MCP server sign-in and a connector sign-in follow
+  the same list: a refresh refused with this code now ends their stored
+  credential, as `invalid_grant` does, where it was tried again at every
+  use.
 
 - Schedules that create a session: the keys a host keeps for itself and the
   realm of the created session are the host's to decide, and a create spec

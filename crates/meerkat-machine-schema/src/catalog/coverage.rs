@@ -634,6 +634,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ResolveLiveContextAppendAmbiguousRevokedRunning",
                     ]),
                 ),
+                machine_anchor(
+                    "meerkat_live_turn_start_over_a_held_turn",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs",
+                    "the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
+                        ])
+                        .effects(&["LiveHeldProviderTurnAbandoned"]),
+                ),
             ],
             &[
                 scenario(

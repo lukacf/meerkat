@@ -13812,28 +13812,66 @@ fn the_acceptors_member_id_is_a_name_by_the_name_rule_and_a_member_id_as_written
 
 /// What the door and a member's offer tool do to an acceptor before Core
 /// reads it ([`crate::rpc::work_order_methods::acceptor_by_member_id`]):
-/// a local key of a mob member that carries a name is written with the
-/// member id, and nothing else is touched.
+/// a local agent key that names a member is written with the member id,
+/// and nothing else is touched. Two spellings name a member: a key of the
+/// mob's agent form whose member part is a name, in the mob the key names,
+/// and an agent key that holds a name alone, in the mob of the surface.
 #[test]
-fn the_acceptors_member_id_is_written_into_a_mob_members_local_key_and_nowhere_else() {
-    use crate::rpc::work_order_methods::acceptor_by_member_id as named;
+fn the_acceptors_member_id_is_written_into_an_agent_key_that_names_a_member_and_nowhere_else() {
+    use crate::rpc::work_order_methods::acceptor_by_member_id;
     let mob = MobId::from("orders");
+    let named = |acceptor: &Value| acceptor_by_member_id(Some(&mob), acceptor);
     let local = |key: WorkOwnerKey| {
         serde_json::to_value(WorkOrderDesignation::local(key)).expect("the designation in JSON")
     };
+    let alone = |id: &str| local(WorkOwnerKey::agent(id).expect("an agent key"));
 
     assert_eq!(
         named(&local(member_key(&mob, NAMED))),
         Some(local(member_key(&mob, SEATED_AS))),
         "a key that carries the name is the member's own key"
     );
-    // Nothing changes where the key holds a member id, a principal, or
-    // another kind of party, and where the acceptor is no designation.
+    // A member's key keeps its mob, whatever the surface's.
+    let vault = MobId::from("orders-vault");
+    assert_eq!(
+        named(&local(member_key(&vault, NAMED))),
+        Some(local(member_key(&vault, SEATED_AS))),
+        "a member's key of another mob names a member of that mob"
+    );
+    // An agent key that holds a name alone is the key of the member of the
+    // surface's mob that its id names: a name by the name rule, and a text
+    // in the reserved member id form as a member id as written.
+    for (held, seated_as) in [
+        (NAMED, SEATED_AS),
+        (SEATED_AS, SEATED_AS),
+        ("clerk", "clerk"),
+        ("mk--desk-7", "mk--desk-7"),
+    ] {
+        assert_eq!(
+            named(&alone(held)),
+            Some(local(member_key(&mob, seated_as))),
+            "an agent key that holds {held} alone"
+        );
+    }
+    // A surface that states no mob reads a member's key, which names its
+    // own mob, and leaves an agent key that holds a name alone as written.
+    assert_eq!(
+        acceptor_by_member_id(None, &local(member_key(&mob, NAMED))),
+        Some(local(member_key(&mob, SEATED_AS)))
+    );
+    assert_eq!(acceptor_by_member_id(None, &alone(NAMED)), None);
+    // Nothing changes where the key holds a member id, a principal, a key
+    // of another kind or an agent key whose id forms no member key, where
+    // the acceptor is another kind of party, and where it is no designation.
     for unchanged in [
         local(member_key(&mob, SEATED_AS)),
         local(member_key(&mob, "clerk")),
         local(member_key(&mob, "mk--desk-7")),
         local(WorkOwnerKey::principal("host").expect("a principal's key")),
+        local(WorkOwnerKey::principal(NAMED).expect("a principal's key")),
+        local(WorkOwnerKey::label(NAMED).expect("a label's key")),
+        alone("teams/night"),
+        alone("mob/orders"),
         json!({ "kind": "counterpart", "exchange": "pair-1", "party_ref": NAMED }),
         json!({ "kind": "member", "member": NAMED }),
         json!(NAMED),

@@ -727,6 +727,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   error), the designations of the register tools (`to`, `participant`,
   `decider`), and the targets of `workgraph_attention_reassign` and
   `workgraph_policy_escalate`.
+- A work order offered to an agent key that holds a member's name alone
+  reaches that member. Core's own designation of an acceptor
+  (`{kind: "local", key}`) takes any owner key, and an agent key with no mob
+  before its id (`{"kind": "agent", "id": "team:alice"}`) is the key a
+  member writes as the `owner` of an item it claims as itself. As the
+  acceptor of an order such a key named nobody. 0.9.21 and 0.9.22 answered
+  the offer `committed` and stored the order under that key with no seat,
+  and no caller can act as that party: the member the name names found
+  nothing pending, read `order_not_found` for the order's id, and could
+  neither accept nor decline it. Only the offerer and an operator could read
+  the order, and only the offerer could end it. The order door
+  (`meta/workgraph/orders/offer`) and a member's own `workgraph_order_offer`
+  now read such a key as the member of their mob that its id names, before
+  the offer is decided: a name by the name rule, and a string that begins
+  with `mk--` as a member id. A member's tool reads the key in the member's
+  own mob. The order is stored under the member's own key, with its seat,
+  and the member finds it pending and can accept it. So an offer that was
+  answered `committed` and reached nobody now reaches the member, or is
+  answered as any offer to that member is: a name no member holds and a
+  member with no seat are answered `authority_not_live`, and a member
+  private to a person is refused as by its own key. Two keys are stored as
+  written, as before: an agent key whose id holds a slash and has not the
+  form `mob/<mob_id>/agent/<member_id>`, which names no member, and a key
+  of any other kind (a person's key of kind `principal` is still an
+  acceptor with no seat). An order offered to such a key before this
+  release stays `offered` until its offerer withdraws it: `orders/list`
+  with `all: true` shows it to an operator, as an order whose acceptor has
+  no `seat` and whose key is no member's.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's

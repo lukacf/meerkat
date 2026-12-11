@@ -599,12 +599,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - built a mob that a member's session created, when it loaded one, as the
     mob of a launch that speaks, whose actor reconciled an identity intent
     left in the child's store and wrote a status row for it;
+  - removed the files of an empty mob store, where the launch runs over a
+    declared store, the store configuration of a gateway;
   - and started the forked-participant sweeper and the sweep over the
-    dormant mob stores, whose loads remove an empty store's files, tear down
-    a child mob whose owner session is archived and finish a destroy a mob's
-    history left open (the first four by rows over a candidate launch that
-    fail without this change; these by the source and by Core's rows of a
-    state nobody told).
+    dormant mob stores, whose loads also tear down a child mob whose owner
+    session is archived and finish a destroy a mob's history left open
+    (each of the first five by a row over a candidate launch that fails
+    without the part of this change that holds it; these by the source and
+    by Core's rows of a state nobody told).
 
   A candidate launch now tells its mob tools that it does not speak
   (`MobMcpState::set_composition_authority`, new in Meerkat). They start

@@ -52469,6 +52469,60 @@ mod tests {
         );
     }
 
+    /// A turn that ended because its credential needs a new sign-in answers
+    /// the provider failure code of a failed LLM turn, whichever auth reason
+    /// its turn error carries: the reason that names the binding answers
+    /// the code the unit auth reason answers, and reaches the caller as
+    /// `data.error.reason` unchanged.
+    #[test]
+    fn a_failed_turn_that_needs_a_new_sign_in_keeps_the_provider_failure_code() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let session_id = SessionId::new();
+        let answer_for = |reason: AgentErrorReason| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                "the failure's sentence",
+            );
+            turn_error.provider = Some("openai".to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(reason);
+            completion_outcome_to_rpc_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: "LLM failure terminal turn".into(),
+                    error: turn_error,
+                },
+                &session_id,
+            )
+            .expect_err("a failed turn maps to an RPC error")
+        };
+        let named = AgentErrorReason::AuthReauthRequired {
+            binding_key: "global/copilot_openai".to_string(),
+            message: "provider authentication failed: provider=openai \
+                      kind=user_reauth_required binding=global/copilot_openai"
+                .to_string(),
+        };
+
+        let unit = answer_for(AgentErrorReason::LlmAuthError);
+        let answer = answer_for(named.clone());
+        assert_eq!(
+            (unit.code, answer.code),
+            (error::PROVIDER_ERROR, error::PROVIDER_ERROR),
+            "the code stays the provider failure's"
+        );
+        let data = answer.data.expect("a failed turn carries its turn error");
+        assert_eq!(data["error"]["kind"], "llm_failure");
+        assert_eq!(
+            data["error"]["reason"],
+            serde_json::to_value(&named).expect("the reason serializes")
+        );
+        assert_eq!(
+            data["error"]["reason"]["reason_type"],
+            "auth_reauth_required"
+        );
+    }
+
     /// A turn abandoned because its session's build refused the scoped tool
     /// grant gate carries the typed refusal as its error's reason, and answers
     /// exactly what the session error path answers for it: invalid params

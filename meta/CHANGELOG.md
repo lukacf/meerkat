@@ -451,9 +451,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the gateway logs a warning.
   An owed removal is tried again by the next `meta/compact_member` for the
   identity, and also at the member's next delivery through the gateway
-  (`meta/send`, `meta/dispatch`), while the member holds no work: a
-  delivery that finds the member in a run asks for nothing, and no run is
-  ended for a removal. A try the host refuses leaves the member on its seat
+  (`meta/send`, `meta/dispatch`, a schedule's fire, a Console message; a
+  wake that delivers nothing does not try), while the member holds no
+  work: a delivery that finds the member in a run, or waiting after its
+  run for a job or a background operation, asks for nothing, and no run
+  and no wait is ended for a removal. A delivery the gateway refuses for
+  its expected alias or spec digest tries nothing, and one delivery tries
+  once. The delivery that makes the removal wakes the member's successor
+  and pays that start; a wake that fails refuses it. A try the host
+  refuses leaves the member on its seat
   with the threshold and is made again at the next delivery. Only a removal
   that leaves the member seated throughout is made at a delivery. A member
   that would have to be retired first (the four kinds above, and a member

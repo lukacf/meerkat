@@ -2478,13 +2478,14 @@ export function ChatPane({
       // Turn previews cap their width to the pane. The pane is deliberately
       // not a size container (see .conv__head-frame), so publish its width.
       nav.style.setProperty("--conv-pane-inline-size", `${paneBounds.width}px`);
-      // The rail's height is what its two offsets leave of the pane: it has
-      // no padding and no border. It is worked out here and not observed on
-      // the rail, which this callback itself resizes after the frame's
-      // layout: where the transcript alone had changed height (the pane
-      // kept its size), that observation could not be delivered in the same
-      // frame, and the browser reported a resize observer loop for it. Where
-      // nothing is laid out (jsdom) the height stays unmeasured.
+      // The rail's height is what its two offsets leave of the pane: the
+      // rail has no padding and no border, and the pane (`.conv`) no border.
+      // It is worked out here and not observed on the rail, which this
+      // callback itself resizes after the frame's layout: where the
+      // transcript alone had changed height (the pane kept its size), that
+      // observation could not be delivered in the same frame, and the
+      // browser reported a resize observer loop for it. Where nothing is
+      // laid out (jsdom) the height stays unmeasured.
       if (paneBounds.height <= 0) return;
       const height = Math.max(0, paneBounds.height - top - bottom);
       setRailHeight((current) => (current === height ? current : height));

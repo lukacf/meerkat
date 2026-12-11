@@ -235,7 +235,8 @@ def _envelope(
 
 
 #: The label a display group is kept under. The Console lists an agent
-#: under it. It is display only and gives no authority.
+#: under it. It is display only: a host whose access rules select agents by
+#: this label reads a display group as an access attribute too.
 DISPLAY_GROUP_LABEL = "group"
 
 
@@ -263,13 +264,14 @@ def _labels_with_display_group(
     labels: Mapping[str, str] | None, display_group: Any, where: str
 ) -> dict[str, str]:
     """``labels`` with the display group under its label. A ``group`` label
-    of another value beside the field is refused: name the group once."""
+    that names another group beside the field is refused: name the group
+    once. The label is compared trimmed, as the field is sent."""
     merged = dict(labels or {})
     if display_group is None:
         return merged
     group = _display_group(display_group, where)
     named = merged.get(DISPLAY_GROUP_LABEL)
-    if named is not None and named != group:
+    if named is not None and not (isinstance(named, str) and named.strip(_OUTER_SPACE) == group):
         raise ValueError(
             f"{where} and the label {DISPLAY_GROUP_LABEL!r} name two display groups; name one"
         )
@@ -294,8 +296,9 @@ class AgentSpec:
     The last two are the members and values of a roster row, with the same
     meaning. ``display_group`` is the group the Console lists the agent
     under, whatever its profile is called: it is the label ``group``,
-    trimmed and not empty, display only and never authority. Name the group
-    by this member or by that label, not by both with two values.
+    trimmed and not empty, and display only (a host whose access rules
+    select agents by that label reads it as an access attribute too). Name
+    the group by this member or by that label, not by both with two values.
     """
 
     name: str
@@ -379,9 +382,9 @@ class AgentSet:
     (:class:`AgentSpec`); an update sets a runtime mode and cannot return
     the agent to its profile's. ``display_group`` sets the group the
     Console lists the agent under (the label ``group``, as on a create);
-    ``clear_display_group`` removes it, and the agent is listed by its
-    profile again. Set it or clear it, not both, and do not name the label
-    ``group`` beside either with another meaning.
+    ``clear_display_group`` removes it, and the agent is listed as one
+    without a display group again. Set it or clear it, not both, and do not
+    name the label ``group`` beside either with another meaning.
     """
 
     display_name: str | None = None
@@ -979,10 +982,13 @@ class AgentRecord(AgentSummary):
     @property
     def display_group(self) -> str | None:
         """The group the Console lists the agent under, as a create or an
-        update named it: its label ``group``. ``None`` where the agent
-        carries none and is listed by its profile."""
+        update named it: its label ``group``, trimmed. ``None`` where the
+        agent carries none, or one that is empty once trimmed, which the
+        Console reads as no display group too."""
         group = self.labels.get(DISPLAY_GROUP_LABEL)
-        return group if isinstance(group, str) else None
+        if not isinstance(group, str):
+            return None
+        return group.strip(_OUTER_SPACE) or None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentRecord:

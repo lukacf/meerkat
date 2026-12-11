@@ -2,10 +2,9 @@
  * An agent's display group: one member in the SDK, the label `group` on the
  * wire.
  *
- * The Console lists an agent under its label `group` and, where it has
- * none, under its profile. `displayGroup` names that label on a create and
- * on an update, with one rule for its value; an agent's record reads it
- * back. Nothing here starts a gateway.
+ * The Console lists an agent under its label `group`. `displayGroup` names
+ * that label on a create and on an update, with one rule for its value; an
+ * agent's record reads it back. Nothing here starts a gateway.
  */
 
 import { describe, it } from "node:test";
@@ -18,6 +17,7 @@ import {
   updateAgentParams,
 } from "../src/identities.js";
 import type { AgentSet, AgentSpec } from "../src/identities.js";
+import * as sdk from "../src/index.js";
 
 const DIGEST = `sha256:${"a".repeat(64)}`;
 
@@ -58,8 +58,9 @@ function refused(build: () => unknown, sentence: string): void {
 }
 
 describe("identity family: an agent's display group", () => {
-  it("is the label group", () => {
+  it("is the label group, and the package exports its name", () => {
     assert.equal(DISPLAY_GROUP_LABEL, "group");
+    assert.equal(sdk.DISPLAY_GROUP_LABEL, DISPLAY_GROUP_LABEL);
   });
 
   it("a create writes the display group as its label", () => {
@@ -88,6 +89,8 @@ describe("identity family: an agent's display group", () => {
   const noGroupNames: [string, unknown, string][] = [
     ["a number", 7, "displayGroup is a text"],
     ["a list", ["Research"], "displayGroup is a text"],
+    // Left out is unset; null is a value, and no text.
+    ["null", null, "displayGroup is a text"],
     ["empty", "", "displayGroup is not empty"],
     ["spaces alone", " \t\n", "displayGroup is not empty"],
     ["bell", "Re\u0007search", "displayGroup holds no control character"],
@@ -106,12 +109,17 @@ describe("identity family: an agent's display group", () => {
   it("the member and the label name one group or are refused", () => {
     const two = "displayGroup and the label 'group' name two display groups; name one";
     refused(() => spec({ displayGroup: "Coordinators", labels: { group: "Specialists" } }), two);
-    // The label is sent as it is written, so a label with spaces around it is another value.
-    refused(() => spec({ displayGroup: "Coordinators", labels: { group: " Coordinators " } }), two);
     refused(
       () => set({ displayGroup: "Coordinators", labels: { group: "Specialists" } }),
       `set.${two}`,
     );
+    // A label that names no group at all is another value too: empty, or no text.
+    for (const label of ["", " \t", 7]) {
+      refused(
+        () => spec({ displayGroup: "Coordinators", labels: { group: label as string } }),
+        two,
+      );
+    }
     // The same value twice is one group.
     assert.deepEqual(
       spec({ displayGroup: " Coordinators ", labels: { group: "Coordinators" } }).labels,
@@ -120,6 +128,23 @@ describe("identity family: an agent's display group", () => {
     assert.deepEqual(set({ displayGroup: "Coordinators", labels: { group: "Coordinators" } }), {
       labels: { group: "Coordinators" },
     });
+    // The label is compared trimmed, as the member is sent, and the member's value is written.
+    assert.deepEqual(
+      spec({ displayGroup: "Coordinators", labels: { group: " Coordinators\n" } }).labels,
+      { group: "Coordinators" },
+    );
+    assert.deepEqual(
+      spec({ displayGroup: " Coordinators ", labels: { group: " Coordinators " } }).labels,
+      { group: "Coordinators" },
+    );
+    assert.deepEqual(set({ displayGroup: "Coordinators", labels: { group: "\tCoordinators" } }), {
+      labels: { group: "Coordinators" },
+    });
+    // Without the member the label goes as it is written.
+    assert.deepEqual(spec({ labels: { group: " Coordinators " } }).labels, {
+      group: " Coordinators ",
+    });
+    assert.deepEqual(spec({ labels: { group: "" } }).labels, { group: "" });
   });
 
   it("an update sets the display group as its label", () => {
@@ -170,15 +195,21 @@ describe("identity family: an agent's display group", () => {
 
   it("an agent's record reads its display group back", () => {
     assert.equal(record({ group: "Field", team: "north" }).displayGroup, "Field");
-    // Absent where the agent carries no such label: it is listed by its profile.
+    // Absent where the agent carries no such label.
     assert.equal("displayGroup" in record({ team: "north" }), false);
     assert.equal("displayGroup" in record(), false);
     // A label that is no text is no label, as before, and so no group.
     assert.equal("displayGroup" in record({ group: 7 }), false);
-    // The labels themselves are read as before.
+    // A label written raw is read trimmed, and one that is empty then is no display group.
+    assert.equal(record({ group: " Field\n" }).displayGroup, "Field");
+    assert.equal("displayGroup" in record({ group: "" }), false);
+    assert.equal("displayGroup" in record({ group: " \t" }), false);
+    // The labels themselves are read as before, as they are stored.
     assert.deepEqual(record({ group: "Field", team: "north" }).labels, {
       group: "Field",
       team: "north",
     });
+    assert.deepEqual(record({ group: " Field\n" }).labels, { group: " Field\n" });
+    assert.deepEqual(record({ group: "" }).labels, { group: "" });
   });
 });

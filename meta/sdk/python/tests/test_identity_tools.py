@@ -854,6 +854,7 @@ async def test_an_update_of_an_agent_that_holds_a_choice_leaves_the_choice():
             profile="senior-researcher",
             addressability="internal_only",
             runtime_mode_override="turn_driven",
+            display_group="Archive",
         ),
         peers_add=["librarian"],
         peers_remove=["editor"],
@@ -871,10 +872,11 @@ async def test_an_update_of_an_agent_that_holds_a_choice_leaves_the_choice():
         assert "tool_overrides" not in params["set"]
         assert "tool_overrides" not in json.dumps(params)
     # Every member the SDK's update can set was given: the set below is the
-    # whole of what it writes into ``set``.
-    assert sorted(updates[0]["set"]) == sorted(
-        field.name for field in dataclasses.fields(AgentSet)
-    )
+    # whole of what it writes into ``set``. The display group has no member
+    # of its own there: it is set, and cleared, as the label ``group``.
+    members = {field.name for field in dataclasses.fields(AgentSet)}
+    assert sorted(updates[0]["set"]) == sorted(members - {"display_group", "clear_display_group"})
+    assert updates[0]["set"]["labels"] == {"area": "archives", "group": "Archive"}
     assert updates[1]["set"] == {}
 
 

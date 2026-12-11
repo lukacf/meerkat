@@ -1,9 +1,8 @@
 """An agent's display group: one member in the SDK, the label ``group`` on the wire.
 
-The Console lists an agent under its label ``group`` and, where it has
-none, under its profile. ``display_group`` names that label on a create and
-on an update, with one rule for its value; an agent's record reads it back.
-Nothing here starts a gateway.
+The Console lists an agent under its label ``group``. ``display_group``
+names that label on a create and on an update, with one rule for its value;
+an agent's record reads it back. Nothing here starts a gateway.
 """
 
 import pytest
@@ -72,18 +71,29 @@ def test_the_member_and_the_label_name_one_group_or_are_refused():
     with pytest.raises(ValueError) as refused:
         spec(display_group="Coordinators", labels={"group": "Specialists"})
     assert str(refused.value) == two
-    # The label is sent as it is written, so a label with spaces around it is another value.
-    with pytest.raises(ValueError) as refused:
-        spec(display_group="Coordinators", labels={"group": " Coordinators "})
-    assert str(refused.value) == two
     with pytest.raises(ValueError) as refused:
         AgentSet(display_group="Coordinators", labels={"group": "Specialists"}).to_dict()
     assert str(refused.value) == "set." + two
+    # A label that names no group at all is another value too: empty, or no text.
+    for label in ("", " \t", 7):
+        with pytest.raises(ValueError) as refused:
+            spec(display_group="Coordinators", labels={"group": label})
+        assert str(refused.value) == two
     # The same value twice is one group.
     assert spec(display_group=" Coordinators ", labels={"group": "Coordinators"})["labels"] == {
         "group": "Coordinators"}
     assert AgentSet(display_group="Coordinators", labels={"group": "Coordinators"}).to_dict() == {
         "labels": {"group": "Coordinators"}}
+    # The label is compared trimmed, as the member is sent, and the member's value is written.
+    assert spec(display_group="Coordinators", labels={"group": " Coordinators\n"})["labels"] == {
+        "group": "Coordinators"}
+    assert spec(display_group=" Coordinators ", labels={"group": " Coordinators "})["labels"] == {
+        "group": "Coordinators"}
+    assert AgentSet(display_group="Coordinators", labels={"group": "\tCoordinators"}).to_dict() == {
+        "labels": {"group": "Coordinators"}}
+    # Without the member the label goes as it is written.
+    assert spec(labels={"group": " Coordinators "})["labels"] == {"group": " Coordinators "}
+    assert spec(labels={"group": ""})["labels"] == {"group": ""}
 
 
 def test_an_update_sets_the_display_group_as_its_label():
@@ -122,8 +132,16 @@ def test_an_update_that_sets_and_removes_the_group_at_once_is_refused(members, s
 
 def test_an_agents_record_reads_its_display_group_back():
     assert record({"group": "Field", "team": "north"}).display_group == "Field"
-    # Absent where the agent carries no such label: it is listed by its profile.
+    # Absent where the agent carries no such label.
     assert record({"team": "north"}).display_group is None
     assert record().display_group is None
-    # The labels themselves are read as before.
+    # A label that is no text names no group.
+    assert record({"group": 7}).display_group is None
+    # A label written raw is read trimmed, and one that is empty then is no display group.
+    assert record({"group": " Field\n"}).display_group == "Field"
+    assert record({"group": ""}).display_group is None
+    assert record({"group": " \t"}).display_group is None
+    # The labels themselves are read as before, as they are stored.
     assert dict(record({"group": "Field", "team": "north"}).labels) == {"group": "Field", "team": "north"}
+    assert dict(record({"group": " Field\n"}).labels) == {"group": " Field\n"}
+    assert dict(record({"group": ""}).labels) == {"group": ""}

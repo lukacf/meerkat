@@ -190,9 +190,10 @@ export interface AgentSpec {
   runtimeModeOverride?: AgentRuntimeMode;
   /**
    * The group the Console lists the agent under, whatever its profile is
-   * called. It is the label `group`, trimmed and not empty; display only,
-   * never authority. Name the group by this member or by that label, not
-   * by both with two values.
+   * called. It is the label `group`, trimmed and not empty, and display
+   * only (a host whose access rules select agents by that label reads it
+   * as an access attribute too). Name the group by this member or by that
+   * label, not by both with two values.
    */
   displayGroup?: string;
 }
@@ -234,13 +235,17 @@ export interface AgentSet {
    */
   displayGroup?: string;
   /**
-   * Removes the display group: the agent is listed by its profile again.
-   * Set the group or clear it, not both.
+   * Removes the display group: the agent is listed as one without a
+   * display group again. Set the group or clear it, not both.
    */
   clearDisplayGroup?: boolean;
 }
 
-/** The label a display group is kept under. Display only; it gives no authority. */
+/**
+ * The label a display group is kept under. Display only: a host whose
+ * access rules select agents by this label reads a display group as an
+ * access attribute too.
+ */
 export const DISPLAY_GROUP_LABEL = "group";
 
 const CONTROL_CHARACTER = /\p{Cc}/u;
@@ -262,8 +267,9 @@ function displayGroupValue(value: unknown, where: string): string {
 }
 
 /**
- * `labels` with the display group under its label. A `group` label of
- * another value beside the member is refused: name the group once.
+ * `labels` with the display group under its label. A `group` label that
+ * names another group beside the member is refused: name the group once.
+ * The label is compared trimmed, as the member is sent.
  */
 function labelsWithDisplayGroup(
   labels: Readonly<Record<string, string>> | undefined,
@@ -273,8 +279,8 @@ function labelsWithDisplayGroup(
   const merged: Record<string, string> = { ...(labels ?? {}) };
   if (displayGroup === undefined) return merged;
   const group = displayGroupValue(displayGroup, where);
-  const named = merged[DISPLAY_GROUP_LABEL];
-  if (named !== undefined && named !== group) {
+  const named: unknown = merged[DISPLAY_GROUP_LABEL];
+  if (named !== undefined && !(typeof named === "string" && named.replace(OUTER_SPACE, "") === group)) {
     throw new TypeError(
       `${where} and the label '${DISPLAY_GROUP_LABEL}' name two display groups; name one`,
     );
@@ -932,8 +938,9 @@ export interface AgentRecord extends AgentSummary {
   readonly peers: readonly string[];
   /**
    * The group the Console lists the agent under, as a create or an update
-   * named it: its label `group`. Absent where the agent carries none and
-   * is listed by its profile.
+   * named it: its label `group`, trimmed. Absent where the agent carries
+   * none, or one that is empty once trimmed, which the Console reads as no
+   * display group too.
    */
   readonly displayGroup?: string;
 }
@@ -948,14 +955,14 @@ export function parseAgentRecord(raw: unknown): AgentRecord {
       if (typeof value === "string") labels[key] = value;
     }
   }
-  const displayGroup = labels[DISPLAY_GROUP_LABEL];
+  const displayGroup = (labels[DISPLAY_GROUP_LABEL] ?? "").replace(OUTER_SPACE, "");
   return {
     ...parseAgentSummaryOf(data, what),
     instructions: strings(data.instructions),
     context: data.context ?? null,
     labels,
     peers: strings(data.peers),
-    ...(displayGroup !== undefined ? { displayGroup } : {}),
+    ...(displayGroup.length > 0 ? { displayGroup } : {}),
   };
 }
 

@@ -717,7 +717,9 @@ impl AppState {
             )
             .await?;
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head
@@ -14282,6 +14284,32 @@ mod tests {
         // runtime_adapter is always present (non-optional)
     }
 
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state was loaded for: the
+    /// schedule service states it, and it is the realm this host's schedule
+    /// session host builds a session in when a create spec names none
+    /// (`scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none`).
+    /// The service is the one the host's persistence gives. It commissions
+    /// its schedules for no agent: this host starts on no governed realm
+    /// (`rest_startup_refuses_a_governed_realm`), and every other realm's
+    /// service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_was_loaded_for() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm.clone()),
+            "the schedule service states the realm the state was loaded for"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
+    }
+
     /// A pre-0.8.37 `[model_fallback] enabled = true` document (no chain)
     /// loads with fallback disabled instead of refusing startup, and loading
     /// never rewrites it. Writes stay strict
@@ -23639,6 +23667,80 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         assert_eq!(payload["details"]["error"], turn_error_json);
         assert_eq!(payload["details"]["session_created"], json!(true));
         assert_eq!(payload["details"]["resumable"], json!(true));
+    }
+
+    /// A running session's turn that ended because its credential needs a
+    /// new sign-in keeps the failed turn's answer (HTTP 500, `TURN_ABANDONED`)
+    /// and hands its turn error on unchanged: the reason names the binding
+    /// to sign in to. So does the first turn of the request that created the
+    /// session (`SESSION_CREATED_WITH_TURN_FAILURE`), in both places that
+    /// answer carries the turn error. The answers for the bare
+    /// `llm_auth_error` are pinned by the row above: the two rows together
+    /// say that nothing but the reason differs.
+    #[tokio::test]
+    async fn a_failed_turn_that_needs_a_new_sign_in_names_the_binding_in_its_details() {
+        let session_id = SessionId::new();
+        let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
+        let reason = json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": "global/copilot_openai",
+            "message": "provider authentication failed: provider=openai \
+                        kind=user_reauth_required binding=global/copilot_openai",
+        });
+        let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::LlmFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "the failure's sentence",
+        );
+        turn_error.provider = Some("openai".to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason =
+            Some(serde_json::from_value(reason.clone()).expect("the reason is a released one"));
+
+        let failed = completion_outcome_to_api_result(
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: "LLM failure terminal turn".to_string(),
+                error: turn_error.clone(),
+            },
+            &session_id,
+            &realm,
+            false,
+        )
+        .expect_err("a failed turn is an API error");
+        let (status, payload) = api_error_status_and_payload(failed).await;
+        println!("REST, a running turn that needs a new sign-in: {status} {payload}");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(payload["code"], json!("TURN_ABANDONED"));
+        assert_eq!(payload["details"], json!({ "error": turn_error }));
+        assert_eq!(payload["details"]["error"]["kind"], json!("llm_failure"));
+        assert_eq!(payload["details"]["error"]["reason"], reason);
+
+        // The first turn of the request that created the session.
+        let first_turn = completion_outcome_to_api_result(
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: "LLM failure terminal turn".to_string(),
+                error: turn_error,
+            },
+            &session_id,
+            &realm,
+            true,
+        )
+        .expect_err("a failed first turn is an API error");
+        let (status, payload) = api_error_status_and_payload(first_turn).await;
+        println!(
+            "REST, a created session's first turn that needs a new sign-in: {status} {payload}"
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(payload["code"], json!("SESSION_CREATED_WITH_TURN_FAILURE"));
+        assert_eq!(
+            payload["details"]["turn_error_code"],
+            json!("TURN_ABANDONED")
+        );
+        assert_eq!(payload["details"]["error"]["reason"], reason);
+        assert_eq!(
+            payload["details"]["turn_error_details"]["error"]["reason"],
+            reason
+        );
     }
 
     #[test]

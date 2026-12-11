@@ -8,6 +8,8 @@ use std::fs;
 
 use super::*;
 #[cfg(feature = "machine-authority")]
+use meerkat_machine_codegen::render_composition_ci_cfg;
+#[cfg(feature = "machine-authority")]
 use meerkat_machine_schema::{
     EnumSchema, InitSchema, MachineSchema, RustBinding, SemanticCoverageEntry, StateSchema,
     TransitionSchema, VariantSchema,
@@ -2515,12 +2517,18 @@ fn mob_kickoff_exclusivity_tlc_controls() {
 #[cfg(feature = "machine-authority")]
 #[test]
 fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
-    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
-    let model = render_machine_semantic_model(&schema).expect("model");
-    let companion = render_machine_exclusivity_model(&schema).expect("companion");
-    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    // Coverage helpers inspect the shared transition source; emitted model
+    // bytes come from the explicitly typed canonical projection.
+    let typed = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let rendered = meerkat_machine_codegen::render_typed_machine_artifacts(&typed)
+        .expect("typed canonical artifacts");
+    let projection = typed_projections::TypedCoverage::from_rendered(&typed, &rendered)
+        .expect("same typed render supplies coverage names");
+    let model = rendered.verification.model;
+    let companion = rendered.verification.exclusivity_model;
+    let config = rendered.verification.exclusivity_ci_cfg;
     let (witness, witness_config) =
-        meerkat_rotation_profile(&schema, &model, &companion, &config).expect("profile");
+        meerkat_rotation_profile(&projection, &model, &companion, &config).expect("profile");
     let (original_prefix, original_next) = companion
         .split_once("\nExclusivityNext ==\n")
         .expect("Next");
@@ -2555,7 +2563,7 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
         "original invariants and all other config survive"
     );
     assert!(witness.contains("DeepStateConstraint /\\ model_step_count <= 6"));
-    let deep = render_machine_exclusivity_cfg(&schema, true).expect("Deep config");
+    let deep = rendered.verification.exclusivity_deep_cfg;
     for (domain, sample) in [
         ("StringValues", "sessionid_1"),
         ("SessionIdValues", "sessionid_1"),
@@ -2588,24 +2596,29 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
         "  CiStateConstraint\n",
     ] {
         assert!(
-            meerkat_rotation_profile(&schema, &model, &companion, &config.replace(anchor, ""))
+            meerkat_rotation_profile(&projection, &model, &companion, &config.replace(anchor, ""))
                 .is_err()
         );
         assert!(
-            meerkat_rotation_profile(&schema, &model, &companion, &format!("{config}{anchor}"))
-                .is_err()
+            meerkat_rotation_profile(
+                &projection,
+                &model,
+                &companion,
+                &format!("{config}{anchor}")
+            )
+            .is_err()
         );
     }
     assert!(
         meerkat_rotation_profile(
-            &schema,
+            &projection,
             &model,
             &format!("{companion}\nExclusivityRotationWitnessStateConstraint == TRUE\n"),
             &config
         )
         .is_err()
     );
-    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let wrappers = machine_exclusivity_transition_names(&projection).expect("wrappers");
     let selected = meerkat_rotation_witness_actions()
         .iter()
         .map(|action| wrappers[action].clone())
@@ -2640,7 +2653,7 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
                 })
                 .collect(),
         };
-        let error = ensure_meerkat_rotation_witness_coverage(&schema, &coverage)
+        let error = ensure_meerkat_rotation_witness_coverage(&projection, &coverage)
             .expect_err("every named successor required");
         assert!(format!("{error:#}").contains(missing));
     }
@@ -2657,15 +2670,22 @@ fn meerkat_rotation_witness_tlc_controls() {
     }
     let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
     let baseline = read_exclusivity_baseline(&repo_root().expect("root")).expect("baseline");
-    let model = render_machine_semantic_model(&schema).expect("model");
-    let companion = render_machine_exclusivity_model(&schema).expect("companion");
-    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    // Coverage helpers inspect the shared transition source; emitted model
+    // bytes come from the explicitly typed canonical projection.
+    let typed = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let rendered = meerkat_machine_codegen::render_typed_machine_artifacts(&typed)
+        .expect("typed canonical artifacts");
+    let projection = typed_projections::TypedCoverage::from_rendered(&typed, &rendered)
+        .expect("same typed render supplies coverage names");
+    let model = rendered.verification.model;
+    let companion = rendered.verification.exclusivity_model;
+    let config = rendered.verification.exclusivity_ci_cfg;
     let dir = tempfile::tempdir().expect("rotation controls");
     fs::write(dir.path().join("model.tla"), &model).expect("model");
     fs::write(dir.path().join("exclusivity.tla"), &companion).expect("companion");
     fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
     let budget = TlcRunBudget::resolve(Some(4), Some(180)).expect("budget");
-    let positive = run_meerkat_rotation_witness(dir.path(), &schema, budget);
+    let positive = run_meerkat_rotation_witness(dir.path(), &projection, budget);
     assert!(
         positive.result.is_ok(),
         "{}\n{:?}",
@@ -2676,7 +2696,7 @@ fn meerkat_rotation_witness_tlc_controls() {
         .result
         .expect("production witness succeeds")
         .expect("counters");
-    credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
+    credit_machine_exclusivity_coverage(&projection, &mut coverage).expect("checked coverage");
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     // Pin this witness's coverage, not the unrelated baseline pairs that
     // shrink as other guards are proved exclusive. Report those below.
@@ -2687,7 +2707,7 @@ fn meerkat_rotation_witness_tlc_controls() {
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
-        meerkat_rotation_profile(&schema, &model, &companion, &config).expect("profile");
+        meerkat_rotation_profile(&projection, &model, &companion, &config).expect("profile");
     fs::write(dir.path().join("exclusivity-ci.cfg"), &witness_config).expect("config");
     for (name, mutated, mutated_config) in [
         (
@@ -2744,12 +2764,12 @@ fn meerkat_rotation_witness_tlc_controls() {
             .result
             .expect("negative must complete TLC without invariant violations")
             .expect("counters");
-        let error = ensure_meerkat_rotation_witness_coverage(&schema, &coverage)
+        let error = ensure_meerkat_rotation_witness_coverage(&projection, &coverage)
             .expect_err("green TLC alone is insufficient");
         assert!(format!("{error:#}").contains("did not generate a checked successor"));
         eprintln!("Meerkat rotation {name}: rejected missing successors: {error:#}");
     }
-    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let wrappers = machine_exclusivity_transition_names(&projection).expect("wrappers");
     let selected = meerkat_rotation_witness_actions()
         .iter()
         .filter(|action| action.as_str() != "SubmitSupervisorRotationConflictRunning")

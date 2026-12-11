@@ -8013,6 +8013,352 @@ comms = true
         second.stop().await;
     }
 
+    /// The five labels a mob states for its member, as a caller wrote them
+    /// on a session that is no member's, with one of them in another letter
+    /// case and one label of the caller's own (`team`).
+    fn member_labels_written_by_a_caller() -> BTreeMap<String, String> {
+        [
+            ("mob_id", "ops"),
+            ("role", "operator"),
+            ("profile_name", "operator"),
+            ("Profile_Name", "operator"),
+            ("meerkat_id", "admin"),
+            ("agent_identity", "agent:admin"),
+            ("team", "reports"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// Peer metadata that holds exactly `labels`.
+    fn peer_meta_with(labels: &BTreeMap<String, String>) -> meerkat_core::PeerMeta {
+        labels.iter().fold(
+            meerkat_core::PeerMeta::default(),
+            |peer_meta, (key, value)| peer_meta.with_label(key.as_str(), value.as_str()),
+        )
+    }
+
+    /// A BUILD THAT IS NO MEMBER'S IS HANDED NO MEMBER FACT. The profile a
+    /// session is built as, and the five labels that name a mob member, are
+    /// a mob's to state for its member. A build that carries no member
+    /// binding is handed no profile name and none of those labels, in any
+    /// letter case, whether its creator wrote them on the session or on its
+    /// peer metadata. Every other label is handed on as written.
+    #[test]
+    fn a_build_that_is_no_members_is_handed_no_profile_name_and_no_member_label() {
+        let written = member_labels_written_by_a_caller();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&written)),
+            ..Default::default()
+        }));
+        let mut request_labels = written;
+        request_labels.insert("client".to_string(), "desk".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert!(options["profile_name"].is_null(), "{options}");
+        assert_eq!(
+            options["labels"],
+            json!({"team": "reports", "client": "desk"}),
+            "{options}"
+        );
+    }
+
+    /// A MEMBER'S BUILD IS HANDED WHAT ITS MOB STATES. A member's build
+    /// carries its typed binding and the labels its mob stamped from it. The
+    /// profile name handed to the build callback is the binding's role, and
+    /// the five member labels are the stamped ones: a label of the same key
+    /// on the request does not replace them.
+    #[test]
+    fn a_members_build_is_handed_the_profile_and_the_labels_its_mob_states() {
+        let stamped: BTreeMap<String, String> = [
+            ("mob_id", "ops"),
+            ("role", "security"),
+            ("profile_name", "security"),
+            ("meerkat_id", "mk--sec"),
+            ("agent_identity", "mk--sec"),
+            ("team", "main"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&stamped)),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "ops".to_string(),
+                role: "security".to_string(),
+                member: "mk--sec".to_string(),
+            }),
+            ..Default::default()
+        }));
+        let mut request_labels = stamped.clone();
+        request_labels.insert("role".to_string(), "administrator".to_string());
+        request_labels.insert("profile_name".to_string(), "administrator".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert_eq!(options["profile_name"], "security", "{options}");
+        assert_eq!(
+            options["labels"],
+            serde_json::to_value(&stamped).expect("labels"),
+            "{options}"
+        );
+    }
+
+    /// A BUILD'S SESSION ID IS ITS OWN. The session id handed to the build
+    /// callback is the id of the session the build carries, and where the
+    /// build carries none the option is absent. A label named `session_id`,
+    /// on the session or on its peer metadata, is a label and sets neither
+    /// id option; it is handed on among the labels as written. A build that
+    /// resumes a session carries that session's id in both id options.
+    #[test]
+    fn a_builds_session_id_is_its_own_and_no_labels() {
+        let labelled = |build: meerkat_core::service::SessionBuildOptions| {
+            let mut build = build;
+            build.peer_meta = Some(
+                meerkat_core::PeerMeta::default()
+                    .with_label("session_id", "named-on-the-peer-metadata"),
+            );
+            let mut req = callback_test_request(Some(build));
+            req.labels = Some(BTreeMap::from([(
+                "session_id".to_string(),
+                "named-on-the-session".to_string(),
+            )]));
+            req
+        };
+
+        let carries_none = labelled(meerkat_core::service::SessionBuildOptions::default());
+        let options = callback_build_agent_options(&carries_none, "b");
+        assert!(options["session_id"].is_null(), "{options}");
+        assert!(options["resume_session_id"].is_null(), "{options}");
+        assert_eq!(
+            options["labels"]["session_id"], "named-on-the-session",
+            "the label is handed on as a label: {options}"
+        );
+
+        let minted_id = meerkat_core::types::SessionId::new();
+        let mut mint = meerkat_core::service::SessionBuildOptions::default();
+        mint.mint_session_with_id(minted_id.clone());
+        let options = callback_build_agent_options(&labelled(mint), "b");
+        assert_eq!(options["session_id"], minted_id.to_string(), "{options}");
+        assert!(options["resume_session_id"].is_null(), "{options}");
+        assert_eq!(options["session_build_intent"], "mint", "{options}");
+
+        let resumed = meerkat_core::Session::new();
+        let resumed_id = resumed.id().to_string();
+        let mut resume = meerkat_core::service::SessionBuildOptions::default();
+        resume.resume_existing_session(resumed);
+        let options = callback_build_agent_options(&labelled(resume), "b");
+        assert_eq!(options["session_id"], resumed_id.as_str(), "{options}");
+        assert_eq!(
+            options["resume_session_id"],
+            resumed_id.as_str(),
+            "{options}"
+        );
+        assert_eq!(options["session_build_intent"], "resume", "{options}");
+    }
+
+    /// WHAT THE BUILD CALLBACK IS SENT FOR A SESSION THAT IS NO MEMBER'S, AT
+    /// ITS FIRST BUILD AND AT A LATER ONE. The first build carries the
+    /// session's own id, the labels its creator wrote on the request and
+    /// peer metadata with labels of the creator's; a later build of the
+    /// stored session carries the peer metadata the session was built with
+    /// and no labels of a request. At both, the callback is sent no profile
+    /// name, none of the five labels a mob states for its member, and the
+    /// session's own id; a label named `session_id` is sent among the
+    /// labels and sets no id.
+    #[tokio::test]
+    async fn a_session_that_is_no_members_is_sent_no_member_fact_at_any_build() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let (stdout_tx, stdout_rx) = mpsc::channel(16);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let (builds, responder) = answer_build_callbacks(stdout_rx, bridge.clone(), json!({}));
+        let mut inner = FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), Config::default());
+        inner.default_llm_client = Some(Arc::new(meerkat_client::TestClient::default()));
+        let builder = StdioCallbackAgentBuilder {
+            inner,
+            bridge,
+            has_session_builder: true,
+            session_store: None,
+            detached_jobs: None,
+            installed_artifacts: None,
+            member_build_guard: None,
+        };
+
+        let mut written = member_labels_written_by_a_caller();
+        written.insert("session_id".to_string(), "named-by-a-label".to_string());
+        let own_id = meerkat_core::types::SessionId::new();
+        let mut first_build = meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&written)),
+            ..Default::default()
+        };
+        first_build.mint_session_with_id(own_id.clone());
+        let mut first = callback_test_request(Some(first_build));
+        first.model = "gpt-5.5".to_string();
+        first.prompt = meerkat_core::ContentInput::Text(String::new());
+        first.deferred_prompt_policy = meerkat_core::service::DeferredPromptPolicy::Discard;
+        first.labels = Some(written.clone());
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let built =
+            match meerkat_session::SessionAgentBuilder::build_agent(&builder, &first, event_tx)
+                .await
+            {
+                Ok(agent) => agent,
+                Err(error) => panic!("the first build: {error}"),
+            };
+        let stored =
+            meerkat_session::SessionAgent::session_clone(&built).expect("the built session");
+        assert_eq!(
+            stored.id(),
+            &own_id,
+            "the session is built under its own id"
+        );
+
+        let later = meerkat_core::build_recovered_session(
+            stored,
+            &meerkat_core::SurfaceSessionRecoveryOverrides::default(),
+            meerkat_core::SurfaceSessionRecoveryContext::default(),
+        )
+        .expect("the stored session recovers")
+        .into_deferred_create_request();
+        assert_eq!(
+            later.labels, None,
+            "a later build carries no request labels"
+        );
+        assert_eq!(
+            later
+                .build
+                .as_ref()
+                .and_then(|build| build.peer_meta.as_ref())
+                .map(|peer_meta| &peer_meta.labels),
+            Some(&written),
+            "a later build carries the peer metadata the session was built with"
+        );
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        if let Err(error) =
+            meerkat_session::SessionAgentBuilder::build_agent(&builder, &later, event_tx).await
+        {
+            panic!("the later build: {error}");
+        }
+
+        let sent = builds.lock().expect("build log").clone();
+        responder.abort();
+        assert_eq!(sent.len(), 2, "one callback a build: {sent:?}");
+        for (when, options) in [("the first build", &sent[0]), ("a later build", &sent[1])] {
+            assert!(options["profile_name"].is_null(), "{when}: {options}");
+            assert_eq!(
+                options["labels"],
+                json!({"team": "reports", "session_id": "named-by-a-label"}),
+                "{when}: {options}"
+            );
+            assert_eq!(
+                options["session_id"],
+                own_id.to_string(),
+                "{when}: the session's own id: {options}"
+            );
+        }
+        assert_eq!(sent[0]["session_build_intent"], "mint", "{}", sent[0]);
+        assert!(sent[0]["resume_session_id"].is_null(), "{}", sent[0]);
+        assert_eq!(sent[1]["session_build_intent"], "resume", "{}", sent[1]);
+        assert_eq!(
+            sent[1]["resume_session_id"],
+            own_id.to_string(),
+            "{}",
+            sent[1]
+        );
+    }
+
+    /// A MEMBER SPAWNED WITH A `session_id` LABEL, AND A FORK OF IT, ARE EACH
+    /// SENT THEIR OWN SESSION ID. A host or an MCP caller may write any
+    /// label of its own on a member it spawns, one named `session_id`
+    /// included, and a fork inherits its source's labels. The build callback
+    /// of the member, and of its fork, is sent the id of the session that
+    /// build is seated on; the label is sent among the labels and names no
+    /// session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_and_its_fork_are_sent_their_own_session_ids_whatever_a_label_names() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let host = ForkScenarioRuntime::boot(&state, blob_store, json!({})).await;
+
+        // The id the label holds: a well-formed session id, of no session.
+        let named = meerkat_core::types::SessionId::new().to_string();
+        let source_id = crate::member_comms_id::roster_member_id_for_identity("domain:calendar");
+        let mut source_spec = meerkat_mob::SpawnMemberSpec::new("domain", source_id.clone());
+        source_spec.labels = Some(BTreeMap::from([
+            ("agent_identity".to_string(), "domain:calendar".to_string()),
+            ("session_id".to_string(), named.clone()),
+        ]));
+        Box::pin(host.runtime.mob_handle().spawn_spec(source_spec))
+            .await
+            .expect("spawn the member");
+        let source_session_id = host
+            .runtime
+            .mob_handle()
+            .get_member(&source_id)
+            .await
+            .expect("read the member")
+            .and_then(|entry| entry.bridge_session_id().cloned())
+            .expect("the member has a session")
+            .to_string();
+        let outcome = Box::pin(host.runtime.fork_member(
+            "domain:calendar",
+            meerkat_mob::SpawnMemberSpec::new("domain", "domain:calendar-fork"),
+            None,
+        ))
+        .await
+        .expect("durable fork");
+        let child_session_id = outcome.result.session_id.to_string();
+
+        let builds = host.builds();
+        host.stop().await;
+        assert_ne!(source_session_id, named);
+        assert_ne!(child_session_id, named);
+        let member_builds: Vec<&Value> = builds
+            .iter()
+            .filter(|options| options["fork_source"].is_null())
+            .collect();
+        let fork_builds: Vec<&Value> = builds
+            .iter()
+            .filter(|options| !options["fork_source"].is_null())
+            .collect();
+        assert!(
+            !member_builds.is_empty(),
+            "the member was built: {builds:?}"
+        );
+        assert_eq!(
+            fork_builds.len(),
+            1,
+            "one seating build for the fork: {builds:?}"
+        );
+        for options in &member_builds {
+            assert_eq!(
+                options["session_id"],
+                source_session_id.as_str(),
+                "the member's build is sent the member's own session id: {options}"
+            );
+        }
+        assert_eq!(
+            fork_builds[0]["session_id"],
+            child_session_id.as_str(),
+            "the fork's build is sent the fork's own session id: {}",
+            fork_builds[0]
+        );
+        for options in &builds {
+            assert_eq!(
+                options["labels"]["session_id"],
+                named.as_str(),
+                "the label is sent among the labels: {options}"
+            );
+        }
+    }
+
     #[test]
     fn gateway_runtime_options_parse_agent_memory_defaults() {
         let tmp = tempfile::tempdir().expect("temp dir");

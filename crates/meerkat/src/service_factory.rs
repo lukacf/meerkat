@@ -4044,6 +4044,98 @@ mod tests {
         Ok(())
     }
 
+    /// WHAT A LATER BUILD OF A STORED SESSION CARRIES. A session keeps the
+    /// peer metadata it was built with: the build that Core's recovery lowers
+    /// from the stored session carries that peer metadata again, labels
+    /// included, and carries no labels of a request. A host's agent builder
+    /// is therefore handed the first build's peer-metadata labels at every
+    /// later build of the session, and its request labels at none. The
+    /// recovered build names no mob member for a session that is no
+    /// member's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_recovered_build_carries_the_sessions_peer_metadata_and_no_request_labels()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|err| format!("tempdir: {err}"))?;
+        let mut builder = FactoryAgentBuilder::new(
+            AgentFactory::new(temp.path().join("sessions")),
+            Config::default(),
+        );
+        builder.default_llm_client = Some(Arc::new(MockLlmClient::default()));
+        let peer_meta = meerkat_core::PeerMeta::default()
+            .with_description("Reports.")
+            .with_label("lang", "rust");
+        // The first build is handed its session's id by its host, as a
+        // schedule's fire or a mob's spawn hands it one.
+        let own_id = meerkat_core::types::SessionId::new();
+        let mut first_build = SessionBuildOptions {
+            peer_meta: Some(peer_meta.clone()),
+            ..Default::default()
+        };
+        first_build.mint_session_with_id(own_id.clone());
+        let first = CreateSessionRequest {
+            injected_context: Vec::new(),
+            model: "gpt-5.5".to_string(),
+            prompt: String::new().into(),
+            system_prompt: meerkat_core::config::SystemPromptOverride::Inherit,
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+            deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+            build: Some(first_build),
+            labels: Some(std::collections::BTreeMap::from([(
+                "team".to_string(),
+                "infra".to_string(),
+            )])),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let built = builder
+            .build_agent(&first, event_tx)
+            .await
+            .map_err(|err| format!("the first build: {err}"))?;
+        let stored = built
+            .session_clone()
+            .map_err(|err| format!("the built session: {err}"))?;
+        assert_eq!(
+            stored.id(),
+            &own_id,
+            "the session is built under its own id"
+        );
+
+        let recovered = meerkat_core::build_recovered_session(
+            stored,
+            &meerkat_core::SurfaceSessionRecoveryOverrides::default(),
+            meerkat_core::SurfaceSessionRecoveryContext::default(),
+        )
+        .map_err(|err| format!("recovery: {err}"))?
+        .into_deferred_create_request();
+
+        assert_eq!(
+            recovered.labels, None,
+            "a recovered build carries no labels of a request"
+        );
+        let recovered_build = recovered
+            .build
+            .as_ref()
+            .ok_or("a recovered request carries its build")?;
+        assert_eq!(
+            recovered_build.peer_meta,
+            Some(peer_meta),
+            "a recovered build carries the peer metadata the session was built with"
+        );
+        assert_eq!(
+            recovered_build.mob_member_binding, None,
+            "a session that is no member's recovers as no member's"
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        builder
+            .build_agent(&recovered, event_tx)
+            .await
+            .map_err(|err| format!("the later build: {err}"))?;
+        Ok(())
+    }
+
     /// The session service's own hot swap, the path every live model change
     /// passes (a direct `SessionService` caller included), refuses a target
     /// that cannot carry the operator-instruction entry rows the session

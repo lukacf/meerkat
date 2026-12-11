@@ -381,7 +381,26 @@ tag's archives with `main`'s check. `make release-doctor` checks these lines
 line is the bare command, its step starts with `set -euo pipefail`, and
 neither the step nor its job sets `continue-on-error`); for a publisher,
 that the step right before each upload of archives is that read and nothing
-else, under no condition. The stamp's self-test runs each job's commands in
+else, under no condition. A comment in a step's script ends at its line's
+end, as bash reads it: the line after a comment that ends in a backslash is
+a command. The check joins the two and keeps the joined line as a command,
+so what stands on the second line is read. It does not decide whether bash
+takes the first line for a comment: such a line is refused where a step is
+held to its commands, before a step's strict mode line and right before a
+read, and a comment there is reworded so that it does not end in a
+backslash. A line that starts with `#` right
+after a continued line is the rest of that line, and the rules read it like
+any other. Six rules step over no line at all, so a comment does not name
+what they look for either: the three that read a name (a variable that
+changes what a read runs, in the jobs that pack or publish, above the
+workflow's jobs and in the Windows action; the files the runner takes later
+steps' environment and search path from, and `PATH`, in a publisher; the
+action's variable for the check), the two that count what writes an
+archive (after the read in a packing step, and a build job's steps that
+pack), and the one that names a `gh release` subcommand, in every step of
+the workflow. A comment counts against a script there and not for it: the
+packing a step must do stands on a line that does not start with `#`. The
+stamp's self-test runs each job's commands in
 a directory that holds exactly what the job checks out, and each publisher's
 read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
@@ -445,7 +464,17 @@ added, renamed or removed, not an edit inside one of them: a line that
 rewrites the check before the read, or one that uploads with a quoted or a
 computed `gh`, is shell, which no rule reads. The publisher's
 read is the one held whole: its step is
-the strict mode line and the read, and nothing else. What a reusable
+the strict mode line and the read, and nothing else. Of the semver
+baseline's attach job, the third job whose token writes to a release, the
+checks hold when it runs and what it waits for, that it takes the artifact
+the build job uploaded, and that its `gh release upload` names no `--clobber`
+(check `semver-baseline`); they do not hold its steps, its runner, its
+environment or the words of its upload. An action is held by its name, not
+by its commit: that each `uses` names a full commit is the action pins
+check's, and which commit it names is no check's. Of the release action's
+inputs the checks read `files`, `working_directory` and `overwrite_files`;
+no list holds the others, which say where an upload goes and under which
+token. What a reusable
 workflow of this repository does is not read by this check, and of where a
 publisher runs it reads the `runs-on` label, not the runners the repository
 has registered. The release action's

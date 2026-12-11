@@ -107,6 +107,20 @@ them.
   in the Python SDK and `signInRequired(error)` in the TypeScript and Web
   SDKs.
 
+- **Rust callers that write `MobSpawnParams` or `MobSpawnSpecParams` in
+  full:** the request types of `mob/spawn` and of a `mob/spawn_many` spec
+  gain the public member `kickoff_notices`, an `Option`, in both crates
+  that publish them: `meerkat_contracts::MobSpawnParams` and
+  `meerkat_contracts::MobSpawnSpecParams` (`Option<WireMobKickoffNotices>`),
+  and `meerkat_rpc::handlers::mob::MobSpawnParams` and
+  `meerkat_rpc::handlers::mob::MobSpawnSpecParams`
+  (`Option<meerkat_mob::KickoffNotices>`). None of the four has a default
+  and none is `#[non_exhaustive]`, so a struct literal that names every
+  member needs `kickoff_notices: None`, which states nothing. Code that
+  builds them from JSON or only reads members is unaffected. On the wire
+  the member is optional and left out when it is not stated: a request
+  without it is the request a server always took. See Added. (#3508)
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -392,6 +406,57 @@ them.
     JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
     for the build's warning log line.
 
+- **A host can spawn a mob member whose kickoff tells no peer.** Every phase
+  of a member's kickoff is sent to its wired peers as a lifecycle notice,
+  and each notice costs the receiving peer a model turn. A host that starts
+  a member for a task often needs none of them: its own spawn call told it
+  that the member started. A spawn now states `kickoff_notices`:
+  `wired_peers`, which is the default and what every earlier release did,
+  or `off`. With `off` none of the six kickoff notices
+  (`mob.kickoff_pending`, `mob.kickoff_starting`,
+  `mob.kickoff_callback_pending`, `mob.kickoff_started`,
+  `mob.kickoff_failed`, `mob.kickoff_cancelled`) is sent to the member's
+  wired peers, for a first message and for an autonomous member's fallback
+  prompt alike.
+  - Only the notices are withheld. The first message is recorded with the
+    membership and run once as before, a process that ends before it ran
+    runs it at the next start, and the member's own status holds the
+    kickoff's phase, now and after a restart (`kickoff.phase` in the
+    member's status and in the answer of a kickoff wait). A later message of
+    the member reaches its peers as before. MobMachine is unchanged: it
+    emits the same effects for the kickoff of a member spawned with the
+    option as for one spawned without it, and the choice is read where a
+    notice would be sent.
+  - The choice is the host's and is per spawn. Rust:
+    `SpawnMemberSpec::with_kickoff_notices(KickoffNotices::Off)`
+    (`meerkat_mob::KickoffNotices`, new). JSON-RPC: `"kickoff_notices":
+    "off"` on `mob/spawn` and on a spec of `mob/spawn_many` (wire type
+    `WireMobKickoffNotices`, new). MCP: `kickoff_notices` on
+    `meerkat_mob_spawn` and on a spec of `meerkat_mob_spawn_many`. Browser
+    runtime: `kickoff_notices` on a spawn spec. Python SDK:
+    `Mob.spawn(..., kickoff_notices="off")`,
+    `MeerkatClient.spawn_mob_member(..., kickoff_notices="off")`, and the
+    `kickoff_notices` key of a `spawn_many` spec. TypeScript SDK:
+    `kickoffNotices: "off"` on a spawn spec. Web SDK:
+    `kickoff_notices: 'off'` on a spawn spec.
+  - It is recorded with the member: on its spawn row in the mob's journal,
+    where the key is written only when the choice is not the default, and
+    in the roster. A respawn's successor and a rotation's next incarnation
+    keep it, whatever their own spec states; to change it, retire the member
+    and spawn it again. `MobHandle::member_kickoff_notices(identity)` reads
+    the recorded choice.
+  - No agent-facing tool takes it, and none lists it. `fork_off`, and the
+    operator spawn tools of a member placed on another host, refuse a call
+    that states it, as they refuse every argument they do not define; the
+    other spawn tools do not read it. A member an agent spawns is recorded
+    with the default.
+  - Limits. A member declared through `mob/ensure_member` has no such
+    member in its spec, and its kickoff notices are sent as before. The
+    recorded choice has no wire read.
+
+  See "Spawning a member whose kickoff tells no peer" in
+  `docs/guides/comms.mdx`. (#3508)
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
@@ -614,8 +679,26 @@ them.
   keys do not stand at column 4, a job that calls a reusable workflow of
   another repository, and, in
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
-  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
-  release guide lists what a pass of the check does not say.
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
+  `runs-on` label is what stands between its quotes. A comment in a step's
+  script ends at its line's end, as bash reads it: the check dropped the
+  line after a comment that ends in a backslash with the comment, and now
+  keeps the two, joined, as a command of the step, so what stands on that
+  line is read. A line that starts with `#` right after a
+  continued line is the rest of that line, and the rules that step over
+  comment lines now read it so. Six rules now read every line, so a
+  comment that names what they look for is refused and is reworded: the
+  three that read a name (a variable that changes what a read runs, in the
+  jobs that pack or publish, above the workflow's jobs and in the Windows
+  action; the runner's environment and search path files and `PATH`, in a
+  publisher; the action's variable for the check), the two that count
+  what writes an archive (after the read in a packing step, and a build
+  job's steps that pack), and the one that names a `gh release`
+  subcommand, in every step of the workflow. The
+  release guide lists what a pass of the check does not say; it now says
+  there that the semver baseline's attach job is held by less than a
+  publisher, that an action is held by its name and not by its commit, and
+  which of the release action's inputs the checks read.
 
 - An approval file store that holds no record is opened without a sync
   call once it exists. Up to 0.9.22 every open of `approvals.json` synced
@@ -928,6 +1011,31 @@ them.
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
 
+- A mob's start no longer ends `Stopped`, or with a broken member, when one
+  member's runtime stops while the start restores the members' bindings. A
+  mob started again in a process that still holds its members' registrations
+  takes over a registration whose runtime has stopped, but it looked once
+  per member, before it registered the member. A runtime that stopped a
+  moment later, by itself or by its host, was met in one of two ways. Before
+  the registration: the start failed with `restore composition custody for
+  member '<name>': materialization registration for session <id> has another
+  owner`, or with `Runtime stop cleanup is still in progress for runtime
+  rt:session:<id>` while the stop's cleanup was running, the mob entered
+  `Stopped`, and requests to its members were refused with
+  `mob_not_running`. After it: the mob ran and that member was broken with
+  `MemberRestoreFailed` (`... was restored at this start but its readiness
+  failed: session '<id>' has no committed runtime attachment; explicit
+  create or resume is required`). The start now takes such a registration
+  over where it meets it, at the registration and at the readiness check,
+  waiting for a stop cleanup that is still running for the same bound as the
+  first look does, and the member is served again on its session, as one
+  whose runtime had stopped before the start began. A registration with a
+  live owner, a stop cleanup that failed and one still running at the bound
+  are answered as before. `meerkat-runtime` gains
+  `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
+  and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
+  this defect.
+
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller
   (every write, such as `workgraph_create`, `workgraph_update`,
@@ -1005,6 +1113,41 @@ them.
   registration detached until a resume. That holds for one that fails after
   the two seconds as well: the watcher goes on waiting for the unregister's
   end and warns then. Earlier releases log the warning in both cases.
+
+- A read of a session whose turn is running no longer waits for the turn.
+  `read`, and the check whether a session is live, compare the live session
+  with its committed document. On a runtime store that keeps whole documents
+  and records no transcript facts of its own (the in-memory store, and a host
+  store through the store adapter), that comparison asked the session's own
+  task for a copy of the live document whenever the service no longer held the
+  committed document in memory: once 64 other sessions' documents had been
+  loaded since the session's turn began, for a document larger than the
+  service's 64 MiB budget, and after another writer had committed the session.
+  A session's task answers nothing while its turn runs, so the read waited for
+  the whole turn, and a tool call that reads its own session waited until its
+  tool timeout: a mob member's WorkGraph call (which resolved its caller
+  through such a read in 0.9.20 to 0.9.22), a member's liveness check, a mob's
+  run accounting. The comparison now reads the committed document from the
+  store and takes the live side from the transcript authority the session last
+  published; it asks nothing of the session's task. A session that commits, or
+  leaves the service, while the document is read is asked about again. The
+  service also remembers the committed transcript's revision and message count
+  of the sessions whose document it has verified (16,384 of them at most, the
+  oldest going first), apart from the documents it keeps and outside their
+  bounds, so such a read loads no document unless the session's committed
+  document has changed since. A session the service forgets (a discard, an
+  archive) no longer leaves its committed document among the 64 the service
+  keeps. SQLite and JSONL realms were not affected: their runtime store
+  answers the comparison itself. A schedule host probes a session target with
+  such a read. Where the read waited, the probe answered after the turn that
+  the session was ready, and an occurrence under `skip_if_running` that fell
+  due during the turn was delivered behind it; the probe now answers during
+  the turn that the session is busy and the occurrence is skipped, as it
+  already was wherever the read did not wait (the read's answer is held by
+  rows; that the probe decides by it is read from the source, not run). A
+  session whose document another writer committed during its turn is the
+  exception: its read answers that committed document, which says not active,
+  during the turn as it did after it.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -1364,23 +1507,60 @@ them.
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
 
-- A stored session in a run is listed as active. Where sessions are
-  stored, the session list took `is_active` from the session's stored
-  runtime state, and no stored state says that a run is under way: a run
-  is a fact of the live session alone. So `session/list`, `GET /sessions`,
-  the MCP server's session list and the Rust `list` and `session_summary`
-  answered `is_active: false` for a session in the middle of a run, while
-  `session/read` of that session answered `true`. The list and the summary
-  now take the flag from the session's live actor, as the read does:
-  `true` while this process runs a turn of the session and `false`
-  otherwise, also for a session that another process runs. The flag costs
-  no read of the store and waits for no save, so a summary still answers
-  at once while the session's save is outstanding. In Rust,
-  `SessionRuntime::session_state` and `SessionRuntime::list_sessions` of
-  `meerkat-rpc` answer `SessionState::Running` for such a session, where
-  they answered `Idle`. `session/read` of a session in a run answers what
-  it answered, and so does the service's `read`. No wire, schema or SDK
-  type changes.
+- A stored session in a run is listed as active. Where sessions are stored,
+  the session list took `is_active` from the session's stored runtime state,
+  and no stored state says that a run is under way: a run is a fact of the
+  live session alone. So `session/list`, `GET /sessions`, the MCP server's
+  session list and the Rust `list` and `session_summary` answered `is_active:
+  false` for a session in the middle of a run, while `session/read` of that
+  session answered `true`. The list and the summary now take the flag from the
+  session's live actor, as a read does that the live session answers: `true`
+  while this process runs a turn of the session and `false` otherwise, also
+  for a session that another process runs. The flag costs no read of the store
+  and waits for no save, so a summary still answers at once while the
+  session's save is outstanding. In Rust, `SessionRuntime::session_state` and
+  `SessionRuntime::list_sessions` of `meerkat-rpc` answer
+  `SessionState::Running` for such a session, where they answered `Idle`.
+  `session/read` of a session in a run answers what it answered, and so does
+  the service's `read`. No wire, schema or SDK type changes.
+
+- A wait on a detached job no longer stays running after its job ended
+  while the session had no runtime registration. A job's delivery tells the
+  job's end to the session's wait (`JobAwaitCoordinator::await_job`) once.
+  A delivery applied while the session has no registration is told to no
+  operations registry: the stock delivery hosts route it to their base sink
+  alone, and it is acknowledged there without the wait being told. If the
+  session's stored operations row holds the wait as running, the
+  registration the session has next recovers a wait that no delivery ends.
+  The row holds a running wait when the registry stored its operations
+  while the wait ran and the session's registration then left without an
+  unregister: the process ended, or an archive, a predecessor settlement
+  or a durability reload removed the registration. The wait then stayed
+  running until the session was unregistered or the same job was awaited
+  again. Meanwhile `mob/member_status` reported the `awaiting_detached`
+  activity with the ended job, `jobs/health` counted the session in
+  `awaiting_members`, and a mob start read the session's runtime as
+  holding recovery work. Every session-owned build through
+  `FactoryAgentBuilder` with a job store and a realm now reads the job of
+  each running wait the session holds and tells an ended job's end to its
+  wait as a delivery does (the new
+  `JobAwaitCoordinator::reconcile_waits`, which answers a
+  `JobWaitReconciliation`). A wait whose job cannot be read, or whose end
+  cannot be told, is left running with a warning that names the wait and
+  the cause, and is asked again at the session's next build; it does not
+  fail the build. A host whose builder holds another job store than the
+  one it awaits in gets that warning at every session-owned build, for
+  each running wait of the session, also while the job still runs: the
+  builder's store does not hold the job. Such a host gives the builder
+  the store it awaits in. Each wait is read under the realm its own
+  source names, whatever realm the session is built under. A registration
+  that is not built keeps such a wait as running until its next build:
+  one a host attached an executor to without building an agent, or one a
+  mob published for a member whose restore failed. Nothing of the session
+  runs on such a registration meanwhile. A host that builds session
+  agents with a builder of its own calls `reconcile_waits` when it builds
+  an agent on a registration. By source the wait, its recovery as running
+  and the route to the base sink alone are in 0.9.0.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -1464,6 +1644,16 @@ them.
   session) prints one read-only statement for the schedule store that lists
   the stored schedules the create spec rule of this release affects, and
   says what its columns mean.
+
+- Hosts that spawn members with `kickoff_notices` and later go back to
+  0.9.22. A 0.9.22 server refuses a spawn request that states
+  `kickoff_notices`: the member is unknown to its request types, which
+  refuse unknown members, so `mob/spawn` and `mob/spawn_many` answer
+  invalid params and the MCP tools refuse the call. A journal row with the
+  new key is read by 0.9.22 as an ordinary member row: the member is
+  restored as it was, the key is not read, and the notices of its kickoff
+  are sent again. Nothing has to be changed in a store before going back.
+  (#3508)
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

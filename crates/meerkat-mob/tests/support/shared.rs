@@ -5406,6 +5406,7 @@ pub async fn create_controlling_mob_with_definition_builder_and_storage(
             meerkat_core::Provider::Anthropic,
         )),
         compose_storage,
+        true,
     )
     .await
 }

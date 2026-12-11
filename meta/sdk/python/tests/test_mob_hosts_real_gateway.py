@@ -60,6 +60,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import stat
@@ -74,6 +75,7 @@ from meerkat_meta import (
     MobHostOutcomeUncertainError,
     MobHostStatus,
     MobRevokeHostResult,
+    WorkOrderOffer,
 )
 from meerkat_meta.builder import Meta
 from meerkat_meta.errors import MetaError, RpcError
@@ -365,10 +367,20 @@ class MemberHost:
     choosing unless ``listen`` names an address, and advertises ``advertise``
     when one is given."""
 
-    def __init__(self, home: Path, *, listen: str = "127.0.0.1:0", advertise: str | None = None):
+    def __init__(
+        self,
+        home: Path,
+        *,
+        listen: str = "127.0.0.1:0",
+        advertise: str | None = None,
+        member_work_orders: bool = False,
+    ):
         self.home = home
         self.listen = listen
         self.advertise = advertise
+        # Whether the host declares that agents placed on it may act on work
+        # orders offered to them (``rkat mob host --member-work-orders``).
+        self.member_work_orders = member_work_orders
         self.descriptor_path = home / "host-binding.json"
         self.log = home / "member-host.log"
         self.process: subprocess.Popen | None = None
@@ -437,6 +449,7 @@ class MemberHost:
                 str(self.home / "host-identity"),
                 "--descriptor-out",
                 str(self.descriptor_path),
+                *(["--member-work-orders"] if self.member_work_orders else []),
             ],
             cwd=self.home,
             env=environment,
@@ -1181,15 +1194,23 @@ async def gateway_with_a_model(
     customizer=None,
     memory: bool = False,
     operator: bool = False,
+    order_tools: bool | None = None,
+    workgraph: bool = True,
 ):
     """A gateway on the state directory under ``scratch`` whose agents run on
     the stand-in model at ``base_url``: with the host's agent customizer when
     one is given, with ``memory`` with agent memory on, for a profile whose
     memory switch is on, and with ``operator`` with the mob's ``operator``
-    profile."""
+    profile. With ``order_tools`` stated, the gateway's mob is the one of
+    the work order rows, whose ``keeper`` profile gives its placed agents the
+    order tools when ``order_tools`` is true, and the gateway keeps a
+    WorkGraph unless ``workgraph`` is false."""
     scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
-    mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory, operator=operator))
+    if order_tools is None:
+        mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory, operator=operator))
+    else:
+        mob_toml.write_text(_order_mob_toml(given=order_tools))
     config = scratch / "config.toml"
     config.write_text(_config_toml(base_url))
     state_dir = scratch / "state"
@@ -1206,6 +1227,8 @@ async def gateway_with_a_model(
         builder = builder.agent_customizer(customizer)
     if memory:
         builder = builder.agent_memory(True)
+    if order_tools is not None:
+        builder = builder.workgraph(workgraph)
     runtime = await builder.build()
     try:
         await runtime.wait_identity_bootstrap(timeout=120)
@@ -1410,3 +1433,350 @@ async def test_an_agent_whose_profile_gives_the_mob_tools_is_not_placed_yet(scra
                 assert _LOCAL in members and _LOCAL_OPERATOR in members, members
         finally:
             host.stop()
+
+
+# -- a work order for an agent placed on a bound member host ------------------
+#
+# The WorkGraph stays with the gateway, so an agent built on a member host
+# has none of its own. Four order tools reach it there when both sides chose
+# that: the mob definition gives the agent's profile the tools for its placed
+# agents, and the member host was started with ``--member-work-orders``. A
+# call of such a tool travels to the gateway's host, which runs it as that
+# agent.
+
+# The profile of the agent the work order rows place.
+_KEEPER = "keeper"
+
+# The order tools a placed agent is given, and no other tool of the WorkGraph.
+_ORDER_TOOLS = [
+    "workgraph_order_accept",
+    "workgraph_order_decline",
+    "workgraph_order_get",
+    "workgraph_order_pending",
+]
+
+# The line of a profile's tool table that gives the profile's placed agents
+# the work order tools. The one place these rows state that choice.
+_PLACED_WORK_ORDERS = "placed_work_orders = true\n"
+
+
+def _order_mob_toml(*, given: bool) -> str:
+    """The mob of the work order rows: the local agent's profile, and the
+    profile of the agent the rows place, which gives its placed agents the
+    order tools when ``given``."""
+    profile = f"""\
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+skills = ["post"]
+"""
+    return f"""\
+[mob]
+id = "{_MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+{profile}
+[profiles.researcher.tools]
+comms = true
+
+[profiles.{_KEEPER}]
+{profile}
+[profiles.{_KEEPER}.tools]
+comms = true
+{_PLACED_WORK_ORDERS if given else ""}"""
+
+
+# The host's exchange declaration of the work order rows: one row whose
+# acceptor is the placed agent. Applying it pins the agent's seat, and an
+# offer to a member is admitted only for a pinned seat.
+_ORDER_EXCHANGE = f"""\
+[work_order_exchange]
+revision = 1
+
+[[work_order_exchange.pair]]
+id = "desk-to-outpost"
+offerer_mob = "front-desk"
+offerer_members = ["clerk"]
+acceptor_mob = "{_MOB_ID}"
+acceptor_member = "{_PLACED}"
+"""
+
+# What a row tells the placed agent's stand-in model to do with an order tool:
+# ``PENDING-ORDERS key=..``, ``GET-ORDER id=.. key=..`` and
+# ``ACCEPT-ORDER id=.. version=.. key=..``. The key names the one call.
+_ORDER_CALL = re.compile(
+    r"(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)"
+    r"(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)"
+)
+
+
+class _ModelThatAcceptsOrders(_ModelThatKeepsTools):
+    """The stand-in model of the work order rows. A request whose messages
+    end in one of the three order commands is answered, once per key, with
+    one call of that command's tool (call id ``call-<key>``):
+    ``workgraph_order_pending``, ``workgraph_order_get`` with the order's
+    id, or ``workgraph_order_accept`` with the id, the version and the key.
+    Every other request, the one that carries that call's result included,
+    is answered with the fixed text, so the turn ends. It keeps the result
+    of every tool call a request carries, by call id."""
+
+    def __init__(self) -> None:
+        self._called: set[str] = set()
+        self.results: dict[str, str] = {}
+        super().__init__()
+
+    def answer(self, body: dict) -> list[dict]:
+        messages = body.get("messages", [])
+        text = json.dumps(messages)
+        names = frozenset(
+            tool.get("function", {}).get("name", "") for tool in body.get("tools") or []
+        )
+        told = _ORDER_CALL.findall(text)
+        with self._lock:
+            self.offered.append((text, names))
+            for message in messages:
+                if message.get("role") == "tool" and isinstance(message.get("tool_call_id"), str):
+                    content = message.get("content")
+                    self.results[message["tool_call_id"]] = (
+                        content if isinstance(content, str) else json.dumps(content)
+                    )
+            fresh = bool(told) and told[-1][3] not in self._called
+            if fresh:
+                self._called.add(told[-1][3])
+        if not fresh:
+            return _FakeModel.answer(self, body)
+        command, order_id, version, key = told[-1]
+        if command == "PENDING-ORDERS":
+            name, arguments = "workgraph_order_pending", {}
+        elif command == "GET-ORDER":
+            name, arguments = "workgraph_order_get", {"order_id": order_id}
+        else:
+            name, arguments = (
+                "workgraph_order_accept",
+                {"order_id": order_id, "expected_version": int(version), "input_key": key},
+            )
+        call = {
+            "index": 0,
+            "id": f"call-{key}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        chunk = {"id": "fake", "object": "chat.completion.chunk", "created": 1, "model": _MODEL}
+        return [
+            {
+                **chunk,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "tool_calls": [call]},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            {
+                **chunk,
+                "choices": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ]
+
+
+async def _the_result_of(fake: _ModelThatAcceptsOrders, call_id: str, log: Path) -> str:
+    """Wait for the model request that carries the result of the tool call
+    ``call_id``: the result, as text."""
+    deadline = time.monotonic() + 90
+    while True:
+        with fake._lock:
+            result = fake.results.get(call_id)
+        if result is not None:
+            return result
+        assert time.monotonic() < deadline, (
+            f"no request carried the result of {call_id}: "
+            + log.read_text(errors="replace")[-2000:]
+        )
+        await asyncio.sleep(0.2)
+
+
+def _workgraph_tools_of(turn) -> list[str]:
+    """The WorkGraph tools the model request of a turn offers, sorted."""
+    return sorted(name for name in turn[1] if name.startswith("workgraph_"))
+
+
+@contextlib.asynccontextmanager
+async def a_keeper_declared_on_a_host(
+    scratch: Path, *, given: bool, host_serves: bool, workgraph: bool = True
+):
+    """Bind a member host to a gateway, and declare an agent of the
+    ``keeper`` profile on it. ``given`` says whether the profile gives its
+    placed agents the order tools, ``host_serves`` whether the member host
+    was started with ``--member-work-orders``, ``workgraph`` whether the
+    gateway keeps its WorkGraph. Yields the runtime, the stand-in model, the
+    member host, the bind's result and the reconcile's outcome for the
+    placed agent."""
+    with contextlib.closing(_ModelThatAcceptsOrders()) as fake:
+        host = MemberHost(scratch / "member-host", member_work_orders=host_serves)
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster(placed_profile=_KEEPER)
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, order_tools=given, workgraph=workgraph
+            ) as runtime:
+                bound = await runtime.mob_handle().bind_host(descriptor)
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                yield runtime, fake, host, bound, outcomes[_PLACED]
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_a_placed_agent_accepts_a_work_order_through_its_own_turn(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=True, host_serves=True) as (
+        runtime,
+        fake,
+        host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        assert placed.get("error") is None, placed
+        mob = runtime.mob_handle()
+
+        # The placed agent's turn is offered the four order tools, and no
+        # other tool of the WorkGraph.
+        await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+        turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+        assert _workgraph_tools_of(turn) == _ORDER_TOOLS, sorted(turn[1])
+
+        # The host declares the placed agent an acceptor, which pins its
+        # seat, and offers it work.
+        declared = await mob.workgraph_exchanges_apply(_ORDER_EXCHANGE)
+        seat = declared.member(_PLACED)
+        assert seat is not None and seat.standing == "pinned", declared
+        offered = await mob.workgraph_orders_offer(
+            "host-offers-1", WorkOrderOffer.assign(_PLACED, "Review the outpost's ledger")
+        )
+        assert offered.outcome == "committed", offered
+        order_id = offered.receipt.order_id
+        before = await mob.workgraph_orders_get(order_id)
+        assert before.state == "offered", before
+
+        # The placed agent reads its orders with its own tools, on the member
+        # host: its pending list holds the offer and nothing else, and a get
+        # reads the order whole, with the agent as its acceptor.
+        await runtime.send(_PLACED, "PENDING-ORDERS key=outpost-lists-1")
+        pending = json.loads(await _the_result_of(fake, "call-outpost-lists-1", host.log))
+        assert [(row["id"], row["state"]) for row in pending["rows"]] == [
+            (order_id, "offered")
+        ], pending
+        await runtime.send(_PLACED, f"GET-ORDER id={order_id} key=outpost-reads-1")
+        read = json.loads(await _the_result_of(fake, "call-outpost-reads-1", host.log))["order"]
+        assert (read["id"], read["state"], read["version"]) == (
+            order_id,
+            "offered",
+            before.version,
+        ), read
+        assert read["acceptor"]["key"]["id"].endswith(f"/agent/{_PLACED}"), read
+
+        # Told to, the placed agent's own turn accepts the order at the
+        # version it read: its model calls `workgraph_order_accept` on the
+        # member host, and the call's answer says the accept committed.
+        key = "outpost-accepts-1"
+        await runtime.send(
+            _PLACED, f"ACCEPT-ORDER id={order_id} version={read['version']} key={key}"
+        )
+        answer = json.loads(await _the_result_of(fake, f"call-{key}", host.log))
+        assert answer["outcome"] == "committed", answer
+
+        # The host reads the order accepted, and the accept is the agent's
+        # own: the order's last decision names the mob's member, not the host.
+        after = await mob.workgraph_orders_get(order_id)
+        assert after.state == "accepted", after
+        decision = after.decisions[-1]
+        assert decision["input"] == "accept", decision
+        assert decision["actor"]["source"] == "mob_member", decision
+
+
+@needs_a_member_host
+async def test_a_placed_agent_whose_profile_does_not_give_the_order_tools_is_offered_none(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=False, host_serves=True) as (
+        runtime,
+        fake,
+        host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        assert placed.get("error") is None, placed
+        mob = runtime.mob_handle()
+
+        await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+        turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+        assert turn[1], "the placed agent's turn offered no tool at all"
+        assert _workgraph_tools_of(turn) == [], sorted(turn[1])
+
+        # The host cannot hand such an agent work either: the exchange
+        # declaration pins no seat for it, and an offer to it is refused.
+        declared = await mob.workgraph_exchanges_apply(_ORDER_EXCHANGE)
+        seat = declared.member(_PLACED)
+        assert seat is not None and seat.standing == "not_pinned", declared
+        assert seat.reason == "no_live_seat", seat
+        with pytest.raises((RpcError, MetaError)) as refused:
+            await mob.workgraph_orders_offer(
+                "host-offers-1", WorkOrderOffer.assign(_PLACED, "Review the outpost's ledger")
+            )
+        assert getattr(refused.value, "code", None) == -32061, refused.value
+        assert (getattr(refused.value, "data", None) or {}).get("kind") == "authority_not_live", (
+            refused.value
+        )
+
+
+@needs_a_member_host
+async def test_a_member_host_started_without_its_work_order_option_is_given_no_such_agent(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=True, host_serves=False) as (
+        runtime,
+        _fake,
+        _host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is False, bound
+        # The placement is refused before anything is sent to the host, in
+        # the mob's own words, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
+        assert "did not declare member work orders" in json.dumps(placed.get("error")), placed
+        (listed,) = await runtime.mob_handle().hosts()
+        assert listed.materialized_member_count == 0, listed
+
+
+@needs_a_member_host
+async def test_a_gateway_whose_workgraph_is_off_places_no_agent_with_the_order_tools(scratch):
+    async with a_keeper_declared_on_a_host(
+        scratch, given=True, host_serves=True, workgraph=False
+    ) as (
+        runtime,
+        _fake,
+        _host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        # The order tools run on the gateway's WorkGraph. A gateway whose
+        # WorkGraph is switched off refuses the placement before anything is
+        # sent to the host, in the words a local agent with WorkGraph tools
+        # is refused with there, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
+        assert "without a host-issued namespace grant" in json.dumps(placed.get("error")), placed
+        (listed,) = await runtime.mob_handle().hosts()
+        assert listed.materialized_member_count == 0, listed

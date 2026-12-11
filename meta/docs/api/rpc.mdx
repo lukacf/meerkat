@@ -7916,6 +7916,67 @@ a create that names a `placement` (`meta/identity/create` answers
 there: an update, an archive and a removal of it answer `owner_read_only`,
 and an adopt answers `not_adoptable` with the reason `placed`.
 
+### A work order for a placed agent
+
+The WorkGraph stays with the gateway, so an agent built on a member host has
+none of its own. Four work order tools can reach it there, so that it can be
+handed work and answer the offer as itself: `workgraph_order_pending`,
+`workgraph_order_get`, `workgraph_order_accept` and `workgraph_order_decline`.
+A call of one travels to the gateway's host and runs there as that agent, on
+the gateway's WorkGraph.
+
+Both sides choose it, and a deployment that chooses nothing behaves as
+before:
+
+- **The mob's definition** gives a profile's placed agents the tools with
+  `placed_work_orders = true` in the profile's tool table (see
+  [Mob profile tools](/reference/configuration#mob-profile-tools)). It gives
+  a local agent of the profile nothing.
+- **The member host** is started with `rkat mob host --member-work-orders`.
+  The bind's answer and `list` report it as `capabilities.member_work_orders`.
+
+The host's side is the calls it already has. `meta/workgraph/exchanges/apply`
+with the placed agent as an acceptor pins the agent's seat,
+`meta/workgraph/orders/offer` hands it an order, and once the agent's own
+turn has called `workgraph_order_accept` the order reads `accepted`, its
+decision made by that agent as a member of the mob.
+
+What is refused:
+
+- A placed agent of a profile that does not set the key is built, and its
+  turn is offered none of the four tools. The exchange declaration reports it
+  not pinned (`no_live_seat`), and an offer to it is refused `-32061`
+  (`authority_not_live`).
+- A placed agent of a profile that sets the key is not built on a member host
+  that was started without the option: the reconcile's outcome for it is
+  `refused`, in Meerkat's words ("did not declare member work orders"), and
+  nothing is sent to the host.
+- A placed agent of a profile that sets the key is not built by a gateway
+  whose WorkGraph is switched off (`runtime_options.workgraph: false`): the
+  reconcile's outcome for it is `refused`, `-32603`, with `WorkGraph tools
+  enabled without a host-issued namespace grant` in the message, and nothing
+  is sent to the host.
+
+Give a member host the option only after every gateway that binds it runs
+this release. An earlier gateway cannot read the answers of a host that
+declares member work orders: its bind of such a host does not end (the SDKs
+raise `MobHostOutcomeUncertainError`), the mob stops taking work until the
+gateway is started again, and no later bind of that host by that gateway
+ends either, also after the host is started again without the option. The
+bind ends once the gateway runs this release.
+
+Before a member host that was started with the option goes back to an
+earlier release, retire the placed agents that were given the tools, start
+the host once on this release without the option, then revoke it and bind it
+again (`meta/mob_hosts/revoke`, `meta/mob_hosts/bind`). The host's stored
+binding record names its declaration until a new bind replaces it, and an
+earlier release's `rkat mob host` does not start on a record that names it.
+
+The rules of the four tools (who acts, the key of an accept, what happens
+when the gateway cannot be reached), mixed versions and the steps before a
+host goes back to an earlier release are Meerkat's: see
+[Work order tools for a placed member](https://docs.rkat.ai/guides/mobs#work-order-tools-for-a-placed-member).
+
 ### When a bind or a revoke is refused
 
 A refusal changes nothing on the member host, and the mob keeps running:

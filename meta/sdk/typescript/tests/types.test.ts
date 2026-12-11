@@ -261,6 +261,44 @@ describe("parseStatusResult", () => {
     assert.equal(typeof result, "object");
     assert.ok(Object.keys(result).length > 0);
   });
+
+  it("carries the members whose wake is being retried, each with its kind", () => {
+    const result = parseStatusResult({
+      contract_version: "0.9.23",
+      running: true,
+      loaded_modules: [],
+      retrying_members: [
+        { member_id: "team:a", kind: "resume_gate_unavailable" },
+        { member_id: "team:b", kind: "a_kind_of_a_later_gateway" },
+      ],
+    });
+    assert.deepEqual(result.retryingMembers, [
+      { memberId: "team:a", kind: "resume_gate_unavailable" },
+      { memberId: "team:b", kind: "a_kind_of_a_later_gateway" },
+    ]);
+  });
+
+  it("names no retrying members where the gateway names none", () => {
+    const absent = parseStatusResult({ running: true });
+    assert.equal("retryingMembers" in absent, false);
+    assert.equal("retryingMembersError" in absent, false);
+    const malformed = parseStatusResult({ running: true, retrying_members: "team:a" });
+    assert.equal("retryingMembers" in malformed, false);
+  });
+
+  it("reads a list the gateway could not read as unknown and not as empty", () => {
+    const unknown = parseStatusResult({
+      running: true,
+      retrying_members_error: "the entries were not listed",
+    });
+    assert.equal(unknown.retryingMembersError, "the entries were not listed");
+    assert.equal("retryingMembers" in unknown, false);
+    // A status that says the list is unknown is not the status that names none.
+    assert.notDeepEqual(unknown, parseStatusResult({ running: true }));
+    // A value that is no text is not an error text.
+    const noText = parseStatusResult({ running: true, retrying_members_error: 7 });
+    assert.equal("retryingMembersError" in noText, false);
+  });
 });
 
 // ---------------------------------------------------------------------------

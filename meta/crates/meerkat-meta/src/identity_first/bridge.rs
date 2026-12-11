@@ -5897,6 +5897,45 @@ pub trait SessionBridge: Send + Sync {
         None
     }
 
+    /// Whether the runtime of this process holds work for `session_id` now:
+    /// an accepted input that is queued, held or running
+    /// (`MeerkatMachine::session_has_active_inputs`), a run it records as
+    /// current (`MeerkatMachine::current_run`), or an operation in the
+    /// session's registry (`MeerkatMachine::ops_lifecycle_registry`) that is
+    /// not terminal: a wait the session bound for a job, a background
+    /// operation, a member seated under the session (a delegate, a helper,
+    /// a member it spawned). A member whose run has ended and that waits
+    /// holds work: its wait ends with the session's registration. A member
+    /// under whose session another member is seated holds work until that
+    /// member has ended.
+    ///
+    /// One operation is left out although it is not terminal: the session's
+    /// own seat. A member that no other session seated has its seat in its
+    /// own session's registry: an operation of kind `MobMemberChild` whose
+    /// source names the session itself as its child
+    /// (`OperationSource::SessionChild`), `Running` for as long as the
+    /// member is seated. Counted as work, it would make every such member
+    /// hold work for as long as it is seated, and no delivery would ever
+    /// take a threshold off. It is left out only while it is `Running`: a
+    /// seat that is being seated or retired counts as work. Every other
+    /// operation of that kind is a member seated under this session, and
+    /// counts as work while it is not terminal.
+    ///
+    /// `None` when this bridge cannot observe it, or when the session's
+    /// operations cannot be listed.
+    ///
+    /// The answer is the runtime's own record at the moment of the read, and
+    /// work can arrive right after it. A session this process's runtime does
+    /// not host holds no work in it, so the answer says nothing of a member
+    /// another host runs: a caller asks it only of a member whose session
+    /// this process hosts or holds dormant.
+    async fn member_session_holds_work(
+        &self,
+        _session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Spawn a new mob member for a freshly-created identity.
     ///
     /// The caller names no runtime id and no session: MobMachine mints both,
@@ -7277,12 +7316,19 @@ fn unmasked_resume_divergence(
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
 /// compaction-threshold authority).
 ///
-/// The registry is in-memory only, and only the verb changes an entry. It
-/// clears the entry once the floor is off the member's seat. It keeps the
-/// entry with the removal owed when the call ended without taking the floor
-/// off although it was entitled to, or when a successor on the same session
-/// replaced the member: the verb's next call for the identity asks for that
-/// removal before anything else. It keeps the entry as it is when the call
+/// The registry is in-memory only. The verb changes an entry, and a
+/// delivery door of the runtime that holds the registry settles an owed
+/// one. The verb clears the entry once the floor is off the member's seat.
+/// It keeps the entry with the removal owed when the call ended without
+/// taking the floor off although it was entitled to, or when a successor
+/// on the same session replaced the member. That removal is asked for by
+/// the member's next delivery that finds it without work, where the
+/// runtime holds this registry
+/// (`IdentityRuntime::try_owed_floor_removal_at_delivery`), and by the
+/// verb's next call for the identity, before anything else. A delivery that
+/// finds it cannot make the removal without retiring the member first, or
+/// cannot read the member's work, leaves it to the verb's next call, and no
+/// later delivery tries it. The verb keeps the entry as it is when the call
 /// ended with no right to rebuild the member (its maintenance turn may still
 /// run): later calls are refused until the process ends. A respawn or a
 /// reset of the identity leaves the entry alone, so an owed removal is still
@@ -7293,8 +7339,8 @@ fn unmasked_resume_divergence(
 /// restart, so a member seated with the floor builds with it until a later
 /// seat is made without it (the verb's restoring rebuild; the seat or the
 /// retirement it asks for when its first rebuild fails; the removal a later
-/// call finishes; a reset; a respawn of an identity the host's roster
-/// declares). A process that ends mid-verb therefore leaves the member
+/// call or a delivery finishes; a reset; a respawn of an identity the host's
+/// roster declares). A process that ends mid-verb therefore leaves the member
 /// compacting at the floor after the next boot, with no entry here, and
 /// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
@@ -7312,13 +7358,20 @@ struct CompactionFloorEntry {
     apply_to_build: bool,
     /// The call that seated the floor ended without taking it off again,
     /// though it was entitled to, or a successor on the same session
-    /// replaced its member: the removal is owed, and the verb's next call
-    /// for the identity asks for it before anything else. An entry that is
+    /// replaced its member: the removal is owed. A delivery that finds the
+    /// member without work asks for it, and the verb's next call for the
+    /// identity asks for it before anything else. An entry that is
     /// neither armed for a build nor owed belongs to a call still in
     /// flight, or to one that ended with no right to rebuild the member
     /// (its turn may still run), and holds the identity until the process
     /// ends.
     removal_owed: bool,
+    /// A delivery door found that it cannot take the owed floor off: the
+    /// removal would retire the member before its next seat is made, or
+    /// the member's work cannot be read
+    /// ([`CompactionFloorRegistry::leave_to_the_verb`]). No later delivery
+    /// tries it; the removal stays owed to the verb's next call.
+    left_to_the_verb: bool,
 }
 
 pub(crate) struct CompactionFloorChange<'a> {
@@ -7344,6 +7397,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7368,6 +7422,7 @@ impl CompactionFloorRegistry {
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: false,
                     removal_owed: true,
+                    left_to_the_verb: false,
                 },
             );
     }
@@ -7381,6 +7436,37 @@ impl CompactionFloorRegistry {
             .get(identity.as_str())
             .filter(|entry| entry.removal_owed)
             .map(|entry| entry.floor)
+    }
+
+    /// The floor whose removal is owed ([`Self::owed_removal`]) and that a
+    /// delivery door may still try to take off: `None` once a door left
+    /// the removal to the verb ([`Self::leave_to_the_verb`]).
+    pub(crate) fn owed_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed && !entry.left_to_the_verb)
+            .map(|entry| entry.floor)
+    }
+
+    /// A delivery door found that it cannot take `identity`'s owed floor
+    /// off: later deliveries do not try again. The removal stays owed, and
+    /// the verb's next call for the identity asks for it. An entry that
+    /// owes none stays as it is.
+    pub(crate) fn leave_to_the_verb(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = floors.get_mut(identity.as_str())
+            && entry.removal_owed
+        {
+            entry.left_to_the_verb = true;
+        }
     }
 
     /// The removal `identity`'s entry owed is done: the entry goes. An
@@ -7465,6 +7551,7 @@ impl CompactionFloorRegistry {
                     operation_id: None,
                     apply_to_build: true,
                     removal_owed: false,
+                    left_to_the_verb: false,
                 },
             )
             .map(|entry| entry.floor)
@@ -10316,6 +10403,58 @@ impl SessionBridge for MobSessionBridge {
             .await
     }
 
+    async fn member_session_holds_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        let machine = crate::mob_handle_runtime::observed_runtime_adapter(
+            self.session_service.as_ref()?.as_ref(),
+        )?;
+        // The inputs first: an input accepted after this read and started
+        // before the next one is the run the next one reads.
+        if machine.session_has_active_inputs(session_id).await
+            || machine.current_run(session_id).await.is_some()
+        {
+            return Some(true);
+        }
+        // A member whose run has ended can still wait. An operation of its
+        // session that is not terminal counts as work: a wait it bound for
+        // a job and a background operation, which end with the session's
+        // registration, and a member seated under the session (a delegate,
+        // a helper, a member it spawned), until that member has ended.
+        //
+        // One operation is left out although it is not terminal: the
+        // session's own seat. A member that no other session seated has
+        // its seat in its own session's registry: an operation of kind
+        // `MobMemberChild` whose source names this session as its child
+        // (`OperationSource::SessionChild` of `session_id`), `Running` for
+        // as long as the member is seated. Counted as work, it would make
+        // every such member hold work for as long as it is seated, and no
+        // delivery would ever take a threshold off. A member seated under
+        // this session is an operation of the same kind and status, and
+        // its source tells it apart: it names another session, or none.
+        // The own seat counts as work while it is not `Running` (being
+        // seated or retired).
+        //
+        // A session the runtime keeps no operations for has none;
+        // operations that cannot be listed are not taken for none.
+        let Some(operations) = machine.ops_lifecycle_registry(session_id).await else {
+            return Some(false);
+        };
+        let operations =
+            meerkat_core::ops_lifecycle::OpsLifecycleRegistry::list_operations(&*operations)
+                .ok()?;
+        let own_seat_source =
+            meerkat_core::ops_lifecycle::OperationSource::session_child(session_id.clone());
+        Some(operations.iter().any(|operation| {
+            let own_seat = operation.kind
+                == meerkat_core::ops_lifecycle::OperationKind::MobMemberChild
+                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running
+                && operation.operation_source.as_ref() == Some(&own_seat_source);
+            !operation.terminal && !own_seat
+        }))
+    }
+
     async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {
         Ok(self
             .raw_member_aliases(&BTreeSet::from([alias.to_string()]))
@@ -13014,6 +13153,18 @@ impl SessionBridge for super::PublicSessionBridge {
         self.member_registration_boxed(session_id)
     }
 
+    fn member_session_holds_work<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Option<bool>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_session_holds_work_boxed(session_id)
+    }
+
     fn create_session<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         identity: &'life1 AgentIdentity,
@@ -14136,6 +14287,13 @@ impl super::PublicSessionBridge {
         session_id: &'a meerkat_core::types::SessionId,
     ) -> boxed_send!('a, Option<meerkat_runtime::RuntimeSessionRegistrationWitness>) {
         Box::pin(async move { self.bridge.member_registration(session_id).await })
+    }
+
+    fn member_session_holds_work_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Option<bool>) {
+        Box::pin(async move { self.bridge.member_session_holds_work(session_id).await })
     }
 
     fn create_session_boxed<'a>(

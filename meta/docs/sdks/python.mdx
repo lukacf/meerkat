@@ -1244,6 +1244,43 @@ The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
+### Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member arrive as typed
+classes that are subclasses of `UnknownEvent`, with the common base
+`ModelFallbackEvent`:
+
+| Class | Fields |
+|-------|--------|
+| `ModelFallbackSkipped` | `target`, `reason`, `context`, `attempt` |
+| `ModelFallbackStaged` | `previous`, `target`, `attempt` |
+| `ModelFallbackCommitted` | `previous`, `target`, `attempt` |
+| `ModelFallbackTargetFailed` | `previous`, `target`, `error` (the failure's message), `error_class` |
+
+`previous` and `target` are `ModelFallbackModel` values (`provider`,
+`model`). `attempt` is the number of the failed attempt the step belongs to;
+it is `None` on `ModelFallbackTargetFailed`, which carries no retry.
+`reason` is one of `MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a
+reason this SDK version does not list; `context` is the context estimate of
+a `context_fit` skip. What the events and the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
+Code written against `UnknownEvent` reads these events unchanged:
+`isinstance(event, UnknownEvent)` holds, `type` and `data` are what they
+were, and a payload the SDK cannot type arrives as the plain `UnknownEvent`,
+as before.
+
+```python
+from meerkat_meta import ModelFallbackCommitted, ModelFallbackSkipped
+
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case ModelFallbackSkipped(target=target, reason=reason):
+            print(f"skipped {target.provider}:{target.model}: {reason}")
+        case ModelFallbackCommitted(previous=previous, target=target):
+            print(f"now on {target.model} (was {previous.model})")
+```
+
 ### Structural mob events — durable observability
 
 `MobHandle.query_mob_events()` and `subscribe_mob_events()` project
@@ -2433,13 +2470,19 @@ The gateway pre-fills `SessionBuildOptions` before it calls you:
 
 | Field | Pre-filled with |
 |-------|-----------------|
-| `profile_name` | The spawn's role, taken from the member's `profile_name` (else `role`) label that meerkat stamps from the mob-member binding |
-| `labels` | The member's peer labels merged with the request labels |
+| `profile_name` | The member's role, from the typed member binding a mob gives its member's build; `None` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `app_context` | The host context attached to the spawn, if any |
-| `session_id` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `session_id` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `None` where the build carries no session |
 | `resume_session_id` | The resumed session's id on a resume; `None` on a mint |
 | `fork_source` | On a fork child's builds (meerkat 0.8.45+), a `ForkBuildSource`: the source member (`source_member.mob_id`, `.role`, and `.member`, Meta's encoded roster id) and the source session it was forked from (`source_session_id`); `None` otherwise |
 | `fork_source_identity` | On a fork child's builds, the source's durable identity (for example `domain:calendar`), the key to resolve the source's grants by; `None` otherwise |
+
+`profile_name`, `session_id`, `resume_session_id` and those five labels are
+the gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 To tell a resume from a new session, read `resume_session_id`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a

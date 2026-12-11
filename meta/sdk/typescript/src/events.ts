@@ -214,6 +214,119 @@ export interface UnknownEvent {
 }
 
 // ---------------------------------------------------------------------------
+// Model fallback
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a model-fallback target can be skipped. A server newer than this SDK
+ * may send a reason that is not listed here; it is delivered as its wire
+ * string.
+ */
+export const MODEL_FALLBACK_SKIP_REASONS = [
+  "provider_boundary",
+  "auth_unavailable",
+  "context_fit",
+  "context_unknown",
+  "output_budget",
+  "tool_parity",
+  "modality_parity",
+  "request_unsupported",
+  "admission_unavailable",
+  "tool_choice_unsupported",
+  "reasoning_effort_unsupported",
+] as const;
+
+export type ModelFallbackSkipReason = (typeof MODEL_FALLBACK_SKIP_REASONS)[number];
+
+/** A model that a model-fallback event names, as the wire carries it. */
+export interface ModelFallbackModel {
+  readonly provider: string;
+  readonly model: string;
+  readonly [key: string]: unknown;
+}
+
+/** The retry schedule of the failed attempt a fallback belongs to. */
+export interface ModelFallbackRetry {
+  readonly plan: { readonly attempt: number; readonly [key: string]: unknown };
+  readonly [key: string]: unknown;
+}
+
+/**
+ * A fallback target was selected for the retry of a failed request. The run
+ * then either goes on with `data.target` (`model_fallback_committed`) or
+ * does not use it (`model_fallback_skipped`).
+ *
+ * The four model-fallback events are typed over the object the stream
+ * delivers for them: `data` is the event as the wire carries it, which is
+ * what an {@link UnknownEvent} held before these types existed, so code
+ * written against `UnknownEvent` reads it unchanged. Use the
+ * `isModelFallback*` guards for typed access.
+ */
+export interface ModelFallbackStagedEvent {
+  readonly type: "model_fallback_staged";
+  readonly data: {
+    readonly retry: ModelFallbackRetry;
+    readonly previous: ModelFallbackModel;
+    readonly target: ModelFallbackModel;
+    readonly [key: string]: unknown;
+  };
+}
+
+/** A fallback target was not used: `data.target.identity` and why. */
+export interface ModelFallbackSkippedEvent {
+  readonly type: "model_fallback_skipped";
+  readonly data: {
+    readonly retry: ModelFallbackRetry;
+    readonly target: {
+      readonly identity: ModelFallbackModel;
+      /**
+       * One of {@link MODEL_FALLBACK_SKIP_REASONS}, or the wire string of a
+       * reason this SDK version does not list.
+       */
+      readonly reason: ModelFallbackSkipReason | (string & {});
+      /** The context budget fact of a skip that is about the context window. */
+      readonly context?: Record<string, unknown> | null;
+      readonly [key: string]: unknown;
+    };
+    readonly [key: string]: unknown;
+  };
+}
+
+/** The run goes on with `data.target` in place of `data.previous`. */
+export interface ModelFallbackCommittedEvent {
+  readonly type: "model_fallback_committed";
+  readonly data: {
+    readonly retry: ModelFallbackRetry;
+    readonly previous: ModelFallbackModel;
+    readonly target: ModelFallbackModel;
+    readonly [key: string]: unknown;
+  };
+}
+
+/** A request failed on a fallback target the session had moved to. */
+export interface ModelFallbackTargetFailedEvent {
+  readonly type: "model_fallback_target_failed";
+  readonly data: {
+    readonly previous: ModelFallbackModel;
+    readonly target: ModelFallbackModel;
+    /** The failure's report, as the wire carries it. */
+    readonly error: {
+      readonly class: string;
+      readonly message: string;
+      readonly [key: string]: unknown;
+    };
+    readonly [key: string]: unknown;
+  };
+}
+
+/** Any of the four model-fallback events. */
+export type ModelFallbackEvent =
+  | ModelFallbackStagedEvent
+  | ModelFallbackSkippedEvent
+  | ModelFallbackCommittedEvent
+  | ModelFallbackTargetFailedEvent;
+
+// ---------------------------------------------------------------------------
 // Union type
 // ---------------------------------------------------------------------------
 
@@ -229,6 +342,7 @@ export type AgentEvent =
   | TurnCompletedEvent
   | ToolExecutionStartedEvent
   | ToolExecutionCompletedEvent
+  | ModelFallbackEvent
   | UnknownEvent;
 
 // ---------------------------------------------------------------------------
@@ -514,6 +628,102 @@ export function parseAgentEventFromSse(sse: SseEvent): AgentEventEnvelope {
 
 export function isTextDelta(event: AgentEvent): event is TextDeltaEvent {
   return event.type === "text_delta";
+}
+
+function isWireRecord(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+
+/** A wire model identity: an object that names a provider and a model. */
+function isWireModelIdentity(raw: unknown): raw is ModelFallbackModel {
+  return isWireRecord(raw) && typeof raw.provider === "string" && typeof raw.model === "string";
+}
+
+/** A wire retry schedule: an object whose plan names the failed attempt. */
+function isWireRetrySchedule(raw: unknown): raw is ModelFallbackRetry {
+  return isWireRecord(raw) && isWireRecord(raw.plan) && typeof raw.plan.attempt === "number";
+}
+
+/** The wire event `event` carries when its type is `type`, else nothing. */
+function modelFallbackData(event: AgentEvent, type: string): Record<string, unknown> | undefined {
+  if (event.type !== type) return undefined;
+  const data = (event as UnknownEvent).data;
+  return isWireRecord(data) ? data : undefined;
+}
+
+/**
+ * `event` is a `model_fallback_staged` event that names both models. An
+ * event of that type with another shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackStaged(event: AgentEvent): event is ModelFallbackStagedEvent {
+  const data = modelFallbackData(event, "model_fallback_staged");
+  return (
+    data !== undefined &&
+    isWireRetrySchedule(data.retry) &&
+    isWireModelIdentity(data.previous) &&
+    isWireModelIdentity(data.target)
+  );
+}
+
+/**
+ * `event` is a `model_fallback_skipped` event that names the model and the
+ * reason. An event of that type with another shape stays an
+ * {@link UnknownEvent}.
+ */
+export function isModelFallbackSkipped(event: AgentEvent): event is ModelFallbackSkippedEvent {
+  const data = modelFallbackData(event, "model_fallback_skipped");
+  return (
+    data !== undefined &&
+    isWireRetrySchedule(data.retry) &&
+    isWireRecord(data.target) &&
+    isWireModelIdentity(data.target.identity) &&
+    typeof data.target.reason === "string"
+  );
+}
+
+/**
+ * `event` is a `model_fallback_committed` event that names both models. An
+ * event of that type with another shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackCommitted(
+  event: AgentEvent,
+): event is ModelFallbackCommittedEvent {
+  const data = modelFallbackData(event, "model_fallback_committed");
+  return (
+    data !== undefined &&
+    isWireRetrySchedule(data.retry) &&
+    isWireModelIdentity(data.previous) &&
+    isWireModelIdentity(data.target)
+  );
+}
+
+/**
+ * `event` is a `model_fallback_target_failed` event that names both models
+ * and carries the failure's report. An event of that type with another
+ * shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackTargetFailed(
+  event: AgentEvent,
+): event is ModelFallbackTargetFailedEvent {
+  const data = modelFallbackData(event, "model_fallback_target_failed");
+  return (
+    data !== undefined &&
+    isWireModelIdentity(data.previous) &&
+    isWireModelIdentity(data.target) &&
+    isWireRecord(data.error) &&
+    typeof data.error.class === "string" &&
+    typeof data.error.message === "string"
+  );
+}
+
+/** `event` is one of the four model-fallback events, in the shape this SDK types. */
+export function isModelFallbackEvent(event: AgentEvent): event is ModelFallbackEvent {
+  return (
+    isModelFallbackStaged(event) ||
+    isModelFallbackSkipped(event) ||
+    isModelFallbackCommitted(event) ||
+    isModelFallbackTargetFailed(event)
+  );
 }
 
 export function isTextComplete(event: AgentEvent): event is TextCompleteEvent {

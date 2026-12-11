@@ -176,6 +176,50 @@ pub(crate) fn broken_members_json(
     )
 }
 
+/// The members whose wake is being retried on the wire, in the gateway's
+/// init result and in `meta/status`: each member's public alias and
+/// MobMachine's kind of the retryable failure its last wake ended with
+/// (`resume_gate_unavailable`, `hosting_claim_held`, `wake_timed_out` or
+/// `build_preparation_refused`). A kind, never the failure's text.
+pub(crate) fn retrying_members_json(
+    retrying_members: &[crate::mob_handle_runtime::RetryingMember],
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        retrying_members
+            .iter()
+            .map(|retrying| {
+                serde_json::json!({
+                    "member_id": crate::member_comms_id::runtime_alias_str(retrying.member.as_str()),
+                    "kind": retrying.kind,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Write the members whose last wake ended retryable into `result`, a
+/// `meta/status` result or the gateway's init result: `retrying_members`
+/// when the mob holds one and nothing when it holds none, so a result that
+/// names none is the result it always was. A list Core refused is said to
+/// be unknown (`retrying_members_error`), never written as empty.
+pub(crate) fn write_retrying_members(
+    result: &mut serde_json::Value,
+    retrying_members: &Result<
+        Vec<crate::mob_handle_runtime::RetryingMember>,
+        meerkat_mob::MobError,
+    >,
+) {
+    match retrying_members {
+        Ok(retrying) if retrying.is_empty() => {}
+        Ok(retrying) => {
+            result["retrying_members"] = retrying_members_json(retrying);
+        }
+        Err(error) => {
+            result["retrying_members_error"] = serde_json::Value::String(error.to_string());
+        }
+    }
+}
+
 /// The most broken members the gateway's ready-time warning names, and the
 /// most it then writes a line of its own for, with the member's reason; it
 /// counts the rest.
@@ -190,6 +234,18 @@ pub(crate) fn broken_member_names_for_log(
     broken_members: &[crate::mob_handle_runtime::BrokenMember],
 ) -> String {
     ready_warning_names(broken_members.iter().map(|broken| broken.member.as_str()))
+}
+
+/// The names of the members whose wake is being retried for the gateway's
+/// ready-time warning, bounded as the broken members' names are.
+pub(crate) fn retrying_member_names_for_log(
+    retrying_members: &[crate::mob_handle_runtime::RetryingMember],
+) -> String {
+    ready_warning_names(
+        retrying_members
+            .iter()
+            .map(|retrying| retrying.member.as_str()),
+    )
 }
 
 /// The public alias of the first [`READY_WARNING_NAMED_MEMBERS`] of
@@ -1255,14 +1311,15 @@ mod tests {
     use super::{
         DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS, READY_WARNING_NAMED_MEMBERS,
         broken_member_names_for_log, broken_members_json, healthz_response,
+        retrying_member_names_for_log, retrying_members_json,
         session_authoritative_agent_event_stream, unreadable_identities_json,
-        unreadable_identity_names_for_log,
+        unreadable_identity_names_for_log, write_retrying_members,
     };
     use crate::identity_first::{
         AgentAddressability, AgentIdentity, DurableAgentSpec, LocalContinuityStore,
         LocalLeaseProvider, MutableRosterProvider,
     };
-    use crate::mob_handle_runtime::{BrokenMember, UnreadableIdentity};
+    use crate::mob_handle_runtime::{BrokenMember, RetryingMember, UnreadableIdentity};
     use crate::unified_runtime::UnifiedRuntimeBuilder;
 
     fn broken_member(member: &str, code: Option<&str>) -> BrokenMember {
@@ -1343,6 +1400,89 @@ mod tests {
                 },
                 { "member_id": "plain", "error": "the reason of plain" },
             ])
+        );
+    }
+
+    /// A member whose wake is being retried is named by its public alias
+    /// with the kind of the failure its last wake ended with, each kind
+    /// under its own token and nothing else in the entry. The ready-time
+    /// warning names such members up to its bound and counts the rest.
+    #[test]
+    fn a_retrying_member_entry_names_the_member_and_the_kind_of_its_last_failure() {
+        use meerkat_mob::MemberWakeRetryableKind as Kind;
+        let retrying = |member: &str, kind| RetryingMember {
+            member: meerkat_mob::AgentIdentity::from(member),
+            kind,
+        };
+        let entries = retrying_members_json(&[
+            retrying("gate", Kind::ResumeGateUnavailable),
+            retrying("claim", Kind::HostingClaimHeld),
+            retrying("bound", Kind::WakeTimedOut),
+            retrying("preparation", Kind::BuildPreparationRefused),
+        ]);
+        assert_eq!(
+            entries,
+            serde_json::json!([
+                { "member_id": "gate", "kind": "resume_gate_unavailable" },
+                { "member_id": "claim", "kind": "hosting_claim_held" },
+                { "member_id": "bound", "kind": "wake_timed_out" },
+                { "member_id": "preparation", "kind": "build_preparation_refused" },
+            ])
+        );
+        assert_eq!(retrying_members_json(&[]), serde_json::json!([]));
+
+        let members = |count: usize| -> Vec<RetryingMember> {
+            (1..=count)
+                .map(|index| retrying(&format!("m{index:02}"), Kind::WakeTimedOut))
+                .collect()
+        };
+        assert_eq!(retrying_member_names_for_log(&members(0)), "");
+        assert_eq!(retrying_member_names_for_log(&members(2)), "m01, m02");
+        let beyond = retrying_member_names_for_log(&members(READY_WARNING_NAMED_MEMBERS + 2));
+        assert!(beyond.ends_with("m08 and 2 more"), "{beyond}");
+    }
+
+    /// The writer the status read and the init result share: a mob that
+    /// holds no such member leaves the result as it was, one that holds
+    /// some gets `retrying_members` and nothing else, and a list Core
+    /// refused is said to be unknown under a key of its own, with no list.
+    #[test]
+    fn the_retrying_members_writer_leaves_a_result_without_one_as_it_was() {
+        use meerkat_mob::MemberWakeRetryableKind as Kind;
+        let before = serde_json::json!({ "contract_version": "the version" });
+
+        let mut none = before.clone();
+        write_retrying_members(&mut none, &Ok(Vec::new()));
+        assert_eq!(none, before);
+
+        let mut some = before.clone();
+        write_retrying_members(
+            &mut some,
+            &Ok(vec![RetryingMember {
+                member: meerkat_mob::AgentIdentity::from("gate"),
+                kind: Kind::ResumeGateUnavailable,
+            }]),
+        );
+        assert_eq!(
+            some,
+            serde_json::json!({
+                "contract_version": "the version",
+                "retrying_members": [
+                    { "member_id": "gate", "kind": "resume_gate_unavailable" },
+                ],
+            })
+        );
+
+        let mut unknown = before;
+        let refused = meerkat_mob::MobError::Internal("the entries were not listed".to_string());
+        let said = refused.to_string();
+        write_retrying_members(&mut unknown, &Err(refused));
+        assert_eq!(
+            unknown,
+            serde_json::json!({
+                "contract_version": "the version",
+                "retrying_members_error": said,
+            })
         );
     }
 

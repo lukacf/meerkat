@@ -4126,7 +4126,10 @@ mod tests {
     /// declares what the active job recorded and is checked; before the send,
     /// its connection closes and a connection declaring another tool claims
     /// the slot. That new holder, never checked, is offered nothing, and the
-    /// job keeps running.
+    /// job keeps running. The row waits for the reconcile's answer and fails
+    /// at once if the new holder is offered a request first; it reads the
+    /// new holder's channel again after the answer, since the reconcile
+    /// answers only after its send attempt.
     #[tokio::test]
     async fn a_reconcile_sends_only_to_the_route_it_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -4144,23 +4147,59 @@ mod tests {
             second,
         );
         let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+        let (reconciled, offered) = answered_unless_offered(reconcile, &mut second_rx).await;
         assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
+            offered, None,
             "the job is offered to a route that was never checked"
         );
+        let reconciled = reconciled.expect("the reconcile answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            reconcile.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the job is offered to a route that was never checked"
+        );
+        assert!(
+            reconciled.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(
             job_phase(&job_store, &job).await,
             meerkat::JobPhase::Running
         );
+    }
+
+    /// What a spawned dispatcher call did, read for at most a minute: its
+    /// answer, or the method of a request the call offered on `callback_rx`
+    /// first (a route the call must not send to), whichever comes first.
+    /// Neither is set when the minute passes.
+    async fn answered_unless_offered<T>(
+        mut task: tokio::task::JoinHandle<T>,
+        callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>,
+    ) -> (Option<T>, Option<String>) {
+        let deadline = tokio::time::sleep(std::time::Duration::from_mins(1));
+        tokio::pin!(deadline);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                answer = &mut task => {
+                    return (Some(answer.expect("the dispatcher call does not panic")), None);
+                }
+                offered = callback_rx.recv(), if open => match offered {
+                    Some(envelope) => return (None, Some(envelope.into_parts().0.method)),
+                    None => open = false,
+                },
+                () = &mut deadline => return (None, None),
+            }
+        }
+    }
+
+    /// Whether `callback_rx` holds no request: called after the call that
+    /// could have sent one has answered, so nothing is still on its way.
+    fn nothing_offered(callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>) -> bool {
+        callback_rx.try_recv().is_err()
     }
 
     /// A cancel sends to the route it checked, as a reconcile does.
@@ -4186,17 +4225,22 @@ mod tests {
         );
         let cancelled = job.clone();
         let cancel = tokio::spawn(async move { dispatcher.cancel_detached_job(&cancelled).await });
+        let (cancel_answer, offered) = answered_unless_offered(cancel, &mut second_rx).await;
         assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
+            offered, None,
             "the cancel goes to a route that was never checked"
         );
+        let cancel_answer = cancel_answer.expect("the cancel answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            cancel.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the cancel goes to a route that was never checked"
+        );
+        assert!(
+            cancel_answer.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(

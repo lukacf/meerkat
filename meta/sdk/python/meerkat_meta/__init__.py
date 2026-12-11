@@ -539,6 +539,7 @@ from .types import (
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
+    RetryingMember,
     MemberProgressSnapshot,
     RichMemberSnapshot,
     RoutingResolution,
@@ -588,6 +589,13 @@ from .events import (
     TurnStarted,
     TurnUsage,
     UnknownEvent,
+    MODEL_FALLBACK_SKIP_REASONS,
+    ModelFallbackCommitted,
+    ModelFallbackEvent,
+    ModelFallbackModel,
+    ModelFallbackSkipped,
+    ModelFallbackStaged,
+    ModelFallbackTargetFailed,
 )
 
 # Config modules (importable as meerkat_meta.auth, etc.)
@@ -910,6 +918,7 @@ __all__ = [
     "TurnWaitTimeoutError",
     # Typed return models
     "StatusResult",
+    "RetryingMember",
     "CapabilitiesResult",
     "LIVE_EXECUTION_IDENTITY_V1",
     "LIVE_EXECUTION_FUNCTION_BRIDGE_V1",
@@ -1159,6 +1168,13 @@ __all__ = [
     "ToolExecutionStarted",
     "ToolExecutionCompleted",
     "UnknownEvent",
+    "MODEL_FALLBACK_SKIP_REASONS",
+    "ModelFallbackEvent",
+    "ModelFallbackModel",
+    "ModelFallbackStaged",
+    "ModelFallbackSkipped",
+    "ModelFallbackCommitted",
+    "ModelFallbackTargetFailed",
     # Config modules
     "auth",
     "event_log",

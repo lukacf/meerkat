@@ -230,6 +230,9 @@ enum ChildMobHoldReason {
     /// The child's own history could not be read to tell a recoverable
     /// destroy from a fresh one.
     HistoryUnreadable(String),
+    /// The owner is archived, and this state serves a launch that does not
+    /// speak for its composition: the teardown is the speaking launch's.
+    TeardownLeftToTheLaunchThatSpeaks,
 }
 
 impl ChildMobHoldReason {
@@ -239,6 +242,7 @@ impl ChildMobHoldReason {
             Self::OwnerUnobservable(_) => "owner_unobservable",
             Self::TeardownBlocked(_) => "teardown_blocked",
             Self::HistoryUnreadable(_) => "history_unreadable",
+            Self::TeardownLeftToTheLaunchThatSpeaks => "teardown_left_to_the_launch_that_speaks",
         }
     }
 }
@@ -259,6 +263,10 @@ impl std::fmt::Display for ChildMobHoldReason {
             Self::HistoryUnreadable(detail) => {
                 write!(formatter, "the mob's history could not be read: {detail}")
             }
+            Self::TeardownLeftToTheLaunchThatSpeaks => formatter.write_str(
+                "owner is archived, and the teardown is left to the launch that speaks for \
+                 the composition",
+            ),
         }
     }
 }
@@ -3837,6 +3845,9 @@ pub struct MobMcpState {
     /// Host admission hook for the mobs this state creates; see
     /// [`MobMcpState::set_before_create`].
     before_create: std::sync::OnceLock<MobBeforeCreate>,
+    /// Whose launch this state serves ([`Self::set_composition_authority`]).
+    /// A state nobody told serves a launch that speaks for its composition.
+    composition_authority: std::sync::OnceLock<meerkat_mob::MobCompositionAuthority>,
     /// Host bundles; only the child-available ones reach child mob builders.
     child_tool_bundles: ChildToolBundles,
     additional_child_tool_bundles: std::sync::OnceLock<ChildToolBundles>,
@@ -4168,6 +4179,7 @@ impl MobMcpState {
             before_activation: std::sync::OnceLock::new(),
             after_destroy: std::sync::OnceLock::new(),
             before_create: std::sync::OnceLock::new(),
+            composition_authority: std::sync::OnceLock::new(),
             child_tool_bundles: ChildToolBundles::default(),
             additional_child_tool_bundles: std::sync::OnceLock::new(),
             child_mcp_servers: std::sync::RwLock::new(ChildMcpServers::default()),
@@ -6035,9 +6047,15 @@ impl MobMcpState {
     /// Runs at most once per state and always on its OWN task, so it can call
     /// back into `ensure_restored`/`handle_for` without re-entering the
     /// restore lock that is held while restoration completes. Only a durable
-    /// council store has anything from a previous process to converge.
+    /// council store has anything from a previous process to converge. A
+    /// state that serves a launch that does not speak for its composition
+    /// schedules none ([`Self::set_composition_authority`]): the sweep takes
+    /// claims, seals councils and delivers outcomes.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn schedule_temporary_council_recovery(&self) {
+        if !self.speaks_for_composition() {
+            return;
+        }
         if self.temporary_council_store().durability()
             != meerkat_mob::temporary_council::TemporaryCouncilStoreDurability::Durable
         {
@@ -6079,8 +6097,15 @@ impl MobMcpState {
         );
     }
 
+    /// The periodic sweep of the capabilities this host owns: an expiry is
+    /// committed and a cleanup debt is claimed, archived and published. A
+    /// state that serves a launch that does not speak for its composition
+    /// starts none ([`Self::set_composition_authority`]).
     fn schedule_local_forked_participant_sweeper(&self) {
         use std::sync::atomic::Ordering;
+        if !self.speaks_for_composition() {
+            return;
+        }
         if self
             .local_forked_participant_sweeper_started
             .swap(true, Ordering::SeqCst)
@@ -6511,6 +6536,63 @@ impl MobMcpState {
         self.before_create
             .set(hook)
             .map_err(|_| MobError::Internal("before-create hook already bound".into()))
+    }
+
+    /// Say whose launch this state serves: one that speaks for the
+    /// composition of its mob storage, or one that certifies that
+    /// composition without acting for it (a candidate a host starts beside
+    /// the launch that speaks, over the same stores).
+    ///
+    /// A state that serves a launch that does not speak schedules none of
+    /// the passes that follow a restore and write or deliver: the temporary
+    /// council recovery sweep, the fork_off re-link (of the set and of each
+    /// mob loaded later), the local forked-participant sweeper and the sweep
+    /// over the dormant mob stores. And a load of a stored mob does none of
+    /// a load's own duties on the store: an empty store's files stay, a
+    /// child mob whose owner is archived is held, not torn down, and a mob
+    /// whose history leaves a destroy to finish is not resumed into it. Each
+    /// record stays as it was found for the launch that speaks. A mob the
+    /// set builds itself is built as that launch's, so its actor reconciles
+    /// no identity intent. Reads, lookups and the idle unload are as on
+    /// every launch.
+    ///
+    /// Not gated, because a host calls, builds or gives them itself: the
+    /// explicit verbs (`relink_detached_councils`, the fork re-link and the
+    /// council sweep a host runs by hand), the WorkGraph Flow reconciler
+    /// that a `MobMcpDispatcher` starts, the restart reconciler of a live
+    /// delegation coordinator, and the WorkGraph pursuit of a state that
+    /// was given one (`with_workgraph_pursuit`,
+    /// `with_workgraph_host_start_pursuit`): before such a state creates or
+    /// loads a mob it still runs the attention ledger's host start step,
+    /// once in the process, and it binds the pursuit of every mob that
+    /// becomes managed, which makes that mob's start-time pass.
+    ///
+    /// A state nobody told serves a launch that speaks, and the first pass
+    /// that asks binds that answer. Say it once, before the state's first
+    /// verb: a call after that, or a second call, is an error and changes
+    /// nothing.
+    pub fn set_composition_authority(
+        &self,
+        authority: meerkat_mob::MobCompositionAuthority,
+    ) -> Result<(), MobError> {
+        self.composition_authority.set(authority).map_err(|_| {
+            MobError::Internal(
+                "the composition authority of this state is already bound: it is said once, \
+                 before the state's first verb"
+                    .into(),
+            )
+        })
+    }
+
+    /// Whether the launch this state serves speaks for the composition of
+    /// its mob storage ([`Self::set_composition_authority`]). The first call
+    /// binds the answer of a state nobody told.
+    fn speaks_for_composition(&self) -> bool {
+        !matches!(
+            self.composition_authority
+                .get_or_init(meerkat_mob::MobCompositionAuthority::default),
+            meerkat_mob::MobCompositionAuthority::NonAuthoritative
+        )
     }
 
     /// Whether `error` is a host's refusal of a mob create, through the hook
@@ -6948,6 +7030,15 @@ impl MobMcpState {
         }
         if let Some(registry) = &self.tool_consequence_policy_registry {
             builder = builder.with_tool_consequence_policy_registry(Arc::clone(registry));
+        }
+        // The set's own builds serve the launch the state serves: a state
+        // told that its launch does not speak for its composition
+        // ([`Self::set_composition_authority`]) builds every mob as that
+        // launch's, so the mob's actor reconciles no identity intent and
+        // claims no lease. A state that speaks hands on the default.
+        if !self.speaks_for_composition() {
+            builder = builder
+                .with_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative);
         }
         builder = builder.with_spawn_member_customizer(self.member_customizer(scope));
         if let Some(adapter) = &self.runtime_adapter {
@@ -7808,21 +7899,28 @@ impl MobMcpState {
             return;
         };
         let sweep_owner = weak.clone();
-        let _ = self.state_tasks.spawn(
-            state_tasks::StateTaskKind::Convergent,
-            "dormant mob sweep",
-            meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
-                if let Some(state) = sweep_owner.upgrade() {
-                    let torn_down = state.sweep_mobs_from_before().await;
-                    if !torn_down.is_empty() {
-                        tracing::info!(
-                            mobs = torn_down.len(),
-                            "the sweep over the dormant mobs tore down mobs whose owners are gone"
-                        );
+        // The sweep loads the stores that owe work, and such a load tears
+        // down, finishes or sweeps: a state that serves a launch that does
+        // not speak for its composition starts none
+        // ([`Self::set_composition_authority`]). The idle unload below
+        // writes nothing and runs for every launch.
+        if self.speaks_for_composition() {
+            let _ = self.state_tasks.spawn(
+                state_tasks::StateTaskKind::Convergent,
+                "dormant mob sweep",
+                meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+                    if let Some(state) = sweep_owner.upgrade() {
+                        let torn_down = state.sweep_mobs_from_before().await;
+                        if !torn_down.is_empty() {
+                            tracing::info!(
+                                mobs = torn_down.len(),
+                                "the sweep over the dormant mobs tore down mobs whose owners are gone"
+                            );
+                        }
                     }
-                }
-            }),
-        );
+                }),
+            );
+        }
         let _ = self.state_tasks.spawn(
             state_tasks::StateTaskKind::Periodic,
             "idle mob unload",
@@ -8357,9 +8455,12 @@ impl MobMcpState {
             // An empty store under the root is swept. The file at the
             // default mob's place is the launch's: it holds no mob, its
             // record is settled, and the file, with the store opened over
-            // it, stays for the create.
+            // it, stays for the create. A launch that does not speak for
+            // its composition sweeps nothing: the files stay as found for
+            // the launch that speaks ([`Self::set_composition_authority`]).
             match default_mob_id {
                 Some(_) => self.keep_default_mob_store(storage),
+                None if !self.speaks_for_composition() => {}
                 None => {
                     if let Err(error) = Self::remove_storage_files(Some(path)).await {
                         tracing::error!(error = %error, "empty mob store sweep failed");
@@ -8389,8 +8490,8 @@ impl MobMcpState {
         // under the other id and before a resume could file it there. The
         // one read of the store's definition serves the judgement and the
         // gate.
-        let gate = match default_mob_id {
-            Some(_) => ChildMobRestoreGate::Resume,
+        let (gate, named_mob_id) = match default_mob_id {
+            Some(_) => (ChildMobRestoreGate::Resume, None),
             None => {
                 let definition = storage
                     .created_definition()
@@ -8399,11 +8500,46 @@ impl MobMcpState {
                 if let Some(definition) = &definition {
                     Self::judge_store_name(path, &definition.id).await?;
                 }
-                self.child_mob_restore_gate_of(definition, &storage, path)
+                let named_mob_id = definition.as_ref().map(|definition| definition.id.clone());
+                let gate = self
+                    .child_mob_restore_gate_of(definition, &storage, path)
                     .await
-                    .map_err(StoreQuarantine::unreadable)?
+                    .map_err(StoreQuarantine::unreadable)?;
+                (gate, named_mob_id)
             }
         };
+        // A launch that does not speak for its composition resumes no mob of
+        // the root into the recovery of a destroy its history left open: the
+        // resume would carry that destroy out. The store, judged against
+        // its name like every other, is kept as found, quarantined for this
+        // process under the id a failed resume would name, and the launch
+        // that speaks finishes the destroy. The default mob's store is the
+        // launch's own to serve.
+        if default_mob_id.is_none()
+            && matches!(gate, ChildMobRestoreGate::Resume)
+            && !self.speaks_for_composition()
+            && storage
+                .destroy_recovery_pending()
+                .await
+                .map_err(StoreQuarantine::unreadable)?
+        {
+            return Err(StoreQuarantine {
+                mob_id: named_mob_id.map(|mob_id| {
+                    if self.hosted.is_default_mob(&mob_id) {
+                        Self::store_stem_id(path)
+                    } else {
+                        mob_id
+                    }
+                }),
+                class: meerkat_mob::MobQuarantineClass::ResumeRefused,
+                cause: MobError::Internal(
+                    "the mob's history leaves a destroy to finish, and this launch does not \
+                     speak for its composition: the store is kept as found for the launch \
+                     that does"
+                        .to_string(),
+                ),
+            });
+        }
         match gate {
             ChildMobRestoreGate::Resume => {
                 // A failed resume is quarantined under the id the store
@@ -8447,6 +8583,21 @@ impl MobMcpState {
                         Err(StoreQuarantine::resume_failed(mob_id, error))
                     }
                 }
+            }
+            // A launch that does not speak for its composition tears nothing
+            // down: the child of an archived owner is held as it was found,
+            // and the launch that speaks tears it down
+            // ([`Self::set_composition_authority`]).
+            ChildMobRestoreGate::Teardown { mob_id, owner } if !self.speaks_for_composition() => {
+                self.hold_child_mob(HeldChildMob {
+                    mob_id,
+                    storage_path: path.to_path_buf(),
+                    owner,
+                    reason: ChildMobHoldReason::TeardownLeftToTheLaunchThatSpeaks,
+                    roster_read: Arc::default(),
+                })
+                .await;
+                Ok(StoreRestored::Held)
             }
             ChildMobRestoreGate::Teardown { mob_id, owner } => {
                 match meerkat_runtime::stack_relief::box_in_own_frame(|| {
@@ -9673,8 +9824,12 @@ impl MobMcpState {
     /// The fork_off re-link of one mob, once per mob and state
     /// ([`Self::claim_fork_relink`]): for a handle a host inserted, and for
     /// a mob loaded, or restored by a re-attempt, after the set's own
-    /// restore.
+    /// restore. A state that serves a launch that does not speak for its
+    /// composition schedules none ([`Self::set_composition_authority`]).
     fn schedule_mob_fork_relink(&self, mob_id: MobId, handle: MobHandle, name: &'static str) {
+        if !self.speaks_for_composition() {
+            return;
+        }
         if !self.claim_fork_relink(&mob_id) {
             return;
         }
@@ -11799,9 +11954,15 @@ impl MobMcpState {
 
     /// Schedule the one-time post-restore fork_off re-link pass (see
     /// [`crate::fork_relink`]). Runs on its own task, like council recovery.
+    /// A state that serves a launch that does not speak for its composition
+    /// schedules none ([`Self::set_composition_authority`]): the pass
+    /// commits a job's end to a mob's journal and delivers the outcome.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn schedule_fork_relink(&self) {
         use std::sync::atomic::Ordering;
+        if !self.speaks_for_composition() {
+            return;
+        }
         if self.fork_relink_scheduled.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -18367,6 +18528,13 @@ impl MobMcpState {
     }
 
     async fn scavenge_orphaned_bridge_session_scoped_mobs_inner(&self) -> Vec<MobId> {
+        // A scavenge tears down or resumes: a state that serves a launch
+        // that does not speak for its composition scavenges nothing, and
+        // every child stays as it is for the launch that speaks
+        // ([`Self::set_composition_authority`]).
+        if !self.speaks_for_composition() {
+            return Vec::new();
+        }
         // The reobservation and each destroy below are built in their own
         // frames: at opt-level 0 each awaited future reserved twice its size
         // in this poll frame.
@@ -30087,6 +30255,99 @@ mod tests {
         );
     }
 
+    /// A state that serves a launch that does not speak for the composition
+    /// of its mob storage ([`MobMcpState::set_composition_authority`]) starts
+    /// no forked-participant sweeper at its restore. A state nobody told
+    /// starts it, as before.
+    #[tokio::test]
+    async fn a_state_that_does_not_speak_starts_no_forked_participant_sweeper() {
+        use std::sync::atomic::Ordering;
+        let speaking = standing_state();
+        speaking
+            .mob_list()
+            .await
+            .expect("restore schedules the sweeper");
+        assert!(
+            speaking
+                .local_forked_participant_sweeper_started
+                .load(Ordering::SeqCst),
+            "a state nobody told starts its sweeper"
+        );
+        assert_eq!(
+            speaking.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
+        );
+
+        let silent = standing_state();
+        silent
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+            .expect("the authority is said once");
+        silent.mob_list().await.expect("the restore still answers");
+        assert!(
+            !silent
+                .local_forked_participant_sweeper_started
+                .load(Ordering::SeqCst),
+            "a state that does not speak starts none"
+        );
+        assert_eq!(
+            silent.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
+        );
+    }
+
+    /// The answer of a state nobody told is bound by the first pass that
+    /// asks: after the state's first verb the authority cannot be said any
+    /// more, and the state goes on as the launch that speaks. A second call
+    /// changes nothing either.
+    #[tokio::test]
+    async fn the_first_verb_binds_the_authority_of_a_state_nobody_told() {
+        use std::sync::atomic::Ordering;
+        let told_late = standing_state();
+        told_late.mob_list().await.expect("the first verb");
+        let refused = told_late
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+            .expect_err("the authority is said before the first verb or not at all");
+        assert!(
+            refused.to_string().contains("already bound"),
+            "the refusal says why: {refused}"
+        );
+        assert!(
+            told_late
+                .local_forked_participant_sweeper_started
+                .load(Ordering::SeqCst),
+            "the state serves a launch that speaks, as before the call"
+        );
+        assert_eq!(
+            told_late.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
+        );
+
+        let told_twice = standing_state();
+        told_twice
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+            .expect("the authority is said once");
+        assert!(
+            told_twice
+                .set_composition_authority(meerkat_mob::MobCompositionAuthority::Authoritative)
+                .is_err(),
+            "a second call changes nothing"
+        );
+        told_twice
+            .mob_list()
+            .await
+            .expect("the restore still answers");
+        assert!(
+            !told_twice
+                .local_forked_participant_sweeper_started
+                .load(Ordering::SeqCst),
+            "the first answer stands"
+        );
+        assert_eq!(
+            told_twice.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
+        );
+    }
+
     /// Seat a worker in a child mob owned by a persisted owner session, stop
     /// the mob, and cold-restart the service. Returns the restarted service,
     /// the mob, its owner and the worker's bound session.
@@ -30465,6 +30726,67 @@ mod tests {
             again.handle_for(&mob_id).await,
             Err(MobError::MobNotFound(_))
         ));
+    }
+
+    /// The same restore by a state that serves a launch that does not speak
+    /// for the composition of its mob storage
+    /// ([`MobMcpState::set_composition_authority`]): the child of an
+    /// archived owner is held, not torn down. No handle is handed out, the
+    /// hold names the teardown that was left, the child's storage stays, no
+    /// member is activated, and a scavenge tears nothing down. A state that
+    /// speaks, restored over the same root afterwards, destroys the child.
+    #[tokio::test]
+    async fn a_state_that_does_not_speak_holds_the_child_of_an_archived_owner() {
+        let svc = Arc::new(MockSessionSvc::new());
+        let root = tempfile::tempdir().expect("tempdir");
+        let (svc, mob_id, owner, _worker_session) =
+            seat_child_worker_then_exit(&svc, root.path(), "owner-archived-not-spoken-for").await;
+        svc.script_observation(
+            &owner,
+            Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
+        );
+        let activations_before = svc.session_activation_count();
+        let silent = restored_state(&svc, root.path());
+        silent
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+            .expect("the authority is said once");
+        assert_held_before_activation(
+            silent.handle_for(&mob_id).await,
+            "teardown_left_to_the_launch_that_speaks",
+        );
+        assert!(
+            silent
+                .scavenge_orphaned_bridge_session_scoped_mobs()
+                .await
+                .is_empty(),
+            "a scavenge tears nothing down"
+        );
+        assert_eq!(
+            mob_store_files(root.path()),
+            1,
+            "the child mob's storage stays as found"
+        );
+        assert_eq!(
+            svc.session_activation_count(),
+            activations_before,
+            "no member is activated"
+        );
+        drop(silent);
+
+        let svc = Arc::new(svc.cold_restart().await);
+        svc.script_observation(
+            &owner,
+            Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
+        );
+        let speaking = restored_state(&svc, root.path());
+        assert!(
+            matches!(
+                speaking.handle_for(&mob_id).await,
+                Err(MobError::MobNotFound(_))
+            ),
+            "the state that speaks tears the child down"
+        );
+        assert_eq!(mob_store_files(root.path()), 0);
     }
 
     /// A child mob whose owner has no durable authority (`Absent`) is held:
@@ -32478,6 +32800,75 @@ mod tests {
             handle.status().await.expect("recovered status"),
             meerkat_mob::MobState::Destroyed,
             "the recovered child's public authority stays closed"
+        );
+    }
+
+    /// The same store restored by a state that serves a launch that does not
+    /// speak for the composition of its mob storage
+    /// ([`MobMcpState::set_composition_authority`]): the mob is not resumed
+    /// into the recovery of its admitted destroy, which would carry the
+    /// destroy out. Its store is kept as found, quarantined for this state,
+    /// and a state that speaks, restored over the same root afterwards,
+    /// resumes into the recovery.
+    #[tokio::test]
+    async fn a_state_that_does_not_speak_recovers_no_admitted_destroy() {
+        use meerkat_mob::MobEventStore as _;
+        let svc = Arc::new(MockSessionSvc::new());
+        let root = tempfile::tempdir().expect("tempdir");
+        let (svc, mob_id, owner, _worker_session) =
+            seat_child_worker_then_exit(&svc, root.path(), "admitted-not-spoken-for").await;
+        meerkat_mob::SqliteMobStores::open(only_mob_store_file(root.path()))
+            .expect("open the child store")
+            .event_store()
+            .append(meerkat_mob::NewMobEvent::for_test(
+                mob_id.clone(),
+                meerkat_mob::MobEventKind::MobDestroying,
+            ))
+            .await
+            .expect("record an admitted destroy");
+        svc.script_observation(&owner, Err("owner authority unreadable".to_string()));
+        let silent = restored_state(&svc, root.path());
+        silent
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+            .expect("the authority is said once");
+        match silent.handle_for(&mob_id).await {
+            Ok(_) => panic!("a state that does not speak resumed the mob into its destroy"),
+            Err(refused) => {
+                assert!(
+                    matches!(
+                        &refused,
+                        MobError::MobQuarantined {
+                            class: meerkat_mob::MobQuarantineClass::ResumeRefused,
+                            ..
+                        }
+                    ),
+                    "the store is kept under a quarantine of this state: {refused}"
+                );
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("does not speak for its composition"),
+                    "the quarantine says why: {refused}"
+                );
+            }
+        }
+        assert_eq!(
+            mob_store_files(root.path()),
+            1,
+            "the mob's storage stays as found"
+        );
+        drop(silent);
+
+        let svc = Arc::new(svc.cold_restart().await);
+        svc.script_observation(&owner, Err("owner authority unreadable".to_string()));
+        let speaking = restored_state(&svc, root.path());
+        let handle = speaking
+            .handle_for(&mob_id)
+            .await
+            .expect("the state that speaks resumes into the recovery");
+        assert_eq!(
+            handle.status().await.expect("recovered status"),
+            meerkat_mob::MobState::Destroyed
         );
     }
 
@@ -59871,6 +60262,54 @@ mod tests {
                 mob_store_files(root.path()),
                 0,
                 "the empty store is swept, whatever its file is called"
+            );
+        }
+
+        /// The same restore by a state that serves a launch that does not
+        /// speak for the composition of its mob storage
+        /// ([`MobMcpState::set_composition_authority`]): the empty store's
+        /// files stay as found. A state that speaks, restored over the same
+        /// root afterwards, sweeps them.
+        #[tokio::test]
+        async fn a_state_that_does_not_speak_sweeps_no_empty_store() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mob_root = MobMcpState::persistent_mob_root(root.path());
+            std::fs::create_dir_all(&mob_root).expect("the mob root");
+            let path = mob_root.join(format!("{}%ZZ.db", MobMcpState::MOB_STORE_FILE_PREFIX));
+            drop(MobStorage::persistent(&path).expect("an empty mob store"));
+            assert_eq!(mob_store_files(root.path()), 1);
+
+            let silent = restored_state(&svc, root.path());
+            silent
+                .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+                .expect("the authority is said once");
+            assert!(
+                silent
+                    .mob_list()
+                    .await
+                    .expect("the restore goes on past the store")
+                    .is_empty()
+            );
+            assert_eq!(
+                mob_store_files(root.path()),
+                1,
+                "the empty store's files stay as found"
+            );
+            drop(silent);
+
+            let speaking = restored_state(&svc, root.path());
+            assert!(
+                speaking
+                    .mob_list()
+                    .await
+                    .expect("the restore goes on past the store")
+                    .is_empty()
+            );
+            assert_eq!(
+                mob_store_files(root.path()),
+                0,
+                "the state that speaks sweeps the empty store"
             );
         }
 

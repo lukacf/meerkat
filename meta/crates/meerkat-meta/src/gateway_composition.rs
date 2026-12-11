@@ -4501,6 +4501,7 @@ default_binding = "local"
     /// reports at INFO. Its DEBUG lines (the small returns) stay out, and
     /// nothing else of that crate is let through below WARN.
     #[test]
+    #[allow(clippy::expect_used)]
     fn default_tracing_filter_shows_the_idle_memory_returns_own_lines() {
         use tracing_subscriber::layer::SubscriberExt;
         for target in ["rpc_gateway", "meta_gateway"] {

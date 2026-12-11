@@ -21999,6 +21999,332 @@ mod tests {
         );
     }
 
+    // ---- a fallback target whose own build gives its requests defaults ----
+
+    /// One turn of a session that fails over: what [`fallback_turn`] is told.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurn<'a> {
+        /// The realm of the turn's two bindings. Every turn has a realm of
+        /// its own, as every row above has: a binding's lease is shared by
+        /// every test of the process that names it.
+        realm: &'a str,
+        primary_model: &'a str,
+        backup_model: &'a str,
+        /// Whether `backup_model` is a catalog model; else it is the custom
+        /// model [`sticky_fallback_test_config`] registers.
+        catalog_target: bool,
+        /// The params the session is built with.
+        session_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    }
+
+    /// What one turn that fails over observed: the run's result, the events
+    /// of the agent's own channel in order, the provider tag of each request
+    /// each client was handed, and the identity the session holds after it.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurnObservation {
+        result: Result<meerkat_core::types::RunResult, meerkat_core::AgentError>,
+        events: Vec<meerkat_core::AgentEvent>,
+        primary_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        backup_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        identity: SessionLlmIdentity,
+    }
+
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    impl FallbackTurnObservation {
+        /// The text the run answered with, when it succeeded.
+        fn answer(&self) -> Option<&str> {
+            self.result.as_ref().ok().map(|result| result.text.as_str())
+        }
+
+        /// Every skipped fallback target, with its typed reason.
+        fn skipped(
+            &self,
+        ) -> Vec<(
+            String,
+            meerkat_core::model_fallback::ModelFallbackSkipReason,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackSkipped { target, .. } => {
+                        Some((target.identity.model.clone(), target.reason))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The model of every committed fallback.
+        fn committed(&self) -> Vec<String> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackCommitted { target, .. } => {
+                        Some(target.model.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The prompt-cache key the target's `index`-th request carries.
+        fn backup_cache_key(&self, index: usize) -> Option<&str> {
+            match self.backup_requests.get(index)?.as_ref()? {
+                meerkat_core::lifecycle::run_primitive::ProviderTag::OpenAi(tag) => {
+                    tag.prompt_cache_key.as_deref()
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// One turn of a session on an Anthropic model whose every call fails
+    /// recoverably, with a chain of one OpenAI target. The factory builds
+    /// the agent with its own fallback client, as the rows above do, over
+    /// their route-reporting clients, which record the provider tag of every
+    /// request. The events are read from the agent's event tap, which
+    /// carries the events of the commit as well as those of the run's
+    /// channel.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    async fn fallback_turn(turn: FallbackTurn<'_>) -> FallbackTurnObservation {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let primary_binding = configured_auth_binding(turn.realm, "default_anthropic");
+        let backup_binding = configured_auth_binding(turn.realm, "default_openai");
+        let mut config = sticky_fallback_test_config(turn.realm, turn.backup_model, backup_binding);
+        if turn.catalog_target {
+            config.models.custom.remove(turn.backup_model);
+        }
+        let primary_requests = RecordedProviderTags::default();
+        let backup_requests = RecordedProviderTags::default();
+        let temp = tempfile::tempdir().expect("fallback turn tempdir");
+        let factory = leveled_sticky_fallback_factory(
+            temp.path().join("sessions"),
+            &[EffortLevel::Low, EffortLevel::High],
+            Arc::clone(&primary_requests),
+            Arc::clone(&backup_requests),
+        );
+
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let session = Session::new();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("ephemeral machine should prepare real session-owned bindings");
+        let mut build = AgentBuildConfig::new(turn.primary_model);
+        build.max_tokens = Some(1024);
+        build.provider = Some(Provider::Anthropic);
+        build.realm_id = Some(RealmId::parse(turn.realm).expect("test realm"));
+        build.auth_binding = Some(primary_binding);
+        build.provider_params = turn.session_params;
+        build.resume_session = Some(session);
+        build.runtime_build_mode = RuntimeBuildMode::SessionOwned(bindings);
+        build.override_builtins = ToolCategoryOverride::Disable;
+        let mut agent = factory
+            .build_agent(build, &config)
+            .await
+            .expect("the session builds with its fallback chain");
+        agent.set_runtime_execution_kind(Some(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        ));
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        *agent.event_tap().lock() = Some(meerkat_core::event_tap::EventTapState {
+            tx: tap_tx,
+            truncated: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        let result = agent
+            .run_with_events(
+                meerkat_core::ContentInput::Text("exercise fallback".to_string()),
+                tx,
+            )
+            .await;
+        let mut events = Vec::new();
+        while let Ok(event) = tap_rx.try_recv() {
+            events.push(event);
+        }
+        let recorded = |requests: &RecordedProviderTags| {
+            requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        FallbackTurnObservation {
+            result,
+            events,
+            primary_requests: recorded(&primary_requests),
+            backup_requests: recorded(&backup_requests),
+            identity: agent
+                .session()
+                .session_metadata()
+                .expect("canonical session metadata")
+                .llm_identity(),
+        }
+    }
+
+    /// A fallback target whose own build gives its requests defaults is
+    /// committed like any other target. The GPT-5.6 and GPT-6 catalog rows
+    /// give every request a prompt-cache key that names the model. Those
+    /// defaults are the target's own and no requirement of the caller that
+    /// the target fails to keep: the turn is answered by the target, the
+    /// target's request carries its defaults, and nothing is skipped.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_with_request_defaults_of_its_own_commits() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model) in [
+            ("fallback_defaults_explicit_mode", "gpt-5.6"),
+            ("fallback_defaults_implicit_mode", "gpt-6-sol"),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target: true,
+                session_params: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                Some(format!("meerkat:profile:openai:{target_model}").as_str()),
+                "{target_model}: the target's request carries the target's own defaults"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The twins: a target without request defaults of its own, a custom
+    /// model and a catalog model whose row names no prompt-cache default, is
+    /// committed as before.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_without_request_defaults_of_its_own_commits_as_before() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model, catalog_target) in [
+            (
+                "fallback_defaults_custom_target",
+                "custom-text-only-backup",
+                false,
+            ),
+            ("fallback_defaults_plain_catalog", "gpt-5.5", true),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target,
+                session_params: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                None,
+                "{target_model}: the target has no cache key of its own to send"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The control: a requirement of the caller that the target does not
+    /// keep still skips a target with request defaults of its own. The
+    /// session names the provider's own effort field, which no chain target
+    /// takes over: the target is skipped with the typed reason before
+    /// anything is switched, the retry runs on the session's own model, and
+    /// the original failure stands.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_requirement_of_the_caller_still_skips_a_target_with_request_defaults_of_its_own() {
+        use meerkat_core::lifecycle::run_primitive::{
+            AnthropicEffort, AnthropicProviderTag, ProviderParamsOverride, ProviderTag,
+        };
+        use meerkat_core::model_fallback::ModelFallbackSkipReason;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const TARGET_MODEL: &str = "gpt-5.6";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_defaults_caller_knob",
+            primary_model: PRIMARY_MODEL,
+            backup_model: TARGET_MODEL,
+            catalog_target: true,
+            session_params: Some(ProviderParamsOverride {
+                provider_tag: Some(ProviderTag::Anthropic(AnthropicProviderTag {
+                    effort: Some(AnthropicEffort::High),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        })
+        .await;
+
+        assert_eq!(
+            observed.skipped(),
+            [(
+                TARGET_MODEL.to_string(),
+                ModelFallbackSkipReason::RequestUnsupported
+            )],
+            "one skip of the target, with the typed reason"
+        );
+        assert!(observed.committed().is_empty(), "nothing was switched");
+        assert!(observed.result.is_err(), "the original failure stands");
+        assert!(
+            observed.backup_requests.is_empty(),
+            "the skipped target is never asked"
+        );
+        assert_eq!(
+            observed.primary_requests.len(),
+            2,
+            "the retry runs on the session's own model"
+        );
+        assert_eq!(observed.identity.model, PRIMARY_MODEL);
+    }
+
     /// A proof of absence for the stored forms. An ordinary model fallback
     /// of a session that holds a reasoning effort level: the model's call
     /// fails recoverably (not an authentication failure); the first fallback

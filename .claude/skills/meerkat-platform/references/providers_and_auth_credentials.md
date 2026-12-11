@@ -162,6 +162,22 @@ default_model = "my-deployment"     # the Azure deployment name
   kind that clears on its own (a mob member whose first wake meets it stays
   dormant and the next delivery wakes it). An exchange 401, or a 403 that
   asks for an account action, still needs a new sign-in.
+- Device sign-in whose GitHub token expires: it is renewed with its refresh
+  token when due. While that renewal gets no answer (a timeout or network
+  failure before any answer, HTTP 408, 429 or 5xx from GitHub's token
+  endpoint), turns keep the Copilot token already minted until it expires;
+  the renewal is tried again after 30 s, and once no valid token is left a
+  turn fails with a retryable error the agent loop retries. A refused
+  renewal needs a new sign-in and keeps no token serving; a build during
+  the outage fails as `source_unavailable`.
+- A failed turn that needs a new sign-in (any managed sign-in, not only
+  Copilot): when the provider request fails on authentication and the
+  sign-in's lease is `reauth_required`, the turn error's `reason` is
+  `auth_reauth_required` with `binding_key` (`<realm>/<binding>`) and
+  `message`; kind `llm_failure`, `retryable: false` and the surface's code
+  are unchanged. Readers: `sign_in_required(error)` (Python),
+  `signInRequired(error)` (TypeScript, Web); `rkat run` prints a line that
+  names the binding. A refused API key keeps `llm_auth_error`.
 - `bedrock_aws_sigv4`, `vertex_google_auth` and `foundry_azure_ad` are
   compiled only with the `meerkat-anthropic` features `bedrock`, `vertex` and
   `foundry`, and `adc` / `compute_adc` only with `meerkat-gemini/adc`; the
@@ -210,6 +226,8 @@ default_model = "my-deployment"     # the Azure deployment name
 - OAuth tokens refresh automatically, starting 60 seconds before expiry
   (lock files in `credentials/refresh-locks` serialize refresh across
   processes). A permanent failure leaves `reauth_required`: log in again.
+  A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as that refusal.
   The resolve that ran a failed refresh answers AuthMachine's verdict:
   `source_unavailable` for a transient failure and `user_reauth_required`
   for a permanent one. A refresh that fails on the host's own side where

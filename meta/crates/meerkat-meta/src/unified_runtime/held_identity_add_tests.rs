@@ -892,21 +892,30 @@ async fn a_held_add_still_completing_cuts_the_in_flight_drain_before_its_stop() 
     asked_rx.await.expect("the host is asked to complete");
 
     let window = Duration::from_millis(500);
+    let bound = std::time::Instant::now() + window;
     let report = tokio::time::timeout(
         window + Duration::from_secs(10),
-        fixture
-            .runtime
-            .drain_in_flight_turns(std::time::Instant::now() + window),
+        fixture.runtime.drain_in_flight_turns(bound),
     )
     .await
     .expect("the drain ends at its bound, not when the add does");
+    let ended = std::time::Instant::now();
     assert_eq!(
         report.outcome,
         crate::InFlightDrainOutcome::IdentityForegroundBusy,
         "{report:?}"
     );
+    // The drain measures itself from its own start, which is later than
+    // this row's reading of the clock by however long the drain took to
+    // start. Its window is what was left of the row's by then, and its run
+    // is judged against that window; the row's own clock says when it came
+    // back.
     assert!(
-        report.waited >= window && report.waited < window + Duration::from_secs(5),
+        report.window <= window && report.waited >= report.window,
+        "the drain ran its window out: {report:?}"
+    );
+    assert!(
+        ended >= bound && ended < bound + Duration::from_secs(5),
         "the drain is cut at its bound: {report:?}"
     );
     assert_eq!(

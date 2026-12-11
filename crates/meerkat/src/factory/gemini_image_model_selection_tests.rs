@@ -208,10 +208,13 @@ async fn generate_image_naming_nano_banana_3_stores_the_bytes_the_route_returns(
         .expect("the session's own text model should be configured");
 
     let blob_store = Arc::new(MemoryBlobStore::default());
+    // The dispatcher wants a project root of its caller's; the image tool
+    // touches no file under it.
+    let project_root = tempfile::tempdir().expect("a project root");
     let mut dispatcher = CompositeDispatcher::new(
         Arc::new(MemoryTaskStore::new()),
         &BuiltinToolConfig::default(),
-        Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+        Some(project_root.path().to_path_buf()),
         None,
         None,
         None,

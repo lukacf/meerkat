@@ -1954,6 +1954,7 @@ pub fn profile_to_wire(profile: &crate::Profile) -> meerkat_contracts::WireMobPr
             deny: tools.deny.clone(),
             mcp: tools.mcp.clone(),
             grant_gated: (&tools.grant_gated).into(),
+            placed_work_orders: tools.placed_work_orders,
         },
         peer_description: profile.peer_description.clone(),
         external_addressable: profile.external_addressable,

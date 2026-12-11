@@ -560,6 +560,11 @@ pub struct WireMobToolConfig {
         skip_serializing_if = "crate::wire::WireGrantGatedTools::is_empty"
     )]
     pub grant_gated: crate::wire::WireGrantGatedTools,
+    /// Whether the profile gives its members that are placed on another host
+    /// the four work order tools of a placed member. Omitted when false, for
+    /// the same compatibility reason as `read_only`.
+    #[serde(default, skip_serializing_if = "read_only_is_false")]
+    pub placed_work_orders: bool,
 }
 
 fn read_only_is_false(value: &bool) -> bool {
@@ -721,6 +726,18 @@ pub struct MobToolConfigInput {
         skip_serializing_if = "crate::wire::WireGrantGatedTools::is_empty"
     )]
     pub grant_gated: crate::wire::WireGrantGatedTools,
+    /// Give the members of the profile that are placed on another host the
+    /// four work order tools of a placed member (`workgraph_order_pending`,
+    /// `workgraph_order_get`, `workgraph_order_accept` and
+    /// `workgraph_order_decline`). The role's profile in the mob's
+    /// definition decides: a spawn's own profile is not asked, and can
+    /// switch the tools neither on nor off. It
+    /// changes nothing for a member on the controlling host; the member host
+    /// has to serve the tools as well, and the mob needs a WorkGraph
+    /// service. Omitted when false: an older server refuses a profile that
+    /// states it, and never reads it as off.
+    #[serde(default, skip_serializing_if = "read_only_is_false")]
+    pub placed_work_orders: bool,
 }
 
 /// Profile binding input: either an inline profile or a realm profile reference.

@@ -304,6 +304,7 @@ fn profile_from_wire(profile: WireMobProfile) -> Result<Profile, meerkat_core::S
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: tools.grant_gated.into(),
+            placed_work_orders: tools.placed_work_orders,
         },
         peer_description: profile.peer_description,
         external_addressable: profile.external_addressable,

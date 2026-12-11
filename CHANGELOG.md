@@ -192,6 +192,40 @@ them.
   `unsupported`, with a text that names the member. No wire value and no
   stored value changes.
 
+- **Rust hosts that write `ToolConfig` in full, or match it field by field:**
+  `meerkat_mob::ToolConfig`, the tool table of a mob profile, gains the
+  public field `placed_work_orders`, a `bool`, after every field already
+  published: whether the profile gives its members that are placed on another
+  host the four work order tools (see Added). The type is not
+  `#[non_exhaustive]`: a struct literal that names every field no longer
+  compiles until it names the new one (`placed_work_orders: false`), and a
+  pattern that names every field needs the new one or `..`. A literal that
+  ends with `..Default::default()` is unaffected. The key is written only
+  when it is `true`, so a profile that does not state it serializes to the
+  bytes it had before, and `ToolConfig::FIELD_NAMES` gains the key, so the
+  parse of a definition file no longer reports it as an unknown key of the
+  tool table.
+
+- **Rust callers that write `MobToolConfigInput` in full, or match it field
+  by field:** `meerkat_contracts::wire::MobToolConfigInput`, the tool config
+  of a profile in a definition a caller sends, gains the public member
+  `placed_work_orders`, a `bool`, after every member already published. A
+  struct literal that names every member needs `placed_work_orders: false`,
+  and a pattern that names every member needs the new one or `..`. On the
+  wire the member is optional and left out when it is false: a definition
+  without it is the definition a server always took, and a server of an
+  earlier release refuses a profile that states it, as it refuses every
+  member it does not know, and never reads it as off.
+
+- **Rust callers that write `WireMobToolConfig` in full, or match it field
+  by field:** `meerkat_contracts::wire::WireMobToolConfig`, the tool config
+  of a profile as a server shows it, gains the same public member,
+  `placed_work_orders`, after every member already published, with the same
+  rule for a literal and a pattern. It is left out when it is false, so an
+  answer about a profile that does not set the key is the answer earlier
+  clients read; a client of an earlier release that refuses unknown members
+  refuses the answer about a profile that sets it.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -638,11 +672,16 @@ them.
   the member operator request ledger is taken. The WorkGraph item tools stay
   refused on a placement, and the other five order tools are not offered to
   a placed member. It is off unless both hosts choose it: the controlling
-  host names the profiles whose placed members get the tools
-  (`MobBuilder::with_placed_member_work_order_tools`, Rust hosts), and the
-  member host states that it serves them. The controlling host's choice is
-  that Rust builder call and nothing else: no JSON-RPC, REST or MCP method,
-  no SDK call and no gateway setting makes it. A mob that names no profile
+  host's side names the profiles whose placed members get the tools, and the
+  member host states that it serves them. The mob's definition names a
+  profile with the key `placed_work_orders` in the profile's tool table
+  (`tools.placed_work_orders` on the wire, left out when false): each placed
+  spawn reads it from the role's profile as the definition holds it then, it
+  is stored with the definition, and a spawn's own profile cannot switch it
+  on. A Rust host can name profiles on its builder as well
+  (`MobBuilder::with_placed_member_work_order_tools`), which is kept nowhere
+  else; a placed member is given the tools when either names its profile. A
+  mob that names no profile
   places every member as before, with the same spec bytes, and a member host
   that does not serve the tools refuses a member that was given them. A named
   profile needs a WorkGraph service on its mob: without one its placed spawn
@@ -655,8 +694,8 @@ them.
   earlier release does not read their stored spawn record, so a member host
   that holds one does not start and a controlling host does not resume that
   mob. The retirement removes the record on both hosts. See
-  [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member-rust-hosts)
-  and Breaking for the three Rust types that grow.
+  [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member)
+  and Breaking for the Rust types that grow.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -2198,6 +2237,20 @@ them.
   to this release, read the realm's configuration and state the key again
   if it is gone. Nothing a session stores depends on the key, so sessions
   resume either way.
+
+- Mob definitions that set `placed_work_orders` on a profile. Set the key
+  only where every host that reads the definition runs this release or a
+  later one: a 0.9.22 host never gives the tools for it. What follows is by
+  the 0.9.22 source, not by a run of that release. A 0.9.22 server refuses
+  the key in a definition or in a spawn's profile sent to it, as it refuses
+  every member it does not know there. Everywhere else a 0.9.22 host ignores
+  the key and does not keep it where it writes the profile again: in a
+  definition file (its parse reports the key as an unknown key of the tool
+  table, a warning), in a realm profile sent to the JSON-RPC
+  `mob/profile/create` or `mob/profile/update`, and in a stored definition
+  it resumes. Members of the profile are then placed without the work order
+  tools. The members that were placed with the tools are covered by the note
+  below: retire them before a host of either side goes back.
 
 - Member work orders on a member host are off unless the host's operator
   turns them on (`rkat mob host --member-work-orders`). A host that is not

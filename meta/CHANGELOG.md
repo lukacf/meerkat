@@ -49,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- A held identity request shows it when a profile gives its placed agents
+  the work order tools. A mob profile's optional `tools.placed_work_orders`
+  (see the Meerkat changelog) is shown in the rendering of a held identity
+  request as `Work orders on another host: yes`, after the grant gate, only
+  for a profile that sets it, and the profile's digest covers the key. A
+  profile without it is rendered and digested as it was.
+
 - Console: the New agent and Edit forms have a Group field for an agent's
   display group, the section the sidebar, the roster panel and the topology
   list it in. It offers the sections (Personal, Coordinators, Domains,

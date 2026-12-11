@@ -5367,6 +5367,18 @@ pub async fn create_controlling_mob_with_builder(
     create_controlling_mob_composed(label, None, None, |_| {}, mutate_builder).await
 }
 
+/// [`create_controlling_mob`] with a mutated definition and a raw builder
+/// mutation together: a row that states something in the definition and
+/// composes a host service the definition's choice needs. The warning of
+/// [`create_controlling_mob_with_builder`] about placed rows holds here too.
+pub async fn create_controlling_mob_with_definition_and_builder(
+    label: &str,
+    mutate_definition: impl FnOnce(&mut meerkat_mob::MobDefinition),
+    mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+) -> ControllingMob {
+    create_controlling_mob_composed(label, None, None, mutate_definition, mutate_builder).await
+}
+
 /// A controlling mob whose LOCAL members run turns on `local_llm_client`
 /// (for example a stalling client that parks a live local run).
 pub async fn create_controlling_mob_with_local_llm_client(

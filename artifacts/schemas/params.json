@@ -33132,6 +33132,10 @@
             "default": false,
             "type": "boolean"
           },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
+            "type": "boolean"
+          },
           "read_only": {
             "default": false,
             "description": "Declare the profile read-only: the execution gate admits only tools\ntheir owning dispatcher declares read-only, and a spawn cannot widen\nit. Enforcement, not prompt guidance.",
@@ -36675,6 +36679,10 @@
             "default": false,
             "type": "boolean"
           },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
+            "type": "boolean"
+          },
           "read_only": {
             "default": false,
             "description": "Declare the profile read-only: the execution gate admits only tools\ntheir owning dispatcher declares read-only, and a spawn cannot widen\nit. Enforcement, not prompt guidance.",
@@ -38014,6 +38022,10 @@
           },
           "mob": {
             "default": false,
+            "type": "boolean"
+          },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
             "type": "boolean"
           },
           "read_only": {
@@ -41495,6 +41507,10 @@
           },
           "mob": {
             "default": false,
+            "type": "boolean"
+          },
+          "placed_work_orders": {
+            "description": "Whether the profile gives its members that are placed on another host\nthe four work order tools of a placed member. Omitted when false, for\nthe same compatibility reason as `read_only`.",
             "type": "boolean"
           },
           "read_only": {

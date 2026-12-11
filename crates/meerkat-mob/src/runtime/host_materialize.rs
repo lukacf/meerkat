@@ -729,6 +729,7 @@ fn decompile_portable_spec_with_env(
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         },
         peer_description: spec.profile.peer_description.clone(),
         external_addressable: spec.profile.external_addressable,

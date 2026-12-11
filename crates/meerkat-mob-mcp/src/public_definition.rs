@@ -193,6 +193,7 @@ fn decode_profile(input: MobProfileInput) -> Result<Profile, String> {
             rust_bundles: Vec::new(),
             bundles,
             grant_gated: input.tools.grant_gated.into(),
+            placed_work_orders: input.tools.placed_work_orders,
         },
         peer_description: input.peer_description,
         external_addressable: input.external_addressable,

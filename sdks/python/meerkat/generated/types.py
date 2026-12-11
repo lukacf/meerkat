@@ -3683,6 +3683,7 @@ class WireMobToolConfig:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None
@@ -5186,6 +5187,7 @@ class MobToolConfigInput:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None

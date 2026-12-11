@@ -42695,11 +42695,30 @@ impl MobActor {
             fail!(MobError::ProfileNotFound(profile_name.clone()));
         }
         // The host's declaration, by profile name: nothing the spawn
-        // request or the member states gives the work order tools.
-        let placed_work_orders = self
+        // request or the member states gives the work order tools. Either
+        // the host's builder names the profile, or the role's own profile,
+        // as the definition holds it now, sets `placed_work_orders`: the
+        // spawn's override profile is not asked.
+        let placed_work_orders = if self
             .member_residency
             .placed_member_work_order_profiles
-            .contains(&profile_name);
+            .contains(&profile_name)
+        {
+            true
+        } else {
+            match build::current_role_profile(
+                &self.definition,
+                &profile_name,
+                self.realm_profile_store.as_ref(),
+            )
+            .await
+            {
+                Ok(role_profile) => {
+                    role_profile.is_some_and(|profile| profile.tools.placed_work_orders)
+                }
+                Err(error) => fail!(error),
+            }
+        };
         // A placed member does not differ from a local one where the mob
         // holds no WorkGraph service. A local member whose build enables
         // the WorkGraph tools is refused at that build; a placed member

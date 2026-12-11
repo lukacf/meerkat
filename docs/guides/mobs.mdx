@@ -812,6 +812,15 @@ the evidence it rests on:
 - Not verified: state written with the key by this version, read by a
   released 0.9.18 runtime.
 
+### Work orders for placed members
+
+`tools.placed_work_orders = true` gives the members of the profile that are
+placed on another host the four work order tools of a placed member. It is
+off when the key is omitted, changes nothing for a member on the controlling
+host, and needs the member host's own choice as well:
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member)
+has the whole of it.
+
 ### Profile model and provider fields
 
 Beyond `model`, a profile can pin provider identity and per-member behavior:
@@ -4461,7 +4470,7 @@ Placement is also mutually exclusive with an explicit `backend` or
 WorkGraph commitments and stores stay on the controller, so a profile that
 requests WorkGraph tools cannot be placed remotely. Four work order tools can
 be given to a placed member all the same, where both hosts choose it: see
-[Work order tools for a placed member](#work-order-tools-for-a-placed-member-rust-hosts).
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member).
 Schedule tools are
 portable. Memory and declarative MCP servers can be portable, but only when
 the bound host advertises the required capability and the MCP declaration does
@@ -4508,7 +4517,7 @@ console principal; manage narrower delegated principals with `rkat mob grant`,
 `rkat mob revoke-grant`, and `rkat mob grants`. Scope denials and
 host/cursor/fence failures are typed consistently across console surfaces.
 
-### Work order tools for a placed member (Rust hosts)
+### Work order tools for a placed member
 
 A work graph stays with the controlling host, so a placed member has no
 WorkGraph service and its profile cannot ask for the WorkGraph tools. Four
@@ -4524,20 +4533,39 @@ can be offered work by a colleague and answer the offer as itself:
 
 Both hosts choose it, and a deployment that chooses nothing behaves as before:
 
-- The controlling host names the profiles whose placed members get the tools:
-  `MobBuilder::with_placed_member_work_order_tools(["worker"])`. That Rust
-  builder call is the only way to make the choice: no JSON-RPC, REST or MCP
-  method, no SDK call and no gateway setting makes it, so a controlling host
-  that is not written in Rust cannot give a placed member the tools. A
-  member of a named profile that is spawned with a placement is compiled
-  with the tools, and the mob gives it a seat, so a colleague's offer to it
-  is admitted as an offer to a local member is. The spec of a member whose
-  profile is not named is, byte for byte, the spec earlier releases compile,
-  and such a member has no seat: an offer to it is refused
-  `authority_not_live`. The choice is the builder's and is kept nowhere else,
-  so a host that resumes the mob makes it again; what a member already placed
-  was given is on its spawn's record and stays with it until it is spawned
-  again. The mob needs a WorkGraph service
+- The controlling host's side names the profiles whose placed members get the
+  tools. The mob's definition makes the choice with a key in the profile's
+  tool table:
+
+  ```toml
+  [profiles.worker.tools]
+  comms = true
+  placed_work_orders = true
+  ```
+
+  The key is the role's. Each placed spawn reads it from the role's profile:
+  an inline profile as the definition the mob was created or resumed with
+  states it, a realm profile the role names as the realm holds it at that
+  spawn. It is stored with the definition, so a resumed mob has it. A spawn's
+  own profile is not asked: it can switch the tools neither on nor off, and
+  no member states the key. On the
+  wire it is the member `placed_work_orders` of a profile's tool config,
+  left out when it is false, so a definition that does not state it is the
+  definition earlier releases took. It changes nothing for a member on the
+  controlling host, whose WorkGraph tools are the `workgraph` key, and a
+  profile that sets `workgraph` is still refused on a placement. A Rust host
+  can make the same choice on its builder,
+  `MobBuilder::with_placed_member_work_order_tools(["worker"])`, and the two
+  add up: a placed member is given the tools when either names its profile.
+  The builder's choice is kept nowhere else, so a host that resumes the mob
+  makes it again. A member of a named profile that is spawned with a
+  placement is compiled with the tools, and the mob gives it a seat, so a
+  colleague's offer to it is admitted as an offer to a local member is. The
+  spec of a member whose profile is not named is, byte for byte, the spec
+  earlier releases compile, and such a member has no seat: an offer to it is
+  refused `authority_not_live`. What a member already placed was given is on
+  its spawn's record and stays with it until it is spawned again. The mob
+  needs a WorkGraph service
   (`MobBuilder::with_workgraph_service`), as a local member with the
   WorkGraph tools does: without one the placed spawn of a member of a named
   profile is refused before anything is sent to its host, with the build

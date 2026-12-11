@@ -2886,6 +2886,7 @@ export interface WireMobToolConfig {
   mcp?: string[];
   memory?: boolean;
   mob?: boolean;
+  placed_work_orders?: boolean;
   read_only?: boolean;
   schedule?: boolean;
   shell?: boolean;
@@ -3920,6 +3921,7 @@ export interface MobToolConfigInput {
   mcp?: string[];
   memory?: boolean;
   mob?: boolean;
+  placed_work_orders?: boolean;
   read_only?: boolean;
   schedule?: boolean;
   shell?: boolean;

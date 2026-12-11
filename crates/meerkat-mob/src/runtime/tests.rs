@@ -9858,6 +9858,7 @@ fn sample_definition() -> MobDefinition {
                 rust_bundles: vec![],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "The lead".into(),
             external_addressable: true,

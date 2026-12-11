@@ -114,6 +114,10 @@ enum Declared {
     /// The controlling host declared the profile and the member host
     /// serves the tools.
     Both,
+    /// The mob's definition sets `placed_work_orders` on the profile, the
+    /// controlling host's builder names no profile, and the member host
+    /// serves the tools.
+    ByDefinition,
     /// Neither: a deployment that configures nothing.
     Nothing,
 }
@@ -126,17 +130,44 @@ fn configured(
         let builder = builder.with_workgraph_service(Some(workgraph));
         match declared {
             Declared::Both => declare_placed_work_order_tools(builder),
-            Declared::Nothing => builder,
+            Declared::ByDefinition | Declared::Nothing => builder,
         }
+    }
+}
+
+/// The definition's own choice: the tool table of [`PROFILE`] sets the key.
+fn set_placed_work_orders(definition: &mut meerkat_mob::MobDefinition) {
+    match definition
+        .profiles
+        .get_mut(&meerkat_mob::ProfileName::from(PROFILE))
+    {
+        Some(meerkat_mob::ProfileBinding::Inline(profile)) => {
+            profile.tools.placed_work_orders = true;
+        }
+        other => panic!("the fixture definition carries an inline {PROFILE} profile: {other:?}"),
     }
 }
 
 async fn orders(label: &str, declared: Declared) -> Orders {
     let workgraph = host_workgraph();
-    let controlling =
-        create_controlling_mob_with_builder(label, configured(workgraph.clone(), declared)).await;
+    let controlling = match declared {
+        Declared::ByDefinition => {
+            support::create_controlling_mob_with_definition_and_builder(
+                label,
+                set_placed_work_orders,
+                configured(workgraph.clone(), declared),
+            )
+            .await
+        }
+        Declared::Both | Declared::Nothing => {
+            create_controlling_mob_with_builder(label, configured(workgraph.clone(), declared))
+                .await
+        }
+    };
     let scripted = match declared {
-        Declared::Both => member_host_that_serves_work_orders(&format!("{label}-host")).await,
+        Declared::Both | Declared::ByDefinition => {
+            member_host_that_serves_work_orders(&format!("{label}-host")).await
+        }
         Declared::Nothing => spawn_scripted_host_peer(&format!("{label}-host")).await,
     };
     let report = controlling.bind_scripted(&scripted).await;
@@ -1213,6 +1244,228 @@ async fn a_declared_profile_adds_one_member_to_the_placed_spec() {
 
     with.scripted.shutdown();
     without.scripted.shutdown();
+}
+
+/// The definition makes the controlling host's choice: the host's builder
+/// names no profile, the role's profile sets `placed_work_orders`, and the
+/// placed member is given the tools. Its spec is the one a profile the
+/// builder names is given: the choice travels as the same overlay member,
+/// and the profile in the spec states no key of its own. The member then
+/// accepts an offer as itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_that_sets_the_key_gives_its_placed_member_the_tools() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-by-definition", Declared::ByDefinition).await;
+    let by_builder = self::orders("orders-by-builder", Declared::Both).await;
+    let spec_of = |orders: &Orders| {
+        let mut written = orders.spec_written_for(PLACED);
+        // As in the row above: the two mobs differ in their ids and in the
+        // operator authority minted for the spawn.
+        written["mob_id"] = json!("the-mob");
+        written["overlay"]
+            .as_object_mut()
+            .expect("the overlay is an object")
+            .remove("mob_tool_authority_context");
+        written
+    };
+    let written = spec_of(&orders);
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+    assert!(
+        !written.to_string().contains("placed_work_orders"),
+        "the profile a member host builds from states no key of its own: {written}"
+    );
+    assert_eq!(
+        written,
+        spec_of(&by_builder),
+        "the definition's key and the builder's call write one spec"
+    );
+
+    let lead = orders.local_member_service(OFFERER).await;
+    let placed_key = orders.owner_key(PLACED);
+    let seat = orders
+        .seat_of(PLACED)
+        .await
+        .expect("a placed member the definition gave the tools has a seat");
+    let offered = committed(
+        "the colleague's offer to the placed member",
+        lead.offer_order(
+            assign_to(&placed_key, "review the report"),
+            input_key("offer-1"),
+        )
+        .await,
+    );
+    let accepted = answer(
+        "accept",
+        &orders
+            .ask(
+                "req-accept-1",
+                accept(&offered.order_id, offered.order_version, "accept-1"),
+            )
+            .await,
+    );
+    assert_eq!(accepted["outcome"], json!("committed"), "{accepted}");
+    let order = read_by(&lead, &offered.order_id).await;
+    assert_eq!(order.state, meerkat::WorkOrderState::Accepted);
+    assert_eq!(
+        order.acceptor,
+        meerkat::WorkOrderParty::mob_member(placed_key, seat).expect("the member's party"),
+        "the acceptor is the placed member in its own seat"
+    );
+
+    orders.scripted.shutdown();
+    by_builder.scripted.shutdown();
+}
+
+/// What a placed spawn that brings a profile of its own is given: the spec
+/// written for the member, and whether the mob gave it a seat.
+struct OwnProfileSpawn {
+    written: Value,
+    seated: bool,
+}
+
+/// A placed spawn of [`PROFILE`] whose spawn request carries an override
+/// profile. The host's builder names no profile and the member host serves
+/// the tools, so the two profiles alone decide: `role_sets_the_key` puts
+/// `placed_work_orders` into the role's profile in the definition,
+/// `own_sets_the_key` into the profile the spawn brings. Apart from the key
+/// the spawn's profile is the role's.
+async fn placed_spawn_with_its_own_profile(
+    label: &str,
+    role_sets_the_key: bool,
+    own_sets_the_key: bool,
+) -> OwnProfileSpawn {
+    let role_profile = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&role_profile);
+    let controlling = support::create_controlling_mob_with_definition_and_builder(
+        label,
+        move |definition| {
+            let profile = match definition
+                .profiles
+                .get(&meerkat_mob::ProfileName::from(PROFILE))
+            {
+                Some(meerkat_mob::ProfileBinding::Inline(profile)) => (**profile).clone(),
+                other => {
+                    panic!("the fixture definition carries an inline {PROFILE} profile: {other:?}")
+                }
+            };
+            *seen.lock().expect("the profile slot") = Some(profile);
+            if role_sets_the_key {
+                set_placed_work_orders(definition);
+            }
+        },
+        configured(host_workgraph(), Declared::Nothing),
+    )
+    .await;
+    let scripted = member_host_that_serves_work_orders(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    let mut own_profile = role_profile
+        .lock()
+        .expect("the profile slot")
+        .take()
+        .expect("the role's profile");
+    assert!(
+        !own_profile.tools.placed_work_orders,
+        "the fixture's profile states no key before a row sets it"
+    );
+    own_profile.tools.placed_work_orders = own_sets_the_key;
+    let mut spec = placed_spawn_spec(PROFILE, PLACED, &report.host_id);
+    spec.override_profile = Some(own_profile);
+    controlling
+        .handle
+        .spawn_spec(spec)
+        .await
+        .expect("the placed spawn commits");
+
+    let written = scripted
+        .received_materialize_payloads()
+        .into_iter()
+        .rev()
+        .find(|payload| payload.spec.agent_identity == PLACED)
+        .expect("the member's materialization")
+        .spec;
+    let written = serde_json::to_value(&written).expect("the spec encodes");
+    let seated = seat_in(&controlling, PLACED).await.is_some();
+    scripted.shutdown();
+    OwnProfileSpawn { written, seated }
+}
+
+/// A spawn's own profile cannot switch the tools on: the role's profile in
+/// the definition decides. The role states nothing here and the host's
+/// builder names no profile; the spawn's override profile sets the key, and
+/// the placed member's spec carries no work order member and the mob gives
+/// it no seat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_whose_own_profile_sets_the_key_is_given_no_tools() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let spawn = placed_spawn_with_its_own_profile("orders-by-override", false, true).await;
+    let written = &spawn.written;
+    assert!(
+        written["overlay"].get("work_orders").is_none(),
+        "a spawn's own profile gives no work order tools: {written}"
+    );
+    assert!(
+        !written.to_string().contains("placed_work_orders"),
+        "the key a spawn's own profile states does not travel either: {written}"
+    );
+    assert!(
+        !spawn.seated,
+        "a placed member without the tools has no seat"
+    );
+}
+
+/// Nor can a spawn's own profile switch the tools off: the role sets the
+/// key, the spawn brings a profile that does not state it, and the placed
+/// member is given the tools as any other member of the role is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_with_its_own_profile_is_given_the_tools_its_role_declares() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let spawn = placed_spawn_with_its_own_profile("orders-role-decides", true, false).await;
+    let written = &spawn.written;
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+    assert!(
+        spawn.seated,
+        "a placed member its role gives the tools has a seat"
+    );
+}
+
+/// The definition's choice is stored with the definition, which the
+/// builder's is not: after the controlling host restarted with a builder
+/// that names no profile, a member placed afterwards is given the tools.
+/// (A restart after the builder's choice alone gives such a member none:
+/// `a_restart_without_the_declaration_keeps_what_a_placed_member_was_given`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_the_definitions_choice_for_a_member_placed_afterwards() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let orders = orders("orders-definition-kept", Declared::ByDefinition).await;
+    let orders = orders
+        .restart_controlling_host(Declared::ByDefinition)
+        .await;
+
+    let other =
+        Arc::new(spawn_peer_comms_endpoint("orders-definition-kept-member-b3", true, None).await);
+    orders
+        .scripted
+        .script_member_identity("b3", member_identity_of(&other));
+    orders
+        .scripted
+        .bind_member_endpoint("b3", Arc::clone(&other));
+    orders
+        .controlling
+        .spawn_placed(PROFILE, "b3", &orders.host_id)
+        .await
+        .expect("a member placed after the restart commits");
+    let written = orders.spec_written_for("b3");
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+    assert!(
+        orders.seat_of("b3").await.is_some(),
+        "a member the stored definition gives the tools has a seat"
+    );
+
+    orders.scripted.shutdown();
 }
 
 /// A placed member does not differ from a local one where the mob holds no

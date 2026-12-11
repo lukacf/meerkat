@@ -223,3 +223,39 @@ fn a_spec_overlay_still_refuses_a_member_it_does_not_know() {
         "an unknown overlay member is refused"
     );
 }
+
+/// The definition's key in both wire forms of a profile's tool config: a
+/// config that does not state it writes no member, so a profile sent to a
+/// release without the key is the profile that release always took; a config
+/// that states it writes it and reads it back; and an absent member reads as
+/// off.
+#[test]
+fn a_profile_tool_config_writes_the_placed_work_orders_key_only_when_set() {
+    use meerkat_contracts::wire::{MobToolConfigInput, WireMobToolConfig};
+
+    let plain = serde_json::to_value(MobToolConfigInput::default()).expect("the input encodes");
+    assert!(plain.get("placed_work_orders").is_none(), "{plain}");
+    let set = serde_json::to_value(MobToolConfigInput {
+        placed_work_orders: true,
+        ..MobToolConfigInput::default()
+    })
+    .expect("the input encodes");
+    assert_eq!(set["placed_work_orders"], json!(true), "{set}");
+    let read: MobToolConfigInput = serde_json::from_value(set).expect("the input decodes");
+    assert!(read.placed_work_orders);
+    let absent: MobToolConfigInput = serde_json::from_value(plain).expect("the input decodes");
+    assert!(!absent.placed_work_orders);
+
+    let plain = serde_json::to_value(WireMobToolConfig::default()).expect("the config encodes");
+    assert!(plain.get("placed_work_orders").is_none(), "{plain}");
+    let set = serde_json::to_value(WireMobToolConfig {
+        placed_work_orders: true,
+        ..WireMobToolConfig::default()
+    })
+    .expect("the config encodes");
+    assert_eq!(set["placed_work_orders"], json!(true), "{set}");
+    let read: WireMobToolConfig = serde_json::from_value(set).expect("the config decodes");
+    assert!(read.placed_work_orders);
+    let absent: WireMobToolConfig = serde_json::from_value(plain).expect("the config decodes");
+    assert!(!absent.placed_work_orders);
+}

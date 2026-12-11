@@ -343,6 +343,47 @@ them.
   unchanged; `KernelValue` equality/order and map/set key identity remain
   nominal in both modes.
 
+- Idle memory return, off unless a host turns it on. A process that runs
+  many sessions keeps its resident memory near the peak of its last burst
+  of turns, because glibc keeps freed memory inside its arenas. With
+  `RKAT_IDLE_MEMORY_RETURN_SECS` set to a number of seconds, a host binary
+  (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`, `rkat-mob-mcp`) looks at its
+  sessions that often and, once two looks in a row find the same sessions
+  with nothing changed and none in a run, asks glibc to return the memory
+  it holds free to the system (`malloc_trim`). Work that only stands (an
+  open background job, an input that has not been taken up) does not keep
+  a host from returning memory. The host's own work after a burst takes
+  part of the returned memory back, so a later look of the same idle
+  stretch returns memory again once the process has grown, since the last
+  return, by an eighth of what that return left and by 64 MiB at least;
+  two returns are never less than a minute apart. Unset or `0` changes
+  nothing; a value that is not a whole number of seconds is refused at
+  startup with exit code 2. A host that turned it on says so in one line
+  at INFO at the latest five seconds after its start, and logs each return
+  of 64 MiB or more at INFO (smaller ones at DEBUG), under the target
+  `meerkat_runtime::idle_memory_return`. With `RUST_LOG` unset those lines
+  show on `rkat-rest` (its default filter now names the target),
+  `rkat-rpc` and `rkat-mcp`, and on `rkat` with `run -v`; `rkat-mob-mcp`
+  installs no log subscriber. Measured on a release build of a gateway
+  with 128 sessions: the first return gave 981 MiB of 2,895 MiB back in
+  215 ms, three fifths of what the C library held free. The gateway then
+  worked on for eight minutes on what the burst had left behind and
+  touched about 500 MiB of the returned memory again each minute, and each
+  minute the return handed that back: seven returns in all. At rest the
+  level then rose by 189 MiB and stood at 1,997 MiB, under an eighth of what
+  the last return had left, and memory was not returned again in the twelve
+  minutes that followed. The next burst takes the memory back within a few
+  turns, so the return lowers the level between bursts and not the next
+  peak, and a host that is never idle returns nothing. glibc only: on any
+  other target the variable is validated and the host logs once that
+  nothing is returned. A Rust host that builds its own runtime reads the
+  variable with
+  `meerkat_runtime::host_stack::idle_memory_return_from_env()` and starts
+  the task with `meerkat_runtime::idle_memory_return::spawn`;
+  `HostStackError` gains the variant `InvalidIdleMemoryReturn`. The
+  figures and what was not measured are in
+  [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
+
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
   mapping it took before, as the TypeScript client's `presentDecision`
@@ -473,6 +514,22 @@ them.
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
+
+- A tool configuration notice states its change once. The text of a
+  `tool_scope` system notice repeated the change: the notice's own line,
+  `Tool configuration changed at turn boundary: <status>`, was followed by
+  the rendering of its typed block, `Tool configuration changed: <status>`,
+  with the same status. Where the notice's own line already holds the
+  block's status, the block's line is left out. The same holds for a stored
+  `mcp` notice of an earlier session whose own line holds its block's
+  status word: `MCP server <name> is pending.` loses the line
+  `Tool configuration changed: pending`. This is the text every
+  reader of a notice is given: the model in its next request, a stored
+  transcript, the CLI, hooks and compaction see one line less. The typed
+  block and its payload are unchanged, and a notice whose own line does not
+  hold the block's status still carries both lines. Connect's product
+  checks recognise the notice in both forms, the one line and the two lines
+  an earlier Core writes.
 
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   mob member's session is woken as that member (see Fixed), which changes
@@ -780,6 +837,24 @@ them.
   shared build machine under load), with the same answers and no change
   to a signature.
 
+- A model call no longer serializes every assistant row of the transcript
+  to estimate it. An estimate of a transcript's pressure serializes each
+  assistant row to take its length, and a model call makes two estimates
+  where the session's model declares a context window: one for the
+  compaction check and one for the budget of its request. The transcript
+  now keeps the sums of the assistant rows it has measured, so each row is
+  serialized once while the session is in memory, and a later estimate
+  measures only the other rows and the rows added since. The estimates are
+  the same, value for value, and so are the request sent to the model and
+  the measures a `Compactor` is given; the kept sums are never stored or
+  sent, and no public type or signature changes. The first model call after
+  a session is restored still serializes each assistant row, once.
+  Measured on a transcript of about 16,500 rows (96 MB), a turn with one
+  model call took 198 ms where it took 363 ms, and a turn with five model
+  calls and four tool rounds 690 ms where it took 1519 ms; the first turn
+  after a restore took 261 ms where it took 376 ms, and 1041 ms where it
+  took 1562 ms (medians on one shared build machine under load).
+
 - A process that has not read a session's event log answers a bounded read
   of the log's last rows from the end of the log. A restore reads the last
   sixteen rows of every restored session's log, and a process that had not
@@ -1044,6 +1119,32 @@ them.
   whose first turn fails this way is kept and runs its next turn, where it
   was torn down and the next `turn/start` was answered `session not found`.
 
+- An input is admitted when its session's SQLite runtime store was busy at
+  the moment the admission wrote its rows. Where the write transaction could
+  not begin because another writer held the database for the whole busy
+  wait, nothing was written, yet the session was marked as needing a
+  durability reload (`admission_commit`) and refused every later input until
+  its registration was reloaded. The store now answers that case as a typed
+  fact, `RuntimeStoreError::WriteNotBegun` (a new variant of the
+  non-exhaustive enum, with the backend's answer inside), raised only where
+  the write transaction did not begin, and the admission writes the same
+  rows again in place, with no second authentication of the input: at most
+  twice more, and not once its commit outcome deadline has passed (an
+  attempt that starts as the deadline fires can still run). On the SQLite
+  runtime store an attempt waits up to 60 seconds for the database and the
+  deadline is 120 seconds from the start of the write, so there the
+  admission gets one further attempt. A database that is busy for 60 to 120
+  seconds now admits the input. One that stays busy longer has the
+  admission refused at the deadline: after 120 seconds where it was 60, and
+  with the deadline's retryable refusal and `runtime_admission_deadline`
+  where it was `admission_commit`. As for any admission past its deadline,
+  resubmit the input with the same idempotency key. A store that answers at
+  once gets both further attempts and then marks the session
+  `admission_commit` as before, and every other failed write marks it at
+  once. The driver's other input writes that meet a busy begin fail as
+  before; their reason text now carries `Store write did not begin:` before
+  the store's answer.
+
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
   spawned from another member's session, as that member's spawn tools do)
@@ -1200,6 +1301,23 @@ them.
   session whose document another writer committed during its turn is the
   exception: its read answers that committed document, which says not active,
   during the turn as it did after it.
+
+- A run that is still executing one hour after it was staged no longer writes
+  an error line. In every release from 0.8.23 through 0.9.22, any run that
+  lasted longer than an hour, however healthy, wrote `ERROR
+  meerkat_runtime::run_progress: staged run passed its execution-start bound
+  but non-progress is unproven; leaving the run in flight` once, at that
+  hour, and nothing followed it. The bound measures whether a run began, not
+  how long it takes: the run was left in flight, as it should be, and the
+  line said that its progress was unproven where the runtime had seen its
+  turn begin. A run that began executing, or that the runtime no longer holds
+  as its session's current run, now writes the same fields (`run_id`,
+  `observed`, `staged_secs`, `bound_secs`) at DEBUG, as `staged run passed
+  its execution-start bound with its start window closed; leaving the run in
+  flight`. The error line is unchanged where the runtime could not read the
+  run's state at the bound (`observed="Unreadable"`). The warning for a run
+  whose start cannot be observed, and the teardown of a run that never began,
+  are unchanged too.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

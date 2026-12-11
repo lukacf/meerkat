@@ -21531,6 +21531,25 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         }
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        // A session this service runs answers from its build, without a
+        // store read and without waiting behind a turn. Any other session
+        // answers from the metadata of its committed document, which holds
+        // the binding its build stated or a seating stamped.
+        match self.inner.read_mob_member_binding(id).await {
+            Err(SessionError::NotFound { .. }) => {}
+            answered => return answered,
+        }
+        let metadata = self
+            .load_authoritative_session_metadata(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        Ok(metadata.mob_member_binding().cloned())
+    }
+
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
         let catalog = self
             .runtime_store
@@ -60749,6 +60768,88 @@ mod tests {
                 .map(|metadata| metadata.model.as_str()),
             Some("test-model"),
             "SessionStore metadata must not participate in ordinary metadata authority"
+        );
+    }
+
+    /// The service answers which mob member a session was built as. A
+    /// session it does not run answers from the metadata of its committed
+    /// document: the typed member binding, or none for a session built as no
+    /// member. A session it runs answers from its build. A session it does
+    /// not hold is not found.
+    #[tokio::test]
+    async fn a_session_answers_the_mob_member_it_was_built_as() {
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_string(),
+            role: "reviewers".to_string(),
+            member: "reviewer".to_string(),
+        };
+        let mut built_as_the_member = recoverable_store_row();
+        let mut metadata = built_as_the_member
+            .session_metadata()
+            .expect("the fixture has session metadata");
+        metadata.mob_member_binding = Some(member.clone());
+        built_as_the_member
+            .set_session_metadata(metadata)
+            .expect("the binding is stamped");
+        let built_as_no_member = recoverable_store_row();
+        for session in [&built_as_the_member, &built_as_no_member] {
+            runtime_store
+                .commit_session_snapshot(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(session.id()),
+                    SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(session)
+                            .expect("serialize the committed document")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("commit the document");
+        }
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(built_as_the_member.id())
+                .await
+                .expect("the stored member session answers"),
+            Some(member),
+            "a stored session answers the binding its committed document names"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(built_as_no_member.id())
+                .await
+                .expect("the stored session of no member answers"),
+            None,
+            "a stored session whose document names no binding was built as no member"
+        );
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&SessionId::new()).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "a session the service does not hold is not found"
+        );
+
+        let live = service
+            .create_session(create_request("hello", InitialTurnPolicy::Defer))
+            .await
+            .expect("create deferred session")
+            .session_id;
+        assert_eq!(
+            service
+                .read_mob_member_binding(&live)
+                .await
+                .expect("the session the service runs answers from its build"),
+            None,
+            "a session the service runs answers before it has committed anything"
         );
     }
 

@@ -11352,6 +11352,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
                 None => Arc::new(
@@ -11361,6 +11362,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
             };

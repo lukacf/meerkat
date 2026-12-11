@@ -426,6 +426,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   select the guide of another Meta release with both releases named. See
   "The package and its runtimes do not match" in Forge's troubleshooting
   page.
+- **Build callback options (behavior change):** the gateway takes what it
+  states about a build in the options of `callback/build_agent`
+  (`SessionAgentBuilder.build_agent` in both SDKs) from the build itself, and
+  a label of the same name no longer sets it.
+  - `profile_name` is the role of the build's typed member binding, which a
+    mob gives its member's build. A build that is no mob member's is handed
+    none (`None`, `null`). Earlier releases took it from a `profile_name`
+    label, else a `role` label, of the build.
+  - `session_id` is the id of the session the build is seated on, and is
+    absent where the build carries no session. Earlier releases took it
+    first from a label named `session_id`. `resume_session_id` is unchanged.
+  - Among `labels`, the five labels a mob states for its member (`mob_id`,
+    `role`, `profile_name`, `meerkat_id`, `agent_identity`) are handed on
+    from a member's build alone, as its mob stamped them. On a build that is
+    no member's they are not handed on, and neither is a label whose key
+    differs from one of them only by letter case, on any build. Every other
+    label arrives as written, a label named `session_id` included.
+  - A mob member's build is handed the same profile name and member labels
+    as before, and the same session id unless a label named `session_id`
+    was written on the member: its builder is then handed the member's own
+    session id, where earlier releases handed on the label's value. What
+    changes besides is a session that is no mob member's and carries such
+    labels: its builder is handed no profile name and none of the five
+    labels, at its first build and at every later one, a session built by
+    an earlier release included. A builder that selects by one of them for
+    such a session reads a label of its own instead.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -771,14 +797,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   retire and the wake of any rebuild of such a member does (read from the
   source; not run). The threshold is off, the answer is the plain failure
   and the gateway logs a warning.
-  Not changed: an owed removal is tried again only by the next
-  `meta/compact_member` for the identity, not at the member's next
-  delivery, and a gateway restart forgets that it is owed; a gateway that
-  stops while the threshold is on the seat leaves it there with no record,
-  and nothing at a start takes it off; no RPC method reads whether a seat
-  carries the threshold, or how an operation ended after an early answer
-  (the gateway's log has it); and a member that an earlier release left
-  with the threshold keeps it through the upgrade. The
+  An owed removal is tried again by the next `meta/compact_member` for the
+  identity, and also at the member's next delivery through the gateway
+  (`meta/send`, `meta/dispatch`, a schedule's fire, a Console message; a
+  wake that delivers nothing does not try), while the member holds no
+  work: a delivery that finds the member in a run, waiting after its run
+  for a job or a background operation, or with another member seated under
+  its session (a delegate, a helper, a member it spawned), asks for
+  nothing, and no run and no wait is ended for a removal. A delivery the
+  gateway refuses for
+  its expected alias or spec digest tries nothing, and one delivery tries
+  once. The delivery that makes the removal wakes the member's successor
+  and pays that start; a wake that fails refuses it. A try the host
+  refuses leaves the member on its seat
+  with the threshold and is made again at the next delivery. Only a removal
+  that leaves the member seated throughout is made at a delivery. A member
+  that would have to be retired first (the four kinds above, and a member
+  the same-session step does not serve) keeps the threshold until the next
+  `meta/compact_member` for the identity, and so does a member of a
+  composition whose session bridge does not say whether its session holds
+  work. A peer's message does not pass the gateway: it never tries the
+  removal, and a run it starts while a try is under way can be ended by
+  the try's step; the peer is then told once, with the typed outcome
+  `ended_unfinished`, that the member may have processed its message in
+  part and will not take it up again, and whether to send it again is the
+  sender's to judge. For a Rust host that composes its own runtime: the
+  runtime takes the bridge's floor registry with
+  `IdentityRuntime::with_compaction_floors`, as the stock gateways hand it,
+  and a session bridge of the host's own answers the new provided method
+  `SessionBridge::member_session_holds_work` (its default is that it cannot
+  say, so no delivery tries the removal).
+  Not changed: a gateway restart forgets that a removal is owed; a gateway
+  that stops while the threshold is on the seat leaves it there with no
+  record, and nothing at a start takes it off; no RPC method reads whether a
+  seat carries the threshold, or how an operation ended after an early
+  answer (the gateway's log has it); and a member that an earlier release
+  left with the threshold keeps it through the upgrade. The
   `meta/compact_member` section of the RPC reference lists the answers and
   what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a

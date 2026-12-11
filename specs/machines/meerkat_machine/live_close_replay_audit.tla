@@ -45,7 +45,10 @@ CONSTANT AuditMaxSteps
 AuditSession == "session_1"
 AuditChannels == {"channel_1", "channel_2"}
 AuditRuntime == "runtime_1"
-AuditIdentity == "identity_1"
+\* Use one generated structural identity without widening this audit's domain.
+ASSUME SessionLlmIdentityValuesDeep # {}
+AuditIdentity == CHOOSE identity \in SessionLlmIdentityValuesDeep : TRUE
+AuditIdentityValues == {AuditIdentity}
 AuditRun == "run_1"
 AuditOutcomes == {"Clean", "RowsUnrecorded", "Interrupted"}
 AuditPrefixLength == 3

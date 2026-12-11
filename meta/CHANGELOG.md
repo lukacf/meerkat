@@ -17,7 +17,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
   added later changes the list and not the constant's type.
 
+- **Schedules that create a session, on a gateway (behavior change):**
+  Meerkat's rule for a schedule's create spec applies on a gateway (see
+  Meerkat's changelog for this release: what is refused, and what answers
+  at each door), and a gateway adds two things. A host or an agent that
+  wrote such a spec notices.
+  - A create spec carries none of the labels only Meta writes on a session
+    (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+    `side_chat_creator`), as a label or a `peer_meta` label, in any letter
+    case. An agent's schedule tools refuse a create or an update that
+    carries one, and the resume of a schedule that holds one, as a policy
+    denial with the code `schedule_session_spec_not_allowed`; a write
+    through the gateway's schedule service is refused as an invalid
+    schedule; and a schedule stored earlier with one builds no session when
+    it fires.
+  - The gateway's schedule service states the gateway's own realm, the
+    meerkat-level realm of its installation (`meta`, or `mobkit` for an
+    adopted installation). A create spec that names another `realm_id` is
+    refused when it is written. A schedule stored earlier that names
+    another realm fired until now and built its session in the realm it
+    named; from this release each of its occurrences ends `delivery_failed`
+    with failure class `target_materialization_failed`. A spec that names
+    the gateway's own realm, or none, is taken and built as before. A
+    runtime built over a caller's schedule store
+    (`UnifiedRuntimeBuilder::schedule_store`) fires nothing itself and
+    states no realm: there a create spec that names a `realm_id` is refused
+    when it is written.
+  - A stored schedule is not changed, paused or deleted by this. To repair
+    one, read its occurrences for the member the detail names and write its
+    `target` again without it.
+
 ### Added
+
+- Console: the New agent and Edit forms have a Group field for an agent's
+  display group, the section the sidebar, the roster panel and the topology
+  list it in. It offers the sections (Personal, Coordinators, Domains,
+  Internal, Other) and takes any other name, trimmed; it is stored as the
+  label `group`, and an emptied field takes the label off. A host's
+  `console_group` label, where an agent carries one, is read first; the Edit
+  form's hint then names that group and says it is read before the field's
+  value. Display only in the Console: its views are the only
+  readers there. The New agent form now writes the label `group`, and a host
+  whose access rules select agents by that label reads it as an access
+  attribute too (see the console guide, "Which section an agent is listed
+  in").
 
 - The gateway writes a line for each member its start leaves broken, with
   the reason: `the mob's start left this member broken` at WARN, with
@@ -105,6 +148,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- The Console shows a member's kickoff from the member's own record. The
+  gateway writes one Console frame for each phase a mob records of a
+  member's kickoff (kind `member_kickoff_updated`, under the member's
+  identity, with the phase, the error of a failed kickoff and the member's
+  role), and the activity rail, Today and the logs read it: "Kickoff
+  started", and "Kickoff failed" as a warning with the reason. Until now the
+  Console learned of a kickoff only from the notice a wired peer received,
+  so a member wired to nobody showed no kickoff at all, a failed one
+  included. A kickoff needs no first message: a mob runs one for a fresh
+  `autonomous_host` member (the default runtime mode) at every spawn, so
+  nearly every spawn of such a member now writes three frames (pending,
+  starting, started), not only a spawn with a first message, and whatever
+  counts a member's Console events counts them. The spawns
+  that run no kickoff write none: a member its mob spawns again from an
+  adopted identity's declaration (an identity reconcile spawn), a resume of
+  a session whose first turn already started, and a `turn_driven` member
+  spawned with no first message. Where a peer's notice of the same phase is
+  held too, the two are one line. The frame is read by whoever may view the
+  member, where the gateway can tie the record to the member's seat. A
+  record it cannot tie to one is read by administrators only on a console
+  that identifies people; the Console guide lists the cases, a member with
+  no session in the gateway's process among them. A pending record is such a
+  record when the gateway reads it before its member is on the roster, which
+  is the usual order, because a mob writes it when it admits the spawn: on
+  such a console that "Kickoff pending" is read by administrators only, and
+  whoever may view the member reads the kickoff from "Kickoff starting" on.
+  In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
+  records from its first start on this release (a mob's first start, and a
+  mob created again under its id, also look back 1,024 journal events for
+  them); a member of a mob that a member's own tool created has none, and
+  its kickoff shows only through the notices its wired peers receive, as
+  before. The frame is removable by the console log's retention, and a
+  gateway of this release walks the old end of a log that declares one once
+  more at its first start (see "Console log retention" in the configuration
+  reference). A Console of an earlier release names the frame in one
+  neutral line.
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -145,6 +226,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier does not have it.
 
 ### Changed
+
+- Console: the sidebar, the roster panel and the topology list an agent in
+  the same section, by one rule: the console's `agent_list.group_by`
+  selectors where it names any, then the agent's explicit group
+  (`console_group`, else `group`), then the default as before. Four things
+  change:
+  - The roster panel now follows the configured selectors, fallback group
+    and section order, and lists a helper in the section of the agent that
+    started it, as the sidebar did. The topology already drew a helper in
+    its starter's lane and still does.
+  - A group whose name contains none of the section words (coordinator,
+    personal, internal, domain, specialist, responder, communication) is
+    listed as a section of its own name; `Other` as the whole name is
+    listed under Other. Before, such a group fell back to the section the
+    role's name suggested.
+  - With selectors, an agent they give no value has its explicit group
+    before the fallback group.
+  - A `group` label that is empty or only spaces is no group: the agent is
+    listed as if it had no such label (the gateway still accepts and keeps
+    the value). Before, the sidebar read its role's words only, so a role
+    such as `internal-audit` that names a section only by its group words
+    was listed under Domains.
+  An agent without a `group` or `console_group` label is listed as before
+  in the sidebar and the topology.
 
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)
@@ -523,6 +628,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   A host that checks the request's params against a closed set of names
   must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
   deduplicate, and the call is still sent again.
+
+- Schedules that create a session: the labels only Meta writes on a
+  session (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+  `side_chat_creator`) are kept by the gateway's schedule service, and the
+  service states the gateway's own realm; both are stated once, where the
+  schedule tools are attached (`ScheduleService::reserve_session_label`,
+  `ScheduleService::stand_in_realm`), so a create spec no longer decides
+  them. What is refused is under Breaking.
+
 - Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
   `initDeadline(ms)`) no longer fails an init that the gateway settled while
   the host's event loop was busy. The deadline is noticed on the host's
@@ -561,6 +675,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
 
 ## [0.9.22] - 2026-12-10
 

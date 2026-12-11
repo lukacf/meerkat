@@ -3,9 +3,8 @@
 //! successor requirements survive removal from the static ambiguity baseline.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const PHASES: &[&str] = &[
@@ -138,7 +137,11 @@ fn capture(dir: &Path, budget: TlcRunBudget) -> TlcCapture {
     )
 }
 
-pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    source: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let dir = match verification_metadir("run-start-release-inputs", VerifyProfile::Ci) {
         Ok(dir) => dir,
         Err(error) => {
@@ -177,6 +180,7 @@ mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
     use crate::machines::{TlcCoverageCounts, TlcRunError, repo_root};
+    use meerkat_machine_schema::MachineSchema;
     use tempfile::tempdir;
 
     fn source() -> std::path::PathBuf {

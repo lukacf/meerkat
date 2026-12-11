@@ -4,9 +4,8 @@
 //! signals after an ordinary, drained lifecycle transition.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const INVARIANT: &str = "placed_completion_custody_is_well_partitioned";
@@ -179,7 +178,11 @@ fn capture(dir: &Path, budget: TlcRunBudget) -> TlcCapture {
     )
 }
 
-pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    source: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let dir = match verification_metadir("mob-placed-completion-custody-inputs", VerifyProfile::Ci)
     {
         Ok(dir) => dir,
@@ -218,6 +221,7 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
     use super::*;
+    use meerkat_machine_schema::MachineSchema;
     use tempfile::tempdir;
     fn source() -> std::path::PathBuf {
         super::super::repo_root()

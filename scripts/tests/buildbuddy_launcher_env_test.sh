@@ -535,5 +535,47 @@ else
 fi
 
 echo
+# The Live gate builds the same cohort before starting its scenario budget.
+# Compare actual client arguments, not just facade spellings: only the Bazel
+# command, build-only launcher target, scenario freshness guard and ephemeral
+# credential-helper paths may differ. Test-only .bazelrc options must also be
+# present in the build phase (the run-under launcher is the current one).
+echo "buildbuddy-dev, Live gate build/test action-configuration handoff:"
+reset_out
+cohort=()
+for scenario in 97 98 99 100 101 102 103 104 105 106 107; do
+  cohort+=("//:e2e_smoke_turbo_s_s${scenario}")
+done
+normalize_handoff() {
+  sed -E '/^(build|test|--check_up_to_date|\/\/tools\/bazel:test_launcher)$/d; /^--credential_helper=/d' "$1"
+}
+if run_launcher env -u OPENAI_API_KEY \
+  BUILDBUDDY_OUTPUT_BASE="$work/live-gate-bazel" MEERKAT_CLEAN_E2E_SCENARIO_TARGETS=1 \
+  scripts/buildbuddy-dev e2e-smoke-turbo-s-build "${cohort[@]}" > "$work/build.log" 2>&1 \
+  && run_launcher env -u OPENAI_API_KEY \
+  BUILDBUDDY_OUTPUT_BASE="$work/live-gate-bazel" MEERKAT_CLEAN_E2E_SCENARIO_TARGETS=1 \
+  MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES="OPENAI_API_KEY=${fake_openai}" \
+  scripts/buildbuddy-dev e2e-smoke-turbo-s "${cohort[@]}" --check_up_to_date > "$work/test.log" 2>&1; then
+  check_client_env "live gate prebuild" 1
+  check_remote_headers "live gate prebuild" 1 0
+  check_client_env "live gate scenarios" 2
+  check_remote_headers "live gate scenarios" 2 1
+  normalize_handoff "$work/out/argv.1" > "$work/build-options"
+  normalize_handoff "$work/out/argv.2" > "$work/test-options"
+  if cmp -s "$work/build-options" "$work/test-options" \
+    && grep -qx build "$work/out/argv.1" && grep -qx test "$work/out/argv.2" \
+    && grep -qxF -- --check_up_to_date "$work/out/argv.2" \
+    && grep -qxF -- "--output_base=$work/live-gate-bazel" "$work/build-options" \
+    && grep -qxF -- //tools/bazel:test_launcher "$work/out/argv.1" \
+    && grep -qxF -- --run_under=//tools/bazel:test_launcher "$work/build-options" \
+    && grep -qxF 'test --run_under=//tools/bazel:test_launcher' "$ROOT/.bazelrc"; then
+    ok "live gate handoff: same cohort/configuration/output base, explicit run-under closure, build then guarded test"
+  else
+    bad "live gate handoff: build and scenario action inputs differ"
+  fi
+else
+  bad "live gate handoff: launcher exited non-zero"
+fi
+
 echo "buildbuddy launcher env: ${pass} passed, ${fail} failed"
 [[ "${fail}" -eq 0 ]]

@@ -15,7 +15,7 @@ name: Live gate
 # Verdicts (scripts/live-gate-verdict):
 #   GREEN - every scenario passed on its single attempt.
 #   RED   - a scenario failed for any reason other than the two provider
-#           signatures below, or the build failed.
+#           signatures below. An unfinished build has no scenario verdict.
 #   VOID  - every failure carries a provider signature: the scenarios' typed
 #           provider-degraded verdict (provider input transcription lagged
 #           past the measured threshold), or a provider that stalled after it
@@ -44,7 +44,9 @@ jobs:
   live-gate:
     name: Live gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Separate 180-minute build and 90-minute scenario budgets, plus 30
+    # minutes for checkout, setup, reporting and artifact upload.
+    timeout-minutes: 300
     # BUILDBUDDY_API_KEY is job-level: the setup-buildbuddy-ci composite
     # action checks it from the job environment (a step's env does not reach
     # another step), as in release-turbo-s.yml.
@@ -108,10 +110,50 @@ jobs:
         with:
           profile: submitter
 
-      - name: Run the GPT Live scenarios once each on BuildBuddy
+      - name: Build the GPT Live scenario artifacts on BuildBuddy
+        id: build
         if: steps.classify.outputs.live == 'true'
+        timeout-minutes: 180
+        env:
+          # Same local action graph as the scenario phase, not just remote warmth.
+          BUILDBUDDY_OUTPUT_BASE: ${{ runner.temp }}/live-gate-bazel
+        shell: bash
+        run: |
+          targets=()
+          for scenario in 97 98 99 100 101 102 103 104 105 106 107; do
+            targets+=("//:e2e_smoke_turbo_s_s${scenario}")
+          done
+          out="${RUNNER_TEMP}/live-gate"
+          set +e
+          scripts/buildbuddy-dev e2e-smoke-turbo-s-build "${targets[@]}" 2>&1 \
+            | grep -v -E 'API_KEY|sk-|Bearer|secret-env' | tee "$out/build.log"
+          build_exit=${PIPESTATUS[0]}
+          set -e
+          exit "$build_exit"
+
+      - name: Report an unfinished build
+        id: build_report
+        if: always() && steps.classify.outputs.live == 'true' && steps.build.outcome != 'success'
         shell: bash
         env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          out="${RUNNER_TEMP}/live-gate"
+          printf 'live gate: BUILD NOT FINISHED (%s); scenarios NOT RUN; no scenario verdict\n' \
+            "$BUILD_OUTCOME" | tee "$out/build-verdict.txt"
+          {
+            echo "## Live gate build"
+            cat "$out/build-verdict.txt"
+            echo "Build budget: 180 minutes. The separate 90-minute scenario budget was not started."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the GPT Live scenarios once each on BuildBuddy
+        id: scenarios
+        if: steps.classify.outputs.live == 'true' && steps.build.outcome == 'success'
+        timeout-minutes: 90
+        shell: bash
+        env:
+          BUILDBUDDY_OUTPUT_BASE: ${{ runner.temp }}/live-gate-bazel
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           provider_overrides="OPENAI_API_KEY=${OPENAI_API_KEY}"
@@ -123,10 +165,12 @@ jobs:
           done
           out="${RUNNER_TEMP}/live-gate"
           set +e
+          # Refuse stale build outputs instead of compiling within the scenario
+          # budget. Unlike --nobuild, --check_up_to_date still executes tests.
           # The log is uploaded as an artifact, which GitHub does not mask:
           # drop any line that could carry a credential before it is written.
           MEERKAT_BUILDBUDDY_SECRET_ENV_OVERRIDES="${provider_overrides}" \
-            scripts/buildbuddy-dev e2e-smoke-turbo-s "${targets[@]}" 2>&1 \
+            scripts/buildbuddy-dev e2e-smoke-turbo-s "${targets[@]}" --check_up_to_date 2>&1 \
             | grep -v -E 'API_KEY|sk-|Bearer|secret-env' | tee "$out/live-gate.log"
           bazel_exit=${PIPESTATUS[0]}
           set -e

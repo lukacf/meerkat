@@ -21,8 +21,9 @@ Any other failed section is RED.
 
 Exit codes:
   0  GREEN: Bazel succeeded and no run failed.
-  1  RED: at least one run failed for a reason other than those two, or
-     Bazel failed without any test output (a build failure).
+  1  RED: at least one run failed for a reason other than those two.
+     Also fails the gate when Bazel failed without any test output, but
+     reports BUILD/INFRASTRUCTURE NOT FINISHED, not a scenario verdict.
   3  VOID: every failed run was void. There is no green evidence, so the
      gate does not pass; re-run it in a healthy provider window. A void
      never turns red into green.
@@ -180,7 +181,7 @@ def main() -> int:
         print(f"live gate: RED ({len(red)} failed run(s), {len(void)} void)")
         return 1
     if bazel_exit != 0 and not void:
-        print(f"live gate: RED (Bazel exited {bazel_exit} without test output: build or infrastructure failure)")
+        print(f"live gate: BUILD/INFRASTRUCTURE NOT FINISHED (Bazel exited {bazel_exit} without test output; no scenario verdict)")
         return 1
     if void:
         print(f"live gate: VOID ({len(void)} void run(s), no other failure); re-run in a healthy provider window")

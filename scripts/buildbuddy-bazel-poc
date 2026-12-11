@@ -25,6 +25,7 @@ Common commands:
   e2e-smoke-rbe            Build the Bazel-native smoke e2e foundation.
   e2e-smoke-remote-rbe     Run e2e-smoke fully on BuildBuddy macOS RBE.
   e2e-smoke-turbo-s-rbe    Run sharded e2e-smoke on BuildBuddy RBE.
+  e2e-smoke-turbo-s-build-rbe  Build the same cohort without running tests.
   e2e-auth-rbe             Bazel-native release-grade auth smoke lane.
   machine-authority-rbe    Bazel-native machine authority lane.
   rmat-audit-rbe           Bazel-native RMAT + ownership audit lane.
@@ -357,12 +358,21 @@ case "${command}" in
       --curses=no
     )
     ;;
-  e2e-smoke-turbo-s-rbe)
+  e2e-smoke-turbo-s-build-rbe|e2e-smoke-turbo-s-rbe)
+    # The build phase uses the identical configuration/options/runfiles graph;
+    # only TestRunnerAction execution belongs to the later scenario phase.
     command="test"
+    if [[ "${requested_command}" == e2e-smoke-turbo-s-build-rbe ]]; then
+      command="build"
+      # .bazelrc's test-only run_under adds this auxiliary target. Build it
+      # explicitly before the scenario phase's --check_up_to_date guard.
+      extra_args+=(//tools/bazel:test_launcher)
+    fi
     config="${BUILDBUDDY_BAZEL_CONFIG:-buildbuddy-macos-rbe}"
     default_target="//:e2e_smoke_turbo_s"
     extra_args+=(
       "${e2e_test_env[@]}"
+      --run_under=//tools/bazel:test_launcher
       --nocache_test_results
       --test_output=errors
       --test_summary=terse

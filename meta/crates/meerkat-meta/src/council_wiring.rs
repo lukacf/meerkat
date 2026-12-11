@@ -333,7 +333,7 @@ mod tests {
         use meerkat_mob::temporary_council::TemporaryCouncilStoreDurability;
         let temp = tempfile::tempdir().expect("tempdir");
         let inner = Arc::new(
-            SqliteTemporaryCouncilStore::open(&temp.path().join("council.sqlite3"))
+            SqliteTemporaryCouncilStore::open(temp.path().join("council.sqlite3"))
                 .expect("the council store opens"),
         );
         let council_id = TemporaryCouncilId::new("left-unfinished").expect("council id");

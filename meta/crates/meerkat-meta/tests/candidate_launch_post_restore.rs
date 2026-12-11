@@ -44,7 +44,7 @@ use reopen_in_process::shut_down_for_reopen;
 const CANDIDATE_WATCH: Duration = Duration::from_secs(6);
 
 /// How long a launch that speaks is given to deal with a record.
-const AUTHORITATIVE_BOUND: Duration = Duration::from_secs(60);
+const AUTHORITATIVE_BOUND: Duration = Duration::from_mins(1);
 
 /// The launch mob's definition, under an id of the directory `mob_of`.
 fn definition(mob_of: &Path) -> MobDefinition {
@@ -241,7 +241,7 @@ async fn member_with_a_stored_session(
 
 /// The council record `council_id` of the state directory `state`.
 async fn council_record(state: &Path, council_id: &TemporaryCouncilId) -> TemporaryCouncilRecord {
-    SqliteTemporaryCouncilStore::open(&state.join("council.sqlite3"))
+    SqliteTemporaryCouncilStore::open(state.join("council.sqlite3"))
         .unwrap()
         .load(council_id)
         .await
@@ -258,7 +258,7 @@ async fn council_record_when(
     bound: Duration,
     ready: impl Fn(&TemporaryCouncilRecord) -> bool,
 ) -> Option<TemporaryCouncilRecord> {
-    let store = SqliteTemporaryCouncilStore::open(&state.join("council.sqlite3")).unwrap();
+    let store = SqliteTemporaryCouncilStore::open(state.join("council.sqlite3")).unwrap();
     tokio::time::timeout(bound, async {
         loop {
             let record = store.load(council_id).await.unwrap().expect("the record");
@@ -321,7 +321,7 @@ async fn write_interrupted_council(state: &Path, council_id: &TemporaryCouncilId
     )
     .unwrap();
     let created = chrono::Utc::now() - chrono::Duration::seconds(600);
-    SqliteTemporaryCouncilStore::open(&state.join("council.sqlite3"))
+    SqliteTemporaryCouncilStore::open(state.join("council.sqlite3"))
         .unwrap()
         .insert_new(&TemporaryCouncilRecord {
             council_id: council_id.clone(),

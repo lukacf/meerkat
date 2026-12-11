@@ -1601,9 +1601,11 @@ mod tests {
 
     #[test]
     fn emitted_event_schema_matches_committed_artifact() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        // repo-cargo names the checkout; Bazel's relative manifest path is
-        // rooted in the workspace runfiles, which carry the artifact as data.
+        // Cargo/nextest supplies the runtime crate path, remapped for archives.
+        // Bazel runs from workspace runfiles and carries the artifact as data.
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("crates/meerkat-contracts"));
         let workspace_root = std::env::var_os("MEERKAT_WORKSPACE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| manifest_dir.join("../.."));

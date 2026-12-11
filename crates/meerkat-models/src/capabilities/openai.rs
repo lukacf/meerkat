@@ -401,7 +401,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // only that `none` is rejected; live calls accepted `low`, `medium`,
     // `high`, `xhigh` and `max` and refused `none` and `minimal` (HTTP 400,
     // `unsupported_value`). With no level set the provider answered at
-    // `medium`. The OpenAI default stays `gpt-6-astra`.
+    // `medium`. The provider default is selected separately in catalog.rs.
     ModelCapabilities {
         id: "gpt-6.2-astra",
         provider: Provider::OpenAI,
@@ -472,6 +472,75 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         provider: Provider::OpenAI,
         display_name: "GPT-6.2 Sol",
         tier: ModelTier::Supported,
+        release_stage: ModelReleaseStage::Stable,
+        model_family: "gpt-6",
+        context_window: Some(1_050_000),
+        max_input_tokens: Some(922_000),
+        max_output_tokens: Some(128_000),
+        context_window_beta: None,
+        max_output_tokens_beta: None,
+        vision: true,
+        image_tool_results: true,
+        inline_video: false,
+        realtime: false,
+        realtime_supports_provider_managed_turns: false,
+        realtime_supports_explicit_commit: false,
+        realtime_interrupt_supported: false,
+        realtime_transcript_supported: false,
+        transcription_companion_model: None,
+        image_generation: false,
+        supports_temperature: false,
+        supports_top_p: false,
+        supports_top_k: false,
+        thinking: ThinkingSupport::None,
+        anthropic_disabled_thinking: AnthropicDisabledThinking::Refused,
+        supports_reasoning: true,
+        effort_levels: GPT6_ASTRA_EFFORT,
+        openai_responses_params: Some(GPT6_RESPONSES_PARAMS),
+        supports_web_search: true,
+        supports_mid_conversation_system_messages: true,
+        supports_inference_geo: false,
+        supports_compaction: false,
+        supports_structured_output: true,
+        supports_legacy_penalties: false,
+        supports_thinking_budget_legacy: false,
+        beta_headers: &[],
+        call_timeout_secs: Some(600),
+        stream_inactivity_timeout_secs: None,
+        supports_forced_tool_choice: true,
+    },
+    // Sources:
+    //   - https://developers.openai.com/api/docs/models/gpt-6.3-astra (as
+    //     read on 11 Dec 2026): the limits, modalities, knowledge cutoff,
+    //     prices, endpoints, features and fixed reasoning efforts below
+    //   - https://developers.openai.com/api/docs/guides/latest-model (as
+    //     read on 11 Dec 2026): a request written for GPT-6.2 Astra carries
+    //     over; the model takes neither Pro mode nor the Ultrafast service
+    //     tier
+    //   - https://developers.openai.com/api/docs/guides/reasoning
+    //
+    // A reasoning model for complex coding, visual design and research, the
+    // successor of GPT-6.2 Astra. From the model page: 1,050,000 context
+    // window, 922,000 max input tokens, 128,000 max output tokens,
+    // text/image/audio input, text output, knowledge cutoff 2026-05-18. The
+    // catalog has no member for audio input and the row does not offer it.
+    // Pricing at catalog time, from the same page: $8 input / $0.40 cached
+    // input / $40 output per MTok, cache writes $10; above 272K input tokens
+    // the whole request is billed at $16 / $0.80 / $60, with cache writes at
+    // $20 (30 minutes) or $40 (12 hours). Endpoints on the page: Responses,
+    // Chat Completions and Batch; it lists the Realtime endpoint as not
+    // supported. Its features include streaming, function calling,
+    // structured outputs, web search and prompt caching. Effort levels: the
+    // page lists `low`, `medium`, `high`, `xhigh` and `max` as the fixed
+    // efforts. The page also describes persistent reasoning, for which the
+    // effort is left out; Meerkat does not offer it, and it sends neither
+    // `reasoning.mode` nor `service_tier` for this row. The provider default
+    // is selected separately in catalog.rs.
+    ModelCapabilities {
+        id: "gpt-6.3-astra",
+        provider: Provider::OpenAI,
+        display_name: "GPT-6.3 Astra",
+        tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gpt-6",
         context_window: Some(1_050_000),
@@ -852,7 +921,8 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     //     https://developers.openai.com/api/docs/guides/reasoning
     //
     // Demoted to Supported with the GPT-5.5 release; remains a fully
-    // supported choice while the current catalog default is GPT-6 Astra.
+    // supported choice. The provider default is selected separately in
+    // catalog.rs.
     ModelCapabilities {
         id: "gpt-5.4",
         provider: Provider::OpenAI,

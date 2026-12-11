@@ -102,6 +102,14 @@ fn llm_call_was_dispatched(outcome: &LlmCallWait) -> bool {
     }
 }
 
+/// A request's provider params as they were before the turn's reasoning
+/// preference was lowered onto them (`None` inside: the request carried
+/// none). Kept only where the lowering changed them. It is what a model
+/// fallback's admission is handed: a preference is no requirement of the
+/// caller and never decides a fallback.
+#[derive(Debug, Clone)]
+struct ParamsWithoutPreference(Option<ProviderParamsOverride>);
+
 struct LlmRetryRequest<'a> {
     run_id: &'a RunId,
     turn_count: u32,
@@ -126,6 +134,10 @@ struct LlmRetryRequest<'a> {
     max_tokens: u32,
     temperature: Option<f32>,
     provider_params: Option<&'a ProviderParamsOverride>,
+    /// `provider_params` without the turn's reasoning preference, when the
+    /// lowering changed them: the request a model fallback's admission is
+    /// handed.
+    preference_baseline: Option<&'a ParamsWithoutPreference>,
     prepared_attempt: PreparedModelAttempt,
     authorization: Option<crate::LlmRequestAuthorization>,
     /// Once feedback selects the retained controller, later turns and retries
@@ -289,6 +301,10 @@ struct LlmRetryLoopState<'a> {
     tools: &'a mut Arc<[Arc<ToolDef>]>,
     max_tokens: &'a mut u32,
     provider_params: &'a mut Option<ProviderParamsOverride>,
+    /// The request's params without the turn's reasoning preference, while
+    /// they differ from `provider_params`: what a model fallback's admission
+    /// is handed.
+    admission_params: &'a mut Option<ParamsWithoutPreference>,
     attempt: &'a mut u32,
     /// Set once a model fallback was applied in this call: the failed
     /// attempt the fallback's requests replace.
@@ -982,6 +998,9 @@ struct CallingLlmPrepared {
     effective_max_tokens: u32,
     effective_temperature: Option<f32>,
     typed_provider_params: Option<ProviderParamsOverride>,
+    /// `typed_provider_params` before the turn's reasoning preference was
+    /// lowered onto them, when the lowering changed them.
+    preference_baseline: Option<ParamsWithoutPreference>,
 }
 
 /// Accounting of one tool-loop provider call, carried from the model
@@ -2963,7 +2982,11 @@ where
             .effective_params()
             .map_err(|err| AgentError::ConfigError(err.to_string()))?;
         let provider_params = (!provider_params.is_empty()).then_some(provider_params);
-        let mut provider_params = Self::apply_extraction_request_overrides(
+        // The target's request without the turn's reasoning preference: the
+        // admissions below are handed it as it is, and the caller lowers the
+        // preference onto the attempt's own copy once the switch is applied
+        // and the target's client is the one that serves.
+        let provider_params = Self::apply_extraction_request_overrides(
             switch.new_identity.provider,
             provider_params,
             compiled_extraction_output_schema.as_ref(),
@@ -2972,22 +2995,6 @@ where
             switch.new_identity.provider,
             provider_params.as_ref(),
         )?;
-        // The fallback attempt lowers the turn's reasoning preference again,
-        // against its own target model; extraction keeps its baseline.
-        if extraction_output_schema.is_none()
-            && let Some(event) = self.lower_turn_reasoning_preference(
-                Some(&switch.target_profile),
-                // Judged by the direct route of the target's provider.
-                None,
-                None,
-                Some(request.attempt),
-                &mut provider_params,
-            )
-        {
-            let _ =
-                crate::event_tap::tap_emit(&self.event_tap, self.default_event_tx.as_ref(), event)
-                    .await;
-        }
         let max_tokens = request.max_tokens;
 
         let skipped_targets = switch
@@ -3739,6 +3746,7 @@ where
             max_tokens,
             temperature,
             provider_params,
+            preference_baseline,
             prepared_attempt,
             mut authorization,
             controller_feedback,
@@ -3753,6 +3761,9 @@ where
         let mut current_tools = tools;
         let mut current_max_tokens = max_tokens;
         let mut current_provider_params = provider_params.cloned();
+        // The request without the turn's reasoning preference, while it
+        // differs from the request that is sent.
+        let mut current_admission_params = preference_baseline.cloned();
         let mut attempt = 0u32;
         // Set once a model fallback was applied in this call.
         let mut fallback_attempt: Option<u32> = None;
@@ -3916,7 +3927,7 @@ where
                     }
                 };
                 let profile = self.request_model_profile(*controller_feedback);
-                let request_context_budget = self.context_budget_fact_for_profile(
+                let request_context_budget = self.composed_request_budget_fact_for_profile(
                     &current_messages,
                     &current_tools,
                     current_max_tokens,
@@ -4256,6 +4267,7 @@ where
                                     tools: &mut current_tools,
                                     max_tokens: &mut current_max_tokens,
                                     provider_params: &mut current_provider_params,
+                                    admission_params: &mut current_admission_params,
                                     attempt: &mut attempt,
                                     fallback_attempt: &mut fallback_attempt,
                                     durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4351,6 +4363,7 @@ where
                                 tools: &mut current_tools,
                                 max_tokens: &mut current_max_tokens,
                                 provider_params: &mut current_provider_params,
+                                admission_params: &mut current_admission_params,
                                 attempt: &mut attempt,
                                 fallback_attempt: &mut fallback_attempt,
                                 durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4555,12 +4568,20 @@ where
         // fallback proposal, wrap it in the machine-accepted activation
         // authority, then mutate identity/policy/tool visibility atomically
         // for the retry attempt.
+        //
+        // The admission is handed the failed request without the turn's
+        // reasoning preference: a preference is no requirement of the
+        // caller, so a level it wrote on the failed request never decides
+        // whether a target keeps what the caller asked for.
         let fallback_request = crate::model_fallback::ModelFallbackRequest {
             messages: state.messages.as_slice(),
             tools: &state.tools[..],
             max_tokens: *state.max_tokens,
             temperature: context.temperature,
-            provider_params: state.provider_params.as_ref(),
+            provider_params: match state.admission_params.as_ref() {
+                Some(ParamsWithoutPreference(baseline)) => baseline.as_ref(),
+                None => state.provider_params.as_ref(),
+            },
             output_schema: context.extraction_output_schema,
             attempt: retry_schedule.plan.attempt,
         };
@@ -4595,7 +4616,36 @@ where
                     next_durable_visibility_parent,
                 )) => {
                     *state.tools = next_tools;
-                    *state.provider_params = next_params;
+                    // The switch is applied and the target's client serves
+                    // the attempt. Its request takes the turn's reasoning
+                    // preference now, as every later request on the target
+                    // does: judged on the route that client observes, with
+                    // the tag it applies by default. Extraction keeps its
+                    // baseline. The request without the preference stays
+                    // what a later fallback's admission is handed.
+                    let mut attempt_params = next_params.clone();
+                    let lowered = if context.extraction_output_schema.is_none() {
+                        self.lower_turn_reasoning_preference(
+                            self.request_model_profile(false).as_ref(),
+                            self.request_preference_route(false).as_ref(),
+                            None,
+                            Some(retry_schedule.plan.attempt),
+                            &mut attempt_params,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(event) = lowered {
+                        let _ = crate::event_tap::tap_emit(
+                            &self.event_tap,
+                            self.default_event_tx.as_ref(),
+                            event,
+                        )
+                        .await;
+                    }
+                    *state.admission_params = (attempt_params != next_params)
+                        .then_some(ParamsWithoutPreference(next_params));
+                    *state.provider_params = attempt_params;
                     *state.fallback_attempt = Some(retry_schedule.plan.attempt);
                     *state.max_tokens = next_max_tokens;
                     let messages = Arc::make_mut(state.messages);
@@ -5229,7 +5279,10 @@ where
                         None => {
                             let model_messages = self.session.messages_for_model_boundary()?;
                             (
-                                crate::agent::compact::BoundaryMeasures::of(&model_messages),
+                                crate::agent::compact::BoundaryMeasures::of_session(
+                                    &self.session,
+                                    &model_messages,
+                                ),
                                 Some(model_messages),
                             )
                         }
@@ -9835,10 +9888,13 @@ where
             Some(effective_provider_params).filter(|params| !params.is_empty());
         // The turn's reasoning preference, lowered onto this request's own
         // copy against the model this attempt selected. Extraction is a
-        // separate tool-free request and keeps its baseline.
-        if !in_extraction
-            && self.active_turn_request_reasoning.is_some()
-            && let Some(event) = self.lower_turn_reasoning_preference(
+        // separate tool-free request and keeps its baseline. The copy as it
+        // was before is kept where the preference changed it: a model
+        // fallback's admission is handed the request without the preference.
+        let mut preference_baseline = None;
+        if !in_extraction && self.active_turn_request_reasoning.is_some() {
+            let baseline = typed_provider_params.clone();
+            if let Some(event) = self.lower_turn_reasoning_preference(
                 self.request_model_profile(*ctx.controller_feedback)
                     .as_ref(),
                 self.request_preference_route(*ctx.controller_feedback)
@@ -9846,9 +9902,12 @@ where
                 Some(ctx.turn_count),
                 None,
                 &mut typed_provider_params,
-            )
-        {
-            emit_phase_event!(self, ctx, event);
+            ) {
+                emit_phase_event!(self, ctx, event);
+            }
+            if typed_provider_params != baseline {
+                preference_baseline = Some(ParamsWithoutPreference(baseline));
+            }
         }
         Ok(CallingLlmGate::Continue(CallingLlmPrepared {
             in_extraction,
@@ -9856,6 +9915,7 @@ where
             effective_max_tokens,
             effective_temperature,
             typed_provider_params,
+            preference_baseline,
         }))
     }
     /// [`Self::execute_calling_llm_request_unboxed`], built and boxed in its
@@ -10046,7 +10106,7 @@ where
             match attempt.attempt.request_pressure() {
                 Ok(pressure) => {
                     let profile = self.request_model_profile(*ctx.controller_feedback);
-                    let budget = self.context_budget_fact_for_profile(
+                    let budget = self.composed_request_budget_fact_for_profile(
                         &request_messages,
                         &call_tool_defs,
                         prepared.effective_max_tokens,
@@ -10231,6 +10291,13 @@ where
             emit_phase_event!(self, ctx, notice);
         }
         let bounded_whole = bound.map(|bound| bound.whole).unwrap_or_default();
+        // A controller request carries the controller's own params and
+        // takes no model fallback: it has no baseline to keep.
+        let preference_baseline = if *ctx.controller_feedback {
+            None
+        } else {
+            prepared.preference_baseline.as_ref()
+        };
         let result = match self
             .call_llm_with_retry(LlmRetryRequest {
                 run_id: ctx.run_id,
@@ -10244,6 +10311,7 @@ where
                 max_tokens: prepared.effective_max_tokens,
                 temperature: prepared.effective_temperature,
                 provider_params: provider_params.as_ref(),
+                preference_baseline,
                 prepared_attempt,
                 authorization,
                 controller_feedback: ctx.controller_feedback,
@@ -10366,6 +10434,17 @@ where
         } else {
             crate::TurnErrorMetadata::from_agent_error(error)
         };
+        // A credential the provider refused: when the AuthMachine's own
+        // verdict on the session's credential is that a new sign-in is
+        // required, the turn error names the session's binding in place of
+        // the bare refusal. Read before the terminal is committed, so the
+        // witness and every surface's answer carry the one reason; a read
+        // that gives nothing leaves the reason of the LLM failure.
+        if let Some(reason) = self.required_sign_in_reason(error)
+            && let Some(metadata) = self.terminal_error_metadata.as_mut()
+        {
+            metadata.reason = Some(reason);
+        }
         let transition = self.apply_turn_input(TurnExecutionInput::FatalFailure {
             run_id: ctx.run_id.clone(),
             failure,
@@ -10375,6 +10454,32 @@ where
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
+    }
+
+    /// The reason `auth_reauth_required` for `error`, a turn-ending LLM
+    /// failure, when the provider refused the credential and the
+    /// AuthMachine's verdict on the session's credential is that a new
+    /// sign-in is required
+    /// ([`super::sign_in_reason::required_sign_in_reason`]). It names the
+    /// binding the session records. `None` for any other failure, and for a
+    /// session whose metadata cannot be read or names no binding.
+    /// Synchronous and kept out of line: the session-metadata decode and its
+    /// temporaries never sit in the turn loop's poll frame.
+    #[inline(never)]
+    fn required_sign_in_reason(
+        &self,
+        error: &AgentError,
+    ) -> Option<crate::event::AgentErrorReason> {
+        if !super::sign_in_reason::failed_on_authentication(error) {
+            return None;
+        }
+        let metadata = self.session.try_session_metadata().ok().flatten()?;
+        super::sign_in_reason::required_sign_in_reason(
+            self.auth_lease_handle.as_ref(),
+            self.auth_credential_identity.as_ref(),
+            metadata.auth_binding.as_ref(),
+            metadata.provider,
+        )
     }
 
     /// Anchor the projection of the next request's input on the request the
@@ -10643,7 +10748,7 @@ where
         let Some(active_model_profile) = profile else {
             return Ok(None);
         };
-        let fact_result = match provider_request_pressure {
+        Self::classified_context_budget_fact(match provider_request_pressure {
             Some(pressure) => crate::context_budget_fact_for_provider_request(
                 messages,
                 tools,
@@ -10657,7 +10762,40 @@ where
                 max_output_tokens,
                 active_model_profile,
             ),
+        })
+    }
+
+    /// [`Self::context_budget_fact_for_profile`] for a request composed
+    /// from this session's transcript: the same fact, whose transcript
+    /// estimate takes the sums the session's buffer keeps of its assistant
+    /// rows instead of serializing them again
+    /// ([`crate::context_budget::context_budget_fact_for_session_request`]).
+    fn composed_request_budget_fact_for_profile(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_output_tokens: u32,
+        provider_request_pressure: Option<crate::ProviderRequestPressure>,
+        profile: Option<&crate::ModelProfileWitness>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
+        let Some(active_model_profile) = profile else {
+            return Ok(None);
         };
+        Self::classified_context_budget_fact(
+            crate::context_budget::context_budget_fact_for_session_request(
+                &self.session,
+                messages,
+                tools,
+                max_output_tokens,
+                active_model_profile,
+                provider_request_pressure,
+            ),
+        )
+    }
+
+    fn classified_context_budget_fact(
+        fact_result: Result<crate::ContextBudgetFact, crate::ContextBudgetFactError>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
         match fact_result {
             Ok(fact) => Ok(Some(fact)),
             // Custom/self-hosted models may intentionally omit a declared
@@ -32246,10 +32384,13 @@ mod tests {
     }
 
     /// A model that calls `kept` in its first request and ends in its second,
-    /// and records the tools each request offered.
+    /// and records the tools each request offered and the text a provider
+    /// sends of each tool-scope notice in the request.
     #[cfg(feature = "workspace-tests")]
+    #[derive(Default)]
     struct CallsKeptThenEndsClient {
         seen_tools: Mutex<Vec<Vec<String>>>,
+        seen_tool_scope_texts: Mutex<Vec<Vec<String>>>,
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -32257,12 +32398,25 @@ mod tests {
     impl AgentLlmClient for CallsKeptThenEndsClient {
         async fn stream_response(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             tools: &[Arc<ToolDef>],
             _max_tokens: u32,
             _temperature: Option<f32>,
             _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
         ) -> Result<super::LlmStreamResult, AgentError> {
+            self.seen_tool_scope_texts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::SystemNotice(notice)
+                            if notice.kind == SystemNoticeKind::ToolScope =>
+                        {
+                            Some(notice.model_projection_text())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let mut seen = self.seen_tools.lock().unwrap();
             let first = seen.is_empty();
             seen.push(tools.iter().map(|tool| tool.name.to_string()).collect());
@@ -32323,9 +32477,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_not_offered_pushes_no_tool_scope_notice() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -32384,9 +32536,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_offered_pushes_the_tool_scope_notice_once() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -32415,6 +32565,16 @@ mod tests {
                  boundary_applied(base_changed=true,visible_changed=true,"
             ),
             "{notices:?}"
+        );
+
+        // What the model is sent of that notice is its statement, once: the
+        // notice's typed block carries the same change and adds no second
+        // line to the text.
+        let sent = client.seen_tool_scope_texts.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [Vec::new(), vec![notices[0].clone()]],
+            "the request after the boundary states the change once"
         );
     }
 
@@ -33855,6 +34015,44 @@ mod tests {
             witness.detail.as_deref(),
             Some(durable_run_failed_detail.as_str()),
             "the runtime witness must match the exact RunFailed error-report detail"
+        );
+    }
+
+    /// Control. A runtime turn that fails on a refused credential while the
+    /// agent holds no auth lease handle: nothing says that a new sign-in is
+    /// required, so the witness keeps the auth reason, although the session
+    /// names a credential.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason() {
+        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
+        agent.config.max_turns = Some(1);
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent.auth_credential_identity = Some(crate::AuthCredentialIdentity::from_auth_binding(
+            &crate::AuthBindingRef {
+                realm: crate::RealmId::parse("team").expect("a valid realm"),
+                binding: crate::BindingId::parse("sign_in").expect("a valid binding"),
+                profile: None,
+                origin: crate::BindingOrigin::Configured,
+            },
+        ));
+        assert!(
+            agent.auth_lease_handle.is_none(),
+            "control: the agent holds no lease handle"
+        );
+
+        agent
+            .run("runtime prompt".to_string().into())
+            .await
+            .expect_err("a refused credential fails the turn");
+        let witness = agent
+            .take_runtime_terminal_failure_witness()
+            .expect("runtime witness projection should succeed")
+            .expect("the failed turn carries a witness");
+        assert_eq!(witness.kind, crate::TurnTerminalCauseKind::LlmFailure);
+        assert_eq!(
+            witness.reason,
+            Some(crate::event::AgentErrorReason::LlmAuthError)
         );
     }
 
@@ -39343,33 +39541,28 @@ mod tests {
                 .collect()
         }
 
-        /// This row pins TODAY'S outcome, which is not the rule the rest of a
-        /// turn follows. A turn's reasoning preference at a model-fallback
-        /// attempt is judged on the direct route of the target's provider and
-        /// the target model's catalog row, not on the route the target's
-        /// client observes. Here the target is on an account's route whose
-        /// list states the preferred level, and the target model has no
-        /// catalog row. The attempt therefore reports the preference as not
-        /// applied for want of a catalog fact and is sent at the session's
-        /// level, although the very next turn on the same target, judged on
-        /// the target's own route, applies the same preference. The origin's
-        /// request is judged on the origin's route, whose account does not
-        /// state the preferred level.
+        /// A turn's reasoning preference at a model-fallback attempt is judged
+        /// on the route the target's client observes, like every other
+        /// request of the turn: the attempt is lowered once its switch is
+        /// applied and that client is the one that serves. Here the target
+        /// is on an account's route whose list states the preferred level,
+        /// and the target model has no catalog row. The attempt reports the
+        /// preference as applied and is sent at the preferred level,
+        /// resolved for the target's route and decided by the preference, as
+        /// the very next turn on the same target is. The origin's request is
+        /// judged on the origin's route, whose account does not state the
+        /// preferred level.
         ///
-        /// Also pinned as it is, for one shape of embedding only: this agent
-        /// is run with a channel it was not built with
-        /// (`run_with_events(tx)` on an agent with no default event channel).
-        /// The attempt's report is published on the agent's event tap and
-        /// its build-time default channel, so here it reaches the tap and
-        /// not the run's channel, which carries the origin's report only. A
-        /// session surface builds its agent with the channel it runs it on,
-        /// so its stream carries both reports.
-        ///
-        /// A change that carries the target's route into the fallback switch,
-        /// so that the attempt is judged like every other request of the
-        /// turn, replaces this row with its own.
+        /// Pinned as it is, for one shape of embedding only: this agent is
+        /// run with a channel it was not built with (`run_with_events(tx)`
+        /// on an agent with no default event channel). The attempt's report
+        /// is published on the agent's event tap and its build-time default
+        /// channel, so here it reaches the tap and not the run's channel,
+        /// which carries the origin's report only. A session surface builds
+        /// its agent with the channel it runs it on, so its stream carries
+        /// both reports.
         #[tokio::test]
-        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route() {
+        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_targets_own_route() {
             use crate::lifecycle::run_primitive::{
                 ReasoningBatchDisposition, ReasoningEffort, ReasoningLoweringOutcome,
                 ReasoningNotAppliedReason,
@@ -39377,8 +39570,11 @@ mod tests {
             use crate::model_profile::capabilities::EffortLevel;
 
             let client = Arc::new(LeveledFallbackClient::new());
+            let primary_route = client.primary_route.route();
+            let backup_observation = client.backup_route();
+            let backup_route = backup_observation.route();
             assert_eq!(
-                client.backup_route().account,
+                backup_observation.account,
                 crate::AccountLevelStatement::Stated(vec![EffortLevel::Low, EffortLevel::High]),
                 "the target's own route states the preferred level"
             );
@@ -39401,20 +39597,18 @@ mod tests {
                 false,
                 Some(1),
                 Some("backup".to_string()),
-                Some(ReasoningLoweringOutcome::NotApplied(
-                    ReasoningNotAppliedReason::NoCatalogFact,
-                )),
+                Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low)),
             );
 
             agent.set_active_turn_request_reasoning(Some(preference));
             let (result, events) = run_leveled(&mut agent, "trigger fallback").await;
-            result.expect("the fallback attempt runs");
+            let result = result.expect("the fallback attempt runs");
             let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(
                 leveled_preference_reports(&tapped),
                 vec![origin.clone(), attempt],
-                "the origin is judged on its own route, the fallback attempt on the direct route \
-                 of the target's provider"
+                "the origin is judged on its own route, the fallback attempt on the route the \
+                 target's client observes"
             );
             assert_eq!(
                 leveled_preference_reports(&events),
@@ -39429,12 +39623,54 @@ mod tests {
             assert_leveled_resolved(served[0].1.as_ref(), ReasoningEffort::High, "the origin");
             assert_leveled_resolved(
                 served[1].1.as_ref(),
-                ReasoningEffort::High,
-                "the attempt is sent at the session's level",
+                ReasoningEffort::Low,
+                "the attempt is sent at the preferred level",
+            );
+            assert_eq!(
+                served[1]
+                    .1
+                    .as_ref()
+                    .and_then(|params| params.reasoning_route_witness.as_deref()),
+                Some(&backup_observation),
+                "the attempt is resolved for the route the target's client observes"
+            );
+            let report = result
+                .reasoning_effort
+                .expect("the run reports what it sent");
+            assert_eq!(report.requested, EffortLevel::High);
+            assert_eq!(
+                report
+                    .sent
+                    .iter()
+                    .map(|row| (
+                        row.model.as_str(),
+                        row.route.clone(),
+                        row.level,
+                        row.decided_by,
+                        row.requests
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        "primary",
+                        primary_route,
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                        1
+                    ),
+                    (
+                        "backup",
+                        backup_route,
+                        EffortLevel::Low,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                        1
+                    ),
+                ],
+                "the origin at the session's level, the attempt at the preferred one"
             );
 
             // The same preference on the next turn, now on the target: judged
-            // on the target's own route, it is applied.
+            // on the same route, it is applied again.
             agent.set_active_turn_request_reasoning(Some(preference));
             let (second, events) = run_leveled(&mut agent, "sticky fallback").await;
             second.expect("a later turn on the fallback target");
@@ -39476,6 +39712,12 @@ mod tests {
             tool_round: std::sync::atomic::AtomicBool,
             backup_answers: std::sync::atomic::AtomicUsize,
             served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            /// The params of the request each fallback admission was handed,
+            /// in order: at selection, then before the commit.
+            admitted: Mutex<Vec<Option<LeveledParams>>>,
+            /// Refuse the admission before the commit, so the staged switch
+            /// is skipped and no request is sent for the attempt.
+            refuse_before_commit: std::sync::atomic::AtomicBool,
         }
 
         /// A registry with the custom model `primary` and one catalog model,
@@ -39577,6 +39819,8 @@ mod tests {
                     tool_round: std::sync::atomic::AtomicBool::new(false),
                     backup_answers: std::sync::atomic::AtomicUsize::new(0),
                     served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                    refuse_before_commit: std::sync::atomic::AtomicBool::new(false),
                 })
             }
 
@@ -39616,6 +39860,10 @@ mod tests {
 
             fn served(&self) -> Vec<(&'static str, Option<LeveledParams>)> {
                 self.served.lock().unwrap().clone()
+            }
+
+            fn admitted(&self) -> Vec<Option<LeveledParams>> {
+                self.admitted.lock().unwrap().clone()
             }
         }
 
@@ -39704,11 +39952,26 @@ mod tests {
             fn prepare_model_fallback(
                 &self,
                 _failure: &AgentError,
-                _request: &crate::model_fallback::ModelFallbackRequest<'_>,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
             ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
             {
                 if self.on_backup() {
                     return Err(Vec::new());
+                }
+                let before_commit = {
+                    let mut admitted = self.admitted.lock().unwrap();
+                    admitted.push(request.provider_params.cloned());
+                    admitted.len() == 2
+                };
+                if before_commit
+                    && self
+                        .refuse_before_commit
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(vec![crate::AgentLlmFallbackSkippedTarget::new(
+                        self.identity(PREFERENCE_BACKUP),
+                        crate::model_fallback::ModelFallbackSkipReason::AdmissionUnavailable,
+                    )]);
                 }
                 Ok(crate::AgentLlmFallbackSwitch {
                     policy: crate::config::ModelFallbackPolicy {
@@ -39894,39 +40157,26 @@ mod tests {
             crate::model_profile::capabilities::EffortLevel::Xhigh,
         ];
 
-        /// A fallback attempt never writes a preference of `xhigh` for a
-        /// Gemini target. The session carries no level. The Gemini thinking
-        /// level has no `xhigh`, so the level travels in the tag's
-        /// request-local field, which only a client on a route it observes
-        /// itself is known to send. A fallback attempt is judged before the
-        /// target's client is active, on the direct route of the target's
-        /// provider, and that route is only assumed. So on every route of the
-        /// target (the Gemini API, Vertex AI, Code Assist, the Copilot Chat
-        /// Completions route, a client that reports no route) the attempt
-        /// reports the preference as not applied and the target is handed
-        /// nothing that names a level.
+        /// A fallback attempt writes a preference of `xhigh` for a Gemini
+        /// target exactly where the next turn on that target does. The
+        /// session carries no level. The Gemini thinking level has no
+        /// `xhigh`, so the level travels in the tag's request-local field,
+        /// which only a client on a route it observes itself is known to
+        /// send. A fallback attempt is lowered once its switch is applied,
+        /// when the target's client is the one that serves, and is judged on
+        /// the route that client observes. On the Gemini API and on Vertex
+        /// AI the attempt applies the level and the target is handed it. On
+        /// Code Assist, on the Copilot Chat Completions route and where the
+        /// model's row does not state the level, the attempt reports the
+        /// preference as not applied and the target is handed nothing that
+        /// names a level. A target whose client reports no route is judged
+        /// on the direct route of its provider, which is only assumed: the
+        /// level is not applied there.
         ///
-        /// The next turn on the same target is judged on the route the
-        /// target's client observes: on the Gemini API and on Vertex AI it
-        /// applies the level and the target is handed it, on the others it
-        /// does not. A turn that prefers `xhigh` and falls back to such a
-        /// model therefore sends the retry itself without the level; the
-        /// requests that follow on the target, in later turns (this row) and
-        /// in the same turn (the row below), are judged on the target's own
-        /// route.
-        ///
-        /// For the Gemini API and Vertex AI this pins THIS RELEASE'S outcome,
-        /// which is known to disagree with the next turn: the attempt sends
-        /// less than the target's route takes, never more. A change that
-        /// judges every preference at a fallback attempt on the route the
-        /// target's client observes replaces this row with its own, together
-        /// with the rows
-        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
-        /// and
-        /// `a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt`.
+        /// The next turn on the same target is judged on the same route and
+        /// decides the same.
         #[tokio::test]
-        async fn a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route()
-        {
+        async fn a_fallback_attempt_writes_xhigh_where_the_targets_own_route_takes_it() {
             use crate::lifecycle::run_primitive::{
                 GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
                 ReasoningNotAppliedReason,
@@ -39950,7 +40200,7 @@ mod tests {
                 ..Default::default()
             };
 
-            for (label, backup_levels, backup_route, next_turn_takes_it) in [
+            for (label, backup_levels, backup_route, takes_it) in [
                 (
                     "the Gemini API",
                     GEMINI_LOW_TO_XHIGH,
@@ -40001,6 +40251,7 @@ mod tests {
                     None,
                 );
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 assert_eq!(
                     leveled_preference_reports(&run.tapped),
@@ -40010,10 +40261,11 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: neither the origin nor the fallback attempt applies the level"
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
                 );
                 assert_eq!(
                     leveled_preference_reports(&run.second_turn),
@@ -40021,13 +40273,9 @@ mod tests {
                         true,
                         None,
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(if next_turn_takes_it {
-                            applied
-                        } else {
-                            not_applied
-                        })
+                        Some(on_the_target)
                     )],
-                    "{label}: the next turn is judged on the route the target's client observes"
+                    "{label}: the next turn is judged on the same route"
                 );
                 assert!(
                     run.first.reasoning_effort.is_none() && run.second.reasoning_effort.is_none(),
@@ -40049,44 +40297,43 @@ mod tests {
                         "{label}: request {index}"
                     );
                 }
+                assert_eq!(
+                    run.served[0]
+                        .1
+                        .as_ref()
+                        .and_then(|params| params.provider_tag.as_ref()),
+                    None,
+                    "{label}: the origin is handed nothing that names a level"
+                );
                 for (what, params) in [
-                    ("the origin", run.served[0].1.as_ref()),
                     ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the next turn", run.served[2].1.as_ref()),
                 ] {
-                    assert_eq!(
-                        params.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: {what} is handed nothing that names a level"
-                    );
-                }
-                let next_turn = run.served[2].1.as_ref();
-                if next_turn_takes_it {
-                    assert_eq!(
-                        served_gemini_tag(next_turn),
-                        Some(&request_local),
-                        "{label}: the next turn carries the request-local level and no thinking \
-                         level"
-                    );
-                } else {
-                    assert_eq!(
-                        next_turn.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: the next turn is handed nothing that names a level"
-                    );
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the request-local level and no thinking \
+                             level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} is handed nothing that names a level"
+                        );
+                    }
                 }
             }
         }
 
-        /// A request that follows the fallback attempt in the same turn is no
-        /// fallback attempt: it is prepared like every request of a turn, so
-        /// its preference is judged on the route the target's client
-        /// observes. Here the target answers the attempt with a tool call,
-        /// and the turn makes one more request on the target. The attempt
-        /// itself is handed nothing that names a level; the request after
-        /// the tool round is handed `xhigh` on the Gemini API and nothing on
-        /// Code Assist. So the level goes out from the next request on the
-        /// target, which is in the same turn whenever the turn has a tool
-        /// round.
+        /// A request that follows the fallback attempt in the same turn is
+        /// prepared like every request of a turn, and so is the attempt: both
+        /// are judged on the route the target's client observes. Here the
+        /// target answers the attempt with a tool call, and the turn makes
+        /// one more request on the target. On the Gemini API the attempt and
+        /// the request after the tool round are both handed `xhigh`; on Code
+        /// Assist neither is handed anything that names a level.
         #[tokio::test]
         async fn a_request_after_a_fallback_attempt_in_the_same_turn_follows_the_targets_route() {
             use crate::lifecycle::run_primitive::{
@@ -40118,6 +40365,7 @@ mod tests {
                     .tool_round
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 // One turn, three requests: the origin, the fallback attempt,
                 // and the request after the tool round.
@@ -40129,17 +40377,17 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                         (
                             true,
                             None,
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(if takes_it { applied } else { not_applied })
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: the attempt does not apply the level; the next request of the \
-                     same turn is judged on the route the target's client observes"
+                    "{label}: the attempt and the next request of the same turn are judged on \
+                     the route the target's client observes"
                 );
                 assert_eq!(
                     run.served
@@ -40154,41 +40402,40 @@ mod tests {
                     ],
                     "{label}: three requests in the fallback turn, one in the next"
                 );
-                assert_eq!(
-                    run.served[1]
-                        .1
-                        .as_ref()
-                        .and_then(|params| params.provider_tag.as_ref()),
-                    None,
-                    "{label}: the fallback attempt is handed nothing that names a level"
-                );
-                let after_the_tool_round = run.served[2].1.as_ref();
-                if takes_it {
-                    assert_eq!(
-                        served_gemini_tag(after_the_tool_round),
-                        Some(&request_local),
-                        "{label}: the request after the tool round carries the level"
-                    );
-                } else {
-                    assert_eq!(
-                        after_the_tool_round.and_then(|params| params.provider_tag.as_ref()),
-                        None,
-                        "{label}: the request after the tool round names no level"
-                    );
+                for (what, params) in [
+                    ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the request after the tool round", run.served[2].1.as_ref()),
+                ] {
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} names no level"
+                        );
+                    }
                 }
             }
         }
 
-        /// The same with a session that holds a level (`high`). The fallback
-        /// attempt keeps the session's level: the preference does not replace
-        /// it on the attempt's copy, the attempt reports it as not applied,
-        /// and the request is sent at `high`, resolved for the route the
-        /// target's client observes. On the next turn the preference replaces
-        /// the session's level where that route takes it: on the Gemini API
-        /// the request is sent at `xhigh`, decided by the preference; on Code
-        /// Assist it stays at `high`. No request fails for the preference.
+        /// The same with a session that holds a level (`high`). Where the
+        /// target's route takes the preferred level, the preference replaces
+        /// the session's level on the attempt's copy, as it does on the next
+        /// turn: on the Gemini API the attempt reports the preference as
+        /// applied, and both requests on the target are sent at `xhigh`,
+        /// decided by the preference. On Code Assist the attempt keeps the
+        /// session's level: it reports the preference as not applied and is
+        /// sent at `high`, resolved for the route the target's client
+        /// observes, and so is the next turn. No request fails for the
+        /// preference.
         #[tokio::test]
-        async fn a_fallback_attempt_keeps_the_sessions_level_and_the_next_turn_may_prefer_xhigh() {
+        async fn a_preference_replaces_the_sessions_level_at_a_fallback_attempt_where_the_route_takes_it()
+         {
             use crate::lifecycle::run_primitive::{
                 GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
                 ReasoningLoweringOutcome, ReasoningNotAppliedReason,
@@ -40221,7 +40468,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
 
-            for (label, kind, next_turn_takes_it) in [
+            for (label, kind, takes_it) in [
                 ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
                 ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
             ] {
@@ -40233,6 +40480,7 @@ mod tests {
                     Some(EffortLevel::High),
                 );
                 let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
 
                 assert_eq!(
                     leveled_preference_reports(&run.tapped),
@@ -40242,10 +40490,11 @@ mod tests {
                             false,
                             Some(1),
                             Some(PREFERENCE_BACKUP.to_string()),
-                            Some(not_applied)
+                            Some(on_the_target)
                         ),
                     ],
-                    "{label}: the fallback attempt keeps the session's level"
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
                 );
                 assert_eq!(
                     leveled_preference_reports(&run.second_turn),
@@ -40253,17 +40502,26 @@ mod tests {
                         true,
                         None,
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(if next_turn_takes_it {
-                            applied
-                        } else {
-                            not_applied
-                        })
+                        Some(on_the_target)
                     )],
-                    "{label}: the next turn is judged on the route the target's client observes"
+                    "{label}: the next turn is judged on the same route"
                 );
 
-                // The fallback turn sends both requests at the session's
-                // level; the next turn sends what its own route took.
+                // The origin is sent at the session's level. Both requests on
+                // the target are sent at what its route took.
+                let on_the_target_sent = if takes_it {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::Xhigh,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                    )
+                } else {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                    )
+                };
                 assert_eq!(
                     sent(&run.first),
                     vec![
@@ -40272,46 +40530,24 @@ mod tests {
                             EffortLevel::High,
                             crate::ReasoningEffortDecidedBy::Request
                         ),
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::High,
-                            crate::ReasoningEffortDecidedBy::Request
-                        ),
+                        on_the_target_sent.clone(),
                     ],
-                    "{label}"
+                    "{label}: the fallback turn"
                 );
                 assert_eq!(
                     sent(&run.second),
-                    vec![if next_turn_takes_it {
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::Xhigh,
-                            crate::ReasoningEffortDecidedBy::Preference,
-                        )
-                    } else {
-                        (
-                            PREFERENCE_BACKUP.to_string(),
-                            EffortLevel::High,
-                            crate::ReasoningEffortDecidedBy::Request,
-                        )
-                    }],
-                    "{label}"
+                    vec![on_the_target_sent],
+                    "{label}: the next turn"
                 );
 
                 // What the target's client was handed: the fallback attempt,
                 // then the next turn.
-                for (what, index, expected) in [
-                    ("the fallback attempt", 1, &session_level),
-                    (
-                        "the next turn",
-                        2,
-                        if next_turn_takes_it {
-                            &request_local
-                        } else {
-                            &session_level
-                        },
-                    ),
-                ] {
+                let expected = if takes_it {
+                    &request_local
+                } else {
+                    &session_level
+                };
+                for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
                     let params = run.served[index]
                         .1
                         .as_ref()
@@ -40334,29 +40570,17 @@ mod tests {
             }
         }
 
-        /// This row pins TODAY'S outcome, which is known to disagree with the
-        /// next turn on the same target. A fallback attempt judges the turn's
-        /// reasoning preference on the direct route of the target's provider
-        /// and the target model's catalog row, before the target's client is
-        /// active. Here the session carries no level and the turn prefers
-        /// `high`; the target's catalog row states low and high, and the
-        /// target's own route is an account's route whose list states low
-        /// only. The attempt reports the preference as applied and hands the
-        /// target `high`, unmarked, with no route witness and no per-request
-        /// level report, although the target's own route does not take the
-        /// level: the next turn on the same target, judged on that route,
-        /// reports it as not applied and sends none.
-        ///
-        /// A change that judges every preference at a fallback attempt on the
-        /// route the target's client observes replaces this row with its own,
-        /// together with the rows
-        /// `a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route`
-        /// and
-        /// `a_fallback_attempt_never_writes_xhigh_and_the_next_turn_follows_the_targets_route`.
+        /// A level the target's own route does not take is not sent at a
+        /// fallback attempt. Here the session carries no level and the turn
+        /// prefers `high`; the target's catalog row states low and high, and
+        /// the target's own route is an account's route whose list states low
+        /// only. The attempt is judged on that route: it reports the
+        /// preference as not applied and hands the target nothing that names
+        /// a level, as the next turn on the same target does.
         #[tokio::test]
-        async fn a_level_the_targets_own_route_does_not_take_is_sent_at_a_fallback_attempt() {
+        async fn a_level_the_targets_own_route_does_not_take_is_not_sent_at_a_fallback_attempt() {
             use crate::lifecycle::run_primitive::{
-                ProviderTag, ReasoningEffort, ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+                ReasoningLoweringOutcome, ReasoningNotAppliedReason,
             };
             use crate::model_profile::capabilities::EffortLevel;
 
@@ -40382,10 +40606,10 @@ mod tests {
                         false,
                         Some(1),
                         Some(PREFERENCE_BACKUP.to_string()),
-                        Some(ReasoningLoweringOutcome::Applied(EffortLevel::High)),
+                        Some(not_applied),
                     ),
                 ],
-                "the attempt is judged on the direct route of the target's provider"
+                "the attempt is judged on the route the target's client observes"
             );
             assert!(
                 leveled_request_reports(&run.tapped).is_empty(),
@@ -40400,22 +40624,14 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP]
             );
-            let attempt = run.served[1]
-                .1
-                .as_ref()
-                .expect("the attempt carries params");
-            let Some(ProviderTag::OpenAi(tag)) = attempt.provider_tag.as_ref() else {
-                panic!("the attempt carries the OpenAI family's typed field: {attempt:?}");
-            };
-            assert_eq!(tag.reasoning_effort, Some(ReasoningEffort::High));
-            assert!(!tag.reasoning_effort_resolved, "unmarked");
-            assert!(
-                attempt.reasoning_route_witness.is_none(),
-                "no route witness"
-            );
-            assert_eq!(attempt.reasoning_effort, None);
+            for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
+                assert_eq!(
+                    crate::reasoning_effort::explicit_provider_effort(run.served[index].1.as_ref()),
+                    None,
+                    "{what} sends no level"
+                );
+            }
 
-            // The next turn on the same target, judged on its own route.
             assert_eq!(
                 leveled_preference_reports(&run.second_turn),
                 vec![(
@@ -40424,14 +40640,481 @@ mod tests {
                     Some(PREFERENCE_BACKUP.to_string()),
                     Some(not_applied),
                 )],
-                "the target's own route does not take the level"
-            );
-            assert_eq!(
-                crate::reasoning_effort::explicit_provider_effort(run.served[2].1.as_ref()),
-                None,
-                "the next turn sends no level"
+                "the next turn is judged on the same route"
             );
             assert!(run.second.reasoning_effort.is_none());
+        }
+
+        /// The attempt's own preference report follows the committed
+        /// fallback on the agent's channel. The attempt is lowered once its
+        /// switch is applied, so the report says what the attempt's request
+        /// is sent with.
+        #[tokio::test]
+        async fn a_fallback_attempts_preference_report_follows_the_committed_fallback() {
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::High).await;
+
+            let order = run
+                .tapped
+                .iter()
+                .filter_map(|event| match event {
+                    crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                    crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    } => Some("the attempt's preference report"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                order,
+                vec!["staged", "committed", "the attempt's preference report"],
+                "the attempt reports its preference after its fallback is committed"
+            );
+        }
+
+        /// A fallback attempt that is skipped before its request reports no
+        /// preference. The switch was staged, its admission before the commit
+        /// refused it, and the retry ran on the session's own model: nothing
+        /// was lowered for a request that was never sent.
+        #[tokio::test]
+        async fn a_fallback_attempt_skipped_before_its_request_reports_no_preference() {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            client
+                .refuse_before_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut agent = preference_fallback_agent(&client).await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::High,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let result = agent
+                .run_with_events("trigger fallback".to_string().into(), tx)
+                .await;
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+            assert!(result.is_err(), "the original failure stands");
+            assert_eq!(
+                tapped
+                    .iter()
+                    .filter_map(|event| match event {
+                        crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                        crate::AgentEvent::ModelFallbackSkipped { .. } => Some("skipped"),
+                        crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                vec!["staged", "skipped"],
+                "the staged switch is skipped before its commit"
+            );
+            assert_eq!(
+                client
+                    .served()
+                    .iter()
+                    .map(|(model, _)| *model)
+                    .collect::<Vec<_>>(),
+                vec!["primary", "primary"],
+                "no request is sent for the attempt"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped)
+                    .into_iter()
+                    .filter(|(_, fallback_attempt, _, _)| fallback_attempt.is_some())
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+                "nothing is reported for a request that was never sent"
+            );
+        }
+
+        /// A fallback's admission is handed the request without the turn's
+        /// reasoning preference, at selection and before the commit: a
+        /// preference is no requirement of the caller. Here the session
+        /// carries no level and the failing model's own route takes the
+        /// preferred level, so the failed request carries the provider's
+        /// effort field. The request each admission judges carries nothing,
+        /// and the attempt is sent at the preferred level all the same.
+        #[tokio::test]
+        async fn a_fallback_admission_is_handed_the_request_without_the_turns_preference() {
+            use crate::lifecycle::run_primitive::ReasoningLoweringOutcome;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            // The failing model's account route states `low` for a session
+            // that holds no level: the preferred level of this row.
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::Low).await;
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                leveled_preference_reports(&run.tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(PREFERENCE_BACKUP.to_string()), applied),
+                ],
+                "the failing model's request and the attempt both apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[0].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the failed request carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted(),
+                vec![None, None],
+                "neither admission is handed the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the attempt is sent at the preferred level"
+            );
+        }
+
+        const FIRST_TARGET: &str = "backup-one";
+        const SECOND_TARGET: &str = "backup-two";
+
+        /// A fallback-capable client with a chain of two targets, for a turn
+        /// that carries a reasoning preference. The session's model `primary`
+        /// and the first target fail recoverably; the second target answers.
+        /// All three are custom OpenAI-family models on an account's route
+        /// that states `low`, so each request takes a preference of `low` as
+        /// the provider's effort field. It records every request with the
+        /// params it is handed and, for each fallback admission, the target
+        /// and the params of the request the admission is handed.
+        struct TwoTargetPreferenceClient {
+            registry: Arc<crate::ModelRegistry>,
+            active: std::sync::atomic::AtomicUsize,
+            served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            admitted: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+        }
+
+        impl TwoTargetPreferenceClient {
+            const MODELS: [&'static str; 3] = ["primary", FIRST_TARGET, SECOND_TARGET];
+
+            fn new() -> Arc<Self> {
+                let mut config = crate::Config::default();
+                for model in Self::MODELS {
+                    config.models.custom.insert(
+                        model.to_string(),
+                        crate::config::CustomModelConfig {
+                            provider: crate::Provider::OpenAI,
+                            display_name: None,
+                            context_window: Some(128_000),
+                            max_input_tokens: None,
+                            max_output_tokens: Some(8192),
+                            vision: Some(true),
+                            web_search: Some(false),
+                            call_timeout_secs: None,
+                        },
+                    );
+                }
+                let empty_catalog = crate::ModelCatalog {
+                    entries: &[],
+                    capabilities: &[],
+                    provider_defaults: &[],
+                    image_generation_models: &[],
+                    providers: &[],
+                    default_models: &[],
+                    image_generation_defaults: &[],
+                    global_default_model: "",
+                    provider_priority: &[],
+                };
+                Arc::new(Self {
+                    registry: Arc::new(
+                        crate::ModelRegistry::from_config(&config, empty_catalog)
+                            .expect("two-target fallback registry"),
+                    ),
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn active_index(&self) -> usize {
+                self.active.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn identity(model: &str) -> crate::SessionLlmIdentity {
+                crate::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: crate::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params: None,
+                    auth_binding: None,
+                }
+            }
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl AgentLlmClient for TwoTargetPreferenceClient {
+            fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
+                use crate::model_profile::capabilities::EffortLevel;
+                Some(if self.active_index() == 0 {
+                    leveled_account_route(crate::ModelApi::ChatCompletions, &[EffortLevel::Low])
+                } else {
+                    leveled_account_route(
+                        crate::ModelApi::Responses,
+                        &[EffortLevel::Low, EffortLevel::High],
+                    )
+                })
+            }
+
+            fn request_pressure(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _params: Option<&LeveledParams>,
+            ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                Ok(Some(crate::ProviderRequestPressure::new(0, None)))
+            }
+
+            async fn stream_response(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                provider_params: Option<&LeveledParams>,
+            ) -> Result<crate::LlmStreamResult, AgentError> {
+                let model = Self::MODELS[self.active_index()];
+                self.served
+                    .lock()
+                    .unwrap()
+                    .push((model, provider_params.cloned()));
+                if model != SECOND_TARGET {
+                    return Err(AgentError::llm(
+                        "mock",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "busy"}),
+                        )),
+                        "mock overloaded",
+                    ));
+                }
+                Ok(crate::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok after two fallbacks".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::OpenAI
+            }
+
+            fn model(&self) -> &'static str {
+                Self::MODELS[self.active_index()]
+            }
+
+            fn prepare_model_fallback(
+                &self,
+                _failure: &AgentError,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
+            ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
+            {
+                let current = self.active_index();
+                let Some(target) = Self::MODELS.get(current + 1).copied() else {
+                    return Err(Vec::new());
+                };
+                self.admitted
+                    .lock()
+                    .unwrap()
+                    .push((target, request.provider_params.cloned()));
+                Ok(crate::AgentLlmFallbackSwitch {
+                    policy: crate::config::ModelFallbackPolicy {
+                        cross_provider: true,
+                        require_tool_parity: false,
+                        min_context_headroom: 0.0,
+                        ..Default::default()
+                    },
+                    previous_identity: Self::identity(Self::MODELS[current]),
+                    new_identity: Self::identity(target),
+                    target_profile: self
+                        .registry
+                        .profile_witness_for_provider(crate::Provider::OpenAI, target)
+                        .expect("registered target profile"),
+                    request_policy: crate::SessionLlmRequestPolicy {
+                        model: target.to_string(),
+                        credential_identity: None,
+                        provider_native_tools: crate::ProviderNativeToolPolicy::Inherit,
+                        operator_instruction_lowering:
+                            crate::InstructionLowering::LeadingPrefixOnly,
+                        provider_params: None,
+                        provider_tool_defaults: None,
+                    },
+                    skipped_targets: Vec::new(),
+                })
+            }
+
+            fn commit_model_fallback(
+                &self,
+                previous_identity: &crate::SessionLlmIdentity,
+                target_identity: &crate::SessionLlmIdentity,
+            ) -> Result<(), AgentError> {
+                let target = Self::MODELS
+                    .iter()
+                    .position(|model| *model == target_identity.model);
+                match target {
+                    Some(target)
+                        if Self::identity(Self::MODELS[self.active_index()])
+                            == *previous_identity =>
+                    {
+                        self.active
+                            .store(target, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                    _ => Err(AgentError::ConfigError(
+                        "fallback test client identity mismatch".to_string(),
+                    )),
+                }
+            }
+
+            fn active_model_fallback_identity(&self) -> Option<crate::SessionLlmIdentity> {
+                Some(Self::identity(Self::MODELS[self.active_index()]))
+            }
+        }
+
+        /// A second fallback in one call is admitted on the request without
+        /// the turn's reasoning preference too. The first target's attempt
+        /// took the preference as the provider's effort field and failed.
+        /// The admission of the next target is handed the request as the
+        /// caller made it, not the request that attempt was sent with, at
+        /// selection and before the commit. The second target's own attempt
+        /// then takes the preference on its route and is sent at the level.
+        #[tokio::test]
+        async fn a_second_fallback_is_admitted_without_the_first_attempts_preference() {
+            use crate::lifecycle::run_primitive::{
+                ReasoningBatchDisposition, ReasoningLoweringOutcome,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::retry::RetryPolicy;
+
+            let client = TwoTargetPreferenceClient::new();
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            let mut agent = with_test_turn_state_handle_for_session(
+                AgentBuilder::new(),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_effective_model_registry(Arc::clone(&client.registry))
+            .max_tokens_per_turn(777)
+            .with_tool_visibility_owner(generated_visibility_owner)
+            .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+            .with_sticky_model_fallback_commit_coordinator(Arc::new(
+                RecordingStickyFallbackCoordinator::default(),
+            ))
+            .retry_policy(RetryPolicy {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(
+                Arc::clone(&client),
+                Arc::new(FullToolDispatcher::new(&["shell"])),
+                Arc::new(NoopStore),
+            )
+            .await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::Low,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            agent
+                .run_with_events("trigger two fallbacks".to_string().into(), tx)
+                .await
+                .expect("the second target answers");
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+            let served = client.served.lock().unwrap().clone();
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                served.iter().map(|(model, _)| *model).collect::<Vec<_>>(),
+                vec!["primary", FIRST_TARGET, SECOND_TARGET],
+                "each model of the chain is asked once"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(FIRST_TARGET.to_string()), applied),
+                    (false, Some(2), Some(SECOND_TARGET.to_string()), applied),
+                ],
+                "the failing model's request and both attempts apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the first target's attempt carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted.lock().unwrap().clone(),
+                vec![
+                    (FIRST_TARGET, None),
+                    (FIRST_TARGET, None),
+                    (SECOND_TARGET, None),
+                    (SECOND_TARGET, None),
+                ],
+                "no admission is handed the preference, at the first fallback or the second"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[2].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the second target's request carries the preferred level"
+            );
         }
     }
 

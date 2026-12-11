@@ -4,6 +4,8 @@ export { Mob } from './mob.js';
 export { mobDestroyIncompleteReport } from './mob-destroy-report.js';
 export { MOB_QUARANTINED_KIND, MOB_QUARANTINE_CLASSES, mobQuarantined } from './mob-errors.js';
 export type { MobQuarantinedRefusal } from './mob-errors.js';
+export { AUTH_REAUTH_REQUIRED_REASON, signInRequired } from './auth-errors.js';
+export type { SignInRequired } from './auth-errors.js';
 export {
   MEMBER_INBOX_PART_STATES,
   MEMBER_INBOX_PARTS,

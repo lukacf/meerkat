@@ -116,17 +116,33 @@ const transport: MetaConsoleTransport = {
   blobUrl: (blobId) => `/blobs/${blobId}`,
 };
 
+// ?keep=1 loads the page over the storage an earlier load of this tab left
+// (a saved composer draft), where every other load starts from none.
+const KEEP_STORAGE = params.get("keep") === "1";
+// ?panes=2 docks a second agent's chat beside the first, in two columns.
+const PANES = Number(params.get("panes") ?? "1");
+const SECOND_CHAT_IDENTITY = "identity:agent-001";
+
 function seedDockedChat(): void {
-  const panel = {
-    id: "panel-1",
+  const chatPanel = (id: string, identity: string, title: string) => ({
+    id,
     mode: "console",
-    target: { id: `chat:${CHAT_IDENTITY}`, kind: "agent-chat", title: "Router", identity: CHAT_IDENTITY, memberId: CHAT_IDENTITY },
-  };
+    target: { id: `chat:${identity}`, kind: "agent-chat", title, identity, memberId: identity },
+  });
+  const panel = chatPanel("panel-1", CHAT_IDENTITY, "Router");
+  const beside = chatPanel("panel-2", SECOND_CHAT_IDENTITY, "Agent 1");
+  const two = PANES === 2;
   window.localStorage.setItem(
     `meta-console-dock-state:${RUNTIME_ID}`,
     JSON.stringify({
-      tabs: [{ id: "tab-1", presetId: "single", layout: { kind: "panel", panelId: panel.id } }],
-      panels: [panel],
+      tabs: [{
+        id: "tab-1",
+        presetId: two ? "two_columns" : "single",
+        layout: two
+          ? { kind: "split", id: "split-1", direction: "horizontal", first: { kind: "panel", panelId: panel.id }, second: { kind: "panel", panelId: beside.id } }
+          : { kind: "panel", panelId: panel.id },
+      }],
+      panels: two ? [panel, beside] : [panel],
       activeTabId: "tab-1",
       focusedPanelId: panel.id,
     }),
@@ -179,7 +195,7 @@ window.__perf = {
     };
   },
 };
-window.localStorage.clear();
+if (!KEEP_STORAGE) window.localStorage.clear();
 seedDockedChat();
 createRoot(document.getElementById("root")!).render(<ConsoleApp baseUrl="" transport={transport} storageNamespace={RUNTIME_ID} />);
 }

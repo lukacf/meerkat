@@ -34,6 +34,7 @@ pub(crate) struct MachineGuardPrefixAdmission {
 /// may use those payloads and are unchanged, not covered by this equivalence.
 /// It does not preserve which of several invalid tuples reports first, and is not a Boolean-existential,
 /// `ENABLED`, fairness, simulation or witness-order equivalence contract.
+#[cfg(test)]
 pub(crate) fn render_machine_guard_prefix_admission(
     schema: &MachineSchema,
     actual_model: &str,
@@ -43,18 +44,50 @@ pub(crate) fn render_machine_guard_prefix_admission(
     CanonicalGuardPrefixInputs::new(schema)?.admit(actual_model, actual_companion, actual_cfg)
 }
 
+#[cfg(test)]
+pub(crate) fn render_typed_machine_guard_prefix_admission(
+    schema: &meerkat_machine_schema::TypedMachineSchema,
+    actual_model: &str,
+    actual_companion: &str,
+    actual_cfg: &str,
+) -> Result<Option<MachineGuardPrefixAdmission>, CompositionTlaError> {
+    CanonicalGuardPrefixInputs::from_typed(schema)?.admit(
+        actual_model,
+        actual_companion,
+        actual_cfg,
+    )
+}
+
 /// One invocation's canonical inputs, inseparable from the schema that rendered them.
 /// No shared or persistent cache: every admission still creates fresh proof state.
 pub(crate) struct CanonicalGuardPrefixInputs<'a> {
-    schema: &'a MachineSchema,
+    source: GuardPrefixSource<'a>,
     canonical: MachineVerificationArtifacts,
 }
 
+enum GuardPrefixSource<'a> {
+    #[cfg(test)]
+    Legacy(&'a MachineSchema),
+    Typed(Box<MachineRenderContext>, std::marker::PhantomData<&'a ()>),
+}
+
 impl<'a> CanonicalGuardPrefixInputs<'a> {
+    #[cfg(test)]
     pub(crate) fn new(schema: &'a MachineSchema) -> Result<Self, CompositionTlaError> {
         Ok(Self {
-            schema,
+            source: GuardPrefixSource::Legacy(schema),
             canonical: render_machine_verification_artifacts(schema)?,
+        })
+    }
+
+    pub(crate) fn from_typed(
+        schema: &'a meerkat_machine_schema::TypedMachineSchema,
+    ) -> Result<Self, CompositionTlaError> {
+        let context = MachineRenderContext::from_typed(schema)?;
+        let canonical = render_typed_verification_with_context(&context)?;
+        Ok(Self {
+            source: GuardPrefixSource::Typed(Box::new(context), std::marker::PhantomData),
+            canonical,
         })
     }
 
@@ -79,7 +112,11 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
     ) -> Result<Option<MachineGuardPrefixAdmission>, CompositionTlaError> {
         use super::guard_prefix_domains::DomainResolver;
 
-        let schema = self.schema;
+        let schema = match &self.source {
+            #[cfg(test)]
+            GuardPrefixSource::Legacy(schema) => *schema,
+            GuardPrefixSource::Typed(context, _) => &context.schema,
+        };
         let canonical = &self.canonical;
         if actual_model != canonical.model || actual_companion != canonical.exclusivity_model {
             return Ok(None);
@@ -91,7 +128,11 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
         } else {
             return Ok(None);
         };
-        let mut compiler = MachineTlaCompiler::new(schema);
+        let mut compiler = match &self.source {
+            #[cfg(test)]
+            GuardPrefixSource::Legacy(schema) => MachineTlaCompiler::new(schema),
+            GuardPrefixSource::Typed(context, _) => MachineTlaCompiler::new_with_context(context),
+        };
         let mut resolver = DomainResolver::new(actual_model, actual_cfg);
         let mut transitions = BTreeMap::new();
         for transition in &schema.transitions {

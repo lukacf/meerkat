@@ -917,6 +917,8 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobMemberStatus",
     "WireMemberReloadRefusal",
     "WireMobRuntimeMode",
+    # `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+    "WireMobKickoffNotices",
     "MobSpawnManyFailureCause",
     "MobSpawnManyResultStatus",
     "MobSpawnManyResultPayload",
@@ -4171,6 +4173,21 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
     types_content += "    skill_diagnostics: Optional[dict] = None\n"
     types_content += "    reasoning_effort: Optional[dict[str, Any]] = None\n\n\n"
 
+    # WireSkillResolutionFailure
+    types_content += "@dataclass\nclass WireSkillResolutionFailure:\n"
+    types_content += '    """A skill a session\'s build asked for and left out."""\n'
+    types_content += "    skill_key: Optional[dict[str, Any]] = None\n"
+    types_content += "    reason: Optional[dict[str, Any]] = None\n\n\n"
+
+    # WireRunAnswer
+    types_content += "@dataclass\nclass WireRunAnswer(WireRunResult):\n"
+    types_content += (
+        '    """Run result and, beside it, the skills the session\'s build left out."""\n'
+    )
+    types_content += (
+        "    skill_resolution_failures: Optional[list[WireSkillResolutionFailure]] = None\n\n\n"
+    )
+
     types_content += "@dataclass\nclass WireToolResult:\n"
     types_content += '    """Tool result transcript item."""\n'
     types_content += "    tool_use_id: str = ''\n"
@@ -5302,6 +5319,15 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
         "model: string; route: { backend: string; api: string }; fields: string[]; facts: string; "
         "decided_by: string; requests: number }> };\n"
     )
+    types_content += "}\n\n"
+
+    types_content += "export interface WireSkillResolutionFailure {\n"
+    types_content += "  skill_key?: SkillKey;\n"
+    types_content += "  reason: { reason_type: string } & Record<string, unknown>;\n"
+    types_content += "}\n\n"
+
+    types_content += "export interface WireRunAnswer extends WireRunResult {\n"
+    types_content += "  skill_resolution_failures?: WireSkillResolutionFailure[];\n"
     types_content += "}\n\n"
 
     types_content += "export interface WireToolResult {\n"

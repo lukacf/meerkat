@@ -4057,4 +4057,142 @@ mod tests {
         );
         host.shutdown().await;
     }
+
+    /// THE SESSION A FIRE BUILDS IS BUILT UNDER THE FIRE'S OWN ID. A
+    /// schedule's fire builds its session under the id it derives from its
+    /// occurrence, and stores it with the peer metadata of the create spec.
+    /// A label named `session_id` in the spec, among its labels or among its
+    /// peer-metadata labels, is a label: it names no session, and no session
+    /// is built under the id it holds.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fire_builds_its_session_under_its_own_id_whatever_a_label_names() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let persistence = crate::PersistenceBundle::new(
+            Arc::new(meerkat_store::MemoryStore::new()) as Arc<dyn crate::SessionStore>,
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new())
+                as Arc<dyn meerkat_runtime::RuntimeStore>,
+            Arc::new(crate::MemoryBlobStore::new()),
+        )
+        .expect("construct runtime authority");
+        let mut builder = crate::FactoryAgentBuilder::new(
+            crate::AgentFactory::new(temp.path().join("sessions")),
+            crate::Config::default(),
+        );
+        builder.default_llm_client = Some(Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::OpenAI,
+        )));
+        let (service, runtime_adapter) =
+            crate::surface::build_runtime_backed_service(builder, 4, persistence)
+                .expect("compose the runtime-backed service");
+        let service = Arc::new(service);
+        let schedules =
+            ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new())
+                as Arc<dyn meerkat_schedule::ScheduleStore>);
+        let host = spawn_runtime_backed_schedule_host_with_mobs(
+            Arc::clone(&service),
+            runtime_adapter,
+            crate::Config::default(),
+            schedules.clone(),
+            SessionBuildOptions::default(),
+            Arc::new(NoopScheduleMobHost::new("mob targets are not under test")),
+            None,
+            None,
+            "label-named-session",
+        )
+        .expect("a memory schedule store is hosted");
+
+        // The id a label of the spec holds: a well-formed session id, of no
+        // session.
+        let named = SessionId::new();
+        let peer_meta =
+            meerkat_core::PeerMeta::default().with_label("session_id", named.to_string());
+        let mut create = sample_materialization_spec();
+        create.comms_name = None;
+        create
+            .labels
+            .insert("session_id".to_string(), named.to_string());
+        create.peer_meta = Some(peer_meta.clone());
+        let schedule = schedules
+            .create(meerkat_schedule::CreateScheduleRequest {
+                name: Some("label-named-session".to_string()),
+                description: None,
+                trigger: meerkat_schedule::TriggerSpec::Once {
+                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+                },
+                target: crate::TargetBinding::session(SessionTargetBinding::materialize_on_demand(
+                    create,
+                    meerkat_schedule::ScheduledSessionAction::Prompt {
+                        prompt: ContentInput::Text("scheduled check".to_string()),
+                        system_prompt: None,
+                        render_metadata: None,
+                        skill_refs: Vec::new(),
+                        additional_instructions: Vec::new(),
+                    },
+                )),
+                misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+                overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+                missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+                labels: Default::default(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            })
+            .await
+            .expect("the schedule is created");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let occurrence = loop {
+            let occurrence = schedules
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("occurrences")
+                .into_iter()
+                .next()
+                .expect("the planned occurrence");
+            if !matches!(
+                occurrence.phase,
+                meerkat_schedule::OccurrencePhase::Pending
+                    | meerkat_schedule::OccurrencePhase::Claimed
+                    | meerkat_schedule::OccurrencePhase::Dispatching
+                    | meerkat_schedule::OccurrencePhase::AwaitingCompletion
+            ) {
+                break occurrence;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the fire never terminalized: {occurrence:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            occurrence.phase,
+            meerkat_schedule::OccurrencePhase::Completed,
+            "detail: {:?}",
+            occurrence.failure_detail
+        );
+
+        let own_id = occurrence.materialized_session_id();
+        assert_ne!(own_id, named, "the fire's id is its own");
+        let stored = service
+            .load_authoritative_session(&own_id)
+            .await
+            .expect("session read")
+            .expect("the fire's session is stored under the fire's own id");
+        assert_eq!(
+            stored
+                .session_metadata()
+                .and_then(|metadata| metadata.peer_meta),
+            Some(peer_meta),
+            "the session keeps the peer metadata of its create spec"
+        );
+        assert!(
+            service
+                .load_authoritative_session(&named)
+                .await
+                .expect("session read")
+                .is_none(),
+            "no session is built under the id the label holds"
+        );
+        host.shutdown().await;
+    }
 }

@@ -17048,6 +17048,7 @@ svg[data-svg=fit],
   flex: none;
   position: relative;
   z-index: 30;
+  margin-top: calc(var(--composer-rows-owed, 0) * -1.5em);
 }
 .composer > [role=alert] {
   margin: 0 0 8px;
@@ -17072,7 +17073,28 @@ svg[data-svg=fit],
 }
 .composer__input {
   contain: strict;
-  height: calc(3em + 4px);
+  height: calc(var(--composer-rows, 2) * 1.5em + 4px);
+}
+.composer__measure {
+  position: absolute;
+  inset: 0 0 auto 0;
+  box-sizing: border-box;
+  padding: 2px;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-transform: none;
+  text-indent: 0;
+  text-align: start;
+  text-rendering: auto;
+}
+.composer__measure::after {
+  content: attr(data-value) " ";
 }
 .composer__shell:focus-within {
   border-color: var(--line-strong);
@@ -17119,6 +17141,7 @@ svg[data-svg=fit],
   box-sizing: border-box;
   width: 100%;
   height: 100%;
+  padding: 2px;
   border: none;
   background: transparent;
   color: var(--ink);
@@ -17129,6 +17152,9 @@ svg[data-svg=fit],
 }
 .composer textarea::placeholder {
   color: var(--ink-faint);
+}
+.composer__input[data-fits] textarea {
+  overflow-y: hidden;
 }
 .composer__row {
   display: flex;

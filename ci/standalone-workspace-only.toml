@@ -167,6 +167,8 @@ tests = [
     "agent::state::tests::a_context_refusal_is_recorded_and_cleared_by_the_next_attempt",
     "agent::state::tests::a_dropped_run_ends_its_run_scoped_grants",
     "agent::state::tests::a_fallback_attempt_under_disable_all_carries_no_native_search",
+    "agent::state::tests::a_fallback_refused_by_the_switchs_own_admission_is_told_on_the_runs_channel",
+    "agent::state::tests::a_fallback_settled_after_its_run_is_told_on_the_agents_own_channel",
     "agent::state::tests::a_fallback_skipped_before_its_commit_is_told_on_the_runs_channel",
     "agent::state::tests::a_grant_gate_over_a_dispatcher_that_does_not_adjudicate_grants_is_refused",
     "agent::state::tests::a_huge_newest_round_alone_does_not_compact_every_boundary",

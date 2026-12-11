@@ -37036,6 +37036,58 @@ mod tests {
         }
     }
 
+    /// A durable fallback commit whose first wait never ends and whose later
+    /// waits are confirmed by the store: what a run waits on whose future is
+    /// dropped meanwhile, and what the settle after that run is answered.
+    #[cfg(feature = "workspace-tests")]
+    #[derive(Default)]
+    struct HeldStickyFallbackOperation {
+        waits: std::sync::atomic::AtomicUsize,
+        first_wait_entered: tokio::sync::Notify,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl crate::handles::StickyModelFallbackCommitOperation for HeldStickyFallbackOperation {
+        async fn wait(
+            &self,
+        ) -> Result<
+            Option<crate::SessionControlCommitReceipt>,
+            crate::handles::StickyModelFallbackCommitError,
+        > {
+            if self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.first_wait_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    struct HeldStickyFallbackCoordinator {
+        operation: Arc<HeldStickyFallbackOperation>,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl crate::handles::StickyModelFallbackCommitCoordinator for HeldStickyFallbackCoordinator {
+        fn begin(
+            &self,
+            machine_commit: Box<dyn crate::handles::StickyModelFallbackMachineCommit>,
+            _control_delta: crate::handles::StickyModelFallbackControlDelta,
+        ) -> Result<
+            Arc<dyn crate::handles::StickyModelFallbackCommitOperation>,
+            crate::handles::StickyModelFallbackCommitError,
+        > {
+            machine_commit
+                .commit()
+                .map_err(crate::handles::StickyModelFallbackCommitError::MachineRejected)?;
+            let operation: Arc<dyn crate::handles::StickyModelFallbackCommitOperation> =
+                self.operation.clone();
+            Ok(operation)
+        }
+    }
+
     /// Fails exactly one call on the primary model, proposes a backup
     /// fallback, and succeeds on any later call regardless of the active
     /// candidate. This isolates skip-and-retry behavior from target health.
@@ -41546,6 +41598,101 @@ mod tests {
         );
     }
 
+    /// A staged fallback that the switch's own admission refuses is told on
+    /// the run's own channel too. The client admits the target at selection
+    /// without looking at the output the run reserves; the run reserves more
+    /// than the target's row allows, so the switch refuses the target before
+    /// the client is asked again. This agent is built with one channel and
+    /// run with another: a reader of the run's channel sees the staged
+    /// target and the skip with its reason, and the channel the agent was
+    /// built with is told nothing of it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_refused_by_the_switchs_own_admission_is_told_on_the_runs_channel() {
+        use crate::model_fallback::ModelFallbackSkipReason;
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackSkipProbeClient::new());
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        // The target's row allows 2048 output tokens.
+        .max_tokens_per_turn(4096)
+        .with_default_event_tx(build_tx)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let result = agent
+            .run_with_events(
+                "reserve more output than the target allows"
+                    .to_string()
+                    .into(),
+                tx,
+            )
+            .await
+            .expect("the retry on the previous model answers");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let build_events = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.text, "ok on previous model");
+        assert_eq!(
+            client.models_at_call(),
+            vec!["primary".to_string(), "primary".to_string()],
+            "the retry runs on the previous model"
+        );
+        assert_eq!(
+            client.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the client is asked at selection only: the switch refuses before it asks again"
+        );
+        assert!(
+            client.commits().is_empty(),
+            "no client activation is staged for a target the switch refuses"
+        );
+        assert!(
+            model_routing.commits().is_empty(),
+            "generated authority does not realize a skipped fallback"
+        );
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::OutputBudget),
+                ),
+            ],
+            "the run's channel carries the skip of the switch's own admission"
+        );
+        assert_eq!(
+            fallback_events(&build_events),
+            Vec::new(),
+            "the channel the agent was built with is told nothing of this run's fallback"
+        );
+    }
+
     /// A committed fallback is told on the run's own channel after the
     /// staged target, by the direct commit and by the supervised durable
     /// one. This agent is run with a channel it was not built with: a reader
@@ -41619,6 +41766,100 @@ mod tests {
                 "{what}: the run's channel says that the staged target is committed"
             );
         }
+    }
+
+    /// A durable fallback whose run is dropped while the store still holds
+    /// its commit is settled without that run. The run's own channel is gone
+    /// with the run, so the settle tells the commit on the channel the agent
+    /// was built with. This agent is built with one channel and run with
+    /// another, and the run's future is dropped inside the commit's wait.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_settled_after_its_run_is_told_on_the_agents_own_channel() {
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackActivatingClient::new());
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let operation = Arc::new(HeldStickyFallbackOperation::default());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_default_event_tx(build_tx)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .with_sticky_model_fallback_commit_coordinator(Arc::new(HeldStickyFallbackCoordinator {
+            operation: Arc::clone(&operation),
+        }))
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        {
+            let run = agent.run_with_events("fall back to the target".to_string().into(), tx);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => panic!("the run cannot end while the store holds its commit"),
+                () = operation.first_wait_entered.notified() => {}
+            }
+            // The run's future is dropped here, inside the commit's wait.
+        }
+        let before_the_settle = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            fallback_events(&before_the_settle),
+            Vec::new(),
+            "the channel the agent was built with is told nothing while the run waits"
+        );
+
+        agent
+            .settle_inflight_sticky_model_fallback()
+            .await
+            .expect("the store confirms the fallback");
+
+        let run_events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let build_events = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            fallback_events(&run_events),
+            vec![("staged", "backup".to_string(), None)],
+            "the run that is gone was told the staged target and no more"
+        );
+        assert_eq!(
+            fallback_events(&build_events),
+            vec![("committed", "backup".to_string(), None)],
+            "the settle tells the commit on the channel the agent was built with"
+        );
+        assert_eq!(
+            client.model(),
+            "backup",
+            "the agent goes on with the target"
+        );
+        assert_eq!(
+            model_routing.commits().len(),
+            1,
+            "generated authority realizes the fallback once"
+        );
+        assert_eq!(
+            operation.waits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the run waits once and the settle once"
+        );
     }
 
     /// Teardown-class refusals must remain fatal: the coordinator could not

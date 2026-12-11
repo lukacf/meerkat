@@ -22,7 +22,9 @@ const UNLISTED: &str = "https://other.example.com";
 /// The host the rows' requests name.
 const GATEWAY: &str = "gateway.example.com";
 
-/// Every route of the Console's router, with the method it serves.
+/// Every route of the Console's router, with the method it serves, in the
+/// router's order. The list is the router's by a row of its own
+/// (`the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer`).
 const DOORS: [(&str, &str); 15] = [
     ("GET", "/console/gating/stream"),
     ("GET", "/console/experience"),
@@ -530,4 +532,153 @@ async fn the_experience_carries_the_gateways_the_host_lists() {
     let (status, refused) = document(&listing, "/console/experience", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused:#}");
     assert_eq!(refused.get("gateways"), None, "a refused read");
+}
+
+/// What the rows' list of the router's routes ([`DOORS`]) leaves out, read
+/// off the source that builds the Console's router: the routes the source
+/// mounts, in its order, each path parameter written as the rows write it,
+/// and the place of the layer that answers listed origins, which holds the
+/// routes mounted before it and none mounted after. Empty when the list is
+/// the router's and the layer holds every route.
+fn door_findings(source: &str) -> Vec<String> {
+    let Some(start) = source.find("fn console_json_router_with_state(") else {
+        return vec!["no function builds the console's router".to_string()];
+    };
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    let mut findings = Vec::new();
+    let mut mounted: Vec<(String, String)> = Vec::new();
+    for (at, mount) in body.match_indices(".route(") {
+        let rest = &body[at + mount.len()..];
+        let Some((path, handler)) = rest
+            .split_once('"')
+            .and_then(|(_, quoted)| quoted.split_once('"'))
+        else {
+            findings.push("a route is mounted without a path".to_string());
+            continue;
+        };
+        let handler = &handler[..handler.find(".route(").unwrap_or(handler.len())];
+        let method = if handler.contains("post(") {
+            "POST"
+        } else if handler.contains("get(") {
+            "GET"
+        } else {
+            "?"
+        };
+        mounted.push((
+            method.to_string(),
+            path.replace("{identity}", "agent-a")
+                .replace("{blob_id}", "blob-1"),
+        ));
+    }
+    let listed: Vec<(String, String)> = DOORS
+        .iter()
+        .map(|(method, path)| ((*method).to_string(), (*path).to_string()))
+        .collect();
+    if mounted != listed {
+        findings.push(format!(
+            "the router mounts {mounted:?}, the rows list {listed:?}"
+        ));
+    }
+    let layered = matches!(
+        (
+            body.rfind(".route("),
+            body.find("answering_listed_origins("),
+            body.find(".with_state("),
+        ),
+        (Some(last_route), Some(layer), Some(state)) if last_route < layer && layer < state
+    );
+    if !layered {
+        findings.push(
+            "the layer that answers listed origins is not applied after the last route and \
+             before the router takes its state"
+                .to_string(),
+        );
+    }
+    findings
+}
+
+/// A router source in the form [`door_findings`] reads: `routes` mounted in
+/// their order, and the layer applied before the route of index
+/// `layer_before` (after the last route when that is their count, nowhere
+/// when it is `None`).
+fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String {
+    let layer = "    let router = answering_listed_origins(router, &state.allowed_origins);\n";
+    let mut source =
+        String::from("fn console_json_router_with_state(state: ConsoleJsonState) -> Router {\n");
+    source.push_str("    let router = Router::new();\n");
+    for (index, (method, path)) in routes.iter().enumerate() {
+        if layer_before == Some(index) {
+            source.push_str(layer);
+        }
+        let mount = if *method == "GET" { "get" } else { "post" };
+        source.push_str(&format!(
+            "    let router = router.route(\"{path}\", {mount}(handler));\n"
+        ));
+    }
+    if layer_before == Some(routes.len()) {
+        source.push_str(layer);
+    }
+    source.push_str("    served_hosts_only(router.with_state(state), open)\n}\n");
+    source
+}
+
+/// The rows above ask every route of the Console's router because their
+/// list is the router's: the source that builds the router mounts exactly
+/// the listed routes, in the listed order, and applies the layer that
+/// answers listed origins after the last of them. A route mounted later
+/// joins the list, and with it every row above, or fails this row.
+#[test]
+fn the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer() {
+    assert_eq!(
+        door_findings(include_str!("http_console.rs")),
+        Vec::<String>::new()
+    );
+}
+
+/// The reading of the router's source finds a route the rows do not list,
+/// a route mounted after the layer, and a router without the layer. It
+/// finds nothing in a source that mounts the listed routes under the layer.
+#[test]
+fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
+    assert_eq!(
+        door_findings(&router_source(&DOORS, Some(DOORS.len()))),
+        Vec::<String>::new(),
+        "the listed routes under the layer"
+    );
+
+    let mut one_more = DOORS.to_vec();
+    one_more.push(("GET", "/console/later"));
+    let findings = door_findings(&router_source(&one_more, Some(one_more.len())));
+    assert_eq!(
+        findings.len(),
+        1,
+        "a route the rows do not list: {findings:?}"
+    );
+    assert!(
+        findings[0].starts_with("the router mounts "),
+        "{findings:?}"
+    );
+
+    assert_eq!(
+        door_findings(&router_source(&DOORS, Some(DOORS.len() - 1))),
+        [
+            "the layer that answers listed origins is not applied after the last route and \
+          before the router takes its state"
+        ],
+        "the last route is mounted after the layer"
+    );
+
+    let findings = door_findings(&router_source(&DOORS, None));
+    assert_eq!(
+        findings.len(),
+        1,
+        "a router without the layer: {findings:?}"
+    );
+    assert!(findings[0].starts_with("the layer "), "{findings:?}");
+
+    assert_eq!(
+        door_findings("fn another_router() {}\n"),
+        ["no function builds the console's router"]
+    );
 }

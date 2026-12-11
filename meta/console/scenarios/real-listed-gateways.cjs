@@ -299,13 +299,18 @@ async function startFront({ name, assetsDir, upstream, mint, admitted }) {
  * Wait until `front` has been asked nothing from `origin` for `ms`: a page
  * of that origin has finished starting there, and asks again only on its
  * timers. `pause(ms)` waits that long. Answers how long the front had been
- * quiet when the wait ended.
+ * quiet when the wait ended; a page that goes on asking for `limitMs` is an
+ * error that names what it asked last.
  */
-async function quietFor(front, origin, ms, pause) {
+async function quietFor(front, origin, ms, pause, limitMs = 60_000) {
+  const began = front.clock();
   for (;;) {
     const last = front.records.filter((record) => record.origin === origin).at(-1);
     const idle = front.clock() - (last ? last.at_ms : 0);
     if (idle >= ms) return idle;
+    if (front.clock() - began >= limitMs) {
+      throw new Error(`${origin} went on asking for ${limitMs} ms, never quiet for ${ms} ms; last: ${last.method} ${last.path}`);
+    }
     await pause(Math.min(ms - idle + 10, 250));
   }
 }

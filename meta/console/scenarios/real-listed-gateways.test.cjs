@@ -146,6 +146,10 @@ test("a front is quiet for a page once that page has asked it nothing for the ti
   assert.ok(now - asked >= 1_000);
   // A front that page never asked is quiet for it.
   assert.equal(await quietFor({ records: [], clock: () => 5_000 }, home, 3_000, pause), 5_000);
+  // A page that goes on asking is an error, with what it asked last.
+  const busy = { records: [{ origin: home, at_ms: now, method: "GET", path: "/console/experience" }], clock: () => now };
+  const asking = async (ms) => { now += ms; busy.records.push({ origin: home, at_ms: now, method: "POST", path: "/console/rpc" }); };
+  await assert.rejects(quietFor(busy, home, 3_000, asking, 2_000), /went on asking for 2000 ms, never quiet for 3000 ms; last: POST \/console\/rpc/);
 });
 
 /** A gateway stand-in: records each request and answers as `answer(request)` says. */

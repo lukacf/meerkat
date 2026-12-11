@@ -1044,6 +1044,13 @@ function emptyWorkGraphPanelData(): WorkGraphPanelData {
   };
 }
 
+/** The page's look, as the page's own gateway keeps it: the scope the
+ * person's display choices are kept under, and the configured defaults. */
+interface ConsolePageDisplay {
+  scope: string | null;
+  configured: NonNullable<Parameters<typeof useConsoleDisplay>[0]>;
+}
+
 /** What the console's authority and instance know of the gateways the host lists. */
 interface ConsoleGatewayScope {
   /** The strip of gateways, or null when the host lists none. */
@@ -1052,6 +1059,11 @@ interface ConsoleGatewayScope {
   listed: ListedGateway | null;
   /** The page's own gateway named its host's list, and its own name. */
   onListed: (gateways: readonly ListedGateway[], homeName: string) => void;
+  /** The page's look, for a listed gateway to be shown in; null until the
+   * page's own gateway told it. */
+  display: ConsolePageDisplay | null;
+  /** The page's own gateway tells where the page's look is kept. */
+  onDisplay: (display: ConsolePageDisplay) => void;
 }
 
 /** The name of the page's own gateway in the strip when its host gave it none. */
@@ -1078,6 +1090,20 @@ export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
     ));
   }, []);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
+  // The look of the page (theme, style, density, motion) is the page's own
+  // gateway's: a listed gateway is shown in it, so the look does not change
+  // with the gateway shown.
+  const [pageDisplay, setPageDisplay] = React.useState<ConsolePageDisplay | null>(null);
+  const onDisplay = React.useCallback((next: ConsolePageDisplay) => {
+    setPageDisplay((current) => (
+      current
+      && current.scope === next.scope
+      && current.configured.theme === next.configured.theme
+      && current.configured.variant === next.configured.variant
+        ? current
+        : next
+    ));
+  }, []);
   const strip = listing.gateways.length > 0 ? (
     <GatewayStrip
       homeName={listing.homeName || HOME_GATEWAY_NAME}
@@ -1095,7 +1121,7 @@ export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
   // All authorized state belongs to one host authority and transport lifetime.
   // A keyed instance clears it in the same commit as the host scope change.
   const instanceKey = React.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
-  return <ConsoleAppAuthority key={instanceKey} {...scope} gateway={{ strip, listed: shown, onListed }} />;
+  return <ConsoleAppAuthority key={instanceKey} {...scope} gateway={{ strip, listed: shown, onListed, display: pageDisplay, onDisplay }} />;
 }
 
 /** How an instance tells its authority what it learned about its caller. */
@@ -1939,15 +1965,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // scope of this browser stands in.
   const browserPreferenceScope = experience ? sidebarPreferenceScope : null;
   React.useEffect(() => {
-    if (browserPreferenceScope) rememberPreferenceScope(browserLocalStorage(), browserPreferenceScope);
-  }, [browserPreferenceScope]);
+    // The scope a view without a caller falls back to is the page's own
+    // gateway's: a listed gateway shown in this page does not take its place.
+    if (browserPreferenceScope && !listedGateway) rememberPreferenceScope(browserLocalStorage(), browserPreferenceScope);
+  }, [browserPreferenceScope, listedGateway]);
   // Display settings (B21): the user's own choices, else the configured
   // appearance defaults (applied while the user has made no choice, never
-  // written), else the console's defaults.
-  const display = useConsoleDisplay({
-    theme: normalizeConsoleTheme(experience?.console_config?.appearance?.default_theme) ?? undefined,
-    variant: normalizeConsoleVariant(experience?.console_config?.appearance?.default_variant) ?? undefined,
-  }, browserPreferenceScope);
+  // written), else the console's defaults. They are the page's: a listed
+  // gateway is shown in the look of the page's own gateway, and a choice
+  // made while it is shown is kept where the page's own gateway keeps it.
+  const configuredTheme = normalizeConsoleTheme(experience?.console_config?.appearance?.default_theme) ?? undefined;
+  const configuredVariant = normalizeConsoleVariant(experience?.console_config?.appearance?.default_variant) ?? undefined;
+  const pageDisplay = listedGateway ? gateway.display : null;
+  const display = useConsoleDisplay(
+    pageDisplay ? pageDisplay.configured : { theme: configuredTheme, variant: configuredVariant },
+    pageDisplay ? pageDisplay.scope : browserPreferenceScope,
+  );
+  React.useEffect(() => {
+    if (!listedGateway) gatewayRef.current.onDisplay({ scope: browserPreferenceScope, configured: { theme: configuredTheme, variant: configuredVariant } });
+  }, [listedGateway, browserPreferenceScope, configuredTheme, configuredVariant]);
   const theme = display.settings.theme;
   const variant = display.settings.variant;
 

@@ -290,6 +290,56 @@ describe("a listed gateway whose access control is off", () => {
   });
 });
 
+describe("the look of the page", () => {
+  const themeOf = () => screen.getByTestId("meerkat-console").getAttribute("data-cc-theme");
+  const toggleTheme = async () => {
+    await act(async () => { fireEvent.click(screen.getByTestId("theme-toggle")); });
+    await settle(100);
+  };
+
+  it("is the page's whichever gateway is shown: a listed gateway takes it, and a choice made there is the page's", async () => {
+    twoGateways(homeGateway(), eastGateway());
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    const first = themeOf();
+    await toggleTheme();
+    const chosen = themeOf();
+    expect(chosen).not.toBe(first);
+    // The listed gateway is shown in the look the person chose in this page,
+    // not in a look of that gateway's own.
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(themeOf()).toBe(chosen);
+    // A choice made while the listed gateway is shown is the page's too.
+    await toggleTheme();
+    expect(themeOf()).toBe(first);
+    await show("home");
+    await homeIsShown();
+    expect(themeOf()).toBe(first);
+  });
+
+  it("frames a listed gateway's state in the page's look while that gateway is shown", async () => {
+    let signedIn = true;
+    const east = eastGateway();
+    twoGateways(homeGateway(), east);
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (String(input).startsWith(EAST) && !signedIn ? json({ error: "unauthorized", message: "sign in" }, 401) : routed(input, init)))(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    const first = themeOf();
+    await toggleTheme();
+    const chosen = themeOf();
+    expect(chosen).not.toBe(first);
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    // The person's sign-in at the listed gateway ends while it is shown.
+    signedIn = false;
+    act(() => { east.push({ identity: "planner", kind: "state_changed", payload: {} }); });
+    const state = await screen.findByTestId("console-sign-in");
+    expect(state.parentElement?.getAttribute("data-cc-theme")).toBe(chosen);
+  });
+});
+
 describe("the page's own gateway", () => {
   it("is never put into the refused state: its typed refusal is the request's own error, and the console goes on", async () => {
     // A host that lists its own console's origin, behind a front that rewrites

@@ -434,13 +434,15 @@ them.
   script ends at its line's end, as bash reads it: the check read the line
   after a comment that ends in a backslash as more of the comment, and now
   reads it as the command it is. A line that starts with `#` right after a
-  continued line is the rest of that line, and the rules that read a
-  packing script by lines now read it so. The rules that read a name now
-  read every line, so a comment that names one is refused and is reworded:
-  a variable that changes what a read runs (in the jobs that pack or
-  publish, above the workflow's jobs and in the Windows action), the
-  runner's environment and search path files and `PATH` (in a publisher),
-  and the action's variable for the check. The
+  continued line is the rest of that line, and the rules that step over
+  comment lines now read it so. Five rules now read every line, so a
+  comment that names what they look for is refused and is reworded: the
+  three that read a name (a variable that changes what a read runs, in the
+  jobs that pack or publish, above the workflow's jobs and in the Windows
+  action; the runner's environment and search path files and `PATH`, in a
+  publisher; the action's variable for the check), and the two that count
+  what writes an archive (after the read in a packing step, and a build
+  job's steps that pack). The
   release guide lists what a pass of the check does not say; it now says
   there that the semver baseline's attach job is held by less than a
   publisher, that an action is held by its name and not by its commit, and

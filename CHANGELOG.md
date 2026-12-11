@@ -237,9 +237,10 @@ them.
   skips a `gemini-4-hydrogen` target on either of those two routes. A turn
   reasoning preference of `xhigh` is applied on the Gemini API and on
   Vertex AI and recorded as not applied elsewhere. A turn that prefers
-  `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
-  without it; the requests that follow on the target, in the same turn and
-  in later ones, are judged on the target's own route.
+  `xhigh` and falls back to `gemini-4-hydrogen` is judged on the target's
+  own route from the retry itself on: on those two routes the retry carries
+  `xhigh`, and the requests that follow on the target, in the same turn and
+  in later ones, are judged the same way.
   Nothing changes for a session that names no level (it sends no
   thinking config, and the model thinks at its default) or for any other
   Gemini model: `gemini-4-neon`, for which Google also documents `xhigh`,
@@ -341,6 +342,47 @@ them.
   `GeneratedMachineKernel::new` comparison and string-binding behavior stay
   unchanged; `KernelValue` equality/order and map/set key identity remain
   nominal in both modes.
+
+- Idle memory return, off unless a host turns it on. A process that runs
+  many sessions keeps its resident memory near the peak of its last burst
+  of turns, because glibc keeps freed memory inside its arenas. With
+  `RKAT_IDLE_MEMORY_RETURN_SECS` set to a number of seconds, a host binary
+  (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`, `rkat-mob-mcp`) looks at its
+  sessions that often and, once two looks in a row find the same sessions
+  with nothing changed and none in a run, asks glibc to return the memory
+  it holds free to the system (`malloc_trim`). Work that only stands (an
+  open background job, an input that has not been taken up) does not keep
+  a host from returning memory. The host's own work after a burst takes
+  part of the returned memory back, so a later look of the same idle
+  stretch returns memory again once the process has grown, since the last
+  return, by an eighth of what that return left and by 64 MiB at least;
+  two returns are never less than a minute apart. Unset or `0` changes
+  nothing; a value that is not a whole number of seconds is refused at
+  startup with exit code 2. A host that turned it on says so in one line
+  at INFO at the latest five seconds after its start, and logs each return
+  of 64 MiB or more at INFO (smaller ones at DEBUG), under the target
+  `meerkat_runtime::idle_memory_return`. With `RUST_LOG` unset those lines
+  show on `rkat-rest` (its default filter now names the target),
+  `rkat-rpc` and `rkat-mcp`, and on `rkat` with `run -v`; `rkat-mob-mcp`
+  installs no log subscriber. Measured on a release build of a gateway
+  with 128 sessions: the first return gave 981 MiB of 2,895 MiB back in
+  215 ms, three fifths of what the C library held free. The gateway then
+  worked on for eight minutes on what the burst had left behind and
+  touched about 500 MiB of the returned memory again each minute, and each
+  minute the return handed that back: seven returns in all. At rest the
+  level then rose by 189 MiB and stood at 1,997 MiB, under an eighth of what
+  the last return had left, and memory was not returned again in the twelve
+  minutes that followed. The next burst takes the memory back within a few
+  turns, so the return lowers the level between bursts and not the next
+  peak, and a host that is never idle returns nothing. glibc only: on any
+  other target the variable is validated and the host logs once that
+  nothing is returned. A Rust host that builds its own runtime reads the
+  variable with
+  `meerkat_runtime::host_stack::idle_memory_return_from_env()` and starts
+  the task with `meerkat_runtime::idle_memory_return::spawn`;
+  `HostStackError` gains the variant `InvalidIdleMemoryReturn`. The
+  figures and what was not measured are in
+  [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -473,6 +515,22 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- A tool configuration notice states its change once. The text of a
+  `tool_scope` system notice repeated the change: the notice's own line,
+  `Tool configuration changed at turn boundary: <status>`, was followed by
+  the rendering of its typed block, `Tool configuration changed: <status>`,
+  with the same status. Where the notice's own line already holds the
+  block's status, the block's line is left out. The same holds for a stored
+  `mcp` notice of an earlier session whose own line holds its block's
+  status word: `MCP server <name> is pending.` loses the line
+  `Tool configuration changed: pending`. This is the text every
+  reader of a notice is given: the model in its next request, a stored
+  transcript, the CLI, hooks and compaction see one line less. The typed
+  block and its payload are unchanged, and a notice whose own line does not
+  hold the block's status still carries both lines. Connect's product
+  checks recognise the notice in both forms, the one line and the two lines
+  an earlier Core writes.
+
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   mob member's session is woken as that member (see Fixed), which changes
   what a deployment reads for such a holder. A holder that is a session no
@@ -532,6 +590,16 @@ them.
   for the sessions that are not mob members. The stock resolver's answer for
   a member's session is the same key, so with it no answer of a call
   changes.
+
+- Event stream: `request_reasoning_lowered` for a model-fallback attempt is
+  published after that fallback's `model_fallback_committed`, and an
+  attempt that is skipped before its request reports nothing. Earlier
+  releases published the report before the fallback was decided, also for
+  an attempt that was then skipped and sent no request (the 0.9.15 notes
+  say so). The attempt is now judged once the target's client serves it,
+  on the route that client observes (see Fixed), and that is known only
+  after the commit. `request_reasoning_effort_resolved` stays the record
+  of what a request was sent with.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
@@ -679,8 +747,26 @@ them.
   keys do not stand at column 4, a job that calls a reusable workflow of
   another repository, and, in
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
-  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
-  release guide lists what a pass of the check does not say.
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
+  `runs-on` label is what stands between its quotes. A comment in a step's
+  script ends at its line's end, as bash reads it: the check dropped the
+  line after a comment that ends in a backslash with the comment, and now
+  keeps the two, joined, as a command of the step, so what stands on that
+  line is read. A line that starts with `#` right after a
+  continued line is the rest of that line, and the rules that step over
+  comment lines now read it so. Six rules now read every line, so a
+  comment that names what they look for is refused and is reworded: the
+  three that read a name (a variable that changes what a read runs, in the
+  jobs that pack or publish, above the workflow's jobs and in the Windows
+  action; the runner's environment and search path files and `PATH`, in a
+  publisher; the action's variable for the check), the two that count
+  what writes an archive (after the read in a packing step, and a build
+  job's steps that pack), and the one that names a `gh release`
+  subcommand, in every step of the workflow. The
+  release guide lists what a pass of the check does not say; it now says
+  there that the semver baseline's attach job is held by less than a
+  publisher, that an action is held by its name and not by its commit, and
+  which of the release action's inputs the checks read.
 
 - An approval file store that holds no record is opened without a sync
   call once it exists. Up to 0.9.22 every open of `approvals.json` synced
@@ -736,6 +822,38 @@ them.
   model call took 327 ms where it took 472 ms, and a turn with five model
   calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
   shared build machine under load).
+
+- `meerkat-mob`: a member lookup (`MobHandle::get_member`, which
+  `MobHandle::member` calls) no longer copies the mob's whole machine
+  state, whose size follows the mob's, and a status read of a member that
+  is not retiring (`MobHandle::member_status`) makes one such copy fewer
+  (the handle now makes none for a member with a session of its own and
+  one for an external member): measured in a mob of 1,000 members, a
+  lookup took 0.1 ms and about 50 allocations where it took 8.5 to 12 ms
+  and 32,000 to 36,000, and a status read of a member with a session of
+  its own 9 to 10 ms and 17,000 to 20,500 allocations where it took 15 to
+  18 ms and 48,000 to 55,000 (in a mob of 100 members a lookup took 0.03
+  to 0.04 ms where it took 0.4 to 0.6 ms; unoptimised test build, one
+  shared build machine under load), with the same answers and no change
+  to a signature.
+
+- A model call no longer serializes every assistant row of the transcript
+  to estimate it. An estimate of a transcript's pressure serializes each
+  assistant row to take its length, and a model call makes two estimates
+  where the session's model declares a context window: one for the
+  compaction check and one for the budget of its request. The transcript
+  now keeps the sums of the assistant rows it has measured, so each row is
+  serialized once while the session is in memory, and a later estimate
+  measures only the other rows and the rows added since. The estimates are
+  the same, value for value, and so are the request sent to the model and
+  the measures a `Compactor` is given; the kept sums are never stored or
+  sent, and no public type or signature changes. The first model call after
+  a session is restored still serializes each assistant row, once.
+  Measured on a transcript of about 16,500 rows (96 MB), a turn with one
+  model call took 198 ms where it took 363 ms, and a turn with five model
+  calls and four tool rounds 690 ms where it took 1519 ms; the first turn
+  after a restore took 261 ms where it took 376 ms, and 1041 ms where it
+  took 1562 ms (medians on one shared build machine under load).
 
 - A process that has not read a session's event log answers a bounded read
   of the log's last rows from the end of the log. A restore reads the last
@@ -942,6 +1060,33 @@ them.
   names no prompt-cache default, such as GPT-5.5) fell back before and
   still does. Every release since 0.8.49 has this defect.
 
+- A turn's reasoning preference does not stop a model fallback. A
+  preference that the failing model applied to its request, or that the
+  fallback's own attempt applied, was written onto the request as a
+  provider parameter and then read as a requirement of the caller that the
+  target does not keep: the target was skipped with the reason
+  `request_unsupported`, and the retry stayed on the failing model. A
+  preference is no requirement of the caller. The fallback is
+  now decided on the request without the preference, and the attempt takes
+  the preference once the target serves it. A session that holds a
+  `reasoning_effort` level was not affected: there the preference replaces
+  the level and writes no provider parameter. Every release since 0.8.52
+  has this defect, for a turn that carries a reasoning preference.
+
+- A turn's reasoning preference at a model-fallback attempt is judged on
+  the target's own route. Every other request of a turn is judged on the
+  route its client observes (0.9.15), but the retry a fallback sends was
+  judged on the direct route of the target's provider, whatever route the
+  target is served on. On a route that states levels itself (a GitHub
+  Copilot account's entry for the model, or a self-hosted route with
+  declared levels) the retry could carry a preferred level the route does
+  not state, and it left out a level the route does state for a model
+  without a catalog row (reported as not applied, `no_catalog_fact`); the
+  next request on the target was judged differently from the retry. The
+  retry is now judged as the requests that follow it are, with the tag the
+  target's client applies by default (see Changed for the order of the
+  reports).
+
 - A Rust embedding that drives an agent itself (`Agent::run`, with no
   runtime in front of it) can run that agent again after a run that failed
   on a refused session effect. A tool call can ask the session to record
@@ -973,6 +1118,32 @@ them.
   session created with a deferred first turn (`initial_turn: "deferred"`)
   whose first turn fails this way is kept and runs its next turn, where it
   was torn down and the next `turn/start` was answered `session not found`.
+
+- An input is admitted when its session's SQLite runtime store was busy at
+  the moment the admission wrote its rows. Where the write transaction could
+  not begin because another writer held the database for the whole busy
+  wait, nothing was written, yet the session was marked as needing a
+  durability reload (`admission_commit`) and refused every later input until
+  its registration was reloaded. The store now answers that case as a typed
+  fact, `RuntimeStoreError::WriteNotBegun` (a new variant of the
+  non-exhaustive enum, with the backend's answer inside), raised only where
+  the write transaction did not begin, and the admission writes the same
+  rows again in place, with no second authentication of the input: at most
+  twice more, and not once its commit outcome deadline has passed (an
+  attempt that starts as the deadline fires can still run). On the SQLite
+  runtime store an attempt waits up to 60 seconds for the database and the
+  deadline is 120 seconds from the start of the write, so there the
+  admission gets one further attempt. A database that is busy for 60 to 120
+  seconds now admits the input. One that stays busy longer has the
+  admission refused at the deadline: after 120 seconds where it was 60, and
+  with the deadline's retryable refusal and `runtime_admission_deadline`
+  where it was `admission_commit`. As for any admission past its deadline,
+  resubmit the input with the same idempotency key. A store that answers at
+  once gets both further attempts and then marks the session
+  `admission_commit` as before, and every other failed write marks it at
+  once. The driver's other input writes that meet a busy begin fail as
+  before; their reason text now carries `Store write did not begin:` before
+  the store's answer.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -1095,6 +1266,58 @@ them.
   registration detached until a resume. That holds for one that fails after
   the two seconds as well: the watcher goes on waiting for the unregister's
   end and warns then. Earlier releases log the warning in both cases.
+
+- A read of a session whose turn is running no longer waits for the turn.
+  `read`, and the check whether a session is live, compare the live session
+  with its committed document. On a runtime store that keeps whole documents
+  and records no transcript facts of its own (the in-memory store, and a host
+  store through the store adapter), that comparison asked the session's own
+  task for a copy of the live document whenever the service no longer held the
+  committed document in memory: once 64 other sessions' documents had been
+  loaded since the session's turn began, for a document larger than the
+  service's 64 MiB budget, and after another writer had committed the session.
+  A session's task answers nothing while its turn runs, so the read waited for
+  the whole turn, and a tool call that reads its own session waited until its
+  tool timeout: a mob member's WorkGraph call (which resolved its caller
+  through such a read in 0.9.20 to 0.9.22), a member's liveness check, a mob's
+  run accounting. The comparison now reads the committed document from the
+  store and takes the live side from the transcript authority the session last
+  published; it asks nothing of the session's task. A session that commits, or
+  leaves the service, while the document is read is asked about again. The
+  service also remembers the committed transcript's revision and message count
+  of the sessions whose document it has verified (16,384 of them at most, the
+  oldest going first), apart from the documents it keeps and outside their
+  bounds, so such a read loads no document unless the session's committed
+  document has changed since. A session the service forgets (a discard, an
+  archive) no longer leaves its committed document among the 64 the service
+  keeps. SQLite and JSONL realms were not affected: their runtime store
+  answers the comparison itself. A schedule host probes a session target with
+  such a read. Where the read waited, the probe answered after the turn that
+  the session was ready, and an occurrence under `skip_if_running` that fell
+  due during the turn was delivered behind it; the probe now answers during
+  the turn that the session is busy and the occurrence is skipped, as it
+  already was wherever the read did not wait (the read's answer is held by
+  rows; that the probe decides by it is read from the source, not run). A
+  session whose document another writer committed during its turn is the
+  exception: its read answers that committed document, which says not active,
+  during the turn as it did after it.
+
+- A run that is still executing one hour after it was staged no longer writes
+  an error line. In every release from 0.8.23 through 0.9.22, any run that
+  lasted longer than an hour, however healthy, wrote `ERROR
+  meerkat_runtime::run_progress: staged run passed its execution-start bound
+  but non-progress is unproven; leaving the run in flight` once, at that
+  hour, and nothing followed it. The bound measures whether a run began, not
+  how long it takes: the run was left in flight, as it should be, and the
+  line said that its progress was unproven where the runtime had seen its
+  turn begin. A run that began executing, or that the runtime no longer holds
+  as its session's current run, now writes the same fields (`run_id`,
+  `observed`, `staged_secs`, `bound_secs`) at DEBUG, as `staged run passed
+  its execution-start bound with its start window closed; leaving the run in
+  flight`. The error line is unchanged where the runtime could not read the
+  run's state at the bound (`observed="Unreadable"`). The warning for a run
+  whose start cannot be observed, and the teardown of a run that never began,
+  are unchanged too.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
@@ -1427,6 +1650,23 @@ them.
   `session/external_event` and `turn/interrupt` answered in that time
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
+
+- A stored session in a run is listed as active. Where sessions are stored,
+  the session list took `is_active` from the session's stored runtime state,
+  and no stored state says that a run is under way: a run is a fact of the
+  live session alone. So `session/list`, `GET /sessions`, the MCP server's
+  session list and the Rust `list` and `session_summary` answered `is_active:
+  false` for a session in the middle of a run, while `session/read` of that
+  session answered `true`. The list and the summary now take the flag from the
+  session's live actor, as a read does that the live session answers: `true`
+  while this process runs a turn of the session and `false` otherwise, also
+  for a session that another process runs. The flag costs no read of the store
+  and waits for no save, so a summary still answers at once while the
+  session's save is outstanding. In Rust, `SessionRuntime::session_state` and
+  `SessionRuntime::list_sessions` of `meerkat-rpc` answer
+  `SessionState::Running` for such a session, where they answered `Idle`.
+  `session/read` of a session in a run answers what it answered, and so does
+  the service's `read`. No wire, schema or SDK type changes.
 
 - A wait on a detached job no longer stays running after its job ended
   while the session had no runtime registration. A job's delivery tells the

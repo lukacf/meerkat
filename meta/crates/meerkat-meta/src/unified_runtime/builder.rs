@@ -3238,17 +3238,29 @@ impl UnifiedRuntimeBuilder {
         if runtime.default_mob().identity_first_context.get().is_none()
             && let Some(ref discovery) = runtime.default_mob().discovery
         {
-            let specs = discovery.discover(pre_spawn_context).await;
-            let spawn_specs: Vec<SpawnMemberSpec> =
-                specs.iter().map(discovery_spec_to_spawn_spec).collect();
-            if let Err(err) = runtime.spawn_many(spawn_specs).await {
-                let build_error =
-                    UnifiedRuntimeBuilderError::Bootstrap(UnifiedRuntimeBootstrapError::Mob(err));
-                // The full memory stack may already own infinite observer and
-                // steward supervisors. Dropping their JoinHandles detaches
-                // them, so failed classic discovery follows normal shutdown.
-                runtime.shutdown().await;
-                return Err(build_error);
+            if runtime.speaks_for_composition() {
+                let specs = discovery.discover(pre_spawn_context).await;
+                let spawn_specs: Vec<SpawnMemberSpec> =
+                    specs.iter().map(discovery_spec_to_spawn_spec).collect();
+                if let Err(err) = runtime.spawn_many(spawn_specs).await {
+                    let build_error = UnifiedRuntimeBuilderError::Bootstrap(
+                        UnifiedRuntimeBootstrapError::Mob(err),
+                    );
+                    // The full memory stack may already own infinite observer and
+                    // steward supervisors. Dropping their JoinHandles detaches
+                    // them, so failed classic discovery follows normal shutdown.
+                    runtime.shutdown().await;
+                    return Err(build_error);
+                }
+            } else {
+                // A candidate launch certifies a composition without acting
+                // for it: it does not ask its discovery, which is the host's
+                // own program, and spawns no member at its start.
+                tracing::warn!(
+                    "candidate launch census: this launch's discovery is not asked at start and \
+                     no member is spawned; the authoritative launch asks it and spawns what it \
+                     names"
+                );
             }
         }
 

@@ -1037,6 +1037,18 @@ function isWireModelIdentity(raw: unknown): raw is SessionLlmIdentity {
   );
 }
 
+/** A wire retry schedule: an object whose plan names the failed attempt. */
+function isWireRetrySchedule(raw: unknown): raw is LlmRetrySchedule {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const plan = (raw as Record<string, unknown>).plan;
+  return (
+    typeof plan === "object" &&
+    plan !== null &&
+    !Array.isArray(plan) &&
+    typeof (plan as Record<string, unknown>).attempt === "number"
+  );
+}
+
 /** The value of `key` on an event of the wire type `type`, else nothing. */
 function modelFallbackField(event: StreamEvent, type: string, key: string): unknown {
   return event.type === type ? (event as UnknownEvent)[key] : undefined;
@@ -1048,6 +1060,7 @@ function modelFallbackField(event: StreamEvent, type: string, key: string): unkn
  */
 export function isModelFallbackStaged(event: StreamEvent): event is ModelFallbackStagedEvent {
   return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_staged", "retry")) &&
     isWireModelIdentity(modelFallbackField(event, "model_fallback_staged", "previous")) &&
     isWireModelIdentity(modelFallbackField(event, "model_fallback_staged", "target"))
   );
@@ -1061,6 +1074,7 @@ export function isModelFallbackStaged(event: StreamEvent): event is ModelFallbac
 export function isModelFallbackSkipped(event: StreamEvent): event is ModelFallbackSkippedEvent {
   const target = modelFallbackField(event, "model_fallback_skipped", "target");
   return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_skipped", "retry")) &&
     typeof target === "object" &&
     target !== null &&
     !Array.isArray(target) &&
@@ -1077,6 +1091,7 @@ export function isModelFallbackCommitted(
   event: StreamEvent,
 ): event is ModelFallbackCommittedEvent {
   return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_committed", "retry")) &&
     isWireModelIdentity(modelFallbackField(event, "model_fallback_committed", "previous")) &&
     isWireModelIdentity(modelFallbackField(event, "model_fallback_committed", "target"))
   );

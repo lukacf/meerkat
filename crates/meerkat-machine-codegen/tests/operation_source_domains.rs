@@ -9,6 +9,20 @@ use meerkat_machine_codegen::render_machine_semantic_model;
 use meerkat_machine_schema::RustTypeAtom;
 use meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine;
 
+// Keep the field-erasure repair's causal fallback oracle independent of the
+// separately declared complete Deep source domain. Canonical-domain successor
+// controls cover the explicit three-value profile, including DetachedJob.
+fn fallback_schema() -> meerkat_machine_schema::MachineSchema {
+    let mut schema = dsl_meerkat_machine();
+    if let Some(model) = &mut schema.tlc_model {
+        model
+            .deep
+            .named_values
+            .retain(|name, _| name.as_str() != "OperationSource");
+    }
+    schema
+}
+
 fn operator<'a>(model: &'a str, signature: &str) -> &'a str {
     let prefix = format!("{signature} == ");
     model
@@ -32,7 +46,7 @@ fn records(operator: &str) -> Vec<&str> {
 
 #[test]
 fn operation_source_domain_fields_match_schema_and_preserve_samples() {
-    let mut schema = dsl_meerkat_machine();
+    let mut schema = fallback_schema();
     let binding = schema
         .named_types
         .iter()
@@ -70,7 +84,7 @@ fn operation_source_domain_fields_match_schema_and_preserve_samples() {
             );
         }
     };
-    // Both actual canonical recipes have two samples. The generic >2 recipe
+    // Both fallback recipes have two samples. The generic >2 recipe
     // also has an existing second SessionChild which must receive both fields.
     check(&model, "Ci", 2);
     check(&model, "Deep", 2);
@@ -87,6 +101,19 @@ fn operation_source_domain_fields_match_schema_and_preserve_samples() {
     reason = "Opt-in, non-shipping real TLC regression with a bounded child lifetime"
 )]
 fn run_tlc(name: &str, model: &str, missing_field: Option<&str>) {
+    let diagnostic =
+        missing_field.map(|field| format!("Attempted to select nonexistent field \"{field}\""));
+    run_tlc_probe(
+        name,
+        model,
+        diagnostic
+            .as_deref()
+            .map(|text| (text, &["from the record", "\"BackendPeer\""][..])),
+    );
+}
+
+#[allow(clippy::disallowed_methods, reason = "Opt-in bounded TLC regression")]
+fn run_tlc_probe(name: &str, model: &str, expected_error: Option<(&str, &[&str])>) {
     if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
         return;
     }
@@ -165,22 +192,16 @@ fn run_tlc(name: &str, model: &str, missing_field: Option<&str>) {
     );
     println!("OperationSource control {name}: status={status}, capped={capped}\n{log}");
     assert!(!capped, "TLC cap is incomplete, not evidence");
-    if let Some(field) = missing_field {
+    if let Some((diagnostic, witnesses)) = expected_error {
         // Pinned TLC reports assumption-evaluation errors as exit 10. The full
         // Deep failure occurred in Next; this tiny control reproduces its exact
         // RecordValue projection defect in a deliberately bounded context.
         assert_eq!(status.code(), Some(10), "{log}");
         assert!(log.contains("Error: Evaluating assumption"), "{log}");
-        assert!(
-            log.contains(&format!(
-                "Attempted to select nonexistent field \"{field}\""
-            )),
-            "{log}"
-        );
-        assert!(
-            log.contains("from the record") && log.contains("\"BackendPeer\""),
-            "{log}"
-        );
+        assert!(log.contains(diagnostic), "{log}");
+        for witness in witnesses {
+            assert!(log.contains(witness), "{log}");
+        }
     } else {
         assert!(status.success(), "{log}");
         assert!(
@@ -191,12 +212,12 @@ fn run_tlc(name: &str, model: &str, missing_field: Option<&str>) {
     }
 }
 
-/// With MEERKAT_EXCLUSIVITY_TLC=1 this executes the actual generated domain
+/// With MEERKAT_EXCLUSIVITY_TLC=1 this executes the actual generated fallback domain
 /// and helper, then restores the missing-field defect twice. No production
 /// domain expansion is inferred from the explicit DetachedJob helper control.
 #[test]
 fn operation_source_domains_validate_complete_records_and_reject_field_erasure() {
-    let schema = dsl_meerkat_machine();
+    let schema = fallback_schema();
     let model = render_machine_semantic_model(&schema).expect("canonical model");
     let binding = schema
         .named_types
@@ -303,3 +324,6 @@ Checked == step = 0
         run_tlc(name, &broken, Some(field));
     }
 }
+
+#[path = "operation_source_domains/session_llm.rs"]
+mod session_llm;

@@ -5,7 +5,7 @@ Generated execution kernels and contract helpers for Meerkat state machines.
 Run the package tests with their verification features enabled:
 
 ```sh
-cargo test --features test-oracle,transition-exclusivity-checks
+cargo test --features test-oracle,transition-exclusivity-checks,typed-records
 ```
 
 `transition-exclusivity-checks` is off by default. When enabled, generated

@@ -15,8 +15,10 @@ Run:
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -422,21 +424,38 @@ async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp
     async with started(tmp_path, open_console=True) as runtime:
         identities = runtime.identities
 
+        async def listed_labels(record_labels: dict) -> dict:
+            """The agent's labels in the Console's listing. The listing is a
+            read model, and an answer given while it is being refreshed may
+            predate the agent or its last change: it is read again, for ten
+            seconds at most, until it agrees with the agent's record."""
+            deadline = time.monotonic() + 10
+            while True:
+                listed = next(
+                    (one for one in await runtime.list_identities() if one.identity == "editor"),
+                    None,
+                )
+                labels = listed.labels if listed is not None else {}
+                agrees = listed is not None and all(
+                    labels.get(key) == record_labels.get(key) for key in ("group", "area")
+                )
+                if agrees or time.monotonic() >= deadline:
+                    return labels
+                await asyncio.sleep(0.1)
+
         async def read() -> dict:
             record = await identities.get("editor")
             member = next(
                 member for member in await runtime.mob_handle().list_members()
                 if member.agent_identity == "editor"
             )
-            listed = next(
-                listed for listed in await runtime.list_identities() if listed.identity == "editor"
-            )
+            console = await listed_labels(record.labels)
             return {
                 "display_group": record.display_group,
                 "record": record.labels.get("group"),
                 "member": member.labels.get("group"),
-                "console": listed.labels.get("group"),
-                "area": (record.labels.get("area"), member.labels.get("area"), listed.labels.get("area")),
+                "console": console.get("group"),
+                "area": (record.labels.get("area"), member.labels.get("area"), console.get("area")),
             }
 
         def everywhere(group: str | None) -> dict:

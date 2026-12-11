@@ -215,6 +215,27 @@ them.
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
 
+- `MobHandle::ensure_owner_bridge_session(offered)`: the host of a mob gives
+  it the owner of its placed members' operations when the mob has none. A
+  member placed on another host keeps its operations with one session of the
+  controlling host, the mob's owner bridge session, and a placement is
+  admitted only while one is bound. A mob created for a session has that
+  session; a mob its host created had none and no way to get one. The call
+  answers the mob's owner bridge session after it: the one the mob had
+  (nothing is written), or the offered one, which MobMachine binds, the mob's
+  journal records and a later start replays. Only a running mob takes it
+  (`MobError::InvalidTransition` otherwise), and none that a lifecycle
+  operation is closing (`MobError::LifecycleOperationPending`). It is a host
+  verb: it needs `ControlScope::AdminHost`, a closed mob refuses it, and no
+  agent tool reaches it. The binding gives no caller anything: a session no
+  surface is bound to makes nobody the mob's owner. The shared host bind
+  (`mob/bind_host`, `rkat mob bind-host`) calls it before the bind, with a
+  session it mints. So the first bind call for a running mob its host
+  created writes one event, `MobOwnerBridgeSessionBound`, into that mob's
+  journal, before the bind itself and whatever the bind then answers. By
+  source 0.9.22 replays that event wherever it stands among a mob's events
+  (read at the tag, not run).
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
@@ -688,6 +709,24 @@ them.
   kept, and a resume still answers the same error for it. By source the
   path is in 0.9.0 through 0.9.22; it was run on the development tree
   only. No error code, wire shape or public type changes.
+
+- A placement in a mob its host created is no longer refused for a missing
+  owner. A `mob/spawn` with a `placement` in such a mob answered `internal
+  error: placed member '<id>' requires a generated owner-bridge ops binding
+  (§19.L5)`, after a host bind that had gone through; only a mob an agent
+  created for its own session could place a member. A host that embeds the
+  Rust library and gives its mobs no tools of its own now places members
+  after a bind through the shared host bind, or after
+  `MobHandle::ensure_owner_bridge_session` (see Added). The stock JSON-RPC
+  server and the CLI still place no member. They give every mob they build a
+  tools provider of their own, which a member built on another host cannot
+  carry, and MobMachine refuses a placement in such a mob: `mob/spawn`
+  answers `-32602` with `spawn admission denied:
+  NonPortableMobDefaultExternalTools`. Before this release the missing owner
+  was refused first and hid that cause. The mobs guide said these surfaces
+  place members; it now says they do not, and which hosts do. The refusal
+  has no data member on the wire: its message is its only carrier. By source
+  the earlier refusal is in 0.8.42 through 0.9.22.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at

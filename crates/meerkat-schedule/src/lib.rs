@@ -75,10 +75,11 @@ pub use tools::{
     CurrentSessionScheduleTargetResolver, CurrentSessionScheduleToolDispatcher,
     DefaultCurrentSessionScheduleTargetResolver,
     INVALID_ARGUMENTS as SCHEDULE_TOOL_INVALID_ARGUMENTS, NOT_FOUND as SCHEDULE_TOOL_NOT_FOUND,
-    SCHEDULE_SESSION_CREATION_NOT_ALLOWED, SCHEDULE_TARGET_NOT_A_PEER, ScheduleToolDispatcher,
-    ScheduleToolError, dispatch_schedule_list_where, handle_schedule_tools_call,
-    schedule_session_creation_not_allowed, schedule_target_not_a_peer, schedule_tool_names,
-    schedule_tools_list,
+    SCHEDULE_SESSION_CREATION_NOT_ALLOWED, SCHEDULE_SESSION_SPEC_NOT_ALLOWED,
+    SCHEDULE_TARGET_NOT_A_PEER, ScheduleToolDispatcher, ScheduleToolError,
+    dispatch_schedule_list_where, handle_schedule_tools_call,
+    schedule_session_creation_not_allowed, schedule_session_spec_not_allowed,
+    schedule_target_not_a_peer, schedule_tool_names, schedule_tools_list,
 };
 pub use trigger::{CronAuthoringSpec, next_due_after, occurrences_for_horizon};
 pub use types::{
@@ -93,8 +94,8 @@ pub use types::{
     Schedule, ScheduleConfig, ScheduleDefinitionOptions, ScheduleEndReason, ScheduleEnded,
     ScheduleExpiryChange, ScheduleId, SchedulePhase, ScheduleRevision, ScheduleSpawnTooling,
     ScheduledMobAction, ScheduledMobBackendKind, ScheduledMobRuntimeMode, ScheduledSessionAction,
-    SessionMaterializationSpec, SessionTargetBinding, TargetBinding, TriggerSpec,
-    UpdateScheduleRequest, direct_reasoning_effort_refusal,
+    SessionMaterializationSpec, SessionSpecRefusal, SessionTargetBinding, TargetBinding,
+    TriggerSpec, UpdateScheduleRequest, direct_reasoning_effort_refusal,
 };
 pub use wake::ScheduleWake;
 pub use wake_read::{

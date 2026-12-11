@@ -141,6 +141,25 @@ them.
   Fixed). Both kinds were already in the turn error vocabulary of the
   Python and TypeScript SDKs, which treat them alike.
 
+- **Schedules that create a session (behavior change):** a create spec (`create` of a `materialize_on_demand_session` target) that earlier releases took is refused from this release when it carries one of the members below, and a schedule already stored with such a spec no longer builds its session. A host or an agent that wrote such a spec notices.
+  - Refused on every door: among `labels` and the labels of `peer_meta`, the keys a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id` and `agent_identity`) and any key that is `meerkat` or begins with `meerkat.`, in any letter case; in `app_context`, a top-level key that is `meerkat` or begins with `meerkat.`; a label key the host keeps for itself (`ScheduleService::reserve_session_label`); a `comms_name` of a mob member's form (`<mob>/<role>/<member>`); and a `realm_id` that is not the schedule's own realm, which is the realm the host's schedule service states. Where the service states none, any `realm_id` is refused. The key `profile_name` is refused in a create spec only: the doors that create a session take it as a label, as before.
+  - Refused from an agent's schedule tools as well: any `comms_name`, a `realm_id` that is not the realm the agent's own session was built in, and any `instance_id`, `backend` or `config_generation`. `keep_alive` stays the agent's to write. These are judged when an agent writes or resumes a schedule and not when a schedule fires, since a stored spec does not say who wrote it.
+  - What answers, each with a message that names the member:
+
+    | Where | Answer |
+    |-------|--------|
+    | An agent's schedule tools: `meerkat_schedule_create`, `meerkat_schedule_update`, and `meerkat_schedule_resume` of a schedule that holds such a spec | The tool call fails as a policy denial with the code `schedule_session_spec_not_allowed`; nothing is stored or resumed |
+    | RPC `schedule/create` and `schedule/update` | Invalid params (`-32602`) |
+    | REST `POST /schedules` and `PATCH /schedules/{id}` | `400` |
+    | The schedule tools called by the host: the MCP server's, `schedule/call`, a tool call the host makes itself | Invalid arguments (`-32602`) |
+    | Rust: `ScheduleService::create`, `update` and `update_and_resume` | `ScheduleDomainError::InvalidSchedule` |
+    | The fire of a schedule stored earlier | The occurrence ends `delivery_failed` with failure class `target_materialization_failed`; no session is built |
+
+  - A schedule stored by an earlier release with such a spec fired until now and built its session as the spec said; with a `realm_id`, in the realm it named. From this release it builds none: each of its occurrences ends `delivery_failed` as above. The schedule itself is not changed, paused or deleted. It stays active, and the host's doors read, list, pause, resume, rename and delete it as before. To repair it, read its occurrences (`schedule/occurrences`, `GET /schedules/{id}/occurrences`, `meerkat_schedule_occurrences`) for the member the detail names and write the schedule's `target` again without that member; the occurrences planned from the new target build their session. A target that an earlier fire already bound to a session is delivered to that session as before.
+  - Rust hosts that build their own `ScheduleService` state its realm with `ScheduleService::stand_in_realm`. Until they do, a create spec that names any realm is refused, and one that names none is taken and built as before. `PersistenceBundle::schedule_service()` states the realm the bundle was opened with.
+
+- **Rust hosts with their own `SessionService` wrapper that serves mob members (behavior change):** `SessionService` has a new provided method, `read_mob_member_binding`, whose default answers `SessionError::Unsupported("read_mob_member_binding")`. Forward it to the service the wrapper wraps (`self.inner.read_mob_member_binding(id).await`); a session service of the host's own answers the member binding the session's build stated (`SessionBuildOptions::mob_member_binding`). A host with its own agent builder changes nothing: for a session they run, `EphemeralSessionService` and `PersistentSessionService` answer the binding the built session records and, where its builder recorded none, the one its build stated. A wrapper that does not forward it fails the turn of a mob member that an active WorkGraph attention binding targets, once the service lists a session under the member's `mob_id` and `agent_identity` labels: the turn's preparation ends as `WorkGraphAttentionTurnOverlayError::SessionRead` carrying that error, before any model call. On a mob member's executor the apply fails as a rejected primitive whose message names the method, and the runtime offers the input again up to its stage-attempt cap and then abandons it; on a host's own turn door (RPC, REST, the MCP server) the turn fails as an internal error with the same text. `PersistentSessionService` and `EphemeralSessionService` answer the method, and the stock wrappers of `rkat`, `rkat-rpc` and Meta forward it. What reads it is under Fixed: "WorkGraph attention reads what a listed session was built as".
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -1017,6 +1036,34 @@ them.
   (authorization code and refresh) of every provider. Only the code is kept
   of such an answer.
 
+- Schedules that create a session: the keys a host keeps for itself and the
+  realm of the created session are the host's to decide, and a create spec
+  no longer decides them. What is refused, what answers at each door and
+  what to do about a schedule stored earlier are under Breaking.
+  - The keys a host keeps for itself are no member of a create spec: the
+    label and app-context keys every host reserves, the label keys a mob
+    states for its member (the new
+    `meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`, `profile_name` among
+    them), and the label keys a host adds with the new
+    `ScheduleService::reserve_session_label`. A spec
+    that carries one is refused when it is written, from a session's turn
+    and through the host's own doors, and builds no session at a fire.
+  - A create spec no longer places the session in another realm: a
+    `realm_id` other than the schedule's own realm is refused when the spec
+    is written and builds no session at a fire. A spec that names no realm
+    is built as before.
+  - `rkat-rest` and `rkat-mcp` take their schedule service from the
+    persistence bundle they were opened with, as `rkat` and `rkat-rpc` do,
+    so the service of each of the four states the realm of its bundle.
+
+- WorkGraph attention reads what a listed session was built as: when a
+  session service lists more than one session under a mob member's `mob_id`
+  and `agent_identity` labels, a listed session counts as the member's by
+  its typed member binding (the new provided
+  `SessionService::read_mob_member_binding`), no longer by the labels. A
+  session the service does not list yet, one that is still being created,
+  is bound by the labels its creator passed, as before.
+
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
   spoken. The voice model can create a delegation when the user has said
@@ -1355,6 +1402,12 @@ them.
   to this release, read the realm's configuration and state the key again
   if it is gone. Nothing a session stores depends on the key, so sessions
   resume either way.
+
+- Schedules that create a session: the scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement for the schedule store that lists
+  the stored schedules the create spec rule of this release affects, and
+  says what its columns mean.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

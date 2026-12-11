@@ -255,6 +255,26 @@ them.
   Until now the record grew without bound for the life of a session, by
   about 3 KiB a turn, and nothing in a stock host reads it.
 
+- **Rust hosts that release a run a restart marked resumable (behavior
+  change):** `MeerkatMachine::release_resumable_run` keeps its signature and
+  now refuses a run whose provisional tail holds committed work of the run:
+  a tool round, whose call may have run, besides the run's re-base, which it
+  refused already. A release discards the run's tail and returns its inputs
+  to their lanes, to start a run of their own. Up to 0.9.22, on a store that
+  keeps a session as one document (a JSONL or a memory realm, a host store),
+  the release of a run after a tool round answered `Ok`: the prompt began
+  again from a transcript without the call, the model asked for the call
+  again, and a shell command that had run was run a second time. Now such a
+  release answers `RuntimeDriverError::Internal`, with a text that says the
+  run is not released, and releases nothing: the run stays marked, with its
+  tail and its inputs as they were. Resume the run, or settle it
+  (`MeerkatMachine::settle_retained_run`). A run whose tail holds no
+  committed work is released as before. The answer is the same on a SQLite
+  realm, where such a release failed before as well: the store refused to
+  discard a checkpoint it had applied, and the release answered the store's
+  text. The release is a call of a Rust embedder: no stock surface makes
+  it.
+
 ### Added
 
 - `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to

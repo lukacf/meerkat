@@ -12,7 +12,7 @@ use crate::blob_store::is_valid_blob_id_value;
 use crate::mob_handle_runtime::{
     assert_member_accepts_images_with_config, is_recoverable_lifecycle_cleanup_error,
     member_entry_to_json, model_routing_status_for_member, model_routing_status_for_session,
-    resolved_tools_for_member, send_message_on_mob_with_interaction,
+    resolved_tools_answer_for_member, send_message_on_mob_with_interaction,
     topology_restore_failed_peer_ids, topology_restore_warning_json,
 };
 use crate::unified_runtime::{MobEntryRef, UnifiedRuntime};
@@ -3226,20 +3226,21 @@ pub(super) async fn handle_identity_resolved_tools(
                     }
                 }
             }
-            match resolved_tools_for_member(
+            // A member that is no registered identity (one spawned at
+            // runtime) answers from its live session, or, when it is not
+            // live, the typed `no_build_recorded`: it keeps no tool record.
+            // Its session is the roster's, read with no member status read.
+            match resolved_tools_answer_for_member(
                 &mob.mob_handle(),
                 mob.mob_runtime().session_service(),
                 &identity,
             )
             .await
             {
-                Ok(snapshot) => JsonRpcResponse {
+                Ok(answer) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
-                    result: Some(crate::mob_handle_runtime::resolved_tools_answer(
-                        &snapshot,
-                        crate::mob_handle_runtime::ResolvedToolsSource::Live,
-                    )),
+                    result: Some(answer),
                     error: None,
                 },
                 Err(err) => JsonRpcResponse {

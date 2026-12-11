@@ -3095,6 +3095,10 @@ impl MetaConsoleAggregator {
     /// A mob whose console events are not registered has no identity, as a
     /// mob no host has: both answer none, and nothing of another mob's
     /// identities is told.
+    ///
+    /// The read asks for the history pass of the session the identity
+    /// holds, and for none while Core holds its member seated and not
+    /// materialized in this process ([`record_member_unmaterialized`]).
     pub(crate) async fn inspect_identity_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -3186,7 +3190,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3273,7 +3285,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3375,7 +3395,14 @@ impl MetaConsoleAggregator {
             if !Box::pin(resolved_member_visible(&resolved, &record)).await {
                 return Ok(None);
             }
-            if let Some(session_id) = record.session_id.clone() {
+            // The member is in hand: its own mob says whether it is
+            // materialized ([`record_member_unmaterialized`] says why none
+            // is asked for one that is not).
+            if let Some(session_id) = record.session_id.clone()
+                && !resolved
+                    .handle
+                    .member_unmaterialized(&resolved.member.agent_identity)
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -7507,10 +7534,105 @@ async fn identity_runtime_topology_peers(
         .collect()
 }
 
+/// The mobs below a registration ([`mobs_below_the_registration`]), read at
+/// most once for each registration that one read of identities asks about.
+#[derive(Default)]
+struct MobsBelow(HashMap<uuid::Uuid, Vec<(meerkat_mob::MobId, MobHandle)>>);
+
+impl MobsBelow {
+    /// The mobs below `entry`'s registration; none without a mob tool state.
+    async fn of(&mut self, entry: &RuntimeEntry) -> &[(meerkat_mob::MobId, MobHandle)] {
+        let below = match self.0.remove(&entry.registration_id) {
+            Some(below) => below,
+            None => match entry.runtime.agent_mob_mcp_state() {
+                Some(state) => Box::pin(mobs_below_the_registration(entry, &state)).await,
+                None => Vec::new(),
+            },
+        };
+        self.0
+            .entry(entry.registration_id)
+            .or_insert(below)
+            .as_slice()
+    }
+}
+
+/// Whether `handle`'s mob holds the member `member` seated and not
+/// materialized in this process, on the session `expected`.
+async fn member_unmaterialized_on(
+    handle: &MobHandle,
+    member: &AgentIdentity,
+    expected: &meerkat_core::SessionId,
+) -> bool {
+    handle.member_unmaterialized(member)
+        && handle
+            .resolve_bridge_session_id_observation(member)
+            .await
+            .as_ref()
+            == Some(expected)
+}
+
+/// Whether Core holds the member `record` names, on the session
+/// `session_id`, seated and not materialized in this process (Dormant, or
+/// being woken).
+///
+/// A read of an identity (its inspection, the list of identities) asks for
+/// no history pass of such a session. The pass would read the member's
+/// whole committed session from the store, and nothing of it changes until
+/// the member runs: its wake changes the machine state, and the pass after
+/// it reads the session. An explicit read of its timeline reads it on
+/// demand (`session_backfill_targets_for_identity_of`), as it does for the
+/// runtime-wide sweep, which leaves such a member out for the same reason.
+///
+/// The member is looked up by its name: in the registration's own mob, or,
+/// for a member of a mob below the registration (named by its mob and its
+/// name there), in that mob (`below`). No member is listed and none is
+/// asked for its status. `false` when no such member holds the session: the
+/// pass is asked for, as it was.
+async fn record_member_unmaterialized(
+    entry: &RuntimeEntry,
+    record: &ConsoleIdentityRecord,
+    session_id: &str,
+    below: &mut MobsBelow,
+) -> bool {
+    let Ok(expected) = meerkat_core::SessionId::parse(session_id) else {
+        return false;
+    };
+    let member =
+        crate::member_comms_id::roster_member_id_for_supplied_id(&record.runtime_member_id);
+    if member_unmaterialized_on(&entry.runtime.handle(), &member, &expected).await {
+        return true;
+    }
+    let Some((mob_id, name)) =
+        crate::console_member_ref::parse_nested_member_identity(&record.runtime_member_id)
+    else {
+        return false;
+    };
+    if record.labels.get("source_mob_id").map(String::as_str) != Some(mob_id) {
+        return false;
+    }
+    let Some((_, handle)) = below
+        .of(entry)
+        .await
+        .iter()
+        .find(|(nested, _)| nested.as_str() == mob_id)
+    else {
+        return false;
+    };
+    member_unmaterialized_on(
+        handle,
+        &crate::member_comms_id::mob_member_id(name),
+        &expected,
+    )
+    .await
+}
+
 /// Ask for a session-history backfill of each listed live identity's session
 /// whose pass would read it now ([`identity_read_backfill_due`]): every read
 /// asks again for a session whose history may have moved since its last
 /// pass, and none for a session whose last pass already read what it holds.
+/// None is asked for a member that is not materialized
+/// ([`record_member_unmaterialized`]): what the record says of its health
+/// does not tell that.
 fn spawn_identity_backfills_for_records(
     inner: Arc<AggregatorInner>,
     records: &[ConsoleIdentityRecord],
@@ -7541,7 +7663,18 @@ fn spawn_identity_backfills_for_records(
     let activity = BackfillActivity::begin(&inner);
     tokio::spawn(async move {
         let _activity = activity;
+        let mut below = MobsBelow::default();
         for target in targets {
+            if Box::pin(record_member_unmaterialized(
+                &target.entry,
+                &target.record,
+                &target.session_id,
+                &mut below,
+            ))
+            .await
+            {
+                continue;
+            }
             if !Box::pin(identity_read_backfill_due(&inner, &target)).await {
                 continue;
             }

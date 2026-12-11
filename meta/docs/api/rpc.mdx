@@ -4409,7 +4409,10 @@ carry `session_id`, and they carry the SAME `interaction_id` and `run_id` the
 live frames carried: meerkat persists the message identity onto committed
 transcript messages and the backfill stamps it back (null only for messages
 that predate that persistence). Identity queries and every session-bearing
-live frame can trigger backfill, and a history twin of a tool-only assistant
+live frame can trigger backfill (an identity query triggers none for a member
+that is not materialized in the gateway's process: its history is read when
+its timeline is asked for, and after its next run), and a history twin of a
+tool-only assistant
 step arrives as an `interaction_complete` with empty text, so matching by
 `interaction_id` alone does NOT separate live completions from history. Any
 consumer correlating completions MUST exclude `source.kind ==
@@ -6540,7 +6543,7 @@ recorded answer also `record_revision` and `published_at_ms`:
 |----------------|---------|
 | `live` | The member is live in this process: `tools` are its live session's visible tools, as its next model request carries them. |
 | `recorded` | The member is not materialized in this process: `tools` are those its last build on this session had, from the identity's tool record. `record_revision` increases with every record written (it counts record writes and is not the identity's `generation`), and `published_at_ms` is when this one was. The read woke nothing. |
-| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. |
+| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. A member that is no registered identity (one spawned at runtime) keeps no tool record: while it is not materialized it answers `no_build_recorded` too, with its session. |
 
 The vocabulary may grow: treat an unknown value like `no_build_recorded`
 read as "not a live list", and keep it. Every build of the member writes its

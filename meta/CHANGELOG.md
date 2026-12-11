@@ -282,6 +282,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Reads of a member that is not materialized in the gateway's process no
+  longer read its session from the store, and the tools read of such a
+  member no longer fails. After a restart a member that holds no work is
+  seated and not materialized until something is delivered to it; five
+  reads still treated it as live. All five are in 0.9.22.
+  - `meta/identity/resolved_tools`, `meta/identity/routing_status` and
+    `meta/identity/guidance_status` of a member that is no registered
+    identity (one spawned at runtime) asked Core for the member's status
+    to learn its session. For a member that is not materialized that
+    status read reads the committed session from the store; on a slow
+    store its callers are answered at its one-second deadline while the
+    read goes on behind them. The three reads now take the session from
+    the mob's roster and ask for no status. The tools read of such a
+    member answered an internal error (`resolved_tools failed: internal
+    error: session not found: <session id>`) on the Console and over
+    JSON-RPC stdio; it now answers `tools_source: "no_build_recorded"`
+    with the member's session and no tools, as for a registered identity
+    with no recorded build: such a member keeps no tool record. The
+    answers of the routing and of the guidance status read are unchanged.
+    The three reads keep Core's admission of a member status read: a
+    handle without the `list` scope, and a mob whose actor has ended, are
+    refused with the reason and the text they were refused with.
+  - `meta/console/inspect_identity`, the Console's `meta/status_identity`
+    of a member that is no registered identity, and
+    `meta/console/list_identities` each asked for a history pass of the
+    member's session. Such a pass reads the session's committed boundary,
+    and the whole committed session where no earlier pass in the process
+    has read it. The list decided by the record's health, which reads
+    `ready` for a roster identity whose member is not materialized. They
+    ask for none for such a member now, and their answers are unchanged.
+    Its timeline is read when a read of the timeline names it
+    (`meta/console/query_timeline`, `GET /console/timeline`) and after the
+    member's next run.
+  - The Console's roster walk (when a Console router is built, at an
+    experience read and after an identity's binding moved; for a roster
+    within the progress cap, 64 members by default) read every member's
+    status. For a member that is not materialized it now takes Core's own
+    record of the member's progress, which is what that status read
+    answered (idle, healthy, the last progress recorded): the roster shows
+    the same.
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1

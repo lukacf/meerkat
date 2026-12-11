@@ -207,6 +207,31 @@ function snippetOf(value: string): string | undefined {
   return text.length > SNIPPET_MAX ? `${text.slice(0, SNIPPET_MAX - 3).trimEnd()}...` : text;
 }
 
+/** `provider:model` for a model a model-fallback event names, or the part it has. */
+function fallbackModelName(value: unknown): string {
+  const identity = recordOf(value);
+  const provider = textValue(identity.provider);
+  const model = textValue(identity.model);
+  return provider && model ? `${provider}:${model}` : model || provider;
+}
+
+/**
+ * What a model-fallback frame says below its sentence: the models the event
+ * names and, for a target that was skipped, the reason in plain words.
+ */
+function modelFallbackWords(event: string, data: Data): string {
+  if (event === "model_fallback_skipped") {
+    const target = recordOf(data.target);
+    const reason = textValue(target.reason);
+    return [fallbackModelName(target.identity), reason ? humanizeEnum(reason).toLowerCase() : ""]
+      .filter(Boolean)
+      .join(": ");
+  }
+  const previous = fallbackModelName(data.previous);
+  const target = fallbackModelName(data.target);
+  return previous && target ? `${previous} to ${target}` : target || previous;
+}
+
 /** Model providers by the name a failure gives them. */
 const PROVIDER_WORDS: Readonly<Record<string, string>> = {
   anthropic: "Anthropic",
@@ -1027,17 +1052,32 @@ function classifySystem(frame: ConsoleFrame, data: Data, who: FrameSegment): Par
     };
   }
   if (event === "model_fallback_target_failed" || event === "operation_observation_failed") {
+    // A failed fallback target is named before its failure. Its event
+    // carries the failure as a typed report under `error`.
+    const targetFailed = event === "model_fallback_target_failed";
+    const report = targetFailed && data.error && typeof data.error === "object" ? { error_report: data.error } : data;
+    const failure = describeFailure(report, "") || textOf(data.reason);
+    const model = targetFailed ? fallbackModelName(data.target) : "";
     return {
       family: "system",
       tone: "warn",
       title: humanizeEnum(event),
       verb: humanizeEnum(event).toLowerCase(),
       segments: [who, `: ${humanizeEnum(event).toLowerCase()}`],
-      snippet: snippetOf(describeFailure(data, "") || textOf(data.reason)),
+      snippet: snippetOf([model, failure].filter(Boolean).join(": ")),
     };
   }
   if (event.startsWith("model_fallback_")) {
-    return { family: "system", tone: "info", title: humanizeEnum(event), verb: humanizeEnum(event).toLowerCase(), segments: [who, `: ${humanizeEnum(event).toLowerCase()}`] };
+    // Which model, and for a skip why: the event names them, so the frame
+    // does too. An event of this family that names nothing keeps its title.
+    return {
+      family: "system",
+      tone: "info",
+      title: humanizeEnum(event),
+      verb: humanizeEnum(event).toLowerCase(),
+      segments: [who, `: ${humanizeEnum(event).toLowerCase()}`],
+      snippet: snippetOf(modelFallbackWords(event, data)),
+    };
   }
   if (event === "flow_started" || event === "flow_completed" || event === "flow_failed" || event === "flow_canceled" || event === "step_target_failed") {
     const failed = event === "flow_failed" || event === "step_target_failed";

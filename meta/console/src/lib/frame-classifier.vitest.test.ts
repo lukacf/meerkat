@@ -432,6 +432,63 @@ describe("a frame of a kind the console does not know", () => {
   });
 });
 
+describe("a model fallback names its models", () => {
+  const retry = { plan: { attempt: 1, max_retries: 3 }, failure: { message: "Server overloaded (503)" } };
+  const previous = { provider: "anthropic", model: "claude-sonnet-4-5" };
+  const target = { provider: "openai", model: "gpt-5.5" };
+
+  it("says which target was staged and which one the run goes on with", () => {
+    for (const event of ["model_fallback_staged", "model_fallback_committed"]) {
+      const classified = classifyFrame(frame(event, { retry, previous, target }));
+      expect(classified.family, event).toBe("system");
+      expect(classified.tone, event).toBe("info");
+      expect(classified.snippet, event).toBe("anthropic:claude-sonnet-4-5 to openai:gpt-5.5");
+    }
+    expect(sentence(frame("model_fallback_staged", { retry, previous, target })))
+      .toBe("domain:billing: model fallback staged");
+    expect(sentence(frame("model_fallback_committed", { retry, previous, target })))
+      .toBe("domain:billing: model fallback committed");
+  });
+
+  it("says which target was skipped and why, in plain words", () => {
+    const skipped = frame("model_fallback_skipped", {
+      retry,
+      target: { identity: target, reason: "request_unsupported", context: null },
+    });
+    const classified = classifyFrame(skipped);
+    expect(classified.tone).toBe("info");
+    expect(classified.snippet).toBe("openai:gpt-5.5: request unsupported");
+    expect(sentence(skipped)).toBe("domain:billing: model fallback skipped");
+    // A reason this console has no word for is still said.
+    expect(classifyFrame(frame("model_fallback_skipped", {
+      retry,
+      target: { identity: target, reason: "a_newer_skip_reason" },
+    })).snippet).toBe("openai:gpt-5.5: a newer skip reason");
+  });
+
+  it("names the failed target before its failure", () => {
+    const failed = classifyFrame(frame("model_fallback_target_failed", {
+      previous,
+      target,
+      error: { class: "llm", message: "Rate limited (429)" },
+    }));
+    expect(failed.tone).toBe("warn");
+    expect(failed.snippet).toBe("openai:gpt-5.5: Rate limited (429)");
+  });
+
+  it("keeps its title where the event names nothing", () => {
+    for (const event of ["model_fallback_staged", "model_fallback_skipped", "model_fallback_committed"]) {
+      const classified = classifyFrame(frame(event, {}));
+      expect(classified.snippet, event).toBeUndefined();
+      expect(classified.tone, event).toBe("info");
+    }
+    // The part an event does name is said.
+    expect(classifyFrame(frame("model_fallback_skipped", { target: { identity: { model: "gpt-5.5" } } })).snippet)
+      .toBe("gpt-5.5");
+    expect(classifyFrame(frame("model_fallback_committed", { target })).snippet).toBe("openai:gpt-5.5");
+  });
+});
+
 describe("memoised", () => {
   it("reads a frame object once, and a user turn afresh", () => {
     const f = frame("interaction_complete", { result: "Done" });

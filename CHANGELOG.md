@@ -1845,6 +1845,23 @@ them.
   it is not running, and while a stop, complete or reset of the mob is under
   way.
 
+- A placed member's forwarded tool call is sent again while the route to
+  its controlling host is being republished. A member placed on another
+  host reaches the controlling host through one route, and its host
+  republishes that route for every command of the controlling host the
+  member takes, as a removal followed by an addition. A forwarded call (a
+  mob operator tool of a placed member, and from this release its four work
+  order tools) whose send fell between the two found no route and ended at
+  once as `upcall send failed: peer not found: <the controlling host's peer
+  id>`, although nothing had been sent and the route was back a moment
+  later. The forwarder now sends such a call again under the same request
+  id, at most five times with a pause of 20 ms before each, within the
+  call's budget. Every other send error ends the call at its first send, as
+  before, and a controlling host whose route stays missing ends the call as
+  the same error after those sends. The route is still republished in two
+  steps, as in 0.9.22; this change has the forwarder wait the gap out. No
+  type, wire format, schema or SDK changes.
+
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller
   (every write, such as `workgraph_create`, `workgraph_update`,

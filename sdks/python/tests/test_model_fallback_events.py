@@ -138,6 +138,11 @@ def test_code_written_against_unknown_event_reads_the_event_unchanged(
     assert event == UnknownEvent(type=raw["type"], data=raw)
     assert UnknownEvent(type=raw["type"], data=raw) == event
     assert event != UnknownEvent(type="another_type", data=raw)
+    # Equal means the same type and the same data, as for the plain event.
+    other_data = {**raw, "one_more_field": 1}
+    assert event != UnknownEvent(type=raw["type"], data=other_data)
+    assert UnknownEvent(type=raw["type"], data=other_data) != event
+    assert event != parse_event(other_data)
 
     match event:
         case UnknownEvent(type=event_type, data=data):

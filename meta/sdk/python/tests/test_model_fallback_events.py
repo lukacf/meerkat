@@ -126,6 +126,11 @@ def test_code_written_against_unknown_event_reads_the_event_unchanged(
     assert event == UnknownEvent(type=raw["type"], data=raw)
     assert UnknownEvent(type=raw["type"], data=raw) == event
     assert event != UnknownEvent(type="another_type", data=raw)
+    # Equal means the same type and the same data, as for the plain event.
+    other_data = {**raw, "one_more_field": 1}
+    assert event != UnknownEvent(type=raw["type"], data=other_data)
+    assert UnknownEvent(type=raw["type"], data=other_data) != event
+    assert event != parse_agent_event(other_data)
 
     match event:
         case UnknownEvent(type=event_type, data=data):
@@ -182,7 +187,28 @@ def test_a_payload_this_sdk_cannot_type_is_delivered_as_before(broken: dict[str,
     assert event.data == broken
 
 
-def test_the_listed_skip_reasons_are_eleven() -> None:
-    assert len(MODEL_FALLBACK_SKIP_REASONS) == 11
-    assert "admission_unavailable" in MODEL_FALLBACK_SKIP_REASONS
-    assert "request_unsupported" in MODEL_FALLBACK_SKIP_REASONS
+def test_an_attempt_that_is_no_integer_is_not_read() -> None:
+    for attempt in (True, "2", 2.0, None):
+        raw = copy.deepcopy(STAGED)
+        raw["retry"]["plan"]["attempt"] = attempt
+        event = parse_agent_event(raw)
+        assert isinstance(event, ModelFallbackStaged)
+        assert event.attempt is None
+
+
+def test_the_listed_skip_reasons_are_the_eleven_wire_names() -> None:
+    assert MODEL_FALLBACK_SKIP_REASONS == frozenset(
+        {
+            "provider_boundary",
+            "auth_unavailable",
+            "context_fit",
+            "context_unknown",
+            "output_budget",
+            "tool_parity",
+            "modality_parity",
+            "request_unsupported",
+            "admission_unavailable",
+            "tool_choice_unsupported",
+            "reasoning_effort_unsupported",
+        }
+    )

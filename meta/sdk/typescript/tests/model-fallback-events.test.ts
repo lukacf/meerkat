@@ -166,6 +166,10 @@ describe("model-fallback events", () => {
       { type: "model_fallback_skipped", target: { model: "gpt-5.5", reason: "x" } },
       { type: "model_fallback_skipped", retry, target: "gpt-5.5" },
       { type: "model_fallback_skipped", retry, target: { identity: target } },
+      {
+        type: "model_fallback_skipped",
+        target: { identity: target, reason: "request_unsupported", context: null },
+      },
       { type: "model_fallback_staged", retry, target },
       { type: "model_fallback_staged", previous: primary, target },
       { type: "model_fallback_committed", retry: { plan: {} }, previous: primary, target },
@@ -186,12 +190,22 @@ describe("model-fallback events", () => {
     }
   });
 
-  it("the listed skip reasons are eleven distinct wire strings", () => {
-    assert.equal(MODEL_FALLBACK_SKIP_REASONS.length, 11);
-    assert.equal(new Set(MODEL_FALLBACK_SKIP_REASONS).size, 11);
-    assert.equal(
-      (MODEL_FALLBACK_SKIP_REASONS as readonly string[]).includes("admission_unavailable"),
-      true,
+  it("the listed skip reasons are the eleven wire names", () => {
+    assert.deepEqual(
+      [...MODEL_FALLBACK_SKIP_REASONS],
+      [
+        "provider_boundary",
+        "auth_unavailable",
+        "context_fit",
+        "context_unknown",
+        "output_budget",
+        "tool_parity",
+        "modality_parity",
+        "request_unsupported",
+        "admission_unavailable",
+        "tool_choice_unsupported",
+        "reasoning_effort_unsupported",
+      ],
     );
   });
 });

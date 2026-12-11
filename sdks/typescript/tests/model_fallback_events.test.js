@@ -109,12 +109,17 @@ test("a payload this SDK cannot type stays an unknown event", () => {
     { type: "model_fallback_skipped", target: { model: "gpt-5.5", reason: "x" } },
     { type: "model_fallback_skipped", retry, target: "gpt-5.5" },
     { type: "model_fallback_skipped", retry, target: { identity: target } },
+    {
+      type: "model_fallback_skipped",
+      target: { identity: target, reason: "request_unsupported", context: null },
+    },
     { type: "model_fallback_staged", retry, target },
     { type: "model_fallback_staged", previous: primary, target },
     { type: "model_fallback_committed", retry: { plan: {} }, previous: primary, target },
     { type: "model_fallback_committed", retry, previous: primary, target: {} },
     { type: "model_fallback_target_failed", previous: primary, target },
     { type: "model_fallback_target_failed", previous: primary, target, error: "failed" },
+    { type: "model_fallback_target_failed", previous: primary, target, error: { class: "llm" } },
   ];
   for (const raw of broken) {
     const event = parseEvent(raw);

@@ -341,6 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn noncanonical_machine_cannot_borrow_meerkat_tlc_profile_exception() {
+        let canonical = dsl_typed_meerkat_machine();
+        let mut legacy = dsl_meerkat_machine();
+        // This is a caller-constructible descriptor, not another catalog machine.
+        legacy.machine = meerkat_machine_schema::identity::MachineId::parse("OtherMachine")
+            .expect("valid noncanonical machine identity");
+        assert!(legacy.tlc_model.is_none());
+        let records = canonical.record_metadata().clone();
+        let matching = TypedMachineSchema::try_new(legacy.clone(), records.clone())
+            .expect("the renamed descriptor and retained records are valid");
+        ensure_same_source(&legacy, &matching)
+            .expect("matching noncanonical projections are valid");
+
+        let mut with_profile = legacy.clone();
+        with_profile.tlc_model = canonical.view().tlc_model.clone();
+        let typed = TypedMachineSchema::try_new(with_profile, records)
+            .expect("the exact canonical profile is valid for these retained named domains");
+        assert_eq!(typed.view().machine, &legacy.machine);
+        assert_ne!(typed.view().machine, canonical.view().machine);
+        assert_eq!(typed.view().tlc_model, canonical.view().tlc_model);
+        assert!(typed.view().tlc_model.is_some());
+        let error = ensure_same_source(&legacy, &typed)
+            .expect_err("only the canonical Meerkat pair may differ in TLC profile");
+        assert_eq!(
+            error.to_string(),
+            "legacy/typed TLC profile mismatch for OtherMachine"
+        );
+    }
+
+    #[test]
     fn partial_or_modified_selection_cannot_refresh_catalog_provenance() {
         let registry = CanonicalRegistry::load();
         let mut selection = registry

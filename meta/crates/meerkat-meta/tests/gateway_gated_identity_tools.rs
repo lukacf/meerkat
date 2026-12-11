@@ -737,6 +737,15 @@ fn a_start_after_a_kill_still_refuses_a_gate_that_names_a_tool_nothing_provides(
          {warnings:?}"
     );
     second.shutdown_and_reap();
+    // The process has ended, so its whole standard error is read: the count
+    // is of everything it wrote.
+    assert_eq!(
+        second
+            .whole_stderr_lines_with("left this member broken", SETTLE_TIMEOUT)
+            .len(),
+        1,
+        "the gateway wrote one such line in all"
+    );
 }
 
 /// The start writes a line of its own, with the reason, for each of the

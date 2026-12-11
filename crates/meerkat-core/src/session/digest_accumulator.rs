@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
+use crate::agent::compact::AssistantRowsPressure;
 use crate::session_store::SessionMessageRowPrefixAccumulator;
 use crate::types::Message;
 
@@ -184,6 +185,57 @@ struct AccumulatorState {
     /// What an in-place scan whose mutation verdict is not yet known set
     /// aside when it began. Never served as a witness while parked.
     parked: Option<Box<ParkedScan>>,
+    /// What the pressure estimates of this buffer's assistant rows add up
+    /// to ([`KeptAssistantRowsPressure`]).
+    assistant_rows: KeptAssistantRowsPressure,
+}
+
+/// The sums a pressure estimate takes of the assistant rows among the
+/// buffer's first `covered` rows, kept so that an estimate serializes each
+/// assistant row once in the life of the buffer and not at every model call.
+///
+/// A read extends it over the rows the buffer was given since
+/// ([`TranscriptDigestAccumulator::assistant_rows_pressure`]). An append
+/// changes no covered row and leaves it. Every other seam that changes a row
+/// ends it or keeps it by the rows it covers: a replacement and an in-place
+/// rewrite of unknown shape drop it; an in-place scan sets it aside with the
+/// witnesses, and brings it back when the scan changed nothing or changed
+/// no row it covers; a removal is a scan from the removed row on. While a
+/// scan has not reported, and after a scan that never will, the buffer
+/// vouches for no sum and an estimate measures every row. A clone copies it
+/// by value with the rows it is of.
+///
+/// It is a fact about one buffer in the memory of one process: never
+/// stored, never sent, and part of no digest.
+///
+/// Nor is it printed: see the `Debug` impl below.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct KeptAssistantRowsPressure {
+    /// The buffer's rows below this index are measured.
+    covered: usize,
+    pressure: AssistantRowsPressure,
+}
+
+/// The kept sums print no number. Two buffers that hold equal rows print
+/// the same text whether or not an estimate has read one of them, and with
+/// them whatever holds a buffer, up to a session.
+impl std::fmt::Debug for KeptAssistantRowsPressure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("KeptAssistantRowsPressure(..)")
+    }
+}
+
+impl KeptAssistantRowsPressure {
+    /// What stays of it after an in-place change from row `lowest` on: all
+    /// of it when it covers no changed row, and nothing otherwise, since it
+    /// holds sums and not what each row added to them.
+    fn kept_below(self, lowest: usize) -> Self {
+        if self.covered <= lowest {
+            self
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// The witnesses an in-place scan set aside when it began, until the scan
@@ -337,7 +389,45 @@ impl TranscriptDigestAccumulator {
         state.lazy_exact_row_current_count = None;
         state.verified_entry_rows = 0;
         state.parked = None;
+        state.assistant_rows = KeptAssistantRowsPressure::default();
         state.epoch = state.epoch.saturating_add(1);
+    }
+
+    /// The sums a pressure estimate takes of the assistant rows of
+    /// `messages`, the buffer's rows, with their shape; `None` when the
+    /// buffer cannot vouch for them.
+    ///
+    /// The assistant rows the buffer was given since the last read are
+    /// serialized here, once, and added to what is kept. A row that cannot
+    /// be serialized ends the read: what was measured before it stays, the
+    /// answer is `None`, and the estimate that asked measures every row
+    /// itself and meets the row's error there. The answer is also `None`
+    /// while an in-place scan has not reported what it changed.
+    fn assistant_rows_pressure(&self, messages: &[Message]) -> Option<AssistantRowsPressure> {
+        let mut state = self.locked();
+        if state.parked.is_some() {
+            return None;
+        }
+        let mut kept = state.assistant_rows;
+        if kept.covered > messages.len() {
+            kept = KeptAssistantRowsPressure::default();
+        }
+        let mut serialized = 0;
+        let mut measured = true;
+        for row in &messages[kept.covered..] {
+            if kept.pressure.absorb(row).is_err() {
+                measured = false;
+                break;
+            }
+            kept.covered += 1;
+            serialized += usize::from(matches!(row, Message::BlockAssistant(_)));
+        }
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::AssistantRowSerialization,
+            serialized,
+        );
+        state.assistant_rows = kept;
+        measured.then_some(kept.pressure)
     }
 
     /// Fold appended messages into the retained midstate.
@@ -404,6 +494,7 @@ impl TranscriptDigestAccumulator {
             && state.exact_row_current.is_none()
             && state.lazy_exact_row_current_count.is_none()
             && state.verified_entry_rows == 0
+            && state.assistant_rows == KeptAssistantRowsPressure::default()
         {
             return;
         }
@@ -417,6 +508,7 @@ impl TranscriptDigestAccumulator {
             verified_entry_rows: std::mem::take(&mut state.verified_entry_rows),
             epoch: state.epoch,
             parked: None,
+            assistant_rows: std::mem::take(&mut state.assistant_rows),
         };
         state.parked = Some(Box::new(ParkedScan {
             witnesses,
@@ -474,6 +566,7 @@ impl TranscriptDigestAccumulator {
                 state.exact_row_current = None;
                 state.lazy_exact_row_current_count = None;
                 state.verified_entry_rows = 0;
+                state.assistant_rows = KeptAssistantRowsPressure::default();
                 state.epoch = state.epoch.saturating_add(1);
             }
             return false;
@@ -502,6 +595,10 @@ impl TranscriptDigestAccumulator {
                 });
             }
             state.verified_entry_rows = parked.verified_entry_rows.min(lowest_mutated_index);
+            // The sums of the assistant rows below the lowest changed row
+            // are still of those rows. The buffer held none of its own
+            // while the scan was parked.
+            state.assistant_rows = parked.assistant_rows.kept_below(lowest_mutated_index);
             state.epoch = state.epoch.saturating_add(1);
             return lazy_whole_blob_lineage;
         }
@@ -512,6 +609,7 @@ impl TranscriptDigestAccumulator {
         state.exact_row_current = parked.exact_row_current;
         state.lazy_exact_row_current_count = parked.lazy_exact_row_current_count;
         state.verified_entry_rows = parked.verified_entry_rows;
+        state.assistant_rows = parked.assistant_rows;
         false
     }
 
@@ -1023,6 +1121,14 @@ impl TranscriptMessages {
     /// changed a row since.
     pub(crate) fn rows_stamp(&self) -> TranscriptRowsStamp {
         self.accumulator.rows_stamp
+    }
+
+    /// The sums a pressure estimate takes of this buffer's assistant rows,
+    /// with their shape, when the buffer can vouch for them
+    /// ([`KeptAssistantRowsPressure`]). The rows it was given since the last
+    /// read are measured here, once.
+    pub(crate) fn assistant_rows_pressure(&self) -> Option<AssistantRowsPressure> {
+        self.accumulator.assistant_rows_pressure(&self.messages)
     }
 }
 

@@ -53,7 +53,7 @@ use meerkat_runtime::meerkat_machine::dsl as machine_dsl;
 use self::meerkat_mob::runtime::HostBindRequest;
 use meerkat_comms::{
     HostAcceptorBounds, HostAcceptorConfig, HostAcceptorHandle, HostAcceptorIdentityRegistry,
-    spawn_host_acceptor,
+    bind_host_acceptor,
 };
 // Phase-3 note: the V4 materialize/release/status/operator wire family and the
 // portable-spec family are consumed through `bridge_protocol` re-exports only —
@@ -3056,8 +3056,16 @@ pub async fn spawn_host_daemon_fixture(
     // construction (no config field exists to disable it — D1). The actor
     // installs the registry owner (the generated authority's owner token)
     // and registers the host identity itself.
+    //
+    // The address is reserved here and listens only once the host actor is
+    // ready, in the order the daemon composes them
+    // (`spawn_member_host_ingress`). While the actor starts, a dial to the
+    // address is refused: the peer sent nothing and may try again. A
+    // listener that is up before the actor has registered the host identity
+    // takes a frame and closes without an answer, which the sender cannot
+    // tell from a command that was delivered.
     let registry = Arc::new(HostAcceptorIdentityRegistry::new());
-    let acceptor = spawn_host_acceptor(HostAcceptorConfig {
+    let bound_acceptor = bind_host_acceptor(HostAcceptorConfig {
         listen_tcp: opts
             .listen_tcp
             .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -3065,9 +3073,8 @@ pub async fn spawn_host_daemon_fixture(
         registry: Arc::clone(&registry),
         pairing: None,
         bounds: HostAcceptorBounds::default(),
-    })
-    .await?;
-    let advertised_address = format!("tcp://{}", acceptor.local_addr());
+    })?;
+    let advertised_address = format!("tcp://{}", bound_acceptor.local_addr());
 
     // The typed R8 persistence layer (the actor's `persistence` seam): the
     // sole production impl wraps the raw RuntimeStore accessors; the failing
@@ -3093,7 +3100,7 @@ pub async fn spawn_host_daemon_fixture(
     };
 
     let (descriptor_tx, descriptor_rx) = watch::channel(String::new());
-    let actor = spawn_mob_host_actor(MobHostActorConfig {
+    let mut actor = spawn_mob_host_actor(MobHostActorConfig {
         host_runtime: Arc::clone(&host.runtime),
         host_dsl: Arc::clone(&host.dsl),
         host_inbox_sender: host.inbox_sender.clone(),
@@ -3117,6 +3124,20 @@ pub async fn spawn_host_daemon_fixture(
         forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
     })
     .await?;
+    // The actor's readiness barrier: its initial revival walk, its first
+    // observation publish, its first maintenance pass and its open responder
+    // drain. The address listens only after it.
+    if let Err(error) = actor.wait_for_initial_revival().await {
+        actor.shutdown().await;
+        return Err(error);
+    }
+    let acceptor = match bound_acceptor.start() {
+        Ok(acceptor) => acceptor,
+        Err(error) => {
+            actor.shutdown().await;
+            return Err(error.into());
+        }
+    };
 
     // Member observation substrate (§7.4 phase 6, DEC-P6E-2 — the
     // mob_host.rs 11b wiring): machine-wide injected host serving

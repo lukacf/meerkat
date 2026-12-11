@@ -2452,7 +2452,8 @@ fn parse_mob_event_cursor(after_cursor: &str) -> Result<u64, serde_json::Value> 
 /// Spawn one or more members in a mob.
 ///
 /// `specs_json`: JSON array of `{ "profile": "...", "agent_identity": "...", "initial_message"?: "...",
-///                "runtime_mode"?: "autonomous_host"|"turn_driven", "backend"?: "session"|"external" }`
+///                "runtime_mode"?: "autonomous_host"|"turn_driven", "backend"?: "session"|"external",
+///                "kickoff_notices"?: "wired_peers"|"off" }`
 ///
 /// Returns JSON array of typed result entries per spec.
 #[wasm_bindgen]
@@ -2522,6 +2523,10 @@ struct SpawnSpecInput {
     /// Field-scoped model override applied over the resolved role profile.
     #[serde(default)]
     model_override: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers: `"wired_peers"` (the default when omitted) or `"off"`.
+    #[serde(default)]
+    kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 fn lower_browser_spawn_spec(s: SpawnSpecInput) -> meerkat_mob::SpawnMemberSpec {
@@ -2533,6 +2538,9 @@ fn lower_browser_spawn_spec(s: SpawnSpecInput) -> meerkat_mob::SpawnMemberSpec {
     spec.labels = s.labels;
     spec.additional_instructions = s.additional_instructions;
     spec.model_override = s.model_override;
+    if let Some(kickoff_notices) = s.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
+    }
     spec
 }
 
@@ -4008,6 +4016,63 @@ capabilities = [{capability_values}]
         let spec = super::lower_browser_spawn_spec(input);
 
         assert_eq!(spec.model_override.as_deref(), Some("gpt-5.4"));
+    }
+
+    /// `kickoff_notices` is a member of the browser spawn spec: it takes its
+    /// two values and refuses any other, naming the value.
+    #[test]
+    fn spawn_spec_input_takes_kickoff_notices() {
+        for stated in ["wired_peers", "off"] {
+            let payload = json!([{
+                "profile": "worker",
+                "agent_identity": "worker-1",
+                "kickoff_notices": stated,
+            }]);
+            let specs: Result<Vec<super::SpawnSpecInput>, _> = serde_json::from_value(payload);
+            assert!(
+                specs.is_ok(),
+                "the browser spawn spec takes kickoff_notices {stated:?}: {:?}",
+                specs.err()
+            );
+        }
+
+        let other: Result<Vec<super::SpawnSpecInput>, _> = serde_json::from_value(json!([{
+            "profile": "worker",
+            "agent_identity": "worker-1",
+            "kickoff_notices": "sometimes",
+        }]));
+        let refusal = other
+            .expect_err("a value outside the two is refused")
+            .to_string();
+        assert!(
+            refusal.contains("unknown variant `sometimes`"),
+            "the refusal names the value: {refusal}"
+        );
+    }
+
+    /// The browser spawn spec lowers `kickoff_notices` to the domain spec as
+    /// stated; a spec that states nothing keeps the default, which tells the
+    /// member's wired peers.
+    #[test]
+    fn spawn_spec_input_lowers_kickoff_notices() {
+        let lowered = |stated: Option<&str>| {
+            let mut payload = json!({
+                "profile": "worker",
+                "agent_identity": "worker-1",
+            });
+            if let Some(stated) = stated {
+                payload["kickoff_notices"] = json!(stated);
+            }
+            let input: super::SpawnSpecInput =
+                serde_json::from_value(payload).expect("a recognized spawn spec");
+            super::lower_browser_spawn_spec(input).kickoff_notices
+        };
+        assert_eq!(lowered(None), meerkat_mob::KickoffNotices::WiredPeers);
+        assert_eq!(
+            lowered(Some("wired_peers")),
+            meerkat_mob::KickoffNotices::WiredPeers
+        );
+        assert_eq!(lowered(Some("off")), meerkat_mob::KickoffNotices::Off);
     }
 
     #[test]

@@ -1522,6 +1522,7 @@ async fn a_reopen_keeps_every_replay_only_event_field() {
                     effective_profile_override: None,
                     effective_model_override: None,
                     definition_wiring: crate::DefinitionWiring::Applies,
+                    kickoff_notices: crate::KickoffNotices::WiredPeers,
                     kickoff_prompt: Some("start over".into()),
                     objective_id: None,
                     seat_build_inputs: None,

@@ -7943,6 +7943,18 @@ pub struct SpawnMemberSpec {
     /// `MemberSpawned` row and roster entry record it, and its restore and
     /// respawn keep it. A placed member cannot be exempt.
     pub definition_wiring: crate::DefinitionWiring,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (see [`crate::KickoffNotices`]). The default,
+    /// [`crate::KickoffNotices::WiredPeers`], sends each phase to every peer
+    /// wired to the member, as before this member existed; each notice is
+    /// shown to the receiving agent and costs it a turn.
+    /// [`crate::KickoffNotices::Off`] sends them nothing. Nothing else about
+    /// the kickoff changes: [`Self::initial_message`] is recorded with the
+    /// membership and run once, also after a process death, and the phase
+    /// stays readable in the member's status. The member's `MemberSpawned`
+    /// row and the roster record the choice, and its respawn and rotation
+    /// keep it. It is the host's: no agent-facing spawn tool sets it.
+    pub kickoff_notices: crate::KickoffNotices,
     /// Whether the request acts for the identity entry of its name (see
     /// [`crate::IdentityEntryRead`]). A spawn or a dormant seat with entry
     /// custody may take a name that is an identity entry, and the member it
@@ -8157,6 +8169,7 @@ impl std::fmt::Debug for SpawnMemberSpec {
             .field("budget_limits", &self.budget_limits)
             .field("auto_wire_parent", &self.auto_wire_parent)
             .field("definition_wiring", &self.definition_wiring)
+            .field("kickoff_notices", &self.kickoff_notices)
             .field("entry_custody", &self.entry_custody)
             .field("created_custody", &self.created_custody)
             .field("additional_instructions", &self.additional_instructions)
@@ -8260,6 +8273,7 @@ impl SpawnMemberSpec {
             budget_limits: None,
             auto_wire_parent: false,
             definition_wiring: crate::DefinitionWiring::Applies,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             entry_custody: false,
             additional_instructions: None,
             shell_env: None,
@@ -8372,6 +8386,14 @@ impl SpawnMemberSpec {
         self
     }
 
+    /// Set whether this member's kickoff phases are told to its wired peers
+    /// (see [`Self::kickoff_notices`]).
+    #[must_use]
+    pub fn with_kickoff_notices(mut self, kickoff_notices: crate::KickoffNotices) -> Self {
+        self.kickoff_notices = kickoff_notices;
+        self
+    }
+
     /// Set whether the request acts for the identity entry of its name (see
     /// [`Self::entry_custody`]).
     #[must_use]
@@ -8393,6 +8415,30 @@ impl SpawnMemberSpec {
     pub fn with_created_custody(mut self, created_custody: bool) -> Self {
         self.created_custody = created_custody;
         self
+    }
+
+    /// Set the labels a host's roster declaration names for this member's
+    /// identity over the spec's own labels: a key the spec lacks is added,
+    /// and a key it holds under another value takes the declared one. Every
+    /// other label of the spec stays, and naming no label changes nothing.
+    ///
+    /// This is the one statement of the rule that a label key a roster
+    /// declaration names is the declaration's at a seat. The declared apply
+    /// seats by it every member it builds from a declaration that states
+    /// its labels ([`crate::DeclaredEntry::with_declared_labels`]). A host
+    /// that seats a roster-owned identity's member itself (one hosted on
+    /// its first use, a successor it respawns or rotates in) calls it on
+    /// the spec it spawns, so that the seat reads the declared labels at
+    /// once; without it such a member carries its spawn's labels and takes
+    /// the declared keys at the next apply that keeps it.
+    pub fn seat_declared_labels(&mut self, named: &BTreeMap<String, String>) {
+        if named.is_empty() {
+            return;
+        }
+        let labels = self.labels.get_or_insert_with(BTreeMap::new);
+        for (key, value) in named {
+            labels.insert(key.clone(), value.clone());
+        }
     }
 
     /// A host's spawn bound to an operation owner: like an agent's creation
@@ -10269,13 +10315,18 @@ impl MobHandle {
                 Ok(MobMachineCommandResult::Unit)
             }
             MobMachineCommand::GetMember { agent_identity } => {
+                // One member's row is projected under the watch borrow: a
+                // lookup copies nothing of the whole MobMachineState, whose
+                // size follows the mob's. Watch-borrow discipline: the guard
+                // stays inside this sync closure, takes the watch once and
+                // never crosses an await.
                 let member = self
                     .roster
                     .read()
                     .await
                     .entry(&agent_identity)
                     .map(|entry| {
-                        let machine_state = self.machine_state_watch_rx.borrow().clone();
+                        let machine_state = self.machine_state_watch_rx.borrow();
                         Self::project_roster_entry_from_machine_state(entry, &machine_state)
                     });
                 Ok(MobMachineCommandResult::GetMember(member))
@@ -10415,12 +10466,42 @@ impl MobHandle {
     /// [`MobBuilder::hold_restored_member_run_starts`](crate::MobBuilder::hold_restored_member_run_starts).
     /// The member starts runs again once nothing else holds it (a mob Stop
     /// keeps holding it until Resume). Releasing before the member's runtime
-    /// has registered cancels the hold its registration would apply. A member
+    /// has registered cancels the hold its registration would apply, with
+    /// the one exception below. A member
     /// that does not hold `reason` is an Ok no-op; a non-member is
     /// [`MobError::MemberNotFound`]. The mob's own hold of a role move
     /// ([`crate::HostRunStartHoldReason::HostPreparation`]) is never a
     /// host's to release: it is refused with [`MobError::WiringError`], and
     /// an apply that ends the role hold releases it.
+    ///
+    /// The release of a [`crate::HostRunStartHoldReason::ToolsNotPublished`]
+    /// hold first judges what the member's held build left to it: the tool
+    /// names of the build's own grant gate, against the member's live
+    /// session (`meerkat::judge_held_member_grant_gate`). Three answers
+    /// follow from that, each with the hold kept:
+    /// - [`MobError::MemberRestoreFailed`] when the gate is refused (a name
+    ///   that nothing provides, or one the build's tool policy refused): the
+    ///   member is recorded Broken, and every later release of it answers
+    ///   that failure again until a lifecycle step builds the member again;
+    /// - [`MobError::Internal`] when the read of the member's tools from its
+    ///   session failed: it did not answer within 10 s, or it answered an
+    ///   error;
+    /// - [`MobError::Internal`] when the member's held build is not live
+    ///   yet: the mob is still waking the member under the hold and that
+    ///   wake's build has left names or has not read its hold yet, or a
+    ///   build left names and the live member's session does not answer in
+    ///   this process. Here the staged hold is not cancelled: that build
+    ///   would then end under no hold with its names judged by nobody, or
+    ///   find no hold and judge its own gate before its host's tools exist.
+    ///   (A wake's build that has read its hold and left nothing, its own
+    ///   gate naming no tool, is released as before.)
+    ///
+    /// After either `Internal` the host releases again. A member the mob
+    /// holds Dormant has no wake open: a session an earlier wake left live
+    /// is judged, and with none the release goes on as before, and the
+    /// member's next build, under no hold, judges its own gate. (A step of
+    /// a wake that was closed while it still ran may still be building
+    /// then; what it builds is rolled back when it ends.)
     ///
     /// A kickoff a Shutdown kept in flight for the member waits for this
     /// release while the host holds the member: the release re-attaches it,
@@ -13166,6 +13247,18 @@ impl MobHandle {
         self.project_member_list_entries_from_machine_state(entries, &machine_state)
     }
 
+    /// Whether the kickoff phases of the member `identity` are told to its
+    /// wired peers: the host's choice at the spawn that seated its current
+    /// incarnation ([`SpawnMemberSpec::kickoff_notices`]), as the mob
+    /// recorded it. A member the mob does not hold reads as the default.
+    ///
+    /// An observation of the shared roster projection, like
+    /// [`Self::list_members_observation_snapshot`]: nothing decides from
+    /// this read.
+    pub async fn member_kickoff_notices(&self, identity: &AgentIdentity) -> crate::KickoffNotices {
+        self.roster.read().await.kickoff_notices(identity)
+    }
+
     async fn inflight_retiring_member_list(&self) -> Option<Vec<MobMemberListEntry>> {
         // Cheap retiring probe under a short-lived borrow; the projection
         // below re-borrows after the roster await, so it may observe a newer
@@ -14767,6 +14860,18 @@ impl MobHandle {
         &self,
         identity: &crate::ids::AgentIdentity,
     ) -> Option<MobMemberSnapshot> {
+        // A member that is not retiring is answered under the watch borrow:
+        // every status read asks this first, and only a retiring member
+        // needs the state beyond this judgment, so only it pays for a copy.
+        // Watch-borrow discipline: the guard stays inside this sync block,
+        // takes the watch once and never crosses an await.
+        {
+            let machine_state = self.machine_state_watch_rx.borrow();
+            let lifecycle = Self::member_lifecycle_from_machine_state(identity, &machine_state);
+            if lifecycle.status != mob_dsl::MobMemberLifecycleStatus::Retiring {
+                return None;
+            }
+        }
         let machine_state = self.machine_state_watch_rx.borrow().clone();
         let lifecycle = Self::member_lifecycle_from_machine_state(identity, &machine_state);
         if lifecycle.status != mob_dsl::MobMemberLifecycleStatus::Retiring {
@@ -17983,6 +18088,12 @@ impl MobHandle {
     /// identity in [`ReconcileReport::failures`] rather than short-circuiting.
     ///
     /// Composition over spawn + retire + list_members; no new lifecycle.
+    ///
+    /// A reconcile is admitted only while the mob runs: on a stopped or
+    /// completed mob it is refused [`MobError::InvalidTransition`] (to
+    /// `Running`), as a spawn there is, and nothing is spawned or retired;
+    /// a destroyed mob's handle answers an error. Resume a stopped mob
+    /// before reconciling it.
     pub async fn reconcile(
         &self,
         desired: Vec<SpawnMemberSpec>,

@@ -306,11 +306,11 @@ the turn as before and keeps no token serving: a refusal requires a new
 sign-in (see [Refresh coordination](#refresh-coordination) for what counts
 as one), and an answer Meerkat cannot use, a redirect, or a destination the
 host's egress profile refuses leaves the sign-in due for its renewal. All of
-this is for a session whose own binding is the sign-in. A session that runs
-on it as a model fallback target is held before a request while the renewal
-is pending (reason `model_fallback_resume_held`, see
-[the providers page](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in)),
-until the sign-in has been renewed or a person has signed in again.
+this holds for a session whose own binding is the sign-in and for a session
+that runs on it as a model fallback target: a turn that starts on the
+target while the renewal is pending is admitted and meets the renewal at
+its request (see
+[the providers page](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in)).
 
 <Warning>
 GitHub does not currently publish a stable third-party Copilot inference
@@ -1340,8 +1340,11 @@ On resolve, the runtime:
 What the token endpoint says decides which of the two it is. A refusal is
 permanent: HTTP 401 or 403, or the OAuth `error` code `invalid_grant`,
 `invalid_client`, `unauthorized_client`, `invalid_scope`, `access_denied`,
-`permission_denied` or `expired_token`, whatever HTTP status carries the
-code. Some endpoints answer a refused grant with a success status and the
+`permission_denied`, `expired_token` or `bad_refresh_token`, whatever HTTP
+status carries the code. `bad_refresh_token` is the code GitHub documents
+for a refresh token that is invalid or expired, with a new sign-in as the
+remedy; its token endpoint is reported to answer it under a success status.
+Some endpoints answer a refused grant with a success status and the
 `error` member in the body: that answer is read as the refusal it carries,
 not as an answer that could not be decoded. A refusal with any other code is
 held as transient, because the code does not say that a new sign-in is
@@ -1363,6 +1366,22 @@ restarted. A long-lived host that shares one stored sign-in with another
 process (a second host, or a command-line run that renews or replaces the
 sign-in) can meet this when the sign-in is renewed elsewhere. The sessions
 of one host process share one lease and are not affected by each other.
+
+Where the provider replaces the refresh token at each renewal, a refresh
+token serves once. Two processes that renew one stored sign-in at the same
+moment without sharing its refresh lock send the same refresh token, and the
+second is refused (GitHub: `bad_refresh_token`). When that refusal arrives
+before the other process's renewed sign-in is in the store, it requires a
+new sign-in on the host that lost: the turn that met it fails with
+`auth_reauth_required`, and the host takes the other process's sign-in the
+next time it resolves the stored sign-in, so no person has to sign in. The
+GitHub Copilot client resolves it at every request, so its next request is
+served. A client that is kept for the session (a ChatGPT, Claude.ai or
+Google sign-in) asks the lease first and answers `user_reauth_required`
+until a session is built. When the other process's sign-in is in the store
+before the refusal arrives, the refusal is not applied, because the stored
+record is no longer the one the refresh was prepared against: the host's
+lease is still in use, and its uses fail as stale as described above.
 
 A static API key is read when a session's client is built, and that client
 keeps it. A key replaced afterwards is used by clients built from then on (a

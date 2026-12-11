@@ -5291,8 +5291,13 @@ ARCHIVE_CONSUMERS = ("actions/attest-build-provenance", "actions/upload-artifact
 
 
 def _writes_archive(line: str) -> bool:
-    code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
-    return bool(TAR_CREATES.search(code) or ARCHIVE_WRITERS.search(code))
+    """Whether a line names a command that writes an archive. The two rules
+    that ask it read every line of a script and step over none: what writes
+    an archive after a read (_shape_check_faults), and which steps of a job
+    pack. A comment that names such a command counts there too. It does not
+    count as the packing a script must do: that is asked of a line that does
+    not start with `#` (_shape_check_faults)."""
+    return bool(TAR_CREATES.search(line) or ARCHIVE_WRITERS.search(line))
 
 
 # What a step's script must start with for a failed command to stop it
@@ -5309,9 +5314,52 @@ BARE_ARCHIVE_READ = re.compile(
 )
 
 
+def _comment_lines(lines: list[str]) -> list[bool]:
+    """For each line of a script, whether the rules that step over comments
+    take it for a comment line: it starts with `#`, and the line before it
+    is not continued. These rules read a script line by line and join
+    nothing (_code_lines). For them a line is continued when it ends in a
+    backslash and is no comment line itself: a comment line continues
+    nothing, so a second line that starts with `#` after it is a comment
+    line too, and right after a continued line a line that starts with `#`
+    is read as the rest of that line, its own backslash continuing it in
+    turn: bash joins the two before it looks for a comment. The helper reads
+    a line's first character and the line before it, and nothing else of
+    the script. Where a line it reads as joined holds a comment for bash
+    after all, the line is still read whole: there the rules may judge words
+    bash does not run. The two readers that join lines do not ask it: they
+    join every line that ends in a backslash (_script_commands,
+    _logical_command)."""
+    comments: list[bool] = []
+    continued = False
+    for line in lines:
+        comment = line.lstrip().startswith("#") and not continued
+        comments.append(comment)
+        continued = line.rstrip().endswith("\\") and not comment
+    return comments
+
+
+def _code_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """The lines of a script that _comment_lines does not take for comment
+    lines, each with its index. The rules that read these are the ones whose
+    words also stand in the workflow's comments: what names the read, a tar
+    command of a runner's own, and a script from outside the workflow's
+    checkout. The rules that read a name or count what writes an archive
+    step over no line."""
+    return [
+        (index, line)
+        for (index, line), comment in zip(enumerate(lines), _comment_lines(lines))
+        if not comment
+    ]
+
+
 def _logical_command(lines: list[str], index: int) -> str:
     """The command line `index` is part of, as one line: the lines a trailing
-    backslash joins it to, before and after."""
+    backslash joins it to, before and after. Every line that ends in a
+    backslash is joined to the line after it, a line that starts with `#`
+    too: read by lines, a script does not say whether bash takes such a line
+    for a comment, so a read written right after one is not taken for the
+    bare read."""
     first = index
     while first > 0 and lines[first - 1].rstrip().endswith("\\"):
         first -= 1
@@ -5327,9 +5375,8 @@ def _archive_read_lines(lines: list[str]) -> list[int]:
     script = ARCHIVE_SHAPE_SCRIPT.split("/")[-1]
     return [
         index
-        for index, line in enumerate(lines)
+        for index, line in _code_lines(lines)
         if (script in line or "${SHAPE_CHECK}" in line)
-        and not line.lstrip().startswith("#")
         and not re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*:\s", line)
     ]
 
@@ -5338,9 +5385,13 @@ def _shape_check_faults(lines: list[str], where: str) -> list[str]:
     """What is wrong with one packing script's lines: every line that writes
     an archive must be followed by the shape check, with no loop ending in
     between (a check after the loop that packs reads one archive, not each),
-    and none may follow the last check. A line that only names the script
-    (a comment, an `env` entry) runs nothing and is no check, and each line
-    that does name it as a command is the bare read (BARE_ARCHIVE_READ)."""
+    and none may follow the last check. The lines that write an archive are
+    counted on every line, a comment included (_writes_archive), and one of
+    them at least is a line that does not start with `#`: a script that
+    names its packing commands only on such lines packs no archive. A line
+    that only names the check's script (a comment line, an `env` entry) runs
+    nothing and is no check, and each line that does name it as a command is
+    the bare read (BARE_ARCHIVE_READ)."""
     writers = [index for index, line in enumerate(lines) if _writes_archive(line)]
     checks = _archive_read_lines(lines)
     faults = [
@@ -5350,12 +5401,23 @@ def _shape_check_faults(lines: list[str], where: str) -> list[str]:
         for index in checks
         if not BARE_ARCHIVE_READ.fullmatch(_logical_command(lines, index))
     ]
-    if not writers:
-        return faults + [f"{where} packs no archive"]
+    if all(lines[index].lstrip().startswith("#") for index in writers):
+        return faults + [
+            f"{where} packs no archive"
+            + (
+                ": it names a packing command only on a line that starts with `#`, and such a line is not the "
+                "packing a script must do"
+                if writers
+                else ""
+            )
+        ]
     if not checks:
         return [f"{where} does not run `{ARCHIVE_SHAPE_SCRIPT}` on each archive after it is packed"]
     if max(writers) > max(checks):
-        return faults + [f"{where} writes an archive after `{ARCHIVE_SHAPE_SCRIPT}` has read it"]
+        return faults + [
+            f"{where} writes an archive after `{ARCHIVE_SHAPE_SCRIPT}` has read it; the rule reads every line, so "
+            "a comment after the read that names a packing command counts as one, and is reworded"
+        ]
     for writer in writers:
         check = min(index for index in checks if index > writer)
         if any(re.match(r"\s*done\b", line) for line in lines[writer + 1 : check]):
@@ -5575,15 +5637,28 @@ WORKFLOW_COMMIT = "${{ github.sha }}"
 
 def _script_commands(script: str) -> list[str]:
     """A shell script's command lines: backslash continuations joined, blank
-    and comment lines dropped."""
+    and comment lines dropped.
+
+    A comment line here is a line that starts with `#` and is a whole line
+    by itself: it follows no continued line and does not end in a backslash.
+    A line that ends in a backslash is joined to the line after it whatever
+    it starts with, and the joined line is kept as a command, also when it
+    starts with `#`: read by lines, a script does not say whether bash takes
+    that first line for a comment. If it does, the line after it is a
+    command of the step, and dropped with the comment it would run unread.
+    If it does not, the two are one command. Either way the step has a
+    command there, and a rule that holds a step to its commands sees it."""
     commands: list[str] = []
-    pending = ""
+    pending: str | None = None
     for line in script.splitlines():
-        line = f"{pending} {line.strip()}".strip() if pending else line.strip()
-        pending = ""
+        line = line.strip()
+        joined = pending is not None
+        if joined:
+            line = f"{pending} {line}".strip()
+        pending = None
         if line.endswith("\\"):
             pending = line[:-1].rstrip()
-        elif line and not line.startswith("#"):
+        elif line and (joined or not line.startswith("#")):
             commands.append(line)
     if pending:
         commands.append(pending)
@@ -5682,14 +5757,15 @@ def _continues_on_error(text: str, job: str, step: Step | None = None) -> list[s
 
 def _read_environment_faults(lines: list[str], where: str) -> list[str]:
     """A text that names a variable which changes what a read's shell or
-    interpreter runs before the read (READ_ENVIRONMENT), on any line that is
-    not a comment: as an `env` key, in a script, or written to the file the
-    runner takes later steps' environment from."""
+    interpreter runs before the read (READ_ENVIRONMENT), on any line: as an
+    `env` key, in a script, or written to the file the runner takes later
+    steps' environment from. The rule reads names, not commands, so it
+    steps over no line: a comment that names one is refused with the rest,
+    and no form of a line keeps a name from the rule."""
     names = sorted(
         {
             match.group(1) or match.group(2)
             for line in lines
-            if not line.lstrip().startswith("#")
             for match in READ_ENVIRONMENT.finditer(line)
         }
     )
@@ -5699,20 +5775,20 @@ def _read_environment_faults(lines: list[str], where: str) -> list[str]:
         f"{where} names {', '.join(f'`{name}`' for name in names)}: bash sources the file `BASH_ENV` names when it "
         "starts, takes a function from a `BASH_FUNC_` variable and its options from `SHELLOPTS` and `BASHOPTS`, "
         "Python takes its modules and its start from the `PYTHON*` variables, and the loader takes libraries from "
-        "the `LD_*` and `DYLD_*` variables, so each changes what a read of the archives runs before it reads"
+        "the `LD_*` and `DYLD_*` variables, so each changes what a read of the archives runs before it reads; "
+        "the rule reads every line, a comment included"
     ]
 
 
 def _publisher_environment_faults(lines: list[str], where: str) -> list[str]:
     """A publisher that names one of the files the runner takes later steps'
     environment and search path from, or sets `PATH` (PUBLISHER_ENVIRONMENT),
-    on any line that is not a comment. What a step writes there reaches the
-    read of the archives: a directory first on the path can hold another
-    `python3`."""
+    on any line. What a step writes there reaches the read of the archives:
+    a directory first on the path can hold another `python3`. As in
+    _read_environment_faults, no line is stepped over."""
     matches = [
         match
         for line in lines
-        if not line.lstrip().startswith("#")
         for match in PUBLISHER_ENVIRONMENT.finditer(line)
     ]
     faults: list[str] = []
@@ -5721,11 +5797,12 @@ def _publisher_environment_faults(lines: list[str], where: str) -> list[str]:
         faults.append(
             f"{where} names {', '.join(f'`{name}`' for name in names)}: what a step writes to the file the runner "
             "takes later steps' environment or search path from reaches the read of the archives, so a publisher "
-            "writes neither"
+            "writes neither; the rule reads every line, a comment included"
         )
     if any(match.group(2) for match in matches):
         faults.append(
-            f"{where} sets `PATH`: the read of the archives runs the `python3` the runner's own search path finds"
+            f"{where} sets `PATH`: the read of the archives runs the `python3` the runner's own search path finds; "
+            "the rule reads every line, a comment included"
         )
     return faults
 
@@ -5794,9 +5871,14 @@ def _publisher_job_faults(text: str, job: str) -> list[str]:
             f"{', '.join(f'`{key}`' for key in PUBLISHER_JOB_KEYS)}: a container, a service, a matrix or a job-level "
             "`env` changes what its read of the archives runs or runs in"
         )
-    # The label as YAML reads it: without a comment after it and without
-    # quotes around it.
-    runner = re.split(r"\s+#", fields.get("runs-on", ""), maxsplit=1)[0].strip().strip("'\"")
+    # The label as YAML reads a scalar on one line. A quoted one is what
+    # stands between its quotes (` #` there is part of it, and so are other
+    # quotes), and only a comment may follow the closing quote; a plain one
+    # ends before a comment. A value in another form (an unclosed quote, a
+    # list) stays as it stands, which is no label the check holds.
+    raw = fields.get("runs-on", "").strip()
+    quoted = re.fullmatch(r"""(["'])(.*?)\1(?:\s+#.*)?""", raw)
+    runner = quoted.group(2) if quoted else re.split(r"\s+#", raw, maxsplit=1)[0].strip()
     if runner != PUBLISHER_RUNNER:
         faults.append(
             f"job `{job}` runs on `{runner}`; a publisher's read of the archives runs on an Ubuntu image GitHub "
@@ -5881,16 +5963,22 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
     upload names archives only as
     `<directory>/*.tar.gz` or `<directory>/*.zip`, `gh release upload` stays
     with the semver baseline, and each publisher has such an upload (a
-    publisher the rule cannot see would pass it unread)."""
+    publisher the rule cannot see would pass it unread). A `gh release`
+    subcommand is read on every line of a step's script, a line that starts
+    with `#` too: a comment that names one the rule refuses is refused with
+    the rest."""
     violations: list[str] = []
     for job in _job_names(text):
         steps = _steps_of(text, job)
         uploads = 0
         for index, step in enumerate(steps):
             where = f"job `{job}` step `{step.name}`"
+            # The commands as the reader of commands joins them, and each
+            # line as it stands: a name is read on every line, as in
+            # _read_environment_faults.
             subcommands = dict.fromkeys(
                 match.group(1)
-                for command in _script_commands(step.run)
+                for command in (*_script_commands(step.run), *step.run.splitlines())
                 for match in GH_RELEASE_COMMAND.finditer(command)
             )
             for subcommand in subcommands:
@@ -5900,7 +5988,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                     violations.append(
                         f"{where} uploads with `gh release upload`; release archives go up through "
                         f"`{GH_RELEASE_ACTION}` in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read them, and "
-                        f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`"
+                        f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`; "
+                        "the rule reads every line of a step's script, a comment included"
                     )
                 else:
                     violations.append(
@@ -5908,7 +5997,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                         f"{' and '.join(f'`gh release {name}`' for name in GH_RELEASE_READS)}, and a file reaches one "
                         f"only through `{GH_RELEASE_ACTION}`, in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read "
                         f"the archives, or through the `gh release upload` of "
-                        f"{', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)}"
+                        f"{', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)}; "
+                        "the rule reads every line of a step's script, a comment included"
                     )
             action = step.fields.get("uses", "").split("@", 1)[0].strip()
             if job in ARCHIVE_PUBLISH_JOBS and action and action not in PUBLISHER_ACTIONS:
@@ -6028,6 +6118,31 @@ def check_archive_shape(text: str) -> list[str]:
     run, and one packed before the build jobs read their archives was never
     read at all. So the step right before each upload of archives to the
     release is the read of exactly those archives (_publisher_read_faults).
+    A line of a script that starts with `#` is read in one of three ways.
+    The two readers that join a script's lines join every line that ends in
+    a backslash to the line after it, such a line too, and keep the joined
+    line as a command (_script_commands, _logical_command): read by lines,
+    a script does not say whether bash takes that line for a comment. So
+    what stands after a comment that ends in a backslash is read, and the
+    comment itself is refused where a step is held to its commands (a
+    publisher's read step), before the strict mode line of a packing step,
+    and right before a read. These readers drop a line that starts with `#`
+    only when it is a whole line by itself. The rules that read a script
+    line by line and whose words also stand in the workflow's comments step
+    over such a line when the line before it is not continued
+    (_comment_lines): the lines that name the read, the rule against a tar
+    command of a runner's own, and the rule that both scripts run from the
+    workflow's checkout. Right after a continued line a line that starts
+    with `#` is the rest of that line for them, read like any other. The
+    other rules read every line and step over none: what writes an archive
+    after a read, the count of a job's packing steps, the three that read a
+    name (a variable that changes what the read runs, a file the runner
+    takes later steps' environment from, the action's variable for the
+    check), and the rule that names a `gh release` subcommand. A comment
+    that names a packing command, such a variable or a subcommand that rule
+    refuses is refused there with the rest. It counts against a script
+    only: the packing a script must do is a packing command on a line that
+    does not start with `#`.
 
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused
@@ -6053,7 +6168,8 @@ def check_archive_shape(text: str) -> list[str]:
     what is there. A publisher's job keys are the ones it names
     (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
     and its `runs-on` is the one label that is there, that of an Ubuntu
-    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. A
+    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it: a quoted
+    label is what stands between its quotes. A
     publisher's step that uses an action has the keys it names
     (PUBLISHER_ACTION_STEP_KEYS): an `env` there is in the action's own
     process, on the checkout the read's script comes from as on the upload.
@@ -6096,7 +6212,18 @@ def check_archive_shape(text: str) -> list[str]:
     steps, such as a line that rewrites the check before the read runs, or
     one that uploads with a quoted or a computed `gh` (shell, which no rule
     here reads). The publisher's read is the one held whole: its step is the
-    strict mode line and the read, and nothing else. What a reusable
+    strict mode line and the read, and nothing else. Of the semver
+    baseline's attach job, the third job whose token writes to a release,
+    the checks hold what `semver-baseline` names (when it runs and what it
+    waits for, that it takes the artifact the build job uploaded, and that
+    its `gh release upload` names no `--clobber`), not its steps, its
+    runner, its environment or the words of its upload. An action is held
+    by its name, not by its commit: that each `uses` names a full commit is
+    the action pins check's (scripts/ci-action-pins.mjs), and which commit
+    it names is no check's. Of the release action's inputs this check reads
+    `files` and `working_directory`, and `trailing-platforms` reads
+    `overwrite_files`; no list holds the others, which say where an upload
+    goes and under which token. What a reusable
     workflow of this repository does is not read here. And the release
     action's patterns match dot-named files where the shell's do not: a
     dot-named archive in a publisher's directory would be uploaded and not
@@ -6154,7 +6281,10 @@ def check_archive_shape(text: str) -> list[str]:
             index for index, step in enumerate(steps) if any(_writes_archive(line) for line in step.run.splitlines())
         ]
         if len(packing) != 1:
-            violations.append(f"job `{job}` packs release archives in {len(packing)} steps; expected exactly one")
+            violations.append(
+                f"job `{job}` packs release archives in {len(packing)} steps; expected exactly one; the count reads "
+                "every line of a step's script, so a comment that names a packing command counts, and is reworded"
+            )
             continue
         step = steps[packing[0]]
         lines = step.run.splitlines()
@@ -6176,7 +6306,7 @@ def check_archive_shape(text: str) -> list[str]:
             )
         if job in MACOS_PACKING_JOBS:
             needed.append(ARCHIVE_PACK_SCRIPT)
-            if any(TAR_CREATES.search(line) for line in lines if not line.lstrip().startswith("#")):
+            if any(TAR_CREATES.search(line) for _, line in _code_lines(lines)):
                 violations.append(
                     f"job `{job}` step `{step.name}` packs with a tar command of its own on a runner that "
                     f"can be macOS; it must pack through `{ARCHIVE_PACK_SCRIPT}`"
@@ -6186,8 +6316,7 @@ def check_archive_shape(text: str) -> list[str]:
         for script in (ARCHIVE_SHAPE_SCRIPT, ARCHIVE_PACK_SCRIPT):
             if any(
                 script.split("/")[-1] in line and f"{TOOLING_CHECKOUT}/{script}" not in line
-                for line in lines
-                if not line.lstrip().startswith("#")
+                for _, line in _code_lines(lines)
             ):
                 violations.append(
                     f"job `{job}` step `{step.name}` does not run `{script}` from `{TOOLING_CHECKOUT}`, "
@@ -6212,10 +6341,12 @@ def check_archive_shape(text: str) -> list[str]:
             violations.append(
                 f"`{WINDOWS_CROSS_ACTION}` does not take `{ARCHIVE_SHAPE_SCRIPT}` from the checkout it is loaded from"
             )
-        if any(re.search(r"\bSHAPE_CHECK\+?=", line) for line in lines if not line.lstrip().startswith("#")):
+        # A name is read on every line, as in _read_environment_faults.
+        if any(re.search(r"\bSHAPE_CHECK\+?=", line) for line in lines):
             violations.append(
                 f"`{WINDOWS_CROSS_ACTION}` assigns `SHAPE_CHECK` in a script; the read runs the check the step's "
-                "`env` names, from the checkout the action is loaded from"
+                "`env` names, from the checkout the action is loaded from; the rule reads every line, a comment "
+                "included"
             )
     for path in (ARCHIVE_SHAPE_SCRIPT, ARCHIVE_PACK_SCRIPT):
         if not (REPO_ROOT / path).is_file():

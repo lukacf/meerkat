@@ -2159,6 +2159,8 @@ enum Commands {
         block_tools: Vec<String>,
 
         /// Session label (key=value, repeatable). Attached at creation for filtering.
+        /// With `--resume`, the labels named replace the session's stored labels (the
+        /// whole set, not a merge); a resume without `--label` keeps them.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label, hide_short_help = true, help_heading = "Advanced options")]
         labels: Vec<(String, String)>,
 
@@ -20694,6 +20696,19 @@ impl MobCliSessionService {
     fn new(inner: Arc<meerkat::PersistentSessionService<FactoryAgentBuilder>>) -> Self {
         Self { inner }
     }
+
+    /// The sessions of the inner list that this wrapper's list names: none.
+    /// Mob reconciliation requires live comms runtimes in-process; persisted
+    /// snapshots alone are not wire-ready. The listing kept the sessions the
+    /// inner list reported as active, and that list reported none, so it has
+    /// named no session. It names none still: the inner list's flag, which
+    /// now says that a session runs a turn, does not answer which sessions a
+    /// mob's reconciliation should be shown.
+    fn named_to_mobs(
+        _listed: Vec<meerkat_core::service::SessionSummary>,
+    ) -> Vec<meerkat_core::service::SessionSummary> {
+        Vec::new()
+    }
 }
 
 #[async_trait::async_trait]
@@ -20797,10 +20812,7 @@ impl SessionService for MobCliSessionService {
         query: SessionQuery,
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
-        // Mob reconciliation requires live comms runtimes in-process; persisted
-        // snapshots alone are not wire-ready.
-        let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(|summary| summary.is_active);
+        let mut summaries = Self::named_to_mobs(self.inner.list(SessionQuery::default()).await?);
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {
@@ -22232,6 +22244,34 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     }
 }
 
+/// The sessions `rkat session list` lists: the realm's sessions under the
+/// command's limit, offset and label filter.
+#[cfg(feature = "session-store")]
+async fn sessions_listed(
+    limit: usize,
+    offset: Option<usize>,
+    labels: Vec<(String, String)>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Vec<meerkat_core::service::SessionSummary>> {
+    let (config, _) = load_config(scope).await?;
+    let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+    let query = SessionQuery {
+        limit: Some(limit),
+        offset,
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(std::collections::BTreeMap::from_iter(labels))
+        },
+    };
+
+    let sessions = service
+        .list(query)
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}")))?;
+    Ok(sessions)
+}
+
 /// List sessions from the realm-scoped persistent backend.
 async fn list_sessions(
     limit: usize,
@@ -22246,21 +22286,7 @@ async fn list_sessions(
     }
     #[cfg(feature = "session-store")]
     {
-        let (config, _) = load_config(scope).await?;
-        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
-        let query = SessionQuery {
-            limit: Some(limit),
-            offset,
-            labels: if labels.is_empty() {
-                None
-            } else {
-                Some(std::collections::BTreeMap::from_iter(labels))
-            },
-        };
-
-        let sessions = service.list(query).await.map_err(|e| {
-            exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}"))
-        })?;
+        let sessions = sessions_listed(limit, offset, labels, scope).await?;
 
         if sessions.is_empty() {
             println!("No sessions found.");
@@ -28113,6 +28139,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "session-store")]
+    mod session_label_rows;
     #[cfg(feature = "mob")]
     mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
@@ -36552,6 +36580,54 @@ default_model = "gemma"
         }
     }
 
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
+    }
+
     #[test]
     fn test_canonical_commands_parse() {
         let session_cli =
@@ -42319,6 +42395,90 @@ default_model = "gpt-5.4"
             .await
             .unwrap();
         assert_boundary_discard_wrapper_publication(&wrapper, witness).await;
+    }
+
+    /// The CLI's persistent mob session wrapper lists no session, whatever its
+    /// inner service lists: a session the inner list names is not in the
+    /// wrapper's list.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn mob_cli_session_service_lists_no_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(store)
+            .builtins(false)
+            .shell(false);
+        let (inner, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let wrapper = MobCliSessionService::new(Arc::clone(&inner));
+        let session = Session::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session.id().clone())
+            .await
+            .unwrap();
+        let mut request = boundary_discard_wrapper_request();
+        let build = request.build.as_mut().unwrap();
+        build.resume_session = Some(session);
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        let created = wrapper.create_session(request).await.unwrap();
+
+        let inner_list = inner
+            .list(SessionQuery::default())
+            .await
+            .expect("the inner service's list");
+        assert!(
+            inner_list
+                .iter()
+                .any(|summary| summary.session_id == created.session_id),
+            "the inner service lists the session: {inner_list:?}"
+        );
+        let listed = wrapper
+            .list(SessionQuery::default())
+            .await
+            .expect("the wrapper's list");
+        assert!(
+            listed.is_empty(),
+            "the wrapper's list names no session: {listed:?}"
+        );
+    }
+
+    /// The wrapper's list names no session of the inner list, whether the
+    /// inner list says that the session runs a turn or not.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[test]
+    fn mob_cli_session_service_names_no_listed_session_running_or_not() {
+        let listed = [false, true]
+            .into_iter()
+            .map(|is_active| meerkat_core::service::SessionSummary {
+                session_id: SessionId::new(),
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                updated_at: std::time::SystemTime::UNIX_EPOCH,
+                message_count: 1,
+                total_tokens: 0,
+                is_active,
+                labels: std::collections::BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let named = MobCliSessionService::named_to_mobs(listed);
+        assert!(
+            named.is_empty(),
+            "an inner list of a session at rest and a session in a turn names none: {named:?}"
+        );
     }
 
     /// The CLI's persistent mob session wrapper forwards the cold predecessor

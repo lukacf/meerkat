@@ -12,7 +12,7 @@ use crate::blob_store::is_valid_blob_id_value;
 use crate::mob_handle_runtime::{
     assert_member_accepts_images_with_config, is_recoverable_lifecycle_cleanup_error,
     member_entry_to_json, model_routing_status_for_member, model_routing_status_for_session,
-    resolved_tools_for_member, send_message_on_mob_with_interaction,
+    resolved_tools_answer_for_member, send_message_on_mob_with_interaction,
     topology_restore_failed_peer_ids, topology_restore_warning_json,
 };
 use crate::unified_runtime::{MobEntryRef, UnifiedRuntime};
@@ -3189,10 +3189,24 @@ pub(super) async fn handle_identity_resolved_tools(
             }
             // A registered identity answers from its live session, or, when
             // Core holds it Dormant, from its tool record: the read never
-            // wakes it (`tools_source` says which).
+            // wakes it (`tools_source` says which). A status read Core could
+            // not serve refuses typed, never answering from the member plane
+            // (`registered_identity_status`, which the Console's read asks
+            // too).
             if let Some(identity_runtime) = identity_runtime
                 && let Ok(parsed) = crate::identity_first::AgentIdentity::parse(&identity)
-                && let Ok(status) = identity_runtime.status(&parsed).await
+                && let Some(status) =
+                    match crate::rpc::registered_identity_status(identity_runtime, &parsed).await {
+                        Ok(status) => status,
+                        Err(error) => {
+                            return JsonRpcResponse {
+                                jsonrpc: JSONRPC_VERSION.to_string(),
+                                id: response_id,
+                                result: None,
+                                error: Some(error),
+                            };
+                        }
+                    }
                 && let Some(session_id) = status.session_id
             {
                 match identity_runtime
@@ -3226,20 +3240,22 @@ pub(super) async fn handle_identity_resolved_tools(
                     }
                 }
             }
-            match resolved_tools_for_member(
+            // A member that is no registered identity (one spawned at
+            // runtime) answers from its live session, or, when it is not
+            // live, the typed `no_build_recorded`: it keeps no tool record.
+            // While it is not materialized its session is read from the
+            // mob's published state, with no member status read.
+            match resolved_tools_answer_for_member(
                 &mob.mob_handle(),
                 mob.mob_runtime().session_service(),
                 &identity,
             )
             .await
             {
-                Ok(snapshot) => JsonRpcResponse {
+                Ok(answer) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
-                    result: Some(crate::mob_handle_runtime::resolved_tools_answer(
-                        &snapshot,
-                        crate::mob_handle_runtime::ResolvedToolsSource::Live,
-                    )),
+                    result: Some(answer),
                     error: None,
                 },
                 Err(err) => JsonRpcResponse {
@@ -6284,6 +6300,59 @@ comms = true
         assert!(
             events.iter().all(|event| event.identity != "ops-lead"),
             "no frame may be recorded for a send refused before its door"
+        );
+
+        let _ = runtime.mob_handle().stop().await;
+        Ok(())
+    }
+
+    /// `meta/identity/resolved_tools` of a registered identity whose Core
+    /// facts cannot be read is refused with the status read's own typed,
+    /// retryable error. Its roster member is live, so the member plane
+    /// would have answered the member's live tools in the identity's place;
+    /// the failed read must never stand for "not an identity". The
+    /// Console's read decides in the same function
+    /// (`registered_identity_status`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tools_read_refuses_typed_when_a_registered_identitys_status_cannot_be_read()
+    -> Result<(), String> {
+        let (runtime, identity_rt, bridge, _runtime_id) =
+            registered_identity_beside_its_roster_member(
+                "resolved-tools-status-unreadable-test",
+                "tools-desk",
+                crate::identity_first::AgentAddressability::InternalOnly,
+            )
+            .await?;
+        // Every read of Core's member history from here on fails.
+        bridge.fail_history_reads(0, u64::MAX);
+
+        let response = handle_identity_resolved_tools(
+            &default_mob(&runtime).await,
+            Some(&identity_rt),
+            serde_json::json!(1),
+            &serde_json::json!({ "identity": "tools-desk" }),
+        )
+        .await;
+
+        assert!(
+            response.result.is_none(),
+            "the member plane may not answer in the identity's place: {response:?}"
+        );
+        let error = response
+            .error
+            .ok_or("a tools read whose identity status cannot be read must be refused")?;
+        assert_eq!(
+            error.code,
+            crate::rpc::IDENTITY_HISTORY_UNAVAILABLE_CODE,
+            "the typed, retryable history refusal: {error:?}"
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({
+                "kind": "identity_history_unavailable",
+                "identity": "tools-desk",
+                "retryable": true,
+            }))
         );
 
         let _ = runtime.mob_handle().stop().await;

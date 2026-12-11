@@ -238,6 +238,7 @@ from .generated.types import (
     WireMemberLaunchMode,
     WireMemberProgressSnapshot,
     WireMobBackendKind,
+    WireMobKickoffNotices,
     WireMobProfile,
     WireMobRuntimeMode,
     WireProjectionProvenance,
@@ -4455,7 +4456,18 @@ class MeerkatClient:
         override_profile: WireMobProfile | dict[str, Any] | None = None,
         model_override: str | None = None,
         auth_binding: WireAuthBindingRef | dict[str, str] | None = None,
+        kickoff_notices: WireMobKickoffNotices | None = None,
     ) -> MobSpawnResult:
+        """Spawn a member of a mob.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers: ``"wired_peers"`` (what a spawn that
+        leaves it ``None`` does, as before) or ``"off"``. With ``"off"`` no
+        peer is sent a kickoff notice; the first message is still recorded
+        with the membership and run once, and the member's own status holds
+        the kickoff's phase. A server older than this member refuses a
+        request that states it.
+        """
         params: dict[str, Any] = {
             "mob_id": mob_id,
             "profile": profile,
@@ -4478,6 +4490,7 @@ class MeerkatClient:
             "override_profile": override_profile,
             "model_override": model_override,
             "auth_binding": auth_binding,
+            "kickoff_notices": kickoff_notices,
         }.items():
             if value is not None:
                 params[key] = _wire_value(value)
@@ -7149,7 +7162,9 @@ class MeerkatClient:
     ) -> dict[str, Any]:
         """Declarative reconcile: converge roster to the desired spec list.
 
-        Wraps `mob/reconcile`.
+        Wraps `mob/reconcile`. A mob that does not run (stopped, completed
+        or destroyed) refuses it with an error, as it refuses a spawn, and
+        spawns or retires nothing; resume a stopped mob first.
         """
         params: dict[str, Any] = {"mob_id": mob_id, "desired": desired}
         if options is not None:

@@ -60,7 +60,10 @@ From 0.9.15 a gateway that is ready while Core holds members of its mob
 Broken says so: the result then carries `broken_members`, those members at
 that moment, each with its reason. The field is absent when there are none.
 A member whose start is owed a retry, or whose custody restore was deferred,
-is not Broken and is not in the list: read it from its member status. See
+is not Broken and is not in the list: read it from its member status. From
+0.9.23 a member whose last wake ended for a cause that clears on its own is
+named in `retrying_members`, with the kind of that end; the field is absent
+when there is none. See
 [`meta/status`](#meta%2Fstatus), which carries the same entries whenever it is
 asked.
 
@@ -712,6 +715,7 @@ holds none, the refusal is the `-32602` with
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
+| `-32063` | From 0.9.23. `meta/query_events` refused the request's cursor instead of answering it short (see [`meta/query_events`](#meta%2Fquery_events)). `event_log_history_trimmed`: rows the request could have selected were dropped after its `after_seq`, or, for a request with `require_complete` and no cursor, before the first row the log holds. `event_log_cursor_ahead`: `after_seq` is past the newest row, so the cursor is not of this log. Either way `resume_after_seq` is the cursor the next request is answered with (`null`: send none). `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in both SDKs, each an `EventLogCursorRefusedError` (`EVENT_LOG_CURSOR_REFUSED_CODE`). | `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}` |
 
 A send to an identity whose host governs its input answers its host's refusal
 as `-32603` with
@@ -1688,6 +1692,7 @@ not establish that no identities are registered.
 | `meta/find_members` | `{label_key, label_value}` | `MobMemberListEntry[]` |
 | `meta/member_status` | `{member_id}` | `MobMemberSnapshot` (deep inspection) |
 | `meta/ensure_member` | see below | worker plane: `MobMemberListEntry` or `null`; identity plane: identity receipt |
+| `meta/spawn_member` (SDK/stdin only) | `{profile, meerkat_id, initial_message?, kickoff_notices?}`, or `{module_id}` | member form: `{accepted, meerkat_id}`, a member spawned from a profile of the mob's definition, which no roster row declares; `kickoff_notices` (`wired_peers` or `off`) says whether the phases of its kickoff are told to its wired peers. Module form: `{accepted, module_id}`. See [`meta/spawn_member`](#meta%2Fspawn_member) |
 | `meta/retire_member` | `{member_id}` | acceptance acknowledgement; an identity member is released, as by `meta/retire`, and keeps its incarnation |
 | `meta/send_message` | `{member_id, message \| content, handling_mode?, member_mob_id?}` | `{accepted, member_id, session_id}`: the host's dispatch to a member. On the stdio gateway `member_mob_id` names the mob of a member that sits in a mob a member of the served mob made; the answer then carries `member_mob_id` too, and a mob no such member made is refused (`foreign_mob_target`). See [`meta/release_member`](#meta/release_member) |
 | `meta/release_member` | `{member_id, member_mob_id?, expected_session_id?}` | `{mob_id, agent_identity, release, session_id?, reporting_members, mob_kept, keep_not_recorded?}`: the host releases a plain mob member's live session; the member stays seated on its session at its generation and its next delivery wakes it. A long-term agent is refused (`release_member_long_term_agent`); see [`meta/release_member`](#meta/release_member) |
@@ -2087,6 +2092,65 @@ keyed on its comms name. To keep a member from messaging peers, use
 `read_only = true` or a per-member tool policy, not `comms = false`. On the
 identity plane the same refusal does not error the RPC: the receipt's `outcome`
 is `broken` and the reason lives in the identity's bootstrap status `error`.
+
+### `meta/spawn_member`
+
+Spawn a member of the mob. The method has two forms, told apart by their
+params, and it is served on the stdio gateway only.
+
+- With `module_id` it starts a module of the gateway's module runtime and
+  answers `{accepted, module_id}`.
+- With `profile` and `meerkat_id` it spawns a member from a profile of the
+  mob's definition and answers `{accepted, meerkat_id}`, where `meerkat_id`
+  is the member the gateway seated. This is the member form. Such a member is
+  not a long-term agent: no roster row declares it.
+
+<Accordion title="Parameters of the member form">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `profile` | `string` | yes | Profile name to build the member from |
+| `meerkat_id` | `string` | yes | The member's id; an id in a reserved namespace is refused |
+| `initial_message` | `string` | no | The member's first message |
+| `kickoff_notices` | `string` | no | `wired_peers` or `off`: whether the phases of the member's kickoff are told to its wired peers. Left out, or `null`, the request states nothing and the peers are told |
+</Accordion>
+
+`kickoff_notices` is the member form's one typed member. A value that is
+neither `wired_peers` nor `off` is refused with `-32602`
+(`Invalid params: kickoff_notices: ...`) before anything is reserved or
+spawned. The form's other members are read by name, and a member of another
+name is not read, as before: a misspelled `kickoff_notices` states nothing.
+
+With `off` the member's kickoff sends its wired peers no lifecycle notice,
+for a first message and for an autonomous member's fallback prompt alike, and
+each notice a peer is not sent is a model turn that peer does not spend. Only
+the notices are withheld: the first message is recorded and run as before,
+and the member's own status (`kickoff.phase` in `meta/member_status` and in
+the member's row of `meta/list_members`) holds the kickoff's phase. A host
+that turns the notices off and needs the kickoff's outcome reads it there.
+See [Spawning a member whose kickoff tells no
+peer](https://docs.rkat.ai/guides/comms#spawning-a-member-whose-kickoff-tells-no-peer)
+for what the peers are told otherwise, and for what a restart does with a
+first message that has not run.
+
+In the Console, a member spawned with `off` leaves no kickoff notice in its
+wired peers' conversations. The option changes nothing else that the mob
+records: the kickoff's phases are journaled for that member as for any
+other.
+
+The option is per spawn and is recorded with the member; the member's
+respawn keeps it. It is the host's: no agent-facing spawn tool takes it. It
+exists on this form only. A long-term agent's kickoff notices are sent as
+before, and so are those of a member that `meta/ensure_member` spawns:
+neither a roster row nor an `ensure_member` request carries the option. In
+the SDKs the member form is `MobHandle.spawn_profile_member(profile,
+meerkat_id, initial_message=..., kickoff_notices=...)` in Python and
+`MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+kickoffNotices })` in TypeScript. A Rust host states the option on Core's
+`SpawnMemberSpec` (`with_kickoff_notices`), which `UnifiedRuntime::spawn`
+takes as it is.
+
+A gateway of 0.9.22 or earlier does not read `kickoff_notices`: the request
+is served and the notices are sent.
 
 ### `meta/release_member`
 
@@ -4409,7 +4473,10 @@ carry `session_id`, and they carry the SAME `interaction_id` and `run_id` the
 live frames carried: meerkat persists the message identity onto committed
 transcript messages and the backfill stamps it back (null only for messages
 that predate that persistence). Identity queries and every session-bearing
-live frame can trigger backfill, and a history twin of a tool-only assistant
+live frame can trigger backfill (an identity query triggers none for a member
+that is not materialized in the gateway's process: its history is read when
+its timeline is asked for, and after its next run), and a history twin of a
+tool-only assistant
 step arrives as an `interaction_complete` with empty text, so matching by
 `interaction_id` alone does NOT separate live completions from history. Any
 consumer correlating completions MUST exclude `source.kind ==
@@ -6540,7 +6607,7 @@ recorded answer also `record_revision` and `published_at_ms`:
 |----------------|---------|
 | `live` | The member is live in this process: `tools` are its live session's visible tools, as its next model request carries them. |
 | `recorded` | The member is not materialized in this process: `tools` are those its last build on this session had, from the identity's tool record. `record_revision` increases with every record written (it counts record writes and is not the identity's `generation`), and `published_at_ms` is when this one was. The read woke nothing. |
-| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. |
+| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. A member that is no registered identity (one spawned at runtime) keeps no tool record: while it is not materialized it answers `no_build_recorded` too, with its session. |
 
 The vocabulary may grow: treat an unknown value like `no_build_recorded`
 read as "not a live list", and keep it. Every build of the member writes its
@@ -6548,6 +6615,17 @@ record, so after the member's first delivery the answer is the full list,
 also across restarts. `meta/identity/warm` builds a member and writes its
 record without a turn. An answer from a gateway that predates the field has
 no `tools_source`, and is a live read.
+
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer names the session
+the member holds and is no sign that the member is live or takes work.
+
+A registered identity whose status read fails is refused with that read's
+own error, such as `-32052` (`identity_history_unavailable`), on the Console
+and over stdio: the read never answers from the member's session in its
+place.
 
 A `live` answer is read through the member's session, which answers between
 two of its commands, and a run is one command. A member that is inside a
@@ -6671,6 +6749,12 @@ expected state after a restart, not a defect. A fleet sweep should address an
 identity before reading, and label its coverage post-address rather than
 post-restart.
 
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer is about the
+session the member holds and is no sign that the member is live.
+
 Failures carry a machine-readable discriminator so a sweep can classify an
 identity rather than only fail it:
 
@@ -6678,7 +6762,7 @@ identity rather than only fail it:
 |----------|---------|
 | `runtime_unsupported` | The session service exposes no runtime adapter. Configuration, not state. |
 | `no_current_session` | The roster reports no current session. **Covers two cases this surface cannot distinguish:** an identity materialized but never addressed (the normal state at boot), and an identity that does not exist at all. A caller must not read this as proof the identity exists. |
-| `member_lookup_failed` | The mob could not resolve the member at all. A roster failure, not a session claim. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). A roster failure, not a session claim. |
 | `session_not_held` | A session resolved **and** meerkat answered `NotFound` for it. A real defect. |
 | `upstream_read_failed` | A session resolved and the upstream read failed some other way. Diagnoses nothing. |
 | `invalid_identity` | No usable identity was supplied. |
@@ -6705,7 +6789,11 @@ Where the current session of an identity stands with each guidance the
 product gives it, such as the guidance on work orders: whether the session
 was given the text, at which version, and how; or why it has not been yet.
 The read is of the session's committed document. It wakes nothing: a member
-Core holds Dormant is answered from its stored session.
+Core holds Dormant is answered from its stored session. For a member that
+is no registered identity and is not materialized, the session is the one
+the mob's own record of its members binds it to, and such a member is
+answered the same way while the mob's shutdown is draining: the answer is no
+sign that the member is live.
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
@@ -6750,7 +6838,7 @@ Failures carry the same discriminator shape as
 |----------|---------|
 | `runtime_unsupported` | The mob's runtime has no session service. Configuration, not state. |
 | `no_current_session` | The roster reports no current session: an identity never addressed, or one that does not exist (this surface cannot tell those apart). A session that does not exist has been told nothing; its first build decides. |
-| `member_lookup_failed` | The mob could not resolve the member at all. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). |
 | `durability_unavailable` | The sessions of this runtime are not durable, so there is no committed document to read. |
 | `malformed_state` | The stored guidance state does not parse. It is never read as empty. |
 | `status_not_on_wire` | The stored guidance state parses and holds a status this build has no wire form for. The whole read is refused: the record is never answered as another status and never left out. |
@@ -9999,10 +10087,11 @@ pending record the earlier call left:
 
 `meta/respawn` and `meta/reset` do not touch the record. A record that owes
 the removal is still settled by the next `meta/compact_member` for the
-identity, by one more seat, also where the respawn or the reset already left
-the member without the threshold. In 0.9.23 nothing but that next call tries
-an owed removal: the member's next delivery does not, and a restart drops
-the record and clears only the busy refusal, not the threshold.
+identity, or by the member's next delivery that finds it without work (see
+"An owed removal at a delivery" below), by one more seat, also where the
+respawn or the reset already left the member without the threshold. A
+restart drops the record and clears only the busy refusal, not the
+threshold, and nothing tries the removal after it.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.
@@ -10161,11 +10250,85 @@ While the removal is owed the member keeps the temporary threshold: it
 compacts every third model request, and a turn on a short conversation can
 fail with "compaction is irreducible at the configured retention" (see
 [A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
-In 0.9.23 only the next `meta/compact_member` for the identity tries the
-removal again: nothing tries it at the member's next delivery, and a gateway
-restart forgets that it is owed while the threshold stays on the seat. A
-`meta/compact_member` that completes clears the threshold, and for an agent
-the host's configuration declares so does `meta/respawn`.
+The removal is tried again by the next `meta/compact_member` for the
+identity and, from 0.9.23, at the member's deliveries. A gateway restart
+forgets that it is owed while the threshold stays on the seat, and nothing
+tries it after that. A `meta/compact_member` that completes clears the
+threshold, and for an agent the host's configuration declares so does
+`meta/respawn`.
+
+**An owed removal at a delivery.** A delivery to a member whose removal is
+owed tries the removal before the delivery is admitted, and the delivery
+goes on whatever becomes of the try. Every delivery through the gateway's
+identity door is one: `meta/send`, `meta/dispatch`, a schedule's fire and a
+message typed in the Console. Only deliveries try: a wake that delivers
+nothing does not.
+
+- The removal is tried only while the member holds no work: the gateway's
+  runtime holds no accepted input for the member's session that is queued,
+  held or running, records no run as current, and holds no operation for
+  the session that has not ended, the member's own seat aside. A member
+  whose run has ended and that waits, for a job it bound a wait for or for
+  a background operation, holds work: the removal's step would end its
+  wait. A member under whose session another member is seated (a delegate,
+  a helper, a member it spawned) holds work until that member has ended. A
+  delivery that finds the member at work asks for nothing, and the removal
+  waits for a later delivery: a maintenance removal ends no run and no wait
+  that nobody chose to end. A member that keeps another member seated under
+  its session therefore keeps the threshold until the next
+  `meta/compact_member` for the identity. The runtime records a run's end
+  shortly after the run's reply, so a delivery sent the moment a reply
+  arrives can still find the member at work.
+- A delivery that fails one of the two checks every delivery is held to
+  makes no removal: the try makes them first. They are that the member
+  alias the delivery expects is the member's current one, and that the
+  registered row carries the spec digest the delivery expects. Everything
+  else that can refuse or stop a delivery comes after the try: the
+  member's wake, a governed delivery's bind, Meerkat's own admission, and
+  the delivery's later checks (a schedule's fire that its reader stops, a
+  sender from another mob that was retired meanwhile, an operator notice
+  the lane cannot carry, selected skills for an externally bound identity,
+  a Console message that expects another session). The wake, the bind, the
+  admission, the schedule's reader and the Console message's session need
+  the member the try may have replaced. A delivery refused or stopped at
+  one of those can have made the removal; the member is then left seated
+  and not awake. The two checks are made again when the delivery itself
+  takes the identity's lock: a change between the try and that moment (an
+  alias that moved) can refuse a delivery whose try was already made.
+- One delivery tries once. A governed delivery whose bind is made again
+  tries at its first bind alone.
+- The removal is the step every seat is asked through, with no threshold.
+  For an agent the host's configuration declares, the host composes the
+  seat's build first, and a build it refuses refuses the try before
+  anything changes: the member keeps its seat with the threshold, the
+  gateway logs a warning, and the next delivery tries again.
+- The delivery that makes the removal is admitted to the member's
+  successor, which is seated and not awake: the delivery wakes it and pays
+  that start, and a wake that fails refuses the delivery.
+- Only a removal that leaves the member seated throughout is made at a
+  delivery, where Meerkat seats the member's successor on its session in
+  one step. A member that step does not serve, and a member that is
+  retired with no build composed for a successor (the four kinds named
+  below), would have to be retired before its next seat is made, and a
+  seat that is then refused would refuse the delivery itself. Such a
+  member keeps the threshold until the next `meta/compact_member` for the
+  identity takes it off: the gateway logs one warning, and no later
+  delivery tries. The same holds for a member of a composition whose
+  session bridge does not say whether the member's session holds work.
+- Deliveries through the gateway to the same identity wait while a try
+  runs and find the removal settled. A `meta/compact_member` for the
+  identity that arrives during a try answers `compact_member_busy`
+  ("compaction already owns this member"); call again.
+
+A message a peer sends reaches the member without passing the gateway. It
+never tries the removal, so a member that only receives its peers' messages
+keeps the threshold until the next `meta/compact_member` for the identity.
+A run such a message starts between the try's last read of the member's
+work and Meerkat's step is ended by the step, as `meta/respawn` ends a run
+in flight. The peer that sent the message is told once, by a notice of its
+own runtime, with the typed outcome `ended_unfinished`: the member may have
+processed the message in part and will not take it up again, so whether to
+send it again is the sender's to judge.
 
 Two cases leave a member without a seat. The first is a member that was
 retired to take the threshold off and whose seat after the retire is not
@@ -10952,7 +11115,8 @@ while no capacity is free breaks no member from 0.9.22, unless the member
 owes boot work a start left it (such a member is recorded broken, as at a
 start): it is answered `-32052` (`identity_wake_retryable`), nothing of it
 was delivered, and the same delivery, sent again once a turn has ended,
-wakes the member. One member can be recorded broken after that answer: a
+wakes the member. From 0.9.23 `retrying_members` names that member until a
+wake of it ends live. One member can be recorded broken after that answer: a
 member that is wired to a member placed on another host (the section
 linked below says why). Up to 0.9.21 such a wake left the member broken,
 and its later sends in that process were refused too, also once capacity
@@ -10970,6 +11134,44 @@ warning in the gateway's log. A tracked turn then reports `failed` at once
 | `member_id` | `string` | The member's id. For a member the member list shows, the id that list names |
 | `error` | `string` | Core's reason |
 | `code` | `string?` | From 0.9.15. Core's stable refusal code, present only when the failure was a refusal that named one, at a restore or at a wake. Two families exist: a refused runtime binding carries the runtime route's error code, and the host's refusal of the member's registration carries `host_refused_registration.` followed by the refused step (`select_destination`, `select_agent_mandate`, `prepare_member_surface`, `verify_member_surface`). A gateway that installs no registration hook, the stock `rpc_gateway` included, never reports the second family. Advisory: most causes have none, and the vocabulary may grow, so tolerate a value you do not know |
+</Accordion>
+
+`retrying_members` (from 0.9.23) is present only when the last wake of a
+member ended for a cause that clears on its own and the member has not
+come up since: a session store, a runtime authority or a provider
+credential that could not be had at that moment, work still in flight on
+its session, the session limit at a delivery's wake, a wake that did not
+finish within Core's bound for it, or the host's request to prepare the
+member's build later. Such a member is not broken, and it serves nothing
+until a wake of it ends live. Core tries the wake again itself where it
+owes the member its start (a member an eager restore builds, say); a
+member that is owed none is woken by its next delivery. An entry names the
+member and the kind of that end, never the failure's text: Core's warning
+in the gateway's log, written when the wake ended, carries the cause.
+
+The entry goes when a wake of the member ends live, when the member is
+recorded broken (`broken_members` then names it) or when it is retired. A
+new process starts without it and records what its own wakes meet. Entries
+name the mob's agents (its identity entries); a member spawned for one
+task is not named. The
+`meta/init` result carries the same field under the same rule, for the
+moment the gateway became ready, and the gateway logs one warning at ready
+with the count and the names of up to 8 of them. When Core cannot list the
+entries, the result says so in `retrying_members_error` and carries no
+list: an absent field with no error means none. The SDKs' typed status
+carries both: `StatusResult.retrying_members` in Python (a list of
+`RetryingMember`, empty when the gateway names none) with
+`retrying_members_error` (`None` unless the gateway said the list is
+unknown), and `StatusResult.retryingMembers` with `retryingMembersError`
+in TypeScript (each absent unless the gateway wrote it). An entry carries
+the member's id and the kind as the gateway wrote it. An empty or absent
+list beside an error text is an unknown list, not an empty one.
+
+<Accordion title="retrying_members entries">
+| Field | Type | Description |
+|-------|------|-------------|
+| `member_id` | `string` | The member's id, as `broken_members` names it |
+| `kind` | `string` | How the member's last wake ended: `resume_gate_unavailable` (its session, the store, a runtime authority or a credential could not serve the wake then; the session limit at a delivery's wake reads so too), `wake_timed_out` (the wake did not finish within Core's bound), `build_preparation_refused` (the host asked to prepare the member's build later) or `hosting_claim_held` (reserved: no wake ends so today). The vocabulary may grow, so tolerate a value you do not know |
 </Accordion>
 
 `unreadable_identities` is present only when the mob holds agents whose
@@ -11436,9 +11638,10 @@ The method answers rows only on a host that was started with an event log.
 The SDK gateway ingests events when it is launched with
 `runtime_options.event_log` (see
 [Configuration](/reference/configuration)): `storage: "memory"` keeps the
-rows in the gateway process, with no size limit; `storage: "null"` ingests
-and drops them, so every query is answered no row. Without the option
-nothing is ingested, and the method answers the result
+newest rows in the gateway process, within a number of rows and a number of
+bytes (see **What the log keeps** below); `storage: "null"` ingests and
+drops them, so every query is answered no row. Without the option nothing is
+ingested, and the method answers the result
 `{"status": "no_event_log_configured", "events": []}`, which is not an
 error.
 
@@ -11447,7 +11650,8 @@ error.
 |-------|------|----------|-------------|
 | `mob_id` | `string` | no | The addressing id (see [Addressing a mob](#addressing-a-mob)): the mob whose rows are selected. Without it, the launch mob's rows and those of the mobs its members created. |
 | `member_id` | `string` | no | Rows of one agent. It is matched exactly against a row's `member_id`, the projected agent id, which can end in a generation suffix (for example `desk:0`). Unlike the `agent_id` of `meta/events/subscribe`, a bare alias does not match a suffixed id. |
-| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. |
+| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. A cursor of 1 or more that the log cannot serve is refused, not answered short (see **A reader behind the rows kept** and **A cursor that is not of this log** below). No cursor, and the cursor 0, are answered the rows the log holds. |
+| `require_complete` | `boolean` | no | From 0.9.23. Refuse the request, instead of answering the rows that are left, when rows of its selection were dropped before the first row the log holds (see **From the first row on** below). A gateway that does not know the key ignores it. |
 | `limit` | `integer` | no | At most this many rows, lowest `seq` first. The mob is selected before the limit cuts the answer. |
 | `since_ms` | `integer` | no | Only rows whose `timestamp_ms` is this or later. |
 | `until_ms` | `integer` | no | Only rows whose `timestamp_ms` is earlier than this. |
@@ -11496,6 +11700,79 @@ of one `session_id` between a `run_started` and the next `run_completed` or
 stream it writes one row of `event_type` `stream_truncated`; the events of
 the gap are not in the log.
 
+**What the log keeps.** From 0.9.23 the `memory` log keeps its newest rows
+within two limits: `max_events` rows (50,000 unless the launch names another
+number) and `max_bytes` bytes (67,108,864, which is 64 MiB, unless it names
+another). An append that takes the log over a limit drops its oldest rows
+until it is within both; the newest row is always kept. The bytes are
+counted as the gateway holds a row in memory, which is several times the
+row's JSON: a short text delta row of about 430 bytes of JSON counts about
+1,400. A launch with `unbounded: true` keeps every row until the gateway
+stops, as every gateway before 0.9.23 did. A request reads the rows after
+its cursor until `limit` rows match, and copies only the rows it answers:
+one that selects few rows still reads every row after its cursor, and an
+append waits while it reads. The limits bound that; `unbounded: true` does
+not. A gateway that bounds its log
+lists the feature capability `event_log_retention` in `meta/capabilities`;
+one that does not list it keeps every row, ignores `max_events`,
+`max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.
+
+**A reader behind the rows kept.** A reader that pages with `after_seq` can
+fall behind a busy log. It is told, not answered short: a request whose
+`after_seq` is 1 or more is refused with JSON-RPC `-32063` when a row it
+could have selected was dropped after its cursor. The error's `data` is
+`{"kind": "event_log_history_trimmed", "after_seq", "earliest_retained_seq",
+"latest_seq", "resume_after_seq"}`: the request's cursor, the `seq` of the
+oldest and of the newest row the log holds, and the cursor to read on with.
+The reader has lost rows. It reads on with `after_seq` set to
+`resume_after_seq`, which is one below the oldest row kept, so the answer
+starts at that row. That request is not refused again unless further rows
+were dropped in the meantime.
+
+What a request could have selected is judged by its mob, its `member_id` and
+its `event_types`: the reader of one agent is not refused because another
+agent's rows were dropped. Two judgements err towards the refusal. A request
+that names both `member_id` and `event_types` is judged by each alone, so it
+can be refused although no row of both was dropped. And the gateway
+remembers the newest dropped row of a bounded number of agents and event
+types; a request for one it no longer remembers is judged by a row at or
+after that one. A refusal can therefore come without a loss; an answer never
+hides one. A request whose `since_ms` is later than the time of every
+dropped row lost nothing and is answered.
+
+**From the first row on.** A request with no `after_seq`, or with 0, claims
+to have seen nothing: it is answered the rows the log holds, whether or not
+older rows were dropped. A reader that needs its selection whole sends
+`require_complete: true`; the request is then refused with the same `-32063`
+(`after_seq` is 0 in `data`) when rows of its selection were dropped, and
+`resume_after_seq` names where the rows kept start. Complete means every
+row this log took, the log of this gateway process: it holds no row of an
+earlier process (see **Across a restart**). A gateway from before
+0.9.23 ignores the key and keeps every row, so its answer is complete.
+
+**A cursor that is not of this log.** A request whose `after_seq` is greater
+than the `seq` of the newest row is refused with `-32063` and `data.kind`
+`event_log_cursor_ahead` (the same fields). Such a cursor was kept from
+another log, usually that of a gateway process that has since stopped. The
+reader does what it does when rows were trimmed: it reads on with
+`after_seq` set to `resume_after_seq`, which reads every row this log holds.
+While the log holds no row, `earliest_retained_seq` and `latest_seq` are 0
+and `resume_after_seq` is `null`: send no `after_seq`.
+This catches a restart only while the new log is shorter than the old
+cursor. Once the new process has logged more rows than the old cursor
+counts, the old cursor is a cursor of the new log too and is answered from
+there. To notice a restart whatever the cursor, compare `source_epoch`.
+
+**Reading usage.** A `run_completed` row's `usage` is the session's total to
+date, not the run's share (see
+[Token usage payload](/concepts/events#token-usage-payload)): read a
+session's total from its newest `run_completed` row, and do not add such
+rows up. One call's usage, with its provider and model, is on a
+`turn_completed` row. A sum over those rows needs every one of them: page
+from the first row with `require_complete: true`, keep the last `seq` as the
+cursor, and treat `-32063`, like a `stream_truncated` row of that agent, as
+rows missing from the sum.
+
 **Across a restart.** No stock gateway keeps this log durably, on
 persistent state either: after a restart the log is empty, and `seq` starts
 at 1 again. Events of before the restart cannot be read; events after it
@@ -11506,8 +11783,9 @@ process, not by `seq`.
 [Addressing a mob](#addressing-a-mob)): a request that names a mob that is
 not loaded is answered the rows kept of it and the mob stays not loaded.
 
-Invalid params are refused with JSON-RPC `-32602`; a store that fails
-answers `-32603` (`query_events failed: ...`).
+Invalid params are refused with JSON-RPC `-32602`, a `require_complete` that
+is not a boolean among them; a cursor the log cannot serve answers `-32063`;
+a store that fails answers `-32603` (`query_events failed: ...`).
 
 ---
 

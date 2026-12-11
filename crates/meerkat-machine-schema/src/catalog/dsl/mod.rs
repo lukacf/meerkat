@@ -900,6 +900,10 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
                 "StoredPublicationAdoptionDisposition",
                 &["Take", "Keep"],
             ),
+            NamedTypeBinding::string_enum(
+                "FallbackResumeAdmissionDisposition",
+                &["HoldNoCredential", "HoldNewSignInRequired", "Admit"],
+            ),
         ],
         vec![
             InputVariantId::from_trusted_catalog_literal("RestoreAuthoritySnapshot"),
@@ -912,6 +916,7 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
             InputVariantId::from_trusted_catalog_literal("ResolveOAuthLoginCredentialDisposition"),
             InputVariantId::from_trusted_catalog_literal("ResolveSourceCredentialPublication"),
             InputVariantId::from_trusted_catalog_literal("ResolveStoredPublicationAdoption"),
+            InputVariantId::from_trusted_catalog_literal("ResolveFallbackResumeAdmission"),
         ],
     )
     .with_ci_step_limit(3)

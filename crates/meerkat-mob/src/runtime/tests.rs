@@ -8049,6 +8049,11 @@ struct FaultInjectedMobEventStore {
     terminal_repair_attempted: tokio::sync::Notify,
     stall_replay: AtomicBool,
     replay_released: tokio::sync::Notify,
+    /// Armed by [`Self::fail_replays_after_a_failed_append`]: the next
+    /// append this store fails turns `fail_replays` on.
+    fail_replays_after_failed_append: AtomicBool,
+    /// While set, every `replay_all` fails.
+    fail_replays: AtomicBool,
 }
 
 /// SQLite-backed store that can faithfully model a committed append whose
@@ -8198,6 +8203,8 @@ impl FaultInjectedMobEventStore {
             terminal_repair_attempted: tokio::sync::Notify::new(),
             stall_replay: AtomicBool::new(false),
             replay_released: tokio::sync::Notify::new(),
+            fail_replays_after_failed_append: AtomicBool::new(false),
+            fail_replays: AtomicBool::new(false),
         }
     }
 
@@ -8252,6 +8259,27 @@ impl FaultInjectedMobEventStore {
     fn release_replay(&self) {
         self.stall_replay.store(false, Ordering::SeqCst);
         self.replay_released.notify_waiters();
+    }
+
+    /// From the next append this store fails (refused, or written with its
+    /// acknowledgement lost), fail every `replay_all` until
+    /// [`Self::allow_replays`]: the journal cannot be read back, so the
+    /// caller of the failed append cannot tell whether its row is durable.
+    fn fail_replays_after_a_failed_append(&self) {
+        self.fail_replays_after_failed_append
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn allow_replays(&self) {
+        self.fail_replays_after_failed_append
+            .store(false, Ordering::SeqCst);
+        self.fail_replays.store(false, Ordering::SeqCst);
+    }
+
+    fn note_failed_append(&self) {
+        if self.fail_replays_after_failed_append.load(Ordering::SeqCst) {
+            self.fail_replays.store(true, Ordering::SeqCst);
+        }
     }
 
     fn allow_clear(&self) {
@@ -8537,6 +8565,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
     async fn append(&self, event: NewMobEvent) -> Result<MobEvent, MobStoreError> {
         let kind_label = Self::kind_label(&event.kind);
         if self.append_refused(kind_label).await {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected append failure for {kind_label}"
             )));
@@ -8568,6 +8597,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
             .await
             .contains(kind_label)
         {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected lost append acknowledgement for {kind_label}"
             )));
@@ -8646,6 +8676,11 @@ impl MobEventStore for FaultInjectedMobEventStore {
                 break;
             }
             released.await;
+        }
+        if self.fail_replays.load(Ordering::SeqCst) {
+            return Err(MobStoreError::Internal(
+                "fault-injected journal read failure".to_string(),
+            ));
         }
         Ok(self.events.read().await.clone())
     }
@@ -44900,6 +44935,278 @@ async fn a_running_start_joins_a_members_stop_cleanup_in_flight_and_then_takes_i
         .expect("the revived member serves a turn");
 }
 
+/// A Running start whose restore of `name` is paused at `point`, after its
+/// take-over check found the member's registration live. A host stops the
+/// member's runtime there and the restore goes on: with the stop completed,
+/// or, `in_flight`, while the stop's cleanup is still running. The start
+/// stays Running; the member's registration is taken over once, the member
+/// is revived once, is not broken and is served, and so is its peer.
+#[cfg(feature = "runtime-adapter")]
+async fn member_stopped_during_its_startup_restore(
+    point: super::actor::StartupMemberRestorePausePoint,
+    in_flight: bool,
+    name: &str,
+) {
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let identity = AgentIdentity::from(name);
+    let peer = AgentIdentity::from(format!("{name}-peer").as_str());
+    let paused = paused_running_start(
+        &service,
+        &adapter,
+        &identity,
+        crate::MobRuntimeMode::TurnDriven,
+        std::slice::from_ref(&peer),
+    )
+    .await;
+    let (reached, release_restore) =
+        super::actor::pause_startup_member_restore_for_test(&paused.mob_id, &identity, point);
+    let builds_before = member_build_count(&service, &identity).await;
+    paused.release.send(()).expect("release the start");
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the member's restore reaches its pause")
+        .expect("the member's restore pause is armed");
+    let stopped = adapter
+        .current_session_registration_witness(&paused.session_id)
+        .await
+        .expect("the member is registered while the start restores it");
+    if in_flight {
+        service.park_exact_actor_discards();
+        let mut parked = service.parked_exact_actor_discard_entries();
+        let stop = {
+            let adapter = Arc::clone(&adapter);
+            let registration = stopped.clone();
+            tokio::spawn(async move {
+                adapter
+                    .stop_runtime_executor_until_terminal_if_current(
+                        &registration,
+                        "a host stops the member while the start restores it",
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            parked.wait_for(|entries| *entries > 0),
+        )
+        .await
+        .expect("the stop's post-stop cleanup parks")
+        .expect("the park counter stays open");
+        release_restore
+            .send(())
+            .expect("release the member's restore");
+        // The restore goes on while the stop's cleanup is still running.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        service.release_parked_exact_actor_discards();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), stop)
+                .await
+                .expect("the stop answers")
+                .expect("the stop task")
+                .expect("the stop completes"),
+            "the member's registration was current when the host stopped it"
+        );
+    } else {
+        assert!(
+            adapter
+                .stop_runtime_executor_until_terminal_if_current(
+                    &stopped,
+                    "a host stops the member while the start restores it",
+                )
+                .await
+                .expect("stop the member's runtime to terminal"),
+            "the member's registration is current when the host stops it"
+        );
+        release_restore
+            .send(())
+            .expect("release the member's restore");
+    }
+
+    // The actor answers a host's request once its start is over.
+    let asked = tokio::time::timeout(
+        Duration::from_secs(10),
+        paused.resumed.ensure_member_live(&identity),
+    )
+    .await;
+    assert_eq!(
+        paused.resumed.status().await.expect("mob status"),
+        MobState::Running,
+        "the start stays Running when one member's runtime stops during its restore; a host's \
+         request for the member answered {asked:?}"
+    );
+    match asked {
+        Ok(Ok(())) => {}
+        other => panic!("the stopped member is live again after the start: {other:?}"),
+    }
+    wait_for_member_served_again(&service, &adapter, &paused.session_id, &stopped).await;
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        1,
+        "the start takes the stopped registration over exactly once"
+    );
+    assert_eq!(
+        member_build_count(&service, &identity).await,
+        builds_before + 1,
+        "the member is revived once"
+    );
+    let revived = paused
+        .resumed
+        .member_status(&identity)
+        .await
+        .expect("member status");
+    assert_ne!(
+        revived.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the revived member is not broken: {:?}",
+        revived.error
+    );
+    paused
+        .resumed
+        .member(&identity)
+        .await
+        .expect("member handle")
+        .internal_turn("served after its runtime stopped during the start")
+        .await
+        .expect("the revived member serves a turn");
+    paused
+        .resumed
+        .member(&peer)
+        .await
+        .expect("peer handle")
+        .internal_turn("the peer is served")
+        .await
+        .expect("the member's peer serves a turn");
+}
+
+/// A host stops a member's runtime after the start's take-over check found
+/// its registration live and before the start registers the member. The
+/// stop is one the start can take over, as it does a stop that completed
+/// before the check: the mob stays Running and the member is served.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_survives_a_member_stopped_after_its_takeover_check() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+        false,
+        "stopped-after-the-takeover-check",
+    )
+    .await;
+}
+
+/// The same stop one step later: after the start registered the member's
+/// session and before it restores the member's composition delivery.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_survives_a_member_stopped_before_its_composition_restore() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::BeforeCompositionRestore,
+        false,
+        "stopped-before-the-composition-restore",
+    )
+    .await;
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup is
+/// still running when the start registers the member: the start joins that
+/// cleanup where it registers, takes the stopped registration over and
+/// serves the member, as it does for a cleanup it meets at the check.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_joins_a_stop_that_begins_after_its_takeover_check() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+        true,
+        "stopping-after-the-takeover-check",
+    )
+    .await;
+}
+
+/// The same stop in flight one step later, after the start registered the
+/// member's session.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_joins_a_stop_that_begins_before_its_composition_restore() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::BeforeCompositionRestore,
+        true,
+        "stopping-before-the-composition-restore",
+    )
+    .await;
+}
+
+/// The registration a Running start makes for a member decides on a stopped
+/// attachment's residue alone. A member whose runtime is attached and that
+/// nobody stops is registered exactly as the plain registration registers
+/// it: the same bindings' session, the registration and its attachment
+/// untouched, nothing taken over, and the start serves the member.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_starts_registration_leaves_a_live_members_registration_as_it_is() {
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let identity = AgentIdentity::from("live-at-its-restore");
+    let paused = paused_running_start(
+        &service,
+        &adapter,
+        &identity,
+        crate::MobRuntimeMode::TurnDriven,
+        &[],
+    )
+    .await;
+
+    let plain = adapter
+        .prepare_local_session_bindings(paused.session_id.clone())
+        .await
+        .expect("the plain registration registers a live member's session");
+    let answer = adapter
+        .prepare_local_session_bindings_or_take_over_stopped_residue(
+            paused.session_id.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a live member's session is registered as before");
+    let bindings = match answer {
+        meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings(bindings) => bindings,
+        other => panic!("a live registration is not taken over: {other:?}"),
+    };
+    assert_eq!(bindings.session_id(), plain.session_id());
+    assert_eq!(bindings.session_id(), &paused.session_id);
+    assert_eq!(
+        adapter
+            .current_session_registration_witness(&paused.session_id)
+            .await,
+        Some(paused.registration.clone()),
+        "the live registration is untouched"
+    );
+    assert!(
+        adapter
+            .current_executor_attachment_witness(&paused.session_id)
+            .await
+            .is_some(),
+        "the member's attachment is untouched"
+    );
+
+    paused.release.send(()).expect("release the start");
+    paused
+        .resumed
+        .member(&identity)
+        .await
+        .expect("member handle")
+        .internal_turn("served by the start")
+        .await
+        .expect("the live member serves a turn");
+    assert_eq!(
+        paused.resumed.status().await.expect("mob status"),
+        MobState::Running
+    );
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        0,
+        "nothing is taken over for a live member"
+    );
+}
+
 /// A stop cleanup that fails leaves no completed residue: the start joins
 /// it, takes nothing over, and ends in the restore's refusal as before. The
 /// mob enters Stopped, the failed stop's registration stays current, and the
@@ -44976,6 +45283,145 @@ async fn a_running_start_keeps_the_refusal_when_the_members_stop_cleanup_fails()
         builds_before,
         "nothing is revived"
     );
+}
+
+/// A host stops the member `name` while the start's restore of it is paused
+/// after its take-over check, and the stop's cleanup does not complete: it
+/// fails, or, with `never_finishes`, it stays parked. The start's
+/// registration meets the stop in flight and joins its cleanup for the
+/// bounded wait only. What it then sees is no completed stop, so it takes
+/// nothing over, the member's registration stays as the stop left it,
+/// nothing is revived, and the start ends in the restore's refusal: the
+/// answers a stop that began before the start looked gets.
+#[cfg(feature = "runtime-adapter")]
+async fn stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+    never_finishes: bool,
+    name: &str,
+) {
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let identity = AgentIdentity::from(name);
+    let paused = paused_running_start(
+        &service,
+        &adapter,
+        &identity,
+        crate::MobRuntimeMode::TurnDriven,
+        &[],
+    )
+    .await;
+    let (reached, release_restore) = super::actor::pause_startup_member_restore_for_test(
+        &paused.mob_id,
+        &identity,
+        super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+    );
+    let builds_before = member_build_count(&service, &identity).await;
+    paused.release.send(()).expect("release the start");
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the member's restore reaches its pause")
+        .expect("the member's restore pause is armed");
+    let registration = adapter
+        .current_session_registration_witness(&paused.session_id)
+        .await
+        .expect("the member is registered while the start restores it");
+    service.park_exact_actor_discards();
+    let mut parked = service.parked_exact_actor_discard_entries();
+    let stop = {
+        let adapter = Arc::clone(&adapter);
+        let registration = registration.clone();
+        tokio::spawn(async move {
+            adapter
+                .stop_runtime_executor_until_terminal_if_current(
+                    &registration,
+                    "a host stops the member while the start restores it",
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        parked.wait_for(|entries| *entries > 0),
+    )
+    .await
+    .expect("the stop's post-stop cleanup parks")
+    .expect("the park counter stays open");
+    release_restore
+        .send(())
+        .expect("release the member's restore");
+
+    let parked_stop = if never_finishes {
+        Some(stop)
+    } else {
+        // The restore goes on while the stop's cleanup is still running;
+        // then the cleanup fails.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        service.fail_next_exact_actor_discard();
+        service.release_parked_exact_actor_discards();
+        let answer = tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("the stop answers")
+            .expect("the stop task");
+        assert!(
+            answer.is_err(),
+            "the failed post-stop cleanup fails the stop: {answer:?}"
+        );
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while paused.resumed.status().await.expect("mob status") != MobState::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start ends in the restore's refusal");
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        0,
+        "a stop whose cleanup did not complete is not taken over"
+    );
+    assert_eq!(
+        adapter
+            .current_session_registration_witness(&paused.session_id)
+            .await,
+        Some(registration),
+        "the stopped member's registration stays current"
+    );
+    assert_eq!(
+        member_build_count(&service, &identity).await,
+        builds_before,
+        "nothing is revived"
+    );
+    if let Some(stop) = parked_stop {
+        service.release_parked_exact_actor_discards();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stop).await;
+    }
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup
+/// fails keeps the refusal: the start joins the cleanup, sees it fail, takes
+/// nothing over and ends in the restore's refusal.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_keeps_the_refusal_when_a_stop_after_its_takeover_check_fails_cleanup() {
+    stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+        false,
+        "cleanup-fails-after-the-check",
+    )
+    .await;
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup
+/// never finishes does not hold the start: the start joins the cleanup for
+/// the bounded wait only, takes nothing over and ends in the restore's
+/// refusal.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_does_not_wait_forever_on_a_stop_after_its_takeover_check() {
+    stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+        true,
+        "cleanup-never-finishes-after-the-check",
+    )
+    .await;
 }
 
 /// A missing-live revival does not belong to the caller that asked first.
@@ -57489,7 +57935,18 @@ async fn test_external_turn_autonomous_mode_keeps_injector_dispatch_after_kickof
         .await
         .expect("spawn autonomous lead");
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // The spawn's keep-alive kickoff runs on a detached task. Its start_turn
+    // and then its end are awaited, each within a bound, before the
+    // baselines are read: after a sleep of a fixed length the kickoff could
+    // still start behind them and be counted as a turn the send restarted.
+    wait_for_keep_alive_start_turn_count(service.as_ref(), 1).await;
+    handle
+        .wait_for_members_kickoff_complete(
+            &[AgentIdentity::from("l-idle-autonomous")],
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .expect("the kickoff completes");
     let baseline_keep_alive_turns = service.keep_alive_start_turn_call_count();
     let baseline_injects = service.inject_call_count();
 
@@ -77435,6 +77892,12 @@ struct RuntimeBackedRealCommsSessionService {
     /// ends a cancelled turn (`AgentError::Cancelled`), which the runtime
     /// realizes as a cancelled run, instead of ending as a completed turn.
     cancelled_keep_alive_turns_end_cancelled: AtomicBool,
+    /// This service applies the machine's hard cancel of one exact run to
+    /// the run it holds for the session, as the machine-owned session
+    /// service does. Off by default: the service then answers that it has
+    /// no exact-run interrupt, and a kept-session retirement of a member in
+    /// a run sticks at its quiesce step.
+    interrupts_exact_runs: AtomicBool,
     append_system_context_delay_ms: AtomicU64,
     block_runtime_turns: AtomicBool,
     fail_runtime_turns: AtomicBool,
@@ -77504,6 +77967,7 @@ impl RuntimeBackedRealCommsSessionService {
             keeps_durable_sessions: AtomicBool::new(false),
             keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool::new(false),
             cancelled_keep_alive_turns_end_cancelled: AtomicBool::new(false),
+            interrupts_exact_runs: AtomicBool::new(false),
             append_system_context_delay_ms: AtomicU64::new(0),
             block_runtime_turns: AtomicBool::new(false),
             fail_archive: AtomicBool::new(false),
@@ -77712,6 +78176,10 @@ impl RuntimeBackedRealCommsSessionService {
     fn set_cancelled_keep_alive_turns_end_cancelled(&self, enabled: bool) {
         self.cancelled_keep_alive_turns_end_cancelled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_interrupts_exact_runs(&self, enabled: bool) {
+        self.interrupts_exact_runs.store(enabled, Ordering::Relaxed);
     }
 
     async fn reset_keep_alive_notifier(&self, session_id: &SessionId) {
@@ -78479,6 +78947,29 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
         _authority: meerkat_runtime::MachineSessionControlAuthority,
     ) -> Result<(), SessionError> {
         SessionService::interrupt(self, session_id).await
+    }
+
+    async fn interrupt_run_with_machine_authority(
+        &self,
+        session_id: &SessionId,
+        expected_run_id: &meerkat_core::RunId,
+        _authority: meerkat_runtime::MachineSessionControlAuthority,
+    ) -> Result<bool, SessionError> {
+        if !self.interrupts_exact_runs.load(Ordering::Relaxed) {
+            return Err(SessionError::Unsupported(format!(
+                "exact-run interrupt for runtime-backed mob session {session_id} must be \
+                 implemented by the machine-owned session service"
+            )));
+        }
+        // Only the run this service holds for the session: a stale run is
+        // answered `false`, and the request is never widened to another.
+        if self.active_runtime_runs.read().await.get(session_id) != Some(expected_run_id) {
+            return Ok(false);
+        }
+        match SessionService::interrupt(self, session_id).await {
+            Ok(()) | Err(SessionError::NotRunning { .. }) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     async fn cancel_after_boundary_with_machine_authority(
@@ -99355,6 +99846,9 @@ fn mob_runtime_parity_field_value(
         // The fork lineage for operator instructions: the parity probes seat
         // no fork.
         "member_instruction_lineage" => Some(MobRuntimeParityExprValue::Map(BTreeMap::new())),
+        // The kind the last retryable wake of a member ended with: the
+        // parity probes end no wake retryable.
+        "member_wake_retrying" => Some(MobRuntimeParityExprValue::Map(BTreeMap::new())),
         // The members whose operation owner ended, and the members their
         // host released from their owner: the parity probes end no owner
         // and release no member.
@@ -104600,6 +105094,322 @@ async fn test_reconcile_spawns_missing_and_retires_stale() {
             .all(|f| f.stage == ReconcileStage::Spawn || f.stage == ReconcileStage::Retire),
         "ReconcileStage tags cover only Spawn and Retire"
     );
+}
+
+/// A reconcile report in one line: what a caller is told.
+fn reconcile_report_line(report: &crate::runtime::reconcile::ReconcileReport) -> String {
+    format!(
+        "desired {:?}, spawned {:?}, retained {:?}, retired {:?}, failures {:?}",
+        report.desired,
+        report
+            .spawned
+            .iter()
+            .map(|receipt| receipt.agent_identity.clone())
+            .collect::<Vec<_>>(),
+        report.retained,
+        report.retired,
+        report
+            .failures
+            .iter()
+            .map(|failure| (failure.agent_identity.clone(), failure.error.to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// A reconcile on a Stopped mob is refused, as a spawn on it is: it must not
+/// answer Ok from the sets an earlier reconcile left behind (the earlier
+/// desired members as spawn failures, the newly named one nowhere).
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_reconcile() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+
+    let running = handle
+        .reconcile(
+            vec![spec("stopped-mob-a"), spec("stopped-mob-b")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "both members spawned while running"
+    );
+    assert!(running.failures.is_empty(), "{:?}", running.failures);
+
+    handle.stop().await.expect("stop");
+
+    // The control: a spawn on the stopped mob is refused.
+    assert!(
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("stopped-mob-spawned"),
+                None,
+            )
+            .await
+            .is_err(),
+        "a spawn on a stopped mob is refused"
+    );
+
+    match handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    for kept in ["stopped-mob-a", "stopped-mob-b"] {
+        assert!(
+            listed.contains(&AgentIdentity::from(kept)),
+            "{kept} stays on the roster of the stopped mob: {listed:?}"
+        );
+    }
+
+    // What a caller does instead: resume, and the reconcile the stopped mob
+    // refused is taken.
+    handle.resume().await.expect("resume");
+    let resumed = handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("the reconcile is taken once the mob runs again");
+    let mut retired = resumed.retired.clone();
+    retired.sort();
+    assert_eq!(
+        (
+            resumed
+                .spawned
+                .iter()
+                .map(|spawned| spawned.agent_identity.to_string())
+                .collect::<Vec<_>>(),
+            retired,
+            resumed.failures.is_empty(),
+        ),
+        (
+            vec!["stopped-mob-c".to_string()],
+            vec![
+                AgentIdentity::from("stopped-mob-a"),
+                AgentIdentity::from("stopped-mob-b"),
+            ],
+            true,
+        ),
+        "{}",
+        reconcile_report_line(&resumed)
+    );
+}
+
+/// A member a running reconcile retired is not reported retired again by a
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_report_an_earlier_retire_again() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+
+    let first = handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options.clone())
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+    let second = handle
+        .reconcile(vec![spec("again-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert_eq!(
+        second.retired,
+        vec![AgentIdentity::from("again-b")],
+        "{}",
+        reconcile_report_line(&second)
+    );
+
+    handle.stop().await.expect("stop");
+
+    match handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options)
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+}
+
+/// A member whose retire failed while the mob ran is not retired by a later
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_carry_out_an_earlier_failed_retire() {
+    use crate::runtime::reconcile::{ReconcileOptions, ReconcileStage};
+    let events = Arc::new(InMemoryMobEventStore::new());
+    let definition = with_unique_mob_id(sample_definition(), "reconcile-stopped-failed-retire");
+    let (handle, _service) =
+        create_test_mob_with_events(definition, events.clone() as Arc<dyn MobEventStore>).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let kept = AgentIdentity::from("failed-retire-b");
+
+    let first = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options.clone(),
+        )
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+
+    events.fail_next_retirement_started_append_of(&kept);
+    let second = handle
+        .reconcile(vec![spec("failed-retire-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert!(
+        second.failures.iter().any(
+            |failure| failure.agent_identity == kept && failure.stage == ReconcileStage::Retire
+        ),
+        "the retire of {kept} failed while running: {}",
+        reconcile_report_line(&second)
+    );
+    let before_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        before_stop.contains(&kept),
+        "{kept} is still a member after its failed retire: {before_stop:?}"
+    );
+
+    handle.stop().await.expect("stop");
+    let after_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        after_stop.contains(&kept),
+        "{kept} is still a member of the stopped mob: {after_stop:?}"
+    );
+
+    let stopped = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options,
+        )
+        .await;
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    let told = match &stopped {
+        Err(error) => format!("refused: {error}"),
+        Ok(report) => format!("Ok: {}", reconcile_report_line(report)),
+    };
+    assert!(
+        matches!(
+            stopped,
+            Err(MobError::InvalidTransition {
+                from: MobState::Stopped,
+                to: MobState::Running,
+            })
+        ) && listed.contains(&kept),
+        "a reconcile on a stopped mob that names {kept}: {told}; roster after it: {listed:?}"
+    );
+}
+
+/// A completed mob refuses a reconcile as a stopped one does, and a
+/// destroyed mob's handle answers an error, not a report.
+#[tokio::test]
+async fn test_reconcile_on_a_completed_or_destroyed_mob_is_refused() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let running = handle
+        .reconcile(vec![spec("ended-a"), spec("ended-b")], options.clone())
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "{}",
+        reconcile_report_line(&running)
+    );
+
+    handle.complete().await.expect("complete");
+    match handle
+        .reconcile(vec![spec("ended-c")], options.clone())
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Completed,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a completed mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a completed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    handle.destroy().await.expect("destroy");
+    if let Ok(report) = handle.reconcile(vec![spec("ended-c")], options).await {
+        panic!(
+            "a reconcile on a destroyed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        );
+    }
 }
 
 #[tokio::test]

@@ -1350,15 +1350,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReconcileRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ReconcileStopped`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileCompleted`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileDestroyed`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `ObserveRuntimeReady`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7316,6 +7307,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `destroyed_mob_holds_no_member_lifecycle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `wake_retrying_members_are_dormant_or_waking`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `custody_unrestored_members_are_seated`

@@ -575,6 +575,28 @@ pub const WORKGRAPH_ERROR_CODE: i64 = -32000;
 /// with its fields.
 pub const MEMORY_QUARANTINE_REVIEW_REFUSED_CODE: i64 = -32043;
 
+/// JSON-RPC error code `meta/query_events` answers when the event log
+/// refuses the request's cursor instead of answering it short. `data.kind`
+/// says which way: `event_log_history_trimmed` (rows the query could have
+/// selected were dropped after its `after_seq`; or, for a request with
+/// `require_complete` and no cursor, rows of its selection were dropped
+/// before the first row kept) and `event_log_cursor_ahead` (`after_seq` is
+/// past the newest row: the cursor is not of this log). With either kind
+/// `data` carries `after_seq`, `earliest_retained_seq`, `latest_seq` and
+/// `resume_after_seq`, the cursor the next request is answered with (null:
+/// send none) ([`crate::unified_runtime::EventLogCursorRefusal`]). Keep in
+/// sync with `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in
+/// the Python and TypeScript SDKs.
+pub const EVENT_LOG_CURSOR_REFUSED_CODE: i64 = -32063;
+
+/// `meta/capabilities.feature_capabilities` name of a gateway that reads
+/// `max_events`, `max_bytes` and `unbounded` in `runtime_options.event_log`,
+/// answers a cursor its event log cannot serve with
+/// [`EVENT_LOG_CURSOR_REFUSED_CODE`], and reads `require_complete` on
+/// `meta/query_events`. A gateway without it ignores those keys and keeps
+/// every event.
+pub(crate) const EVENT_LOG_RETENTION_FEATURE: &str = "event_log_retention";
+
 /// The answer to [`CONSOLE_REVOKE_SESSIONS_METHOD`]: the principal, the fence
 /// (seconds since the epoch) and the earliest `iat` a token of the principal
 /// is accepted with from now on. That is the fence plus the verifier's clock
@@ -3127,6 +3149,17 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // Members whose last wake ended for a cause that clears on its
+            // own and that have not become live, broken or retired since:
+            // not broken, serving nothing yet. Core wakes such a member
+            // again itself where it owes the member its start; its next
+            // caller wakes it otherwise. Each with MobMachine's kind of
+            // that end. Present only when there is one; a list Core refused
+            // is said to be unknown, never read as empty.
+            crate::unified_runtime::http::write_retrying_members(
+                &mut result,
+                &crate::mob_handle_runtime::retrying_members_of(&mob.mob_handle()),
+            );
             // The agents whose stored record this build cannot read: Core
             // holds each name reserved and nothing acts on it. Present only
             // when there is one; a list Core refused is said to be unknown,
@@ -3626,6 +3659,19 @@ async fn handle_unified_rpc_json_inner(
                     "mob addressing feature capability refused"
                 ),
             }
+            // The gateway reads how much a declared event log keeps
+            // (`max_events`, `max_bytes`, `unbounded`) and refuses a cursor
+            // the log cannot serve. A client that declared a limit checks
+            // for this: a gateway without it ignores the keys and keeps
+            // every event.
+            match crate::live_contracts::FeatureCapability::new(EVENT_LOG_RETENTION_FEATURE) {
+                Ok(capability) => feature_capabilities.push(capability),
+                Err(error) => tracing::error!(
+                    error,
+                    name = EVENT_LOG_RETENTION_FEATURE,
+                    "event log retention feature capability refused"
+                ),
+            }
             // The gateway serves work orders for this mob (it has a
             // WorkGraph), and says whether its launch carries the applied
             // exchange declaration. A client checks for the first before it
@@ -3883,7 +3929,22 @@ async fn handle_unified_rpc_json_inner(
                     meerkat_id,
                 )
                 .await;
-                if let Err(message) = raw_target_validation.as_ref() {
+                // The member form's one typed option. It is read before
+                // anything is reserved or spawned: a value outside its two is
+                // refused, and nothing happens.
+                let kickoff_notices = spawn_member_kickoff_notices(&request.params);
+                if let Err(message) = kickoff_notices.as_ref() {
+                    JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: format!("Invalid params: {message}"),
+                            data: None,
+                        }),
+                    }
+                } else if let Err(message) = raw_target_validation.as_ref() {
                     JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
@@ -3928,7 +3989,7 @@ async fn handle_unified_rpc_json_inner(
                                 .or_else(|| raw_target_validation.as_ref().ok().cloned())
                                 .unwrap_or_else(|| meerkat_id.trim().to_string());
                             // Mob agent spawn: {"profile": "default", "meerkat_id": "agent-1"}
-                            let spec = meerkat_mob::SpawnMemberSpec::from_wire(
+                            let mut spec = meerkat_mob::SpawnMemberSpec::from_wire(
                                 profile.to_string(),
                                 member_id.clone(),
                                 request
@@ -3939,6 +4000,9 @@ async fn handle_unified_rpc_json_inner(
                                 None,
                                 None,
                             );
+                            if let Ok(Some(kickoff_notices)) = kickoff_notices {
+                                spec = spec.with_kickoff_notices(kickoff_notices);
+                            }
                             let spawn_result = Box::pin(mob.spawn(spec)).await;
                             drop(compatibility_reservation);
                             match spawn_result {
@@ -4261,8 +4325,33 @@ async fn handle_unified_rpc_json_inner(
             let event_mob = event_mob_of(runtime, stored_mob.as_ref()).await;
             query.mob_id = stored_mob.as_ref().map(ToString::to_string);
             query.mob_incarnation = event_mob.as_ref().and_then(|mob| mob.incarnation);
+            // `require_complete` is the request's own key, beside the
+            // query's: a request with no cursor that needs its selection
+            // from the first row on asks to be refused when the start is
+            // gone. A gateway that does not know the key ignores it, and
+            // keeps every event, so its answer is complete.
+            let require_complete = match request.params.get("require_complete") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(require_complete)) => *require_complete,
+                Some(_) => {
+                    return serde_json::to_string(&JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: "Invalid params: require_complete must be a boolean"
+                                .to_string(),
+                            data: None,
+                        }),
+                    })
+                    .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
+                }
+            };
+            let options = crate::unified_runtime::EventQueryOptions::new()
+                .with_require_complete(require_complete);
             match runtime.event_log_store() {
-                Some(store) => match store.query(query).await {
+                Some(store) => match store.query_with_options(query, options).await {
                     Ok(mut events) => {
                         events.retain(|event| {
                             row_is_of_the_selection(
@@ -4278,16 +4367,39 @@ async fn handle_unified_rpc_json_inner(
                             error: None,
                         }
                     }
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32603,
-                            message: format!("query_events failed: {err}"),
-                            data: None,
-                        }),
-                    },
+                    Err(err) => {
+                        // A store that cannot serve the request's cursor
+                        // says so with a typed refusal: the reader is told
+                        // where the log stands, not answered short.
+                        let error = match err
+                            .downcast_ref::<crate::unified_runtime::EventLogCursorRefusal>()
+                        {
+                            Some(refusal) => JsonRpcError {
+                                code: EVENT_LOG_CURSOR_REFUSED_CODE,
+                                message: refusal.to_string(),
+                                // `resume_after_seq` is the cursor the next
+                                // request is answered with; null: none.
+                                data: Some(serde_json::json!({
+                                    "kind": refusal.kind().as_str(),
+                                    "after_seq": refusal.after_seq(),
+                                    "earliest_retained_seq": refusal.earliest_retained_seq(),
+                                    "latest_seq": refusal.latest_seq(),
+                                    "resume_after_seq": refusal.resume_after_seq(),
+                                })),
+                            },
+                            None => JsonRpcError {
+                                code: -32603,
+                                message: format!("query_events failed: {err}"),
+                                data: None,
+                            },
+                        };
+                        JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(error),
+                        }
+                    }
                 },
                 None => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
@@ -9703,6 +9815,24 @@ pub(crate) fn identity_json_rpc_error(
     }
 }
 
+/// The status of `identity` where it is a registered identity, for a read
+/// that answers a member that is no registered identity from the member
+/// plane. `None` for an unknown identity: the read falls through to the
+/// member plane. Every other failure of the status read is that read's own
+/// error: the read is refused with it, and never answers from the member
+/// plane in the identity's place. The Console's and the stdio gateway's
+/// `meta/identity/resolved_tools` both decide here.
+pub(crate) async fn registered_identity_status(
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    identity: &crate::identity_first::AgentIdentity,
+) -> Result<Option<crate::identity_first::IdentityStatus>, JsonRpcError> {
+    match identity_runtime.status(identity).await {
+        Ok(status) => Ok(Some(status)),
+        Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => Ok(None),
+        Err(err) => Err(identity_json_rpc_error(&err)),
+    }
+}
+
 /// The JSON-RPC error a keyed `meta/send` answers a refusal of the identity
 /// runtime with. A notice for an identity whose session this host does not
 /// serve (externally bound, or placed on another host) is a notice the keyed
@@ -10147,6 +10277,25 @@ pub(crate) fn row_is_of_the_selection(
     mob.is_none_or(|mob| mob.incarnation.is_some())
         && row_mob == mob.map(|mob| &mob.mob_id)
         && row_incarnation == mob.and_then(|mob| mob.incarnation)
+}
+
+/// The one typed option of `meta/spawn_member`'s member form: whether the
+/// phases of the spawned member's kickoff are told to its wired peers
+/// (`kickoff_notices`: `"wired_peers"` or `"off"`). A request that does not
+/// state it, or states `null`, states nothing, and the member tells its
+/// peers as before. Any other value is refused. The form's other members
+/// are read by name as before, and a member of another name is still
+/// ignored.
+fn spawn_member_kickoff_notices(
+    params: &Value,
+) -> Result<Option<meerkat_mob::KickoffNotices>, String> {
+    match params.get("kickoff_notices") {
+        None => Ok(None),
+        Some(stated) => {
+            serde_json::from_value::<Option<meerkat_mob::KickoffNotices>>(stated.clone())
+                .map_err(|error| format!("kickoff_notices: {error}"))
+        }
+    }
 }
 
 fn serialize_response(response: &JsonRpcResponse) -> String {
@@ -19356,6 +19505,68 @@ comms = true
             ),
             (true, Ok(()), vec![encoded.clone()]),
             "(generated alias refused, encoded id reconciled, roster rows); refusal: {refused:?}"
+        );
+
+        runtime.shutdown().await;
+        Ok(())
+    }
+
+    /// A reconcile the stopped mob refuses leaves the baseline of the last
+    /// reconcile the mob took: the refused list is not recorded. After a
+    /// resume the same list is taken and becomes the baseline.
+    #[tokio::test]
+    async fn reconcile_refused_by_a_stopped_mob_keeps_the_last_baseline()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temp_dir = tempfile::tempdir()?;
+        let runtime =
+            alias_rule_test_runtime(&temp_dir, "rpc-reconcile-stopped-baseline-test").await?;
+        let worker = |identity: &str| {
+            SpawnMemberSpec::from_wire("worker".to_string(), identity.to_string(), None, None, None)
+        };
+        let baseline = |specs: Vec<SpawnMemberSpec>| {
+            specs
+                .into_iter()
+                .map(|spec| spec.identity.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let taken = runtime
+            .reconcile(vec![worker("baseline-kept")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        runtime.mob_handle().stop().await?;
+        let refused = runtime
+            .reconcile(vec![worker("baseline-refused")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recorded = baseline(runtime.mob_runtime().baseline_member_specs().await);
+        assert_eq!(
+            (
+                taken,
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("Stopped -> Running")),
+                recorded
+            ),
+            (Ok(()), true, vec!["baseline-kept".to_string()]),
+            "(running reconcile, stopped reconcile refused, baseline); refusal: {refused:?}"
+        );
+
+        // What a host does instead: resume, and the refused list is taken
+        // and becomes the baseline.
+        runtime.mob_handle().resume().await?;
+        let resumed = runtime
+            .reconcile(vec![worker("baseline-refused")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recorded = baseline(runtime.mob_runtime().baseline_member_specs().await);
+        assert_eq!(
+            (resumed, recorded),
+            (Ok(()), vec!["baseline-refused".to_string()]),
+            "(reconcile after the resume, baseline)"
         );
 
         runtime.shutdown().await;

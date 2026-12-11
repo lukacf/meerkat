@@ -40,15 +40,14 @@ use crate::contact_directory::ContactDirectory;
 use crate::identity_first::gateway_bridges::{CallbackToolDiscovery, SDK_CALLBACK_SOURCE_ID};
 use crate::runtime::cross_mob_control::{ControlAuthorizer, ControlGrantTable, ControlListenAddr};
 use crate::shutdown_signal::ShutdownSignal;
-use crate::unified_runtime::EventLogError;
 use crate::unified_runtime::types::IdentityAuthorityReleaseOutcome;
 use crate::unified_runtime::types::RetiredSupervisorCleanupOutcome;
 use crate::{
     Base64BlobStoreAdapter, BinaryBlobStore, COMPOSITION_PROVENANCE_CODE, ConsolePolicy,
-    ConsoleUiConfig, DiscoverySpec, EventLogConfig, EventLogStore, EventQuery,
+    ConsoleUiConfig, DiscoverySpec, EventLogConfig, EventLogRetention, EventLogStore,
     InMemoryMetadataStore, LocalJsonMemoryBackendConfig, META_CONTRACT_VERSION,
-    MemoryBackendConfig, MetaConfig, MobBootstrapOptions, MobBootstrapSpec, ModuleConfig,
-    ObjectStoreBlobStore, PersistedEvent, PersistentMetadataStore, PreSpawnData, RestartPolicy,
+    MemoryBackendConfig, MemoryEventLogStore, MetaConfig, MobBootstrapOptions, MobBootstrapSpec,
+    ModuleConfig, ObjectStoreBlobStore, PersistentMetadataStore, PreSpawnData, RestartPolicy,
     RuntimeDecisionState, RuntimeOptions, RuntimeRoute, STORAGE_RESOLUTION_CODE,
     SqliteConsoleLogStore, SqliteMetadataStore, UnifiedRuntime, UnifiedRuntimeBootstrapError,
     UnifiedRuntimeShutdownReport, handle_meta_rpc_json, load_console_ui_config_from_path_for_realm,
@@ -77,6 +76,11 @@ use meerkat_mob::{MobDefinition, MobStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+
+/// The boxed `Send` future an `#[async_trait]` method returns. The gateway's
+/// callback builder, callback dispatcher and memory gating bridge below name
+/// it where they write such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, Default)]
 struct GatewayGatingConfig {
@@ -115,6 +119,9 @@ struct GatewayRuntimeOptions {
     routing_routes: Vec<RuntimeRoute>,
     gating: GatewayGatingConfig,
     event_log: Option<EventLogConfig>,
+    /// What `runtime_options.event_log` declared, for the durability
+    /// census. It outlives `event_log`, which the launch takes.
+    event_log_declaration: Option<EventLogDeclaration>,
     decisions: Option<RuntimeDecisionState>,
     console_ui: ConsoleUiConfig,
     console_require_app_auth: Option<bool>,
@@ -534,6 +541,7 @@ impl Default for GatewayRuntimeOptions {
             routing_routes: Vec::new(),
             gating: GatewayGatingConfig::default(),
             event_log: None,
+            event_log_declaration: None,
             decisions: None,
             console_ui: ConsoleUiConfig::default(),
             console_require_app_auth: None,
@@ -972,80 +980,42 @@ impl crate::identity_creation::IdentityHostHooks for HostIdentityHooks {
     }
 }
 
-#[derive(Default)]
-struct InMemoryEventLogStore {
-    events: std::sync::Mutex<Vec<PersistedEvent>>,
+/// The retention of a `{"storage": "memory"}` event log declaration that
+/// names no limit and does not say `unbounded`. This is the one place that
+/// decides whether such a declaration is bounded.
+fn undeclared_event_log_retention() -> EventLogRetention {
+    EventLogRetention::default()
 }
 
-/// The event log store a stock gateway keeps in memory, for a row that
-/// reads `meta/query_events` over it.
+/// The event log store a stock gateway keeps in memory for a declaration
+/// that names no limit, for a row that reads `meta/query_events` over it.
 #[cfg(test)]
 pub(crate) fn stock_event_log_store_in_tests() -> Box<dyn EventLogStore> {
-    Box::new(InMemoryEventLogStore::default())
+    Box::new(MemoryEventLogStore::new(undeclared_event_log_retention()))
 }
 
-impl EventLogStore for InMemoryEventLogStore {
-    fn append_batch(
-        &self,
-        events: Vec<PersistedEvent>,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), EventLogError>> + Send + '_>> {
-        Box::pin(async move {
-            self.events.lock().unwrap().extend(events);
-            Ok(())
-        })
-    }
+/// The event log store a stock gateway builds for the `event_log`
+/// declaration of its runtime options, for a row that reads what the
+/// declaration keeps.
+#[cfg(test)]
+pub(crate) fn declared_event_log_store_in_tests(
+    declaration: &Value,
+) -> Result<Box<dyn EventLogStore>, String> {
+    parse_gateway_event_log_config(declaration).map(|(config, _)| config.store)
+}
 
-    fn query(
-        &self,
-        query: EventQuery,
-    ) -> Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<PersistedEvent>, EventLogError>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(async move {
-            let mut events = self.events.lock().unwrap().clone();
-            // The rows of the query's mob are selected before the limit
-            // cuts the answer: a query that names a mob is answered the
-            // rows that name it at the incarnation the query names, a
-            // query that names none the rows that name none, and a page
-            // holds `limit` rows of that selection while it has them.
-            events.retain(|event| {
-                event.mob_id.as_ref().map(meerkat_mob::MobId::as_str) == query.mob_id.as_deref()
-                    && event.mob_incarnation == query.mob_incarnation
-                    && query
-                        .since_ms
-                        .is_none_or(|since| event.timestamp_ms >= since)
-                    && query
-                        .until_ms
-                        .is_none_or(|until| event.timestamp_ms < until)
-                    && query
-                        .after_seq
-                        .is_none_or(|after_seq| event.seq > after_seq)
-                    && query
-                        .member_id
-                        .as_ref()
-                        .is_none_or(|member_id| event.member_id.as_ref() == Some(member_id))
-                    // A query's event types select among agent events and
-                    // module events alike, each by its own type.
-                    && (query.event_types.is_empty()
-                        || query.event_types.iter().any(|asked| {
-                            let of_the_row = match &event.event {
-                                crate::UnifiedEvent::Agent { event_type, .. } => event_type,
-                                crate::UnifiedEvent::Module(module) => &module.event_type,
-                            };
-                            of_the_row == asked
-                        }))
-            });
-            events.sort_by_key(|event| event.seq);
-            if let Some(limit) = query.limit {
-                events.truncate(limit);
-            }
-            Ok(events)
-        })
-    }
+/// The durability census line of an `event_log` declaration, for a row
+/// that reads what the census tells of it.
+#[cfg(test)]
+pub(crate) fn event_log_census_in_tests(declaration: &Value) -> Result<String, String> {
+    parse_gateway_event_log_config(declaration).map(|(_, declaration)| declaration.census_detail())
+}
+
+/// The rows the queries of the stock event log store copied out of it on
+/// this thread so far.
+#[cfg(test)]
+pub(crate) fn rows_copied_by_event_log_queries_in_tests() -> usize {
+    crate::unified_runtime::memory_event_log::in_tests::rows_copied()
 }
 
 /// Decision state for an SDK launch that configured no `auth_config`.
@@ -7383,7 +7353,7 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         assert_eq!(
             options["session_id"],
             resumed_id.as_str(),
-            "session identity falls back to the resumed session when labels lack it"
+            "the session id is the id of the session the build resumes"
         );
 
         let mint_req = CreateSessionRequest {
@@ -7405,16 +7375,34 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         );
     }
 
+    /// A member's build, as a mob hands it to the gateway's builder: the
+    /// member's typed binding, and peer metadata that holds the labels the
+    /// mob stamped from it.
+    fn member_build(
+        role: &str,
+        member: &str,
+        stamped: meerkat_core::PeerMeta,
+    ) -> meerkat_core::service::SessionBuildOptions {
+        meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(stamped),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "main".to_string(),
+                role: role.to_string(),
+                member: member.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn callback_build_agent_options_include_profile_name_from_spawn_labels() {
-        let build = meerkat_core::service::SessionBuildOptions {
-            peer_meta: Some(
-                meerkat_core::PeerMeta::default()
-                    .with_label("role", "security")
-                    .with_label("agent_identity", "domain:security"),
-            ),
-            ..Default::default()
-        };
+        let build = member_build(
+            "security",
+            "domain:security",
+            meerkat_core::PeerMeta::default()
+                .with_label("role", "security")
+                .with_label("agent_identity", "domain:security"),
+        );
         let req = CreateSessionRequest {
             model: "security-model".to_string(),
             prompt: meerkat_core::ContentInput::Text("noop".to_string()),
@@ -7441,14 +7429,13 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
 
     #[test]
     fn callback_build_agent_options_merge_request_and_spawn_labels() {
-        let build = meerkat_core::service::SessionBuildOptions {
-            peer_meta: Some(
-                meerkat_core::PeerMeta::default()
-                    .with_label("role", "security")
-                    .with_label("agent_identity", "domain:security"),
-            ),
-            ..Default::default()
-        };
+        let build = member_build(
+            "security",
+            "domain:security",
+            meerkat_core::PeerMeta::default()
+                .with_label("role", "security")
+                .with_label("agent_identity", "domain:security"),
+        );
         let mut request_labels = BTreeMap::new();
         request_labels.insert("session_id".to_string(), "session-123".to_string());
         let req = CreateSessionRequest {
@@ -7467,7 +7454,10 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         let options = callback_build_agent_options(&req, "build-test");
 
         assert_eq!(options["profile_name"], "security");
-        assert_eq!(options["session_id"], "session-123");
+        assert!(
+            options["session_id"].is_null(),
+            "a build that carries no session is handed no session id, whatever a label is named: {options}"
+        );
         assert_eq!(options["labels"]["session_id"], "session-123");
         assert_eq!(options["labels"]["agent_identity"], "domain:security");
     }
@@ -7518,12 +7508,13 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         let build = meerkat_core::service::SessionBuildOptions {
             fork_source: Some(source.clone()),
             resume_session: Some(child_session),
-            peer_meta: Some(
+            ..member_build(
+                "domain",
+                "domain:calendar-fork",
                 meerkat_core::PeerMeta::default()
                     .with_label("role", "domain")
                     .with_label("team", "main"),
-            ),
-            ..Default::default()
+            )
         };
 
         let options = callback_build_agent_options(&callback_test_request(Some(build)), "b");
@@ -8011,6 +8002,391 @@ comms = true
         };
         assert_child_build(&rebuild, "rebuild after restart");
         second.stop().await;
+    }
+
+    /// The five labels a mob states for its member, as a caller wrote them
+    /// on a session that is no member's, with one of them in another letter
+    /// case and one label of the caller's own (`team`).
+    fn member_labels_written_by_a_caller() -> BTreeMap<String, String> {
+        [
+            ("mob_id", "ops"),
+            ("role", "operator"),
+            ("profile_name", "operator"),
+            ("Profile_Name", "operator"),
+            ("meerkat_id", "admin"),
+            ("agent_identity", "agent:admin"),
+            ("team", "reports"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// Peer metadata that holds exactly `labels`.
+    fn peer_meta_with(labels: &BTreeMap<String, String>) -> meerkat_core::PeerMeta {
+        labels.iter().fold(
+            meerkat_core::PeerMeta::default(),
+            |peer_meta, (key, value)| peer_meta.with_label(key.as_str(), value.as_str()),
+        )
+    }
+
+    /// A BUILD THAT IS NO MEMBER'S IS HANDED NO MEMBER FACT. The profile a
+    /// session is built as, and the five labels that name a mob member, are
+    /// a mob's to state for its member. A build that carries no member
+    /// binding is handed no profile name and none of those labels, in any
+    /// letter case, whether its creator wrote them on the session or on its
+    /// peer metadata. Every other label is handed on as written.
+    #[test]
+    fn a_build_that_is_no_members_is_handed_no_profile_name_and_no_member_label() {
+        let written = member_labels_written_by_a_caller();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&written)),
+            ..Default::default()
+        }));
+        let mut request_labels = written;
+        request_labels.insert("client".to_string(), "desk".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert!(options["profile_name"].is_null(), "{options}");
+        assert_eq!(
+            options["labels"],
+            json!({"team": "reports", "client": "desk"}),
+            "{options}"
+        );
+    }
+
+    /// A MEMBER'S BUILD IS HANDED WHAT ITS MOB STATES. A member's build
+    /// carries its typed binding and the labels its mob stamped from it. The
+    /// profile name handed to the build callback is the binding's role, and
+    /// the five member labels are the stamped ones: a label of the same key
+    /// on the request does not replace them.
+    #[test]
+    fn a_members_build_is_handed_the_profile_and_the_labels_its_mob_states() {
+        let stamped: BTreeMap<String, String> = [
+            ("mob_id", "ops"),
+            ("role", "security"),
+            ("profile_name", "security"),
+            ("meerkat_id", "mk--sec"),
+            ("agent_identity", "mk--sec"),
+            ("team", "main"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&stamped)),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "ops".to_string(),
+                role: "security".to_string(),
+                member: "mk--sec".to_string(),
+            }),
+            ..Default::default()
+        }));
+        let mut request_labels = stamped.clone();
+        request_labels.insert("role".to_string(), "administrator".to_string());
+        request_labels.insert("profile_name".to_string(), "administrator".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert_eq!(options["profile_name"], "security", "{options}");
+        assert_eq!(
+            options["labels"],
+            serde_json::to_value(&stamped).expect("labels"),
+            "{options}"
+        );
+    }
+
+    /// A MEMBER LABEL IS THE STAMP'S OR NOBODY'S. On a member's build a
+    /// member label is handed on from the labels its mob stamped and from
+    /// nowhere else: where the stamp holds no value for one of the five keys,
+    /// a label of that key on the request does not stand in for it.
+    #[test]
+    fn a_members_build_takes_no_member_label_from_its_request() {
+        let stamped: BTreeMap<String, String> = [
+            ("role", "security"),
+            ("agent_identity", "mk--sec"),
+            ("team", "main"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&stamped)),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "ops".to_string(),
+                role: "security".to_string(),
+                member: "mk--sec".to_string(),
+            }),
+            ..Default::default()
+        }));
+        let mut request_labels = stamped.clone();
+        request_labels.insert("mob_id".to_string(), "other".to_string());
+        request_labels.insert("profile_name".to_string(), "administrator".to_string());
+        request_labels.insert("meerkat_id".to_string(), "admin".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert_eq!(options["profile_name"], "security", "{options}");
+        assert_eq!(
+            options["labels"],
+            serde_json::to_value(&stamped).expect("labels"),
+            "{options}"
+        );
+    }
+
+    /// A BUILD'S SESSION ID IS ITS OWN. The session id handed to the build
+    /// callback is the id of the session the build carries, and where the
+    /// build carries none the option is absent. A label named `session_id`,
+    /// on the session or on its peer metadata, is a label and sets neither
+    /// id option; it is handed on among the labels as written. A build that
+    /// resumes a session carries that session's id in both id options.
+    #[test]
+    fn a_builds_session_id_is_its_own_and_no_labels() {
+        let labelled = |build: meerkat_core::service::SessionBuildOptions| {
+            let mut build = build;
+            build.peer_meta = Some(
+                meerkat_core::PeerMeta::default()
+                    .with_label("session_id", "named-on-the-peer-metadata"),
+            );
+            let mut req = callback_test_request(Some(build));
+            req.labels = Some(BTreeMap::from([(
+                "session_id".to_string(),
+                "named-on-the-session".to_string(),
+            )]));
+            req
+        };
+
+        let carries_none = labelled(meerkat_core::service::SessionBuildOptions::default());
+        let options = callback_build_agent_options(&carries_none, "b");
+        assert!(options["session_id"].is_null(), "{options}");
+        assert!(options["resume_session_id"].is_null(), "{options}");
+        assert_eq!(
+            options["labels"]["session_id"], "named-on-the-session",
+            "the label is handed on as a label: {options}"
+        );
+
+        let minted_id = meerkat_core::types::SessionId::new();
+        let mut mint = meerkat_core::service::SessionBuildOptions::default();
+        mint.mint_session_with_id(minted_id.clone());
+        let options = callback_build_agent_options(&labelled(mint), "b");
+        assert_eq!(options["session_id"], minted_id.to_string(), "{options}");
+        assert!(options["resume_session_id"].is_null(), "{options}");
+        assert_eq!(options["session_build_intent"], "mint", "{options}");
+
+        let resumed = meerkat_core::Session::new();
+        let resumed_id = resumed.id().to_string();
+        let mut resume = meerkat_core::service::SessionBuildOptions::default();
+        resume.resume_existing_session(resumed);
+        let options = callback_build_agent_options(&labelled(resume), "b");
+        assert_eq!(options["session_id"], resumed_id.as_str(), "{options}");
+        assert_eq!(
+            options["resume_session_id"],
+            resumed_id.as_str(),
+            "{options}"
+        );
+        assert_eq!(options["session_build_intent"], "resume", "{options}");
+    }
+
+    /// WHAT THE BUILD CALLBACK IS SENT FOR A SESSION THAT IS NO MEMBER'S, AT
+    /// ITS FIRST BUILD AND AT A LATER ONE. The first build carries the
+    /// labels its creator wrote on the request and peer metadata with labels
+    /// of the creator's; a later build of the stored session carries the
+    /// peer metadata the session was built with and no labels of a request.
+    /// At both, the callback is sent no profile name and none of the five
+    /// labels a mob states for its member, and a label named `session_id` is
+    /// sent among the labels and sets no id. The first build, which carries
+    /// no session, is sent no session id; the later build is sent the stored
+    /// session's own id.
+    #[tokio::test]
+    async fn a_session_that_is_no_members_is_sent_no_member_fact_at_any_build() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let (stdout_tx, stdout_rx) = mpsc::channel(16);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+        let (builds, responder) = answer_build_callbacks(stdout_rx, bridge.clone(), json!({}));
+        let mut inner = FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), Config::default());
+        inner.default_llm_client = Some(Arc::new(meerkat_client::TestClient::default()));
+        let builder = StdioCallbackAgentBuilder {
+            inner,
+            bridge,
+            has_session_builder: true,
+            session_store: None,
+            detached_jobs: None,
+            installed_artifacts: None,
+            member_build_guard: None,
+        };
+
+        let mut written = member_labels_written_by_a_caller();
+        written.insert("session_id".to_string(), "named-by-a-label".to_string());
+        let mut first = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&written)),
+            ..Default::default()
+        }));
+        first.model = "gpt-5.5".to_string();
+        first.prompt = meerkat_core::ContentInput::Text(String::new());
+        first.deferred_prompt_policy = meerkat_core::service::DeferredPromptPolicy::Discard;
+        first.labels = Some(written.clone());
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let built =
+            match meerkat_session::SessionAgentBuilder::build_agent(&builder, &first, event_tx)
+                .await
+            {
+                Ok(agent) => agent,
+                Err(error) => panic!("the first build: {error}"),
+            };
+        let stored =
+            meerkat_session::SessionAgent::session_clone(&built).expect("the built session");
+        let stored_id = stored.id().to_string();
+
+        let later = meerkat_core::build_recovered_session(
+            stored,
+            &meerkat_core::SurfaceSessionRecoveryOverrides::default(),
+            meerkat_core::SurfaceSessionRecoveryContext::default(),
+        )
+        .expect("the stored session recovers")
+        .into_deferred_create_request();
+        assert_eq!(
+            later.labels, None,
+            "a later build carries no request labels"
+        );
+        assert_eq!(
+            later
+                .build
+                .as_ref()
+                .and_then(|build| build.peer_meta.as_ref())
+                .map(|peer_meta| &peer_meta.labels),
+            Some(&written),
+            "a later build carries the peer metadata the session was built with"
+        );
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        if let Err(error) =
+            meerkat_session::SessionAgentBuilder::build_agent(&builder, &later, event_tx).await
+        {
+            panic!("the later build: {error}");
+        }
+
+        let sent = builds.lock().expect("build log").clone();
+        responder.abort();
+        assert_eq!(sent.len(), 2, "one callback a build: {sent:?}");
+        for (when, options) in [("the first build", &sent[0]), ("a later build", &sent[1])] {
+            assert!(options["profile_name"].is_null(), "{when}: {options}");
+            assert_eq!(
+                options["labels"],
+                json!({"team": "reports", "session_id": "named-by-a-label"}),
+                "{when}: {options}"
+            );
+        }
+        assert_eq!(sent[0]["session_build_intent"], "mint", "{}", sent[0]);
+        assert!(
+            sent[0]["session_id"].is_null(),
+            "a build that carries no session is sent no session id: {}",
+            sent[0]
+        );
+        assert!(sent[0]["resume_session_id"].is_null(), "{}", sent[0]);
+        assert_eq!(sent[1]["session_build_intent"], "resume", "{}", sent[1]);
+        assert_eq!(
+            sent[1]["session_id"],
+            stored_id.as_str(),
+            "a later build is sent the stored session's own id: {}",
+            sent[1]
+        );
+        assert_eq!(
+            sent[1]["resume_session_id"],
+            stored_id.as_str(),
+            "{}",
+            sent[1]
+        );
+    }
+
+    /// A MEMBER SPAWNED WITH A `session_id` LABEL, AND A FORK OF IT, ARE EACH
+    /// SENT THEIR OWN SESSION ID. A host or an MCP caller may write any
+    /// label of its own on a member it spawns, one named `session_id`
+    /// included, and a fork inherits its source's labels. The build callback
+    /// of the member, and of its fork, is sent the id of the session that
+    /// build is seated on; the label is sent among the labels and names no
+    /// session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_and_its_fork_are_sent_their_own_session_ids_whatever_a_label_names() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let host = ForkScenarioRuntime::boot(&state, blob_store, json!({})).await;
+
+        // The id the label holds: a well-formed session id, of no session.
+        let named = meerkat_core::types::SessionId::new().to_string();
+        let source_id = crate::member_comms_id::roster_member_id_for_identity("domain:calendar");
+        let mut source_spec = meerkat_mob::SpawnMemberSpec::new("domain", source_id.clone());
+        source_spec.labels = Some(BTreeMap::from([
+            ("agent_identity".to_string(), "domain:calendar".to_string()),
+            ("session_id".to_string(), named.clone()),
+        ]));
+        Box::pin(host.runtime.mob_handle().spawn_spec(source_spec))
+            .await
+            .expect("spawn the member");
+        let source_session_id = host
+            .runtime
+            .mob_handle()
+            .get_member(&source_id)
+            .await
+            .expect("read the member")
+            .and_then(|entry| entry.bridge_session_id().cloned())
+            .expect("the member has a session")
+            .to_string();
+        let outcome = Box::pin(host.runtime.fork_member(
+            "domain:calendar",
+            meerkat_mob::SpawnMemberSpec::new("domain", "domain:calendar-fork"),
+            None,
+        ))
+        .await
+        .expect("durable fork");
+        let child_session_id = outcome.result.session_id.to_string();
+
+        let builds = host.builds();
+        host.stop().await;
+        assert_ne!(source_session_id, named);
+        assert_ne!(child_session_id, named);
+        let member_builds: Vec<&Value> = builds
+            .iter()
+            .filter(|options| options["fork_source"].is_null())
+            .collect();
+        let fork_builds: Vec<&Value> = builds
+            .iter()
+            .filter(|options| !options["fork_source"].is_null())
+            .collect();
+        assert!(
+            !member_builds.is_empty(),
+            "the member was built: {builds:?}"
+        );
+        assert_eq!(
+            fork_builds.len(),
+            1,
+            "one seating build for the fork: {builds:?}"
+        );
+        for options in &member_builds {
+            assert_eq!(
+                options["session_id"],
+                source_session_id.as_str(),
+                "the member's build is sent the member's own session id: {options}"
+            );
+        }
+        assert_eq!(
+            fork_builds[0]["session_id"],
+            child_session_id.as_str(),
+            "the fork's build is sent the fork's own session id: {}",
+            fork_builds[0]
+        );
+        for options in &builds {
+            assert_eq!(
+                options["labels"]["session_id"],
+                named.as_str(),
+                "the label is sent among the labels: {options}"
+            );
+        }
     }
 
     #[test]
@@ -12408,7 +12784,9 @@ fn parse_gateway_runtime_options(
         ));
     }
     if let Some(event_log) = runtime_options.get("event_log") {
-        parsed.event_log = Some(parse_gateway_event_log_config(event_log)?);
+        let (config, declaration) = parse_gateway_event_log_config(event_log)?;
+        parsed.event_log = Some(config);
+        parsed.event_log_declaration = Some(declaration);
     }
     if let Some(runtime_store) = runtime_options.get("runtime_store") {
         parsed.runtime_store_ephemeral = parse_gateway_runtime_store_config(runtime_store)?;
@@ -12708,7 +13086,70 @@ fn gating_config_of(value: &Value) -> Result<GatewayGatingConfig, String> {
     })
 }
 
-fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, String> {
+/// What `runtime_options.event_log` declared, as the durability census
+/// tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EventLogDeclaration {
+    /// The limits of a `memory` store; `None` for `null`, the store that
+    /// drops every event.
+    kept: Option<EventLogRetention>,
+    /// The keys of the declaration this gateway does not read. They are not
+    /// refused: a declaration that an earlier gateway took stays a launch.
+    keys_not_read: Vec<String>,
+}
+
+impl EventLogDeclaration {
+    /// The census line of the declaration.
+    fn census_detail(&self) -> String {
+        let mut detail = match self.kept {
+            None => {
+                "declared via runtime_options.event_log: 'null' drops events explicitly".to_string()
+            }
+            Some(retention) => match (retention.max_events(), retention.max_bytes()) {
+                (None, None) => "declared via runtime_options.event_log: 'memory' keeps every \
+                                 event, with no size limit (unbounded)"
+                    .to_string(),
+                (max_events, max_bytes) => {
+                    let limits = [
+                        max_events.map(|max| format!("{max} events (max_events)")),
+                        max_bytes.map(|max| format!("{max} bytes (max_bytes)")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                    format!(
+                        "declared via runtime_options.event_log: 'memory' keeps the newest \
+                         events, at most {limits}; a reader behind them is refused, not \
+                         answered short"
+                    )
+                }
+            },
+        };
+        if !self.keys_not_read.is_empty() {
+            detail.push_str("; keys not read: ");
+            detail.push_str(&self.keys_not_read.join(", "));
+        }
+        detail
+    }
+}
+
+/// The keys of `runtime_options.event_log` this gateway reads.
+const EVENT_LOG_KEYS: [&str; 6] = [
+    "storage",
+    "batch_size",
+    "flush_interval_ms",
+    "max_events",
+    "max_bytes",
+    "unbounded",
+];
+
+/// The keys that say how much a `memory` event log keeps.
+const EVENT_LOG_RETENTION_KEYS: [&str; 3] = ["max_events", "max_bytes", "unbounded"];
+
+fn parse_gateway_event_log_config(
+    value: &Value,
+) -> Result<(EventLogConfig, EventLogDeclaration), String> {
     let object = value
         .as_object()
         .ok_or_else(|| "runtime_options.event_log must be a JSON object".to_string())?;
@@ -12718,13 +13159,83 @@ fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, Strin
         .ok_or_else(|| {
             "runtime_options.event_log.storage must be 'memory' or 'null'".to_string()
         })?;
-    // Declared ephemeral choices only: 'memory'/'in_memory' keeps a bounded
-    // queryable in-process store, 'null' (M4) explicitly declares dropped
-    // events. Both are configurations, never fallbacks — the silent case is
-    // the absence of the event_log key (no ingestion at all).
-    let store: Box<dyn EventLogStore> = match storage {
-        "memory" | "in_memory" => Box::new(InMemoryEventLogStore::default()),
-        "null" => Box::new(crate::unified_runtime::NullEventLogStore),
+    // How much a memory store keeps. These keys are read strictly: a value
+    // this gateway cannot honour is refused, never read as "no limit".
+    let positive = |key: &str| -> Result<Option<u64>, String> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .filter(|limit| *limit > 0)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!("runtime_options.event_log.{key} must be a positive integer")
+                }),
+        }
+    };
+    let max_events = positive("max_events")?
+        .map(|limit| {
+            usize::try_from(limit)
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+                .ok_or_else(|| {
+                    "runtime_options.event_log.max_events must be a positive integer".to_string()
+                })
+        })
+        .transpose()?;
+    let max_bytes = positive("max_bytes")?.and_then(std::num::NonZeroU64::new);
+    let unbounded = match object.get("unbounded") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "runtime_options.event_log.unbounded must be a boolean".to_string())?,
+    };
+    if unbounded && (max_events.is_some() || max_bytes.is_some()) {
+        return Err(
+            "runtime_options.event_log.unbounded = true keeps every event: it cannot be \
+             combined with max_events or max_bytes"
+                .to_string(),
+        );
+    }
+    // Declared ephemeral choices only: 'memory'/'in_memory' keeps a
+    // queryable in-process store of the newest events within its limits,
+    // 'null' (M4) explicitly declares dropped events. Both are
+    // configurations, never fallbacks - the silent case is the absence of
+    // the event_log key (no ingestion at all).
+    let (store, kept): (Box<dyn EventLogStore>, Option<EventLogRetention>) = match storage {
+        "memory" | "in_memory" => {
+            let retention = if unbounded {
+                EventLogRetention::unbounded()
+            } else {
+                let mut retention = undeclared_event_log_retention();
+                if let Some(max_events) = max_events {
+                    retention = retention.with_max_events(max_events);
+                }
+                if let Some(max_bytes) = max_bytes {
+                    retention = retention.with_max_bytes(max_bytes);
+                }
+                retention
+            };
+            (
+                Box::new(MemoryEventLogStore::new(retention)),
+                Some(retention),
+            )
+        }
+        "null" => {
+            let named = EVENT_LOG_RETENTION_KEYS
+                .iter()
+                .copied()
+                .filter(|key| object.contains_key(*key))
+                .collect::<Vec<_>>();
+            if !named.is_empty() {
+                return Err(format!(
+                    "runtime_options.event_log.storage 'null' keeps no event and takes no \
+                     max_events, max_bytes or unbounded (found: {})",
+                    named.join(", ")
+                ));
+            }
+            (Box::new(crate::unified_runtime::NullEventLogStore), None)
+        }
         other => {
             return Err(format!(
                 "unsupported runtime_options.event_log.storage '{other}'"
@@ -12754,35 +13265,45 @@ fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, Strin
         }
         None => 1_000,
     };
-    Ok(EventLogConfig {
-        store,
-        filter: None,
-        batch_size,
-        flush_interval: Duration::from_millis(flush_interval_ms),
-    })
+    let keys_not_read = object
+        .keys()
+        .filter(|key| !EVENT_LOG_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    Ok((
+        EventLogConfig {
+            store,
+            filter: None,
+            batch_size,
+            flush_interval: Duration::from_millis(flush_interval_ms),
+        },
+        EventLogDeclaration {
+            kept,
+            keys_not_read,
+        },
+    ))
 }
 
 /// The event-log slot census entry: an explicitly declared in-process store
-/// when `runtime_options.event_log` was configured, otherwise the
-/// health-visible record that operational events are not ingested at all —
+/// when `runtime_options.event_log` was configured, with what it keeps and
+/// the keys of the declaration that were not read, otherwise the
+/// health-visible record that operational events are not ingested at all -
 /// the formerly silent case (M4).
 fn gateway_event_log_slot(
     options: &GatewayRuntimeOptions,
 ) -> crate::storage_health::StorageSlotSummary {
-    if options.event_log.is_some() {
-        crate::storage_health::StorageSlotSummary::declared_ephemeral(
+    match &options.event_log_declaration {
+        Some(declaration) => crate::storage_health::StorageSlotSummary::declared_ephemeral(
             "event_log",
             "in-process store",
-            "declared via runtime_options.event_log ('memory' retains a queryable \
-             buffer with no size limit; 'null' drops events explicitly)",
-        )
-    } else {
-        crate::storage_health::StorageSlotSummary::declared_ephemeral(
+            declaration.census_detail(),
+        ),
+        None => crate::storage_health::StorageSlotSummary::declared_ephemeral(
             "event_log",
             "not configured",
             "operational events are not ingested; set runtime_options.event_log to declare a \
              store explicitly",
-        )
+        ),
     }
 }
 
@@ -17202,7 +17723,6 @@ async fn reconcile_missing_callback_after_lease(
     }
 }
 
-#[async_trait]
 impl AgentToolDispatcher for CallbackToolDispatcher {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tool_defs)
@@ -17245,56 +17765,118 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
 
     /// A call dispatched without its run's context: it names no requester
     /// and carries no dedupe key.
-    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(
-            call,
-            None,
-            None,
-            crate::host_tool_call::HostToolCallBounds::of_limit(None),
-        )
-        .await
+    fn dispatch<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_boxed(call)
     }
 
     /// A `callback/call_tool` request that names the original requester of
     /// the run the call serves and carries the call's dedupe key, both from
     /// its dispatch context.
-    async fn dispatch_with_context(
-        &self,
-        call: ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-    ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(
-            call,
-            context.requester(),
-            context.tool_call_dedupe_key(call),
-            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
-        )
-        .await
+    fn dispatch_with_context<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_with_context_boxed(call, context)
     }
 
-    async fn dispatch_resolved_with_context(
-        &self,
-        call: ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-        plan: &meerkat_core::ResolvedToolExecutionPlan,
-    ) -> Result<ToolDispatchOutcome, ToolError> {
-        match plan.mode() {
-            // The call's time bounds are those of its resolved plan.
-            ToolExecutionMode::Fast => {
-                self.call_tool(
-                    call,
-                    context.requester(),
-                    context.tool_call_dedupe_key(call),
-                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
-                )
-                .await
+    fn dispatch_resolved_with_context<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+        plan: &'life3 meerkat_core::ResolvedToolExecutionPlan,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_resolved_with_context_boxed(call, context, plan)
+    }
+}
+
+/// The bodies of [`CallbackToolDispatcher`]'s tool dispatcher methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl CallbackToolDispatcher {
+    fn dispatch_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            self.call_tool(
+                call,
+                None,
+                None,
+                crate::host_tool_call::HostToolCallBounds::of_limit(None),
+            )
+            .await
+        })
+    }
+
+    fn dispatch_with_context_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            self.call_tool(
+                call,
+                context.requester(),
+                context.tool_call_dedupe_key(call),
+                crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+            )
+            .await
+        })
+    }
+
+    fn dispatch_resolved_with_context_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+        plan: &'a meerkat_core::ResolvedToolExecutionPlan,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            match plan.mode() {
+                // The call's time bounds are those of its resolved plan.
+                ToolExecutionMode::Fast => {
+                    self.call_tool(
+                        call,
+                        context.requester(),
+                        context.tool_call_dedupe_key(call),
+                        crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                    )
+                    .await
+                }
+                ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
+                ToolExecutionMode::Streaming => Err(ToolError::unavailable(
+                    call.name,
+                    meerkat_core::ToolUnavailableReason::ExecutionModeOwnerUnavailable,
+                )),
             }
-            ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
-            ToolExecutionMode::Streaming => Err(ToolError::unavailable(
-                call.name,
-                meerkat_core::ToolUnavailableReason::ExecutionModeOwnerUnavailable,
-            )),
-        }
+        })
     }
 }
 
@@ -18408,42 +18990,59 @@ fn callback_member_build_guard(
     })
 }
 
+/// The options a build's `callback/build_agent` request carries.
+///
+/// Three of them are the gateway's own statements about the build, and none
+/// of them is read from a label:
+///
+/// - `profile_name` is the role of the build's typed member binding
+///   (`SessionBuildOptions::mob_member_binding`), which a mob sets on its
+///   member's build and the member's session records from then on. A build
+///   that is no member's is handed none.
+/// - `session_id` is the id of the session the build carries, and
+///   `resume_session_id` the same id on a Resume. A build that carries no
+///   session is handed neither.
+/// - among `labels`, the five keys a mob states for its member
+///   ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`]) are handed on from a
+///   member's build alone, as its mob stamped them on the build's peer
+///   metadata. A label of one of those keys on any other build, or on a
+///   member's request, in any letter case, is not handed on.
+///
+/// Every other label is the session creator's and is handed on as written,
+/// the request's over the peer metadata's.
 fn callback_build_agent_options(req: &CreateSessionRequest, scope_id: &str) -> Value {
-    let request_labels = req.labels.as_ref();
-    let build_labels = req
-        .build
-        .as_ref()
+    let build = req.build.as_ref();
+    let member = build.and_then(|build| build.mob_member_binding.as_ref());
+    let peer_labels = build
         .and_then(|build| build.peer_meta.as_ref())
         .map(|meta| &meta.labels);
     let mut labels = BTreeMap::new();
-    if let Some(build_labels) = build_labels {
+    for written in [peer_labels, req.labels.as_ref()].into_iter().flatten() {
         labels.extend(
-            build_labels
+            written
                 .iter()
+                .filter(|(key, _)| !meerkat_core::is_stamped_mob_member_label_key(key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    if let Some(request_labels) = request_labels {
-        labels.extend(
-            request_labels
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+    if member.is_some()
+        && let Some(stamped) = peer_labels
+    {
+        for key in meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS {
+            if let Some(value) = stamped.get(key) {
+                labels.insert(key.to_string(), value.clone());
+            }
+        }
     }
     let labels = (!labels.is_empty()).then_some(labels);
-    let profile_name = build_labels
-        .and_then(|labels| labels.get("profile_name").or_else(|| labels.get("role")))
-        .or_else(|| {
-            request_labels
-                .and_then(|labels| labels.get("profile_name").or_else(|| labels.get("role")))
-        });
+    let profile_name = member.map(|binding| binding.role.as_str());
     // Mint-vs-resume signal (task #62, a downstream app field ask 2026-08-06): a
     // spawn-level resume is known here via `build.resume_session`, so the
     // host can honor the System-message contract (append standing
     // instructions on MINT, inherit on RESUME) instead of inferring
-    // platform state from its own continuity store. `session_id` keeps its
-    // label-sourced semantics but falls back to the resumed session's id,
-    // which is the identity the older restore-path complaint was missing.
+    // platform state from its own continuity store. `session_id` is the id
+    // of the session the build carries, which is the identity the older
+    // restore-path complaint was missing.
     //
     // Meerkat types which one a carried session is (#1225): a spawn seats a
     // pre-assigned id as an empty Mint carrier, a resume carries the session
@@ -18483,10 +19082,7 @@ fn callback_build_agent_options(req: &CreateSessionRequest, scope_id: &str) -> V
     });
     json!({
         "scope_id": scope_id,
-        "session_id": labels
-            .as_ref()
-            .and_then(|l| l.get("session_id").cloned())
-            .or_else(|| carried_session_id.clone()),
+        "session_id": &carried_session_id,
         "profile_name": profile_name,
         "model": &req.model,
         "prompt": &req.prompt,
@@ -18796,7 +19392,6 @@ impl StdioCallbackAgentBuilder {
     }
 }
 
-#[async_trait]
 impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     type Agent = FactoryAgent;
 
@@ -18814,11 +19409,16 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     // session then states no lowering: an update of an agent's
     // instructions would say when the change applies without knowing how
     // the agent's model takes it.
-    async fn instruction_lowering_for_identity(
-        &self,
-        identity: &meerkat_core::SessionLlmIdentity,
-    ) -> Option<meerkat_core::InstructionLowering> {
-        self.inner.instruction_lowering_for_identity(identity).await
+    fn instruction_lowering_for_identity<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'async_trait, Option<meerkat_core::InstructionLowering>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.instruction_lowering_for_identity_boxed(identity)
     }
 
     // Forwarded: the inner factory builder builds every agent and records a
@@ -18830,116 +19430,83 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     // would not be recognised as running the binding its member names. The
     // answer is the inner builder's, unchanged: its resolved form, and its
     // own error for a binding it refuses.
-    async fn recorded_auth_binding(
-        &self,
-        auth_binding: &meerkat_core::AuthBindingRef,
-    ) -> Result<Option<meerkat_core::AuthBindingRef>, SessionError> {
-        self.inner.recorded_auth_binding(auth_binding).await
+    fn recorded_auth_binding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        auth_binding: &'life1 meerkat_core::AuthBindingRef,
+    ) -> BoxedSend<'async_trait, Result<Option<meerkat_core::AuthBindingRef>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.recorded_auth_binding_boxed(auth_binding)
     }
 
-    async fn abort_absent_session_compaction_stages(
-        &self,
-        session_id: &meerkat_core::SessionId,
-    ) -> Result<(), SessionError> {
-        // This wrapper only adds SDK callbacks around agent construction. The
-        // inner factory still owns the canonical durable-memory backend and
-        // therefore the pre-materialization compaction reconciliation seam.
-        // Falling back to the trait default here fails every retire/respawn of
-        // an already disposed session even though the factory can reconcile it.
-        self.inner
-            .abort_absent_session_compaction_stages(session_id)
-            .await
+    fn abort_absent_session_compaction_stages<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::SessionId,
+    ) -> BoxedSend<'async_trait, Result<(), SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.abort_absent_session_compaction_stages_boxed(session_id)
     }
 
-    async fn finalize_absent_session_compaction_stages(
-        &self,
-        session_id: &meerkat_core::SessionId,
-        projections: &[meerkat_core::memory::CompactionProjectionId],
-    ) -> Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError> {
-        // Forwarded for the same reason: the inner factory owns the
-        // canonical durable-memory backend a cold settle of a session's
-        // owed compaction projections finalizes into.
-        self.inner
-            .finalize_absent_session_compaction_stages(session_id, projections)
-            .await
+    fn finalize_absent_session_compaction_stages<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::SessionId,
+        projections: &'life2 [meerkat_core::memory::CompactionProjectionId],
+    ) -> BoxedSend<'async_trait, Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.finalize_absent_session_compaction_stages_boxed(session_id, projections)
     }
 
     // Forwarded: the inner factory builder holds the detached-job store its
     // builds record a session's background shell jobs in. The trait's
     // default ends nothing, and a retired member's jobs would then run on.
-    async fn end_archived_session_background_work(
-        &self,
-        session: &meerkat_core::Session,
+    fn end_archived_session_background_work<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session: &'life1 meerkat_core::Session,
         deadline: meerkat_core::time_compat::Instant,
-    ) -> Result<(), SessionError> {
-        self.inner
-            .end_archived_session_background_work(session, deadline)
-            .await
+    ) -> BoxedSend<'async_trait, Result<(), SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.end_archived_session_background_work_boxed(session, deadline)
     }
 
-    async fn archived_session_background_work_not_ended(
-        &self,
-        session: &meerkat_core::Session,
-    ) -> Result<Option<Vec<String>>, SessionError> {
-        self.inner
-            .archived_session_background_work_not_ended(session)
-            .await
+    fn archived_session_background_work_not_ended<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session: &'life1 meerkat_core::Session,
+    ) -> BoxedSend<'async_trait, Result<Option<Vec<String>>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.archived_session_background_work_not_ended_boxed(session)
     }
 
-    async fn build_agent(
-        &self,
-        req: &CreateSessionRequest,
+    fn build_agent<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> Result<Self::Agent, SessionError> {
-        if !self.has_session_builder {
-            let normalized_req = CreateSessionRequest {
-                model: req.model.clone(),
-                prompt: req.prompt.clone(),
-                system_prompt: req.system_prompt.clone(),
-                max_tokens: req.max_tokens,
-                event_tx: req.event_tx.clone(),
-                initial_turn: req.initial_turn.clone(),
-                build: req.build.clone(),
-                labels: req.labels.clone(),
-                deferred_prompt_policy: req.deferred_prompt_policy,
-                injected_context: req.injected_context.clone(),
-            };
-            return self.inner.build_agent(&normalized_req, event_tx).await;
-        }
-
-        // Generate a unique scope ID for this build — used to isolate tool
-        // handlers between concurrent sessions on the Python side.
-        let scope_id = format!(
-            "build-{}",
-            self.bridge
-                .counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-
-        // Send callback to Python with full session context.
-        // app_context flows from SpawnMemberSpec.context → build.app_context.
-        let options = callback_build_agent_options(req, &scope_id);
-        let params = json!({ "options": options });
-        let callback_result = self.bridge.call_typed("callback/build_agent", params).await;
-
-        match callback_result {
-            Ok(result) => {
-                let shared_tools = req
-                    .build
-                    .as_ref()
-                    .and_then(|build| build.external_tools.clone());
-                let modified_req = self
-                    .answered_build_request(req, shared_tools, &result, &scope_id)
-                    .await?;
-                self.inner.build_agent(&modified_req, event_tx).await
-            }
-            Err(failure) => {
-                // Propagate the error — before_create failure aborts session creation.
-                // This is an intentional breaking change from v0.5.x where failures
-                // were silently swallowed with a fallback to default build.
-                Err(build_callback_failure(failure))
-            }
-        }
+    ) -> BoxedSend<'async_trait, Result<Self::Agent, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.build_agent_boxed(req, event_tx)
     }
 
     /// The owned build: the request's external tool dispatcher moves into the
@@ -18951,41 +19518,193 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     /// The original request's tool slot is drained FIRST, before any clone, so
     /// no copy of the request keeps the dispatcher. Everything else in `req`
     /// stays readable after the call, as the trait requires.
-    async fn build_agent_taking_tools(
-        &self,
-        req: &mut CreateSessionRequest,
+    fn build_agent_taking_tools<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 mut CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> Result<Self::Agent, SessionError> {
-        if !self.has_session_builder {
-            // The borrowed path's normalization copies every field unchanged;
-            // forwarding the owned request directly is the same request with
-            // its tools handed over.
-            return self.inner.build_agent_taking_tools(req, event_tx).await;
-        }
+    ) -> BoxedSend<'async_trait, Result<Self::Agent, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.build_agent_taking_tools_boxed(req, event_tx)
+    }
+}
 
-        let scope_id = format!(
-            "build-{}",
-            self.bridge
-                .counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let owned_tools = req
-            .build
-            .as_mut()
-            .and_then(|build| build.external_tools.take());
-        let options = callback_build_agent_options(req, &scope_id);
-        let params = json!({ "options": options });
-        match self.bridge.call_typed("callback/build_agent", params).await {
-            Ok(result) => {
-                let mut modified_req = self
-                    .answered_build_request(req, owned_tools, &result, &scope_id)
-                    .await?;
-                self.inner
-                    .build_agent_taking_tools(&mut modified_req, event_tx)
-                    .await
+/// The bodies of [`StdioCallbackAgentBuilder`]'s session agent builder methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl StdioCallbackAgentBuilder {
+    fn instruction_lowering_for_identity_boxed<'a>(
+        &'a self,
+        identity: &'a meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'a, Option<meerkat_core::InstructionLowering>> {
+        Box::pin(async move { self.inner.instruction_lowering_for_identity(identity).await })
+    }
+
+    fn recorded_auth_binding_boxed<'a>(
+        &'a self,
+        auth_binding: &'a meerkat_core::AuthBindingRef,
+    ) -> BoxedSend<'a, Result<Option<meerkat_core::AuthBindingRef>, SessionError>> {
+        Box::pin(async move { self.inner.recorded_auth_binding(auth_binding).await })
+    }
+
+    fn abort_absent_session_compaction_stages_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::SessionId,
+    ) -> BoxedSend<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            // This wrapper only adds SDK callbacks around agent construction. The
+            // inner factory still owns the canonical durable-memory backend and
+            // therefore the pre-materialization compaction reconciliation seam.
+            // Falling back to the trait default here fails every retire/respawn of
+            // an already disposed session even though the factory can reconcile it.
+            self.inner
+                .abort_absent_session_compaction_stages(session_id)
+                .await
+        })
+    }
+
+    fn finalize_absent_session_compaction_stages_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::SessionId,
+        projections: &'a [meerkat_core::memory::CompactionProjectionId],
+    ) -> BoxedSend<'a, Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError>> {
+        Box::pin(async move {
+            // Forwarded for the same reason: the inner factory owns the
+            // canonical durable-memory backend a cold settle of a session's
+            // owed compaction projections finalizes into.
+            self.inner
+                .finalize_absent_session_compaction_stages(session_id, projections)
+                .await
+        })
+    }
+
+    fn end_archived_session_background_work_boxed<'a>(
+        &'a self,
+        session: &'a meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> BoxedSend<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            self.inner
+                .end_archived_session_background_work(session, deadline)
+                .await
+        })
+    }
+
+    fn archived_session_background_work_not_ended_boxed<'a>(
+        &'a self,
+        session: &'a meerkat_core::Session,
+    ) -> BoxedSend<'a, Result<Option<Vec<String>>, SessionError>> {
+        Box::pin(async move {
+            self.inner
+                .archived_session_background_work_not_ended(session)
+                .await
+        })
+    }
+
+    fn build_agent_boxed<'a>(
+        &'a self,
+        req: &'a CreateSessionRequest,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BoxedSend<'a, Result<<Self as SessionAgentBuilder>::Agent, SessionError>> {
+        Box::pin(async move {
+            if !self.has_session_builder {
+                let normalized_req = CreateSessionRequest {
+                    model: req.model.clone(),
+                    prompt: req.prompt.clone(),
+                    system_prompt: req.system_prompt.clone(),
+                    max_tokens: req.max_tokens,
+                    event_tx: req.event_tx.clone(),
+                    initial_turn: req.initial_turn.clone(),
+                    build: req.build.clone(),
+                    labels: req.labels.clone(),
+                    deferred_prompt_policy: req.deferred_prompt_policy,
+                    injected_context: req.injected_context.clone(),
+                };
+                return self.inner.build_agent(&normalized_req, event_tx).await;
             }
-            Err(failure) => Err(build_callback_failure(failure)),
-        }
+
+            // Generate a unique scope ID for this build — used to isolate tool
+            // handlers between concurrent sessions on the Python side.
+            let scope_id = format!(
+                "build-{}",
+                self.bridge
+                    .counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+
+            // Send callback to Python with full session context.
+            // app_context flows from SpawnMemberSpec.context → build.app_context.
+            let options = callback_build_agent_options(req, &scope_id);
+            let params = json!({ "options": options });
+            let callback_result = self.bridge.call_typed("callback/build_agent", params).await;
+
+            match callback_result {
+                Ok(result) => {
+                    let shared_tools = req
+                        .build
+                        .as_ref()
+                        .and_then(|build| build.external_tools.clone());
+                    let modified_req = self
+                        .answered_build_request(req, shared_tools, &result, &scope_id)
+                        .await?;
+                    self.inner.build_agent(&modified_req, event_tx).await
+                }
+                Err(failure) => {
+                    // Propagate the error — before_create failure aborts session creation.
+                    // This is an intentional breaking change from v0.5.x where failures
+                    // were silently swallowed with a fallback to default build.
+                    Err(build_callback_failure(failure))
+                }
+            }
+        })
+    }
+
+    fn build_agent_taking_tools_boxed<'a>(
+        &'a self,
+        req: &'a mut CreateSessionRequest,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BoxedSend<'a, Result<<Self as SessionAgentBuilder>::Agent, SessionError>> {
+        Box::pin(async move {
+            if !self.has_session_builder {
+                // The borrowed path's normalization copies every field unchanged;
+                // forwarding the owned request directly is the same request with
+                // its tools handed over.
+                return self.inner.build_agent_taking_tools(req, event_tx).await;
+            }
+
+            let scope_id = format!(
+                "build-{}",
+                self.bridge
+                    .counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let owned_tools = req
+                .build
+                .as_mut()
+                .and_then(|build| build.external_tools.take());
+            let options = callback_build_agent_options(req, &scope_id);
+            let params = json!({ "options": options });
+            match self.bridge.call_typed("callback/build_agent", params).await {
+                Ok(result) => {
+                    let mut modified_req = self
+                        .answered_build_request(req, owned_tools, &result, &scope_id)
+                        .await?;
+                    self.inner
+                        .build_agent_taking_tools(&mut modified_req, event_tx)
+                        .await
+                }
+                Err(failure) => Err(build_callback_failure(failure)),
+            }
+        })
     }
 }
 
@@ -23552,7 +24271,8 @@ external_addressable = true
                 bridge: Some(bridge_arc),
                 default_timeout: None,
             })
-            .with_runtime_services(AgentRuntimeServices::new(mob_handle)),
+            .with_runtime_services(AgentRuntimeServices::new(mob_handle))
+            .with_compaction_floors(Arc::clone(&compaction_floors)),
         );
         irt.set_error_hook(Some(gateway_error_hook.clone()));
         // The native storage migration leaves the first-boot manifest of a
@@ -25078,6 +25798,13 @@ external_addressable = true
     // their rows, so it builds no member either.
     let unreadable_identities =
         crate::mob_handle_runtime::unreadable_identities_of(&runtime.mob_handle()).await;
+    // The members whose last wake ended for a cause that clears on its own
+    // and that have not come up since, as `meta/status` names them: not
+    // broken, serving nothing yet. A start's wakes are the members' owed
+    // starts, which Core tries again itself. Read from the machine state
+    // the mob's actor last published, so it builds no member either. A
+    // member whose wake ends retryable later is in `meta/status` only.
+    let retrying_members = crate::mob_handle_runtime::retrying_members_of(&runtime.mob_handle());
     let mut init_result = json!({
         "http_base_url": http_base_url,
         // Proxy-facing base the launch advertised through
@@ -25127,6 +25854,11 @@ external_addressable = true
             init_result["unreadable_identities_error"] = Value::String(error.to_string());
         }
     }
+    // Present only when a member's last wake ended retryable and the member
+    // has not come up since, as in `meta/status`: a start that left none
+    // writes the result it always wrote. A list Core refused is said to be
+    // unknown, never written as empty. Wire-additive.
+    crate::unified_runtime::http::write_retrying_members(&mut init_result, &retrying_members);
     // The trust this start is missing, as `meta/status` answers it from here
     // on: the signing key it minted over a directory in use, the paired
     // runtime hosts' file it refused with each record that does not decode,
@@ -25196,6 +25928,23 @@ external_addressable = true
                 "the mob's start left this member broken"
             );
         }
+    }
+    // Under the same rule: names only, and nothing of a failure's text.
+    match &retrying_members {
+        Ok(retrying) if retrying.is_empty() => {}
+        Ok(retrying) => tracing::warn!(
+            retrying_member_count = retrying.len(),
+            members = %crate::unified_runtime::http::retrying_member_names_for_log(retrying),
+            "the mob's start left members whose wake ended with a retryable failure: they are \
+             not broken, they serve nothing until a wake of theirs ends live, and the mob wakes \
+             them again itself (`retrying_members` in the init result and in `meta/status` \
+             names each with the kind of its last failure)"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the mob's identity entries could not be listed at ready: whether the wake of a \
+             member is being retried is not known (`retrying_members_error` in the init result)"
+        ),
     }
     // Under the same rule: names only, nothing of what a row says.
     match &unreadable_identities {
@@ -25762,44 +26511,74 @@ impl GatewayMemoryGatingBridge {
     }
 }
 
-#[async_trait]
 impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
-    async fn enqueue_promotion_gate(
-        &self,
-        realm: &str,
-        description: &str,
-        entity: &str,
-        topic: &str,
-    ) -> Result<String, String> {
-        let Some(runtime) = self.runtime.get() else {
-            return Err("runtime not yet bound".to_string());
-        };
-        let result = runtime
-            .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
-                action: description.to_string(),
-                actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
-                risk_tier: crate::runtime::GatingRiskTier::R3,
-                rationale: Some(
-                    "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
-                ),
-                requested_approver: self.gate.requested_approver.clone(),
-                approval_recipient: None,
-                approval_channel: None,
-                approval_timeout_ms: self.gate.approval_timeout_ms,
-                entity: Some(entity.to_string()),
-                topic: Some(topic.to_string()),
+    fn enqueue_promotion_gate<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        realm: &'life1 str,
+        description: &'life2 str,
+        entity: &'life3 str,
+        topic: &'life4 str,
+    ) -> BoxedSend<'async_trait, Result<String, String>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.enqueue_promotion_gate_boxed(realm, description, entity, topic)
+    }
+}
+
+/// The body of [`GatewayMemoryGatingBridge`]'s memory gating bridge method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl GatewayMemoryGatingBridge {
+    fn enqueue_promotion_gate_boxed<'a>(
+        &'a self,
+        realm: &'a str,
+        description: &'a str,
+        entity: &'a str,
+        topic: &'a str,
+    ) -> BoxedSend<'a, Result<String, String>> {
+        Box::pin(async move {
+            let Some(runtime) = self.runtime.get() else {
+                return Err("runtime not yet bound".to_string());
+            };
+            let result = runtime
+                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                    action: description.to_string(),
+                    actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
+                    risk_tier: crate::runtime::GatingRiskTier::R3,
+                    rationale: Some(
+                        "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
+                    ),
+                    requested_approver: self.gate.requested_approver.clone(),
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: self.gate.approval_timeout_ms,
+                    entity: Some(entity.to_string()),
+                    topic: Some(topic.to_string()),
+                })
+                .await;
+            result.pending_id.ok_or_else(|| {
+                format!(
+                    "gating evaluation returned outcome {:?} without a pending entry{}",
+                    result.outcome,
+                    result
+                        .fallback_reason
+                        .as_deref()
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default()
+                )
             })
-            .await;
-        result.pending_id.ok_or_else(|| {
-            format!(
-                "gating evaluation returned outcome {:?} without a pending entry{}",
-                result.outcome,
-                result
-                    .fallback_reason
-                    .as_deref()
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default()
-            )
         })
     }
 }
@@ -33631,6 +34410,262 @@ mod in_flight_drain_tests {
         assert!(
             last_init_abort < ready && ready < hold && hold < dispatch_loop,
             "the switch is set after the Ready publication and before the dispatch loop"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod completed_mob_shutdown_tests {
+    //! The shutdown of a runtime whose mob has completed, alone and after a
+    //! drain of its in-flight turns, and the `meta/shutdown` answer the
+    //! gateway builds from its report. Every mob here has a member, seated
+    //! before the mob completes or shuts down.
+
+    use super::*;
+
+    use crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime;
+
+    /// Seat one member that runs no turn of its own at its spawn: the mob
+    /// has a member, and none of its work is in flight.
+    async fn seat_a_member(runtime: &crate::UnifiedRuntime) {
+        Box::pin(
+            runtime.mob_handle().spawn_spec(
+                meerkat_mob::SpawnMemberSpec::new("worker", "desk")
+                    .with_runtime_mode(meerkat_mob::MobRuntimeMode::TurnDriven),
+            ),
+        )
+        .await
+        .expect("seat a member");
+        assert_eq!(
+            runtime.mob_handle().list_members().await.len(),
+            1,
+            "the mob has its member"
+        );
+    }
+
+    /// Complete the mob of `runtime`: every member is archived before the
+    /// mob is Completed.
+    async fn complete_the_mob(runtime: &crate::UnifiedRuntime) {
+        runtime
+            .mob_handle()
+            .complete()
+            .await
+            .expect("the mob completes");
+        assert_eq!(
+            runtime.mob_handle().status().await.expect("mob status"),
+            meerkat_mob::MobState::Completed
+        );
+    }
+
+    /// What a shutdown that attests its cleanup looks like: in its report, at
+    /// the mob's actor and on the wire. `actor` watches the mob's actor task
+    /// and was taken before the shutdown.
+    fn assert_attests_cleanup(
+        report: &UnifiedRuntimeShutdownReport,
+        actor: &meerkat_mob::MobActorTaskWatch,
+        of: &str,
+    ) {
+        match &report.mob_terminal_shutdown {
+            crate::MobTerminalShutdownOutcome::Completed(members) => assert!(
+                members.is_clean(),
+                "{of}: the mob's terminal teardown settled every member: {members:?}"
+            ),
+            other => panic!("{of}: the mob's terminal teardown did not run: {other:?}"),
+        }
+        assert!(
+            actor.has_ended(),
+            "{of}: the mob's actor has exited when the shutdown returns"
+        );
+        assert!(
+            report.cleanup_completed(),
+            "{of}: the report attests complete cleanup; its mob stop is {:?}",
+            report.mob_stop
+        );
+        let answer = gateway_shutdown_response(json!("shutdown"), Some(report));
+        assert_eq!(
+            answer["result"],
+            json!({ "shutdown": true, "runtime_cleanup_completed": true }),
+            "{of}: the answer both SDK transports take as acknowledged"
+        );
+    }
+
+    /// The members a drain of `runtime`'s in-flight turns reports, with a
+    /// window no row here needs: no member has a run in flight.
+    async fn drained_members(runtime: &crate::UnifiedRuntime, of: &str) -> usize {
+        let report = runtime
+            .drain_in_flight_turns(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .await;
+        match report.outcome {
+            crate::InFlightDrainOutcome::Drained(drained) => drained.members.len(),
+            other => panic!("{of}: the drain did not report drained: {other:?}"),
+        }
+    }
+
+    /// A runtime over a persistent mob `mob_id` in `dir`, or the refusal of
+    /// its start as text.
+    async fn stored_runtime(
+        dir: &std::path::Path,
+        mob_id: &str,
+    ) -> Result<crate::UnifiedRuntime, String> {
+        let (storage, provenance) =
+            crate::mob_composition_manifest::persistent_mob_storage(dir.join("mob.sqlite3"))
+                .map_err(|error| format!("mob storage: {error:?}"))?;
+        let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+            "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.worker.tools]\ncomms = true\n"
+        ))
+        .expect("mob definition");
+        let mut spec = crate::MobBootstrapSpec::persistent(
+            definition,
+            storage,
+            provenance,
+            dir.to_path_buf(),
+            8,
+        )
+        .await
+        .map_err(|error| format!("persistent spec: {error:?}"))?;
+        spec.options.default_llm_client =
+            Some(std::sync::Arc::new(meerkat_client::TestClient::default()));
+        Box::pin(
+            crate::UnifiedRuntime::builder()
+                .mob_spec(spec)
+                .module_config(crate::MetaConfig {
+                    modules: Vec::new(),
+                    discovery: crate::DiscoverySpec {
+                        namespace: mob_id.to_string(),
+                        modules: Vec::new(),
+                    },
+                    pre_spawn: Vec::new(),
+                })
+                .timeout(std::time::Duration::from_secs(10))
+                .build(),
+        )
+        .await
+        .map_err(|error| format!("build: {error:?}"))
+    }
+
+    /// A runtime whose mob is running shuts down and attests its cleanup:
+    /// the control for the row below, over the same fixture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shutdown_of_a_runtime_whose_mob_runs_attests_its_cleanup() {
+        let runtime = empty_runtime("shutdown-of-a-running-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        assert_eq!(
+            runtime.mob_handle().status().await.expect("mob status"),
+            meerkat_mob::MobState::Running
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a running mob");
+    }
+
+    /// A completed mob has archived every member: no member work is left
+    /// for the shutdown's Stop to quiesce, and the mob's own terminal
+    /// teardown is admitted from Completed. So the shutdown of a runtime
+    /// whose mob has completed runs that teardown, waits for the mob's actor
+    /// to exit and attests its cleanup, as for a mob it stopped. RED on the
+    /// base: the Stop a completed mob refuses is read as a mob that did not
+    /// quiesce, the terminal teardown is skipped, and the gateway answers
+    /// `shutdown: false`, on which both SDK transports raise.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shutdown_of_a_runtime_whose_mob_completed_attests_its_cleanup() {
+        let runtime = empty_runtime("shutdown-of-a-completed-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        complete_the_mob(&runtime).await;
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a completed mob");
+    }
+
+    /// A drain of a running mob's in-flight turns stops the mob and reports
+    /// its member, and the shutdown after it attests its cleanup: the
+    /// control for the row below, over the same fixture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_shutdown_of_a_runtime_whose_mob_runs_attests_its_cleanup() {
+        let runtime = empty_runtime("drained-shutdown-of-a-running-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        assert_eq!(
+            drained_members(&runtime, "a running mob").await,
+            1,
+            "the drain reports the mob's member"
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a drained running mob");
+    }
+
+    /// A completed mob has no run in flight, so a drain before its shutdown
+    /// reports that it drained, with no member, and the shutdown after it
+    /// attests its cleanup. RED on the base at the drain: the Stop a
+    /// completed mob refuses is reported as a failed stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_shutdown_of_a_runtime_whose_mob_completed_attests_its_cleanup() {
+        let runtime = empty_runtime("drained-shutdown-of-a-completed-mob").await;
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        complete_the_mob(&runtime).await;
+        assert_eq!(
+            drained_members(&runtime, "a completed mob").await,
+            0,
+            "a completed mob has no member left to drain"
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a drained completed mob");
+    }
+
+    /// A stored mob that runs is shut down clean, and a later start over its
+    /// state directory in this process composes and shuts down clean too:
+    /// the control for the row below, over the same fixture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_mob_that_runs_shuts_down_clean_and_starts_again() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mob_id = "shutdown-of-a-stored-running-mob";
+        let runtime = stored_runtime(dir.path(), mob_id)
+            .await
+            .expect("the first start");
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a stored running mob");
+        drop(runtime);
+
+        let runtime = stored_runtime(dir.path(), mob_id)
+            .await
+            .expect("the second start over the same state directory");
+        let actor = runtime.mob_handle().actor_task_watch();
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a stored mob started again");
+    }
+
+    /// A stored mob that has completed is shut down clean as well, and its
+    /// shutdown lets its store go. What a later start meets there is not
+    /// changed: storage that holds a mob in a terminal state, which no
+    /// runtime resumes, and it is refused as that and not as a store still
+    /// held. RED on the base at the shutdown, as the row of the completed
+    /// mob above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_mob_that_completed_shuts_down_clean_and_starts_no_runtime_again() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let mob_id = "shutdown-of-a-stored-completed-mob";
+        let runtime = stored_runtime(dir.path(), mob_id)
+            .await
+            .expect("the first start");
+        seat_a_member(&runtime).await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        complete_the_mob(&runtime).await;
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, &actor, "a stored completed mob");
+        drop(runtime);
+
+        let refusal = match stored_runtime(dir.path(), mob_id).await {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("the storage of a completed mob starts no runtime"),
+        };
+        assert!(
+            refusal.contains("terminal state Completed"),
+            "the later start is refused for the completed mob: {refusal}"
         );
     }
 }

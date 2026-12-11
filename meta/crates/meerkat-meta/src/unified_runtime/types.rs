@@ -335,6 +335,19 @@ pub enum MobTerminalShutdownOutcome {
     Refused { error: String },
 }
 
+impl MobTerminalShutdownOutcome {
+    /// The outcome's kind, for a log line: no member, no error text.
+    pub(crate) fn diagnostic_label(&self) -> &'static str {
+        match self {
+            Self::SkippedMobStopFailed => "skipped_mob_stop_failed",
+            Self::Completed(members) if members.is_clean() => "completed",
+            Self::Completed(_) => "completed_with_unsettled_members",
+            Self::AlreadyShutDown => "already_shut_down",
+            Self::Refused { .. } => "refused",
+        }
+    }
+}
+
 /// What [`UnifiedRuntime::shutdown`](crate::UnifiedRuntime) observed of the
 /// MCP servers its members' routers owned, through the gateway's member MCP
 /// custody.
@@ -486,6 +499,47 @@ impl UnifiedRuntimeShutdownReport {
                 self.child_mob_stand_down,
                 crate::child_mob_storage::ChildMobStandDownOutcome::HeldUntilProcessExit { .. }
             )
+    }
+
+    /// The phases [`Self::cleanup_completed`] requires that did not reach
+    /// their boundary, each as one fixed word, in the order the shutdown
+    /// runs them: empty exactly when cleanup completed. For a log line: no
+    /// member, no count and none of an error's text.
+    pub(crate) fn phases_not_completed(&self) -> Vec<&'static str> {
+        let mut phases = Vec::new();
+        if self.drain.timed_out {
+            phases.push("event_drain");
+        }
+        if self.mob_stop.is_err() {
+            phases.push("mob_stop");
+        }
+        if !matches!(
+            &self.identity_authority_release,
+            IdentityAuthorityReleaseOutcome::NotConfigured
+                | IdentityAuthorityReleaseOutcome::Released { .. }
+        ) {
+            phases.push("identity_authority_release");
+        }
+        if self.module_shutdown.orphan_processes != 0
+            || self.module_shutdown.physical_cleanup.phase
+                != crate::runtime::ModuleCleanupPhase::Settled
+        {
+            phases.push("module_shutdown");
+        }
+        if !matches!(
+            &self.retired_supervisor_cleanup,
+            RetiredSupervisorCleanupOutcome::NothingPending
+                | RetiredSupervisorCleanupOutcome::Joined { .. }
+        ) {
+            phases.push("retired_supervisor_cleanup");
+        }
+        if !self.member_mcp_settlement.is_settled() {
+            phases.push("member_mcp_settlement");
+        }
+        if !self.child_mob_stand_down.cleanup_complete() {
+            phases.push("child_mob_stand_down");
+        }
+        phases
     }
 
     fn authority_phases_completed(&self) -> bool {

@@ -190,7 +190,7 @@ AuthorizeStart(channel, binding) ==
     \/ AuthorizeLiveDelegationWorkerStartAttached(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditTurn, AuditWorker, "ExistingMember")
     \/ AuthorizeLiveDelegationWorkerStartRunning(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditTurn, AuditWorker, "ExistingMember")
 
-\* Task 210: this predicate describes the invariant-valid queued state. The
+\* This predicate describes the invariant-valid queued state. The
 \* generated AbandonLiveInteraction action alone records abandonment; this
 \* audit does not copy or strengthen the generated worker-start guard.
 AuditQueuedConfirmed ==

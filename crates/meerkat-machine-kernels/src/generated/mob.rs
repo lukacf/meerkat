@@ -11317,6 +11317,7 @@ pub struct State {
     pub member_released_from_owner: std::collections::BTreeSet<AgentIdentity>,
     pub placed_retirement_quiesce:
         std::collections::BTreeMap<AgentRuntimeId, PlacedRetirementQuiesce>,
+    pub member_wake_retrying: std::collections::BTreeMap<AgentIdentity, MemberWakeRetryableKind>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -17187,8 +17188,14 @@ pub enum TransitionId {
     BindObjectiveOwnerIdempotentRunning,
     RecoverObjectiveConclusion,
     ReconcileRunning,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileStopped,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileCompleted,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileDestroyed,
     ObserveRuntimeReady,
     StartupMarkReadyRunning,
@@ -19273,5 +19280,6 @@ pub fn initial_state() -> State {
         member_operation_owner_ended: Default::default(),
         member_released_from_owner: Default::default(),
         placed_retirement_quiesce: Default::default(),
+        member_wake_retrying: Default::default(),
     }
 }

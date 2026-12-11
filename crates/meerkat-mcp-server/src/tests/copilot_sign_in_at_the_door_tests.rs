@@ -1032,6 +1032,91 @@ fn a_failed_live_turn_that_needs_a_new_sign_in_answers_its_turn_error() {
     );
 }
 
+/// A required sign-in reads alike wherever it is met. A live turn's error
+/// for a session's own binding and the one for its model fallback target
+/// get the same typed answer: the two differ in the binding they name and
+/// its provider, nowhere else. A turn held on a fallback target that has no
+/// usable credential has no typed answer here: it is answered from the
+/// turn's error alone, as before.
+#[test]
+fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+    use meerkat_core::event::AgentErrorReason;
+    use meerkat_core::{TurnErrorMetadata, TurnTerminalCauseKind, TurnTerminalOutcome};
+
+    let answer_for = |provider: &str, binding: &str| {
+        let sentence =
+            format!("LLM error ({provider}): Authentication failed: user reauth required");
+        let error = crate::SessionError::Agent(meerkat::AgentError::TerminalFailure {
+            outcome: TurnTerminalOutcome::Failed,
+            cause_kind: TurnTerminalCauseKind::LlmFailure,
+            message: format!("LLM failure terminal turn: {sentence}"),
+        });
+        let mut turn_error = TurnErrorMetadata::terminal(
+            TurnTerminalCauseKind::LlmFailure,
+            TurnTerminalOutcome::Failed,
+            sentence,
+        );
+        turn_error.provider = Some(provider.to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+            binding_key: format!("{COPILOT_REALM}/{binding}"),
+            message: format!(
+                "provider authentication failed: provider={provider} \
+                 kind=user_reauth_required binding={COPILOT_REALM}/{binding}"
+            ),
+        });
+        let answer = crate::failed_live_turn_tool_error(&error, &turn_error)
+            .expect("a turn that needs a new sign-in has a typed answer");
+        wire_error(&answer)
+    };
+    let own = answer_for("openai", "own_sign_in");
+    let target = answer_for("anthropic", "fallback_key");
+    assert_eq!(
+        target["code"], -32603,
+        "the code such a failed turn always had here: {target}"
+    );
+    assert_eq!(
+        target["data"]["error"]["reason"]["binding_key"],
+        format!("{COPILOT_REALM}/fallback_key"),
+        "the target's answer names the target's binding: {target}"
+    );
+    let renamed: Value = serde_json::from_str(
+        &target
+            .to_string()
+            .replace("fallback_key", "own_sign_in")
+            .replace("anthropic", "openai"),
+    )
+    .expect("the renamed answer is JSON");
+    assert_eq!(
+        renamed, own,
+        "the two answers differ in the binding and its provider only"
+    );
+    assert_names_no_credential("a fallback target that needs a new sign-in", &target);
+
+    let held_error = crate::SessionError::Agent(meerkat::AgentError::TerminalFailure {
+        outcome: TurnTerminalOutcome::Failed,
+        cause_kind: TurnTerminalCauseKind::FatalFailure,
+        message: "fatal turn failure".to_string(),
+    });
+    let mut held = TurnErrorMetadata::terminal(
+        TurnTerminalCauseKind::FatalFailure,
+        TurnTerminalOutcome::Failed,
+        "fallback-origin session requires explicit model reconfiguration",
+    );
+    held.provider = Some("anthropic".to_string());
+    held.model = Some("claude-sonnet-4-5".to_string());
+    held.retryable = Some(false);
+    held.reason = Some(AgentErrorReason::ModelFallbackResumeHeld {
+        provider: Provider::Anthropic,
+        model: "claude-sonnet-4-5".to_string(),
+        reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+    });
+    assert!(
+        crate::failed_live_turn_tool_error(&held_error, &held).is_none(),
+        "a held fallback target is answered from the turn's error alone, as before"
+    );
+}
+
 /// At the door: a live session on the account, and then the provider
 /// refuses the sign-in (the account's lease requires a new one). A plain
 /// `meerkat_resume` asks the account nothing and answers the typed turn
@@ -1097,8 +1182,9 @@ const REFRESH_REFUSAL_WORDS: &str = "the endpoint's own words about the refused 
 
 /// The script of an account whose sign-in refresh is refused: one token and
 /// its listing for the build, then the answer to the sign-in's own refresh
-/// grant, a refusal with the status `refusal_status`.
-fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)> {
+/// grant, a refusal with the OAuth code `code` and the status
+/// `refusal_status`.
+fn an_account_whose_refresh_is_refused(code: &str, refusal_status: u16) -> Vec<(u16, Value)> {
     vec![
         (
             200,
@@ -1123,7 +1209,7 @@ fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)>
         (
             refusal_status,
             json!({
-                "error": "invalid_grant",
+                "error": code,
                 "error_description": REFRESH_REFUSAL_WORDS,
             }),
         ),
@@ -1140,9 +1226,26 @@ fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)>
 /// answer to the grant is read as the request reads it.
 #[tokio::test]
 async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_turn() {
-    for (case, refusal_status) in [("an error status", 400), ("a success status", 200)] {
+    a_turn_whose_refresh_is_refused_names_the_binding("invalid_grant").await;
+}
+
+/// The same holds for the token endpoint's refusal of the refresh token
+/// itself (`bad_refresh_token`), under either status: the turn that met it
+/// names the binding to sign in to.
+#[tokio::test]
+async fn copilot_door_a_turn_whose_refresh_token_is_refused_names_the_binding_in_that_turn() {
+    a_turn_whose_refresh_is_refused_names_the_binding("bad_refresh_token").await;
+}
+
+/// A live session's turn whose sign-in refresh the endpoint refuses with the
+/// OAuth code `code`, once under an error status and once under a success
+/// status.
+async fn a_turn_whose_refresh_is_refused_names_the_binding(code: &'static str) {
+    for (status, refusal_status) in [("an error status", 400), ("a success status", 200)] {
+        let case = format!("{code} under {status}");
         let door =
-            CopilotDoor::open_scripted(an_account_whose_refresh_is_refused(refusal_status)).await;
+            CopilotDoor::open_scripted(an_account_whose_refresh_is_refused(code, refusal_status))
+                .await;
         let session_id = door.live_session(None).await;
         door.sign_in_due_for_refresh().await;
 
@@ -1162,7 +1265,7 @@ async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_
         assert_eq!(
             door.phase(),
             Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
-            "{case}, control: the refused refresh leaves the lease requiring a new sign-in"
+            "{case}: the refused refresh leaves the lease requiring a new sign-in"
         );
         assert_eq!(
             answer["code"], -32603,

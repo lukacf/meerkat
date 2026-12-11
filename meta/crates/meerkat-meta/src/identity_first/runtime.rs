@@ -335,6 +335,18 @@ enum DeliveryStep {
     Tracked(super::bridge::BridgeTurnReceipt),
 }
 
+/// Which bind of one delivery asks the delivery door for the member's seat
+/// (`IdentityRuntime::seat_for_admission`). Every door asks once, as the
+/// delivery's first bind. The governed door asks again each time its binder
+/// answered "not now" and the bind is made once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryBind {
+    /// The delivery's first bind.
+    First,
+    /// A later bind of the same delivery.
+    Again,
+}
+
 /// Why a tracked delivery's turn cannot be tracked, or `None` to attempt the
 /// tracked lane. Decided from typed state before anything is delivered, so
 /// these untrackable turns go to the ingress lane without a tracked attempt.
@@ -3939,6 +3951,10 @@ pub struct IdentityRuntime {
     runtime_instance_id: String,
     has_runtime_store: bool,
     bridge: Option<Arc<dyn SessionBridge>>,
+    /// The floor registry of the `meta/compact_member` verb, when the
+    /// composition shares it with this runtime
+    /// ([`Self::with_compaction_floors`]).
+    compaction_floors: Option<Arc<super::bridge::CompactionFloorRegistry>>,
     reset_roster_source: StdRwLock<Option<ResetRosterSource>>,
     /// The mob's instruction records as this process first read them
     /// ([`instruction_append::InstructionRecordsAtStart`]).
@@ -5064,6 +5080,7 @@ impl IdentityRuntime {
             runtime_instance_id: config.runtime_instance_id,
             has_runtime_store: config.has_runtime_store,
             bridge: config.bridge,
+            compaction_floors: None,
             reset_roster_source: StdRwLock::new(None),
             instruction_records_at_start: Default::default(),
             runtime_services: AgentRuntimeServices::empty(),
@@ -5138,6 +5155,19 @@ impl IdentityRuntime {
 
     pub fn with_runtime_services(mut self, runtime_services: AgentRuntimeServices) -> Self {
         self.runtime_services = runtime_services;
+        self
+    }
+
+    /// Share the floor registry of the `meta/compact_member` verb with this
+    /// runtime: the registry of its session bridge
+    /// (`MobSessionBridge::compaction_floors`), which the verb's request
+    /// context holds too. A runtime that holds none never reads one.
+    #[must_use]
+    pub fn with_compaction_floors(
+        mut self,
+        floors: Arc<super::bridge::CompactionFloorRegistry>,
+    ) -> Self {
+        self.compaction_floors = Some(floors);
         self
     }
 
@@ -6112,7 +6142,10 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
-        self.publish_customizer_tools_recording(identity, draft, None)
+        // A release Core refused because it holds the member Broken is
+        // Core's fact: every view of the identity reads it from Core.
+        let _: Option<BridgeError> = self
+            .publish_customizer_tools_recording(identity, draft, None)
             .await;
     }
 
@@ -6124,18 +6157,23 @@ impl IdentityRuntime {
     /// takes that read; once released, its session takes no read until the
     /// run the release let start has ended, so a read made after the release
     /// could wait for that whole run.
+    ///
+    /// Answers Core's refusal when Core refused the release because it holds
+    /// the member Broken (its own grant gate was refused at this release, or
+    /// at an earlier one): the tools are published, the member stays held,
+    /// and it waits for no publication. `None` otherwise.
     async fn publish_customizer_tools_recording(
         &self,
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
         held_session: Option<&SessionId>,
-    ) {
+    ) -> Option<BridgeError> {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
         // the authoritative launch.
         if self.is_candidate_launch() {
-            return;
+            return None;
         }
         let held = match self.core_holds_unpublished_tools(identity) {
             Ok(held) => held,
@@ -6160,7 +6198,7 @@ impl IdentityRuntime {
                         artifact_refusal: None,
                     },
                 );
-                return;
+                return None;
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
@@ -6174,25 +6212,54 @@ impl IdentityRuntime {
                     .await;
             }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
-            if let Err(error) = bridge
+            match bridge
                 .release_member_run_starts_for_published_tools(&member_id)
                 .await
             {
-                let reason = format!("customizer tools published, but {error}");
-                tracing::error!(
-                    %identity,
-                    %reason,
-                    "the member stays held: it starts no run until the hold is released"
-                );
-                self.record_customizer_failure(
-                    identity,
-                    CustomizerToolsPending {
-                        reason,
-                        artifact_refusal: None,
+                Ok(()) => {}
+                // Core judges the member's own grant gate at this release:
+                // the build it held came before these tools, so the gate's
+                // tool names were left to it. A name that nothing provides
+                // now, or one the member's tool policy refuses, breaks the
+                // member with the gate's refusal, and
+                // its run starts stay held; a member Core already holds
+                // Broken is answered that failure again. The tools are
+                // published: no customizer failure stands for the identity,
+                // and it waits for no publication. Its status, the start's
+                // result and the answer to its wake or delivery name it
+                // broken with Core's reason.
+                Err(
+                    refused @ BridgeError::ResumeRejected {
+                        kind: ResumeRejectionKind::MemberRestoreFailed,
+                        ..
                     },
-                );
+                ) => {
+                    tracing::warn!(
+                        %identity,
+                        reason = %refused,
+                        "customizer tools published, and Core refused to release the member's \
+                         run starts because it holds the member Broken: the member stays held"
+                    );
+                    return Some(refused);
+                }
+                Err(error) => {
+                    let reason = format!("customizer tools published, but {error}");
+                    tracing::error!(
+                        %identity,
+                        %reason,
+                        "the member stays held: it starts no run until the hold is released"
+                    );
+                    self.record_customizer_failure(
+                        identity,
+                        CustomizerToolsPending {
+                            reason,
+                            artifact_refusal: None,
+                        },
+                    );
+                }
             }
         }
+        None
     }
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
@@ -6322,6 +6389,34 @@ impl IdentityRuntime {
         Ok(self.customizer_tools_pending_given(identity, core_holds))
     }
 
+    /// Core's refusal of `identity`'s member while Core holds it for
+    /// unpublished tools and holds it Broken, as the release of its run
+    /// starts answers it: Core refused the member's own grant gate at that
+    /// release and keeps the hold. Read from Core's entry of the identity,
+    /// which wakes nothing. `None` for a member Core does not hold Broken,
+    /// for one whose Broken verdict names a durable resume hold or a host's
+    /// refusal code (another refusal, which Core answers itself), for a
+    /// verdict that names no session while `held_session` names none
+    /// either, and when Core's entry did not read: the publication then
+    /// goes on, and Core's release answers.
+    async fn broken_held_member_refusal(
+        &self,
+        identity: &AgentIdentity,
+        held_session: Option<&SessionId>,
+    ) -> Option<BridgeError> {
+        let bridge = self.bridge.as_ref()?;
+        let broken = bridge.identity_entry(identity).await.ok()?.member?.broken?;
+        if broken.hold.is_some() || broken.code.is_some() {
+            return None;
+        }
+        let session_id = broken.session_id.or_else(|| held_session.cloned())?;
+        Some(BridgeError::ResumeRejected {
+            kind: ResumeRejectionKind::MemberRestoreFailed,
+            session_id,
+            detail: broken.reason,
+        })
+    }
+
     /// Publish the customizer tools of a member Core holds for unpublished
     /// tools ([`Self::core_holds_unpublished_tools`]): Core built it held
     /// before the runtime was composed, and no publication has released it
@@ -6336,7 +6431,14 @@ impl IdentityRuntime {
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
     /// `ToolArtifactRefused` or `IdentityWakeRetryable` and records the new
-    /// reason. The host's build is bounded by the runtime's shutdown, like
+    /// reason. A release Core refuses because it holds the member Broken
+    /// (its own grant gate was refused where its run starts were released)
+    /// is not retryable: the tools are published, and the wake or delivery
+    /// is refused with Core's reason, as every wake of a member Core holds
+    /// Broken is. A later delivery to that member is answered the same
+    /// refusal before the customizer is asked
+    /// ([`Self::broken_held_member_refusal`]): nothing is published for it
+    /// again. The host's build is bounded by the runtime's shutdown, like
     /// the other wake builds. A member whose build preparation was refused is
     /// not built, so Core holds none of its run starts and nothing is
     /// published for it here: its next wake's preparation publishes.
@@ -6362,6 +6464,16 @@ impl IdentityRuntime {
             .map_err(unread)?
         {
             return Ok(());
+        }
+        // A member Core holds Broken waits for no publication: Core refused
+        // its own grant gate where its run starts were released, keeps them
+        // held, and answers every later release that failure. Core refuses
+        // its wake before the wake comes here; a delivery comes here, since
+        // Core's roster still holds the member. It is answered Core's
+        // refusal as that release answers it, final, and the customizer is
+        // not asked and nothing is published for it.
+        if let Some(refused) = self.broken_held_member_refusal(identity, session_id).await {
+            return Err(self.wake_error(identity, session_id, refused));
         }
         // A candidate launch releases no hold, so Core keeps holding a member
         // whose tools it published: once published in this process, they are
@@ -6423,8 +6535,16 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools_recording(identity, &mut draft, session_id)
-                    .await;
+                // Core refused the release because it holds the member
+                // Broken: the member waits for no publication, and its wake
+                // or delivery is answered as Core answers every wake of a
+                // member it holds Broken, final and with Core's reason.
+                if let Some(refused) = self
+                    .publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await
+                {
+                    return Err(self.wake_error(identity, session_id, refused));
+                }
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {
@@ -9269,8 +9389,22 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         expected_alias: Option<&str>,
         expected_spec_digest: Option<&str>,
+        bind: DeliveryBind,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
+        // A compaction floor that a maintenance call left on the member's
+        // seat, and whose removal the verb's registry still owes, is taken
+        // off first when the member holds no work. The delivery goes on
+        // whatever becomes of that. One delivery tries once, at its first
+        // bind: a later bind of it asks the host for nothing more.
+        if bind == DeliveryBind::First && self.owes_floor_removal_at_delivery(identity) {
+            Box::pin(self.try_owed_floor_removal_at_delivery(
+                identity,
+                expected_alias,
+                expected_spec_digest,
+            ))
+            .await;
+        }
         if self.core_live_member(identity).await?.is_some()
             && !self.has_pending_first_boot_row(identity)
             && !self.first_boot_unread()
@@ -12011,7 +12145,7 @@ impl IdentityRuntime {
         };
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, None)
+        self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
             .await?;
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -12517,8 +12651,14 @@ impl IdentityRuntime {
             }
             // A target Core does not hold yet (or whose first-boot row is
             // still to carry out) is seated first, and woken below before its
-            // binding is read.
-            self.seat_for_admission(identity, expected_alias, None)
+            // binding is read. The door is asked again at every bind; an owed
+            // floor removal is tried at the first alone.
+            let bind = if binds == 0 {
+                DeliveryBind::First
+            } else {
+                DeliveryBind::Again
+            };
+            self.seat_for_admission(identity, expected_alias, None, bind)
                 .await?;
             let lifecycle_guard = self.lifecycle_lock_for(identity).await.lock_owned().await;
             if let Some(expected_alias) = expected_alias {
@@ -13469,8 +13609,13 @@ impl IdentityRuntime {
             .await;
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, expected_spec_digest)
-            .await?;
+        self.seat_for_admission(
+            identity,
+            expected_alias,
+            expected_spec_digest,
+            DeliveryBind::First,
+        )
+        .await?;
 
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -14881,7 +15026,7 @@ impl IdentityRuntime {
         // to carry out) is seated first; Core's dispatch materializes it. A
         // maintenance dispatch bound to a captured incarnation seats nothing.
         if expected.is_none() {
-            self.seat_for_admission(identity, expected_alias, None)
+            self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
                 .await?;
         }
 
@@ -15530,6 +15675,10 @@ impl IdentityRuntime {
         };
         let wake_refusal = facts.wake_refusal(identity);
         let session_repair_required = self.session_repair_hold(wake_refusal.as_ref());
+        // A member Core holds Broken waits for no publication, whatever hold
+        // Core keeps on its run starts: its state says Broken, and only a
+        // customizer failure is named beside it.
+        let waits_for_publication = tools_held && facts.broken.is_none();
         Ok(IdentityStatus {
             identity: identity.clone(),
             state: facts.state(),
@@ -15547,7 +15696,8 @@ impl IdentityRuntime {
             wake_refusal,
             replaced_session: None,
             session_repair_required,
-            customizer_tools_pending: self.customizer_tools_pending_given(identity, tools_held),
+            customizer_tools_pending: self
+                .customizer_tools_pending_given(identity, waits_for_publication),
             roster_listing_superseded: self.roster_listing_superseded(identity).await,
             record: facts.record,
         })
@@ -16151,6 +16301,169 @@ impl IdentityRuntime {
         }
     }
 
+    /// Whether the verb's registry, where the composition shared it, owes
+    /// the removal of a compaction floor from `identity`'s seat that a
+    /// delivery door may still try
+    /// ([`super::bridge::CompactionFloorRegistry::owed_removal_at_delivery`]).
+    /// One registry read; a runtime that holds no registry owes none.
+    fn owes_floor_removal_at_delivery(&self, identity: &AgentIdentity) -> bool {
+        self.compaction_floors
+            .as_ref()
+            .is_some_and(|floors| floors.owed_removal_at_delivery(identity).is_some())
+    }
+
+    /// Whether the two checks every delivery door makes of a delivery under
+    /// the identity's lifecycle lock pass now: the alias the delivery
+    /// expects is the member's current one, and the identity's registered
+    /// row carries the spec digest the delivery expects. The caller holds
+    /// that lock. The door makes both again for the delivery itself, and
+    /// answers what they refuse.
+    async fn delivery_passes_its_doors_checks(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) -> bool {
+        if let Some(expected_alias) = expected_alias
+            && self
+                .ensure_expected_member_alias_current(identity, expected_alias)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let entries = self.entries.read().await;
+        entries.get(identity).is_some_and(|entry| {
+            refuse_unless_registered_row(identity, &entry.spec, expected_spec_digest).is_ok()
+        })
+    }
+
+    /// At a delivery door ([`Self::seat_for_admission`]): take the
+    /// compaction floor an earlier maintenance call left on `identity`'s
+    /// seat off again, when the verb's registry still owes that removal
+    /// and the member holds no work. The delivery goes on whatever becomes
+    /// of the try, to the seat Core holds then.
+    ///
+    /// The try is made under the identity's lifecycle lock, so the
+    /// deliveries that arrive through this runtime's doors while it runs
+    /// wait for it and find the removal settled. It is not made while a
+    /// maintenance call for the identity is in flight (that call's first
+    /// step is this removal), and a maintenance call that starts while the
+    /// try runs is refused as busy.
+    ///
+    /// A maintenance removal never ends a run that nobody chose to end:
+    /// the runtime that hosts the member's session is asked whether it
+    /// holds work for it before the host is asked for a build, and again
+    /// once the build is composed, right before Core is asked. A member
+    /// that holds work is left as it is, and the removal waits for a later
+    /// delivery. Work that reaches the member without passing these doors
+    /// (a peer's message, which Core delivers) and starts a run between
+    /// that last read and Core's step is ended by the step, as any respawn
+    /// ends a run in flight.
+    ///
+    /// The door asks only for Core's one-step successor, where the member
+    /// holds a seat throughout. A removal that would retire the member
+    /// before its next seat is made is not made here, since a seat that is
+    /// then refused would refuse this very delivery: it is left to the
+    /// verb's next call, and so is the removal of a member whose work
+    /// cannot be read. No later delivery tries either again. A try the
+    /// host or Core refuses changes nothing, is logged once, and is made
+    /// again at the next delivery.
+    ///
+    /// A delivery that its door refuses changes nothing, so it makes no
+    /// removal: the two checks every door makes of a delivery under this
+    /// lock (the expected alias is the member's current one, and the
+    /// identity's registered row with the spec digest the delivery
+    /// expects) are made here first, and a delivery either of them refuses
+    /// tries nothing. What can still refuse or stop a delivery after the
+    /// try needs the member the try may have replaced: its wake, a governed
+    /// binder's answer, Core's admission.
+    async fn try_owed_floor_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) {
+        let Some(floors) = self.compaction_floors.as_ref() else {
+            return;
+        };
+        let lock = self.lifecycle_lock_for(identity).await;
+        let _guard = lock.lock().await;
+        if !self
+            .delivery_passes_its_doors_checks(identity, expected_alias, expected_spec_digest)
+            .await
+        {
+            return;
+        }
+        // Another delivery's try, or the verb's next call, may have settled
+        // the removal while this delivery waited for the lock.
+        if floors.owed_removal_at_delivery(identity).is_none() {
+            return;
+        }
+        let Ok(_operation) = floors.operation_lock(identity).try_lock_owned() else {
+            return;
+        };
+        match self.take_floor_off_at_delivery_locked(identity).await {
+            Ok(None) => {
+                floors.settle_owed_removal(identity);
+                tracing::info!(
+                    %identity,
+                    "the removal of the compaction floor an earlier maintenance call left on the \
+                     member's seat is settled at a delivery: it was taken off, or Core holds no \
+                     member for the identity; no seat of the member carries it"
+                );
+            }
+            Ok(Some(created::LeftAtDelivery::HoldsWork)) => tracing::debug!(
+                %identity,
+                "the member holds work, so the compaction floor an earlier maintenance call \
+                 left on its seat stays for now; a later delivery tries the removal"
+            ),
+            Ok(Some(left)) => {
+                floors.leave_to_the_verb(identity);
+                tracing::warn!(
+                    %identity,
+                    cause = %left,
+                    "the compaction floor an earlier maintenance call left on the member's seat \
+                     is not taken off at a delivery: the member compacts at it until the next \
+                     compaction call for the identity takes it off"
+                );
+            }
+            Err(error) => tracing::warn!(
+                %identity,
+                %error,
+                "the compaction floor an earlier maintenance call left on the member's seat \
+                 could not be taken off at this delivery: the member keeps its seat with the \
+                 floor, and the next delivery tries again"
+            ),
+        }
+    }
+
+    /// The try of [`Self::try_owed_floor_removal_at_delivery`], while the
+    /// caller holds the identity's lifecycle lock: `Ok(None)` when no seat
+    /// of the member carries the floor any more (Core seated the member's
+    /// successor without it, or holds no member), and why the member was
+    /// left as it was otherwise.
+    async fn take_floor_off_at_delivery_locked(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<Option<created::LeftAtDelivery>, IdentityRuntimeError> {
+        let Some(live) = self.core_live_member(identity).await? else {
+            return Ok(None);
+        };
+        // Before the host is asked for a build it would compose for
+        // nothing.
+        if let Some(left) = self.work_holding_a_floor_removal(identity, &live).await {
+            return Ok(Some(left));
+        }
+        let ended = self
+            .retire_locked_with_intent(
+                identity,
+                LifecycleRetireIntent::Reload(created::SuccessorCause::FloorOffAtDelivery),
+            )
+            .await?;
+        Ok(ended.left)
+    }
+
     /// Take the compaction floor an earlier maintenance call left on
     /// `identity`'s seat off again, for the call that finds the removal
     /// owed ([`super::bridge::CompactionFloorRegistry::owed_removal`]).
@@ -16275,6 +16588,11 @@ impl IdentityRuntime {
         let ended = self
             .end_incarnation_for_successor_locked(identity, &live, cause, "retire")
             .await?;
+        // A delivery door's removal that left the member as it was changed
+        // nothing: no incarnation ended, and nothing is announced.
+        if ended.left.is_some() {
+            return Ok(ended);
+        }
         self.clear_wake_notes_of_live_member(identity).await;
         self.entries.notify_binding_changed();
         self.mark_bootstrap_from_lifecycle(identity, IdentityLifecycleState::Dormant, None);

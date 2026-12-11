@@ -634,6 +634,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ResolveLiveContextAppendAmbiguousRevokedRunning",
                     ]),
                 ),
+                machine_anchor(
+                    "meerkat_live_turn_start_over_a_held_turn",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs",
+                    "the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
+                        ])
+                        .effects(&["LiveHeldProviderTurnAbandoned"]),
+                ),
             ],
             &[
                 scenario(
@@ -794,8 +807,6 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding",
                     CoverageClaims::none()
                         .transitions(&[
-                            "ReconcileStopped",
-                            "ReconcileCompleted",
                             "KickoffMarkPending",
                             "KickoffMarkPendingReplayRunning",
                             "KickoffMarkPendingReplayStopped",
@@ -1804,7 +1815,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "auth_lease_handle",
                     "AuthMachine",
                     "crates/meerkat-runtime/src/handles/auth_lease.rs",
-                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), lifecycle event, and wake loop DSL transitions through it",
+                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), fallback-resume admission, lifecycle event, and wake loop DSL transitions through it",
                     CoverageClaims::none()
                         .transitions(&[
                             "Acquire",
@@ -1842,11 +1853,22 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveStoredPublicationAdoptionKeepExpired",
                             "ResolveStoredPublicationAdoptionKeepRefreshing",
                             "ResolveStoredPublicationAdoptionKeepReleased",
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
                         ])
                         .effects(&[
                             "WakeRefreshLoop",
                             "SourceCredentialPublicationResolved",
                             "StoredPublicationAdoptionResolved",
+                            "FallbackResumeAdmissionResolved",
                         ]),
                 ),
                 machine_anchor(
@@ -2002,6 +2024,24 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "RestoreAuthoritySnapshotReauthRequired",
                         ])
                         .effects(&["StoredPublicationAdoptionResolved"]),
+                ),
+                scenario(
+                    "fallback_resume_admission",
+                    "a session that already runs on its model fallback target asks before each request whether the target's credential lets the request go on: a lease that holds a credential and requires no new sign-in is admitted while it is valid, expiring, expired or refreshing, so the request's own credential resolution uses or refreshes it; a lease that requires a new sign-in is held under that name; a lease that holds no credential and a released lease are held as absent; the verdict changes nothing",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
+                        ])
+                        .effects(&["FallbackResumeAdmissionResolved"]),
                 ),
             ],
         ),

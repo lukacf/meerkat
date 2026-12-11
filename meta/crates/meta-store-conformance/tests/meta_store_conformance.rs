@@ -14,7 +14,7 @@ use meerkat_meta::console_aggregator::{
 };
 use meerkat_meta::identity_first::AgentMemoryProvider;
 use meerkat_meta::memory::SqliteAgentMemoryStore;
-use meerkat_meta::unified_runtime::EventLogStore;
+use meerkat_meta::unified_runtime::{EventLogRetention, EventLogStore, MemoryEventLogStore};
 use meta_extension_state::{
     Document, DocumentId, DocumentPage, DocumentScope, ExtensionDocumentStore, HostAccessContext,
     ListRequest, Mutation, MutationOutcome, MutationReceipt, RequestIdentity,
@@ -116,8 +116,9 @@ impl AgentMemoryProviderFactory for ReferenceMemoryFactory {
 // ---------------------------------------------------------------------------
 
 /// Meta bundles no durable production `EventLogStore` (the built-in
-/// default is a private null store that drops every event; the rpc_gateway's
-/// in-memory store is binary-local). The in-crate reference store proves the
+/// default is a null store that drops every event; the store a gateway
+/// keeps for `storage = "memory"` lives in the gateway's memory and is run
+/// against the profile below). The in-crate reference store proves the
 /// profile satisfiable, exactly like the upstream emulated-CAS reference.
 #[tokio::test]
 async fn reference_event_log_store_satisfies_event_log_profile() {
@@ -127,6 +128,20 @@ async fn reference_event_log_store_satisfies_event_log_profile() {
     chapters::event_log(&factory)
         .await
         .expect("the reference event log store must satisfy the event log profile");
+}
+
+/// The event log a stock gateway keeps in memory satisfies the profile,
+/// with the limits of a declaration that names none and without limits.
+#[tokio::test]
+async fn memory_event_log_store_satisfies_event_log_profile() {
+    for retention in [EventLogRetention::default(), EventLogRetention::unbounded()] {
+        let factory = SharedEventLogFactory {
+            store: Arc::new(MemoryEventLogStore::new(retention)),
+        };
+        chapters::event_log(&factory)
+            .await
+            .expect("the memory event log store must satisfy the event log profile");
+    }
 }
 
 // ---------------------------------------------------------------------------

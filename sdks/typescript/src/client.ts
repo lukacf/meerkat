@@ -1165,6 +1165,7 @@ function mobSpawnPayload(mobId: string, spec: SpawnSpec): RpcMobSpawnParams {
   setIfDefined(payload, "override_profile", spec.overrideProfile);
   setIfDefined(payload, "model_override", spec.modelOverride);
   setIfDefined(payload, "auth_binding", spec.authBinding);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -1182,6 +1183,7 @@ function mobSpawnManySpecPayload(spec: SpawnManySpec): MobSpawnSpecParams {
   setIfDefined(payload, "placement", spec.placement);
   setIfDefined(payload, "auth_binding", spec.authBinding);
   setIfDefined(payload, "model_override", spec.modelOverride);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -6077,7 +6079,12 @@ export class MeerkatClient {
     });
   }
 
-  /** Declarative reconcile: converge roster to the desired spec list. */
+  /**
+   * Declarative reconcile: converge roster to the desired spec list. A mob
+   * that does not run (stopped, completed or destroyed) refuses it with an
+   * error, as it refuses a spawn, and spawns or retires nothing; resume a
+   * stopped mob first.
+   */
   async mobReconcile(
     mobId: string,
     desired: RpcMobMemberSpecWire[],

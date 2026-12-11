@@ -46,6 +46,7 @@ _WAKE_CONTACT_KEYS = (
 )
 
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
+from .config.event_log import RETENTION_KEYS as _EVENT_LOG_RETENTION_KEYS
 from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
@@ -53,6 +54,8 @@ from .errors import (
     REGISTERED_SPEC_CHANGED_CODE,
     MEMORY_BACKEND_UNAVAILABLE_CODE,
     MOB_EVENTS_STALE_CURSOR_CODE,
+    EVENT_LOG_CURSOR_REFUSED_CODE,
+    EventLogCursorRefusedError,
     STALE_DELIVERY_SCOPE_CODE,
     STORAGE_RESOLUTION_CODE,
     INIT_IN_PROGRESS_CODE,
@@ -197,6 +200,7 @@ from .types import (
     AgentMemoryVerdictsPage,
     CallToolResult,
     CapabilitiesResult,
+    EVENT_LOG_RETENTION,
     FLOW_ROLE_TARGETS,
     FLOW_RUN_IDEMPOTENCY_KEY,
     HOSTED_MOBS,
@@ -248,8 +252,11 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    KICKOFF_NOTICES,
+    KickoffNotices,
     PendingMemoryPromotion,
     PendingMemoryPromotionsResult,
+    ProfileMemberSpawnResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -735,6 +742,11 @@ def _rpc_error_from_payload(
         return field_invalid
     if code == MOB_EVENTS_STALE_CURSOR_CODE:
         return MobEventsStaleError.from_rpc_error(base)
+    if code == EVENT_LOG_CURSOR_REFUSED_CODE:
+        # A kind this SDK does not list stays the plain error.
+        cursor_refused = EventLogCursorRefusedError.from_rpc_error(base)
+        if cursor_refused is not None:
+            return cursor_refused
     return base
 
 
@@ -1905,6 +1917,11 @@ class MetaRuntime:
                     raise TransportError(
                         f"meta/init failed: {init_err}"
                     ) from init_err
+                # A gateway that does not read how much the event log keeps
+                # took the declaration and ignored it: the launch is refused,
+                # and the gateway stopped, before anything runs on a log with
+                # no bound.
+                await self._require_event_log_retention()
             except BaseException as startup_error:
                 await self._cleanup_failed_bootstrap(transport, startup_error)
                 raise
@@ -2277,6 +2294,36 @@ class MetaRuntime:
                 method=method,
                 data={"capability": capability},
             )
+
+    async def _require_event_log_retention(self) -> None:
+        """Refuse a launch that declared how much its event log keeps on a
+        gateway that does not read the declaration.
+
+        ``max_events``, ``max_bytes`` and ``unbounded`` are read by a gateway
+        that lists the ``event_log_retention`` feature capability. An earlier
+        gateway takes the declaration, ignores those keys and keeps every
+        event: the caller asked for a bound and would have none. The
+        capability can only be read once ``meta/init`` has settled, so the
+        refusal comes after the gateway started; the caller's start fails
+        with :class:`CapabilityUnavailableError` and the gateway is stopped.
+        """
+        if not self._config.event_log:
+            return
+        declared = _serialize_config(self._config.event_log)
+        if not isinstance(declared, dict):
+            return
+        named = [key for key in _EVENT_LOG_RETENTION_KEYS if key in declared]
+        if not named:
+            return
+        await self._require_feature(
+            EVENT_LOG_RETENTION,
+            method="meta/init",
+            without=(
+                "this gateway does not read "
+                + ", ".join(named)
+                + " in the event log declaration and would keep every event"
+            ),
+        )
 
     def mob_handle(self) -> MobHandle:
         """The handle of the mob the launch names. Its requests name no mob."""
@@ -2669,12 +2716,14 @@ class MetaRuntime:
         addressability and health. This is the supported identity -> session
         map.
 
-        ``labels`` are display data. ``labels["role"]`` keeps whatever the
-        roster provider supplied (often human role prose) and falls back to
-        the profile name only when the provider set none; it is not the
-        member's profile or instruction authority. A member's instructions
-        come from the mob definition the runtime was started with (its
-        profiles and skills) and the projected roster, not from labels.
+        ``labels`` are display data, as the Console shows them. Under
+        ``labels["role"]`` it lists the member's role in its mob (the name
+        of its profile), whatever label named ``role`` the member carries;
+        an agent with no live member is listed with its profile there,
+        unless its declared labels name a role. It is not the member's
+        profile or instruction authority. A member's instructions come from
+        the mob definition the runtime was started with (its profiles and
+        skills) and the projected roster, not from labels.
 
         Served over the gateway's console HTTP surface, so it requires
         ``rust_http_base_url`` (available once the gateway is started).
@@ -4731,6 +4780,51 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/spawn_member", {"module_id": module_id})
         return SpawnResult.from_dict(raw)
 
+    async def spawn_profile_member(
+        self,
+        profile: str,
+        meerkat_id: str,
+        *,
+        initial_message: str | None = None,
+        kickoff_notices: KickoffNotices | None = None,
+    ) -> ProfileMemberSpawnResult:
+        """Spawn a member from one of the mob's profiles.
+
+        This is the member form of ``meta/spawn_member``: ``profile`` names a
+        profile of the mob's definition, ``meerkat_id`` names the member, and
+        ``initial_message`` is the member's first message, when it has one.
+        The member is not a roster agent: nothing is declared, and the member
+        is gone once it is retired.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers. ``"wired_peers"`` is what a spawn that
+        states nothing does. ``"off"`` tells them nothing and changes nothing
+        else: the first message is recorded and run once as before, and the
+        member's own status holds the kickoff's phase. The option is per
+        spawn and is recorded with the member. A value outside the two raises
+        ``ValueError`` before anything is sent. A gateway of 0.9.22 or
+        earlier does not read the option: the notices are sent there.
+
+        Args:
+            profile: Profile name from the mob's definition.
+            meerkat_id: Identity of the member to spawn.
+            initial_message: Optional first message for the member.
+            kickoff_notices: ``"wired_peers"``, ``"off"``, or ``None`` to
+                state nothing.
+        """
+        params: dict[str, Any] = {"profile": profile, "meerkat_id": meerkat_id}
+        if initial_message is not None:
+            params["initial_message"] = initial_message
+        if kickoff_notices is not None:
+            if kickoff_notices not in KICKOFF_NOTICES:
+                raise ValueError(
+                    "kickoff_notices: expected 'wired_peers' or 'off', "
+                    f"got {kickoff_notices!r}"
+                )
+            params["kickoff_notices"] = kickoff_notices
+        raw = await self._runtime._rpc("meta/spawn_member", params)
+        return ProfileMemberSpawnResult.from_dict(raw)
+
     async def reconcile(self, modules: list[str]) -> ReconcileResult:
         """Reconcile the mob to match the given module list."""
         raw = await self._runtime._rpc("meta/reconcile", {"modules": modules})
@@ -5671,6 +5765,7 @@ class MobHandle:
         limit: int | None = None,
         after_seq: int | None = None,
         mob_id: str | None = None,
+        require_complete: bool = False,
     ) -> list[PersistedEvent]:
         """Query persisted operational events from the event log.
 
@@ -5686,10 +5781,38 @@ class MobHandle:
         :class:`CapabilityUnavailableError` and the query is not sent. A
         query that names no mob on that handle reads no capability.
 
+        **Paging.** ``after_seq`` is the cursor: pass the ``seq`` of the last
+        row you read and the rows after it are returned in ``seq`` order.
+        The log keeps its newest rows within its limits (see
+        :mod:`meerkat_meta.config.event_log`), so a reader can fall behind
+        the rows kept. It is then told, never answered short: a query whose
+        ``after_seq`` is 1 or more raises
+        :class:`EventLogHistoryTrimmedError` when a row it could have
+        selected was dropped after that cursor, and
+        :class:`EventLogCursorAheadError` when the cursor is past the newest
+        row (a cursor kept from a gateway process that has since stopped).
+        Both are :class:`EventLogCursorRefusedError`; its
+        ``resume_after_seq`` is the cursor the gateway names to read on
+        with: pass it as the next query's ``after_seq`` (``None`` sends no
+        cursor), and that query is answered. A reader of a mob, a member or
+        event types that lost no row is not refused while other rows are
+        dropped.
+
+        **From the start.** A query with no ``after_seq`` (or with 0) is
+        answered the rows the log holds, whether or not older rows were
+        dropped. Pass ``require_complete=True`` when the answer must hold
+        the selection from its first row on, to sum it for one: the query
+        then raises :class:`EventLogHistoryTrimmedError` (``after_seq`` 0)
+        when rows of its selection were dropped. A gateway without the
+        ``event_log_retention`` feature capability ignores the key, and it
+        keeps every event, so its answer is complete.
+
         Returns an empty list if no event log is configured, so an empty
         result does not show that no event happened.
         """
         from .types import EventQuery, PersistedEvent
+        if not isinstance(require_complete, bool):
+            raise TypeError("require_complete must be a bool")
         if mob_id is not None and not isinstance(self._runtime, _MobView):
             # A named handle asks through its view; the launch's handle asks here.
             await self._runtime._require_feature(
@@ -5704,7 +5827,10 @@ class MobHandle:
             limit=limit,
             after_seq=after_seq,
         )
-        raw = await self._runtime._rpc("meta/query_events", query.to_dict())
+        params = query.to_dict()
+        if require_complete:
+            params["require_complete"] = True
+        raw = await self._runtime._rpc("meta/query_events", params)
         events = raw
         if isinstance(raw, dict) and raw.get("status") == "no_event_log_configured":
             events = raw.get("events", [])

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -109,6 +109,42 @@ pub struct EventQuery {
     pub mob_incarnation: Option<meerkat_core::service::MobIncarnationId>,
 }
 
+/// What a caller asks of one query beyond its [`EventQuery`], passed to
+/// [`EventLogStore::query_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EventQueryOptions {
+    /// Refuse the query, instead of answering the rows that are left, when
+    /// rows of its selection were dropped before the first row the store
+    /// still holds. It matters to a query with no `after_seq` (or with 0),
+    /// which is otherwise answered whatever the store holds: a reader that
+    /// needs its selection from the first row on (to sum it, for one) asks
+    /// for this and is told with an
+    /// [`EventLogCursorRefusal`](super::EventLogCursorRefusal) when the
+    /// start is gone. A query with a cursor of 1 or more is refused over a
+    /// dropped row with or without it. `meta/query_events` sets it from the
+    /// request's `require_complete`.
+    pub require_complete: bool,
+}
+
+impl EventQueryOptions {
+    /// No option set: the query is answered as [`EventLogStore::query`]
+    /// answers it.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            require_complete: false,
+        }
+    }
+
+    /// Set [`Self::require_complete`].
+    #[must_use]
+    pub const fn with_require_complete(mut self, require_complete: bool) -> Self {
+        self.require_complete = require_complete;
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage trait
 // ---------------------------------------------------------------------------
@@ -119,6 +155,13 @@ pub struct EventQuery {
 /// storage backend (BigQuery, Postgres, SQLite, in-memory, etc.).
 ///
 /// Same pattern as `Discovery`, `EdgeDiscovery`, `SessionAgentBuilder`.
+///
+/// A store that drops rows (a retention of its own) tells a reader whose
+/// cursor it can no longer serve: it returns an
+/// [`EventLogCursorRefusal`](super::EventLogCursorRefusal), boxed, from
+/// [`Self::query`] and [`Self::query_with_options`], and `meta/query_events`
+/// answers that as the typed error `-32063`. Any other error is answered as
+/// an internal error.
 pub trait EventLogStore: Send + Sync {
     /// Persist a batch of events. Called periodically by the ingestion engine.
     ///
@@ -157,6 +200,27 @@ pub trait EventLogStore: Send + Sync {
         &self,
         query: EventQuery,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PersistedEvent>, EventLogError>> + Send + '_>>;
+
+    /// Query as [`Self::query`] does, honouring `options`. This is the call
+    /// `meta/query_events` makes.
+    ///
+    /// **A store that can drop rows must override this method.** The
+    /// provided form reads no option and answers as [`Self::query`] does,
+    /// so a request that asks for a complete answer
+    /// ([`EventQueryOptions::require_complete`]) is answered whatever rows
+    /// are left. That is right only for a store that keeps every row it was
+    /// given: its answer is complete, and there is nothing to refuse. A
+    /// store with a retention of its own overrides it and refuses such a
+    /// query, with an [`EventLogCursorRefusal`](super::EventLogCursorRefusal),
+    /// once rows of its selection are gone.
+    fn query_with_options(
+        &self,
+        query: EventQuery,
+        options: EventQueryOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PersistedEvent>, EventLogError>> + Send + '_>> {
+        let _ = options;
+        self.query(query)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +527,50 @@ const EVENT_LOG_RETRY_BUFFER_CAP: usize = 4096;
 /// dropped at [`EVENT_LOG_RETRY_BUFFER_CAP`], the wait is one interval.
 const EVENT_LOG_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// Whether the sequence numbers of an event log start above every number an
+/// earlier process gave. This is the one place that decides it.
+///
+/// `false`: an event log numbers its rows from 1, in every process. A
+/// cursor kept across a restart then reads as a cursor of the new log as
+/// soon as that log is longer than the cursor.
+///
+/// `true`: the first row's number is the second the log was started in,
+/// shifted left by [`SEQ_BASE_SHIFT`] bits (about 1.9e15 in 2026). Numbers
+/// still increase by one within a process, a later process's numbers are
+/// greater than an earlier one's, and a cursor kept across a restart lies
+/// before the first row of the new log, where a store can refuse it. The
+/// limits: two logs started within one second, or a clock set back between
+/// two starts, give overlapping numbers, as every restart does today; and
+/// the numbers stay exact in an IEEE double (a JavaScript number) until the
+/// year 2242.
+pub(crate) const SEQ_STARTS_ABOVE_EARLIER_PROCESSES: bool = false;
+
+/// The bits of a sequence number below the second its log was started in:
+/// room for 1,048,576 rows for every second a process lives before a later
+/// process's numbers could meet its own.
+const SEQ_BASE_SHIFT: u32 = 20;
+
+/// The sequence number of the first row of an event log started at
+/// `started`.
+fn first_seq(started: SystemTime) -> u64 {
+    first_seq_when(SEQ_STARTS_ABOVE_EARLIER_PROCESSES, started)
+}
+
+/// [`first_seq`] for either value of
+/// [`SEQ_STARTS_ABOVE_EARLIER_PROCESSES`].
+pub(crate) fn first_seq_when(above_earlier_processes: bool, started: SystemTime) -> u64 {
+    if !above_earlier_processes {
+        return 1;
+    }
+    // A clock before the epoch counts as the epoch.
+    let seconds = started
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Never 0: a cursor of 0 means "no cursor".
+    seconds.saturating_mul(1 << SEQ_BASE_SHIFT).max(1)
+}
+
 /// Start the event log ingestion engine. Returns a handle for the runtime
 /// and spawns a background flush task.
 pub(crate) fn start_event_log(
@@ -470,7 +578,7 @@ pub(crate) fn start_event_log(
     error_hook: Option<super::ErrorHook>,
 ) -> EventLogHandle {
     let store: Arc<dyn EventLogStore> = Arc::from(config.store);
-    let seq = Arc::new(AtomicU64::new(1));
+    let seq = Arc::new(AtomicU64::new(first_seq(SystemTime::now())));
     // Clamp batch_size — `mpsc::channel(0)` panics, and `batch_size = 0`
     // would also defeat batching by triggering an immediate flush per
     // event.

@@ -338,6 +338,74 @@ describe("the look of the page", () => {
     const state = await screen.findByTestId("console-sign-in");
     expect(state.parentElement?.getAttribute("data-cc-theme")).toBe(chosen);
   });
+
+  describe("configured by the page's own gateway, with no choice of the person's", () => {
+    // The page's own gateway configures a look that is not the console's
+    // default, and this browser holds no choice: the configured look is the
+    // page's. A listed gateway configures none.
+    const CONFIGURED = { title: "Operations", layout: { initial_agent: "planner" }, appearance: { default_theme: "dark", default_variant: "terminal" } };
+    const configuredHome = () => homeGateway({ gateways: [EAST_ENTRY], console_config: CONFIGURED });
+    const lookOf = (node: Element | null | undefined) => [node?.getAttribute("data-cc-theme"), node?.getAttribute("data-cc-variant")];
+    const LOOK = ["dark", "terminal"];
+
+    it("shows a listed gateway in it", async () => {
+      twoGateways(configuredHome(), eastGateway());
+      render(<ConsoleApp baseUrl="" />);
+      await homeIsShown();
+      expect(lookOf(screen.getByTestId("meerkat-console"))).toEqual(LOOK);
+      await show("east");
+      await screen.findByTestId("sidebar-agent:east-only");
+      expect(lookOf(screen.getByTestId("meerkat-console"))).toEqual(LOOK);
+    });
+
+    it("frames a listed gateway that asks for a sign-in in it", async () => {
+      twoGateways(configuredHome(), () => json({ error: "unauthorized", message: "sign in" }, 401));
+      render(<ConsoleApp baseUrl="" />);
+      await homeIsShown();
+      await show("east");
+      expect(lookOf((await screen.findByTestId("console-sign-in")).parentElement)).toEqual(LOOK);
+    });
+
+    it("frames a listed gateway whose access control is off in it", async () => {
+      twoGateways(configuredHome(), () => json({ error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: CONSOLE_REMOTE_REACH_REFUSAL.reason, message: "words" }, CONSOLE_REMOTE_REACH_REFUSAL.status));
+      render(<ConsoleApp baseUrl="" />);
+      await homeIsShown();
+      await show("east");
+      expect(lookOf((await screen.findByTestId("console-reach-refused")).parentElement)).toEqual(LOOK);
+    });
+
+    it("frames a listed gateway the page cannot read in it", async () => {
+      twoGateways(configuredHome(), eastGateway());
+      vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        if (String(input).startsWith(EAST)) throw new TypeError("Failed to fetch");
+        return routed(input, init);
+      })(globalThis.fetch));
+      render(<ConsoleApp baseUrl="" />);
+      await homeIsShown();
+      await show("east");
+      expect(lookOf((await screen.findByTestId("console-gateway-unread")).parentElement)).toEqual(LOOK);
+    });
+
+    it("frames a listed gateway that has not answered yet in it", async () => {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let hold = false;
+      twoGateways(configuredHome(), eastGateway());
+      vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        if (String(input).startsWith(EAST) && hold) await held;
+        return routed(input, init);
+      })(globalThis.fetch));
+      render(<ConsoleApp baseUrl="" />);
+      await homeIsShown();
+      await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+      hold = true;
+      await act(async () => { fireEvent.click(screen.getByTestId("console-gateway-east")); });
+      expect(lookOf((await screen.findByTestId("console-loading")).parentElement)).toEqual(LOOK);
+      await act(async () => { fireEvent.click(screen.getByTestId("console-gateway-home")); });
+      await homeIsShown();
+      release();
+    });
+  });
 });
 
 describe("the page's own gateway", () => {

@@ -309,7 +309,7 @@ import {
 import { RoutingPanel, deliverySummaries } from "./panels/RoutingPanel";
 import { LogsPanel } from "./panels/LogsPanel";
 import { Topbar, type TopbarIdentity } from "./panels/Topbar";
-import { useConsoleDisplay, type ConsoleTheme } from "./panels/Tweaks";
+import { useConsoleDisplay, type ConsoleDisplay, type ConsoleTheme } from "./panels/Tweaks";
 import {
   Sidebar as DesignSidebar,
   normalizeNavKind,
@@ -1323,15 +1323,23 @@ function ConsoleAppAuthority(props: ConsoleAppProps & { gateway: ConsoleGatewayS
     return () => window.removeEventListener("focus", retry);
   }, [signedOut, reachRefused, restart]);
   const listed = props.gateway.listed;
-  if (reachRefused && listed) return <ConsoleReachRefusedState gateway={listed} strip={props.gateway.strip} onRetry={() => restart(false)} />;
-  if (signedOut) return <ConsoleSignInState reason={signedOut} onRetry={() => restart(false)} gateway={listed} strip={props.gateway.strip} />;
+  if (reachRefused && listed) return <ConsoleReachRefusedState gateway={listed} strip={props.gateway.strip} look={props.gateway.display} onRetry={() => restart(false)} />;
+  if (signedOut) return <ConsoleSignInState reason={signedOut} onRetry={() => restart(false)} gateway={listed} strip={props.gateway.strip} look={props.gateway.display} />;
   return <ConsoleAppInstance key={generation} {...props} callerHandlers={handlers} />;
+}
+
+/** The look of a frame that stands where a listed gateway's console would:
+ * the page's, as the page's own gateway keeps it (the person's choices, else
+ * the defaults that gateway configures). The gateway whose state the frame
+ * says has no part in it. */
+function usePageLook(look: ConsolePageDisplay | null): ConsoleDisplay {
+  return useConsoleDisplay(look ? look.configured : {}, look ? look.scope : null);
 }
 
 /** The frame of a listed gateway's state: the strip stays above it, so the
  * person can go back to their own gateway. */
-function ConsoleGatewayStateFrame({ strip, testId, reason, children }: { strip: React.ReactNode; testId: string; reason: string; children: React.ReactNode }): React.JSX.Element {
-  const display = useConsoleDisplay({}, null);
+function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }: { strip: React.ReactNode; look: ConsolePageDisplay | null; testId: string; reason: string; children: React.ReactNode }): React.JSX.Element {
+  const display = usePageLook(look);
   return (
     <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
       {strip}
@@ -1344,9 +1352,9 @@ function ConsoleGatewayStateFrame({ strip, testId, reason, children }: { strip: 
 
 /** A gateway the host lists refuses pages of other origins while its access
  * control is off. Nothing of it is shown; its host decides when it is on. */
-function ConsoleReachRefusedState({ gateway, strip, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; onRetry: () => void }): React.JSX.Element {
+function ConsoleReachRefusedState({ gateway, strip, look, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; look: ConsolePageDisplay | null; onRetry: () => void }): React.JSX.Element {
   return (
-    <ConsoleGatewayStateFrame strip={strip} testId="console-reach-refused" reason="access_control_off">
+    <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-reach-refused" reason="access_control_off">
       <h1 className="console-sign-in__title">{gateway.name} does not answer this console</h1>
       <p className="console-sign-in__text">
         Its access control is off, and a gateway answers another gateway&apos;s console only while its own access rules decide what each person sees. Nothing of {gateway.name} is shown here until its host switches access control on.
@@ -1360,8 +1368,8 @@ function ConsoleReachRefusedState({ gateway, strip, onRetry }: { gateway: Listed
 
 /** A gateway the host lists before its first answer: the strip stays above
  * the wait, so the person can go back to their own gateway. */
-function ConsoleListedGatewayLoading({ strip }: { strip: React.ReactNode }): React.JSX.Element {
-  const display = useConsoleDisplay({}, null);
+function ConsoleListedGatewayLoading({ strip, look }: { strip: React.ReactNode; look: ConsolePageDisplay | null }): React.JSX.Element {
+  const display = usePageLook(look);
   return (
     <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
       {strip}
@@ -1380,9 +1388,9 @@ function ConsoleListedGatewayLoading({ strip }: { strip: React.ReactNode }): Rea
  * have answered in a way a page of another origin is not shown. That
  * gateway's own console, in a tab of its own, says which; the page reads
  * the gateway again when the person comes back or asks. */
-function ConsoleGatewayUnreadState({ gateway, strip, detail, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; detail: string; onRetry: () => void }): React.JSX.Element {
+function ConsoleGatewayUnreadState({ gateway, strip, look, detail, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; look: ConsolePageDisplay | null; detail: string; onRetry: () => void }): React.JSX.Element {
   return (
-    <ConsoleGatewayStateFrame strip={strip} testId="console-gateway-unread" reason="unread">
+    <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-gateway-unread" reason="unread">
       <h1 className="console-sign-in__title">{gateway.name} cannot be read from this console</h1>
       <p className="console-sign-in__text">
         {gateway.name} gave this page no answer it may read. It may be unreachable, or it may be waiting for you to sign in there: a sign-in in front of a gateway does not always say so to another gateway&apos;s console. Open {gateway.name}, sign in if it asks, then come back to this tab.
@@ -1398,7 +1406,7 @@ function ConsoleGatewayUnreadState({ gateway, strip, detail, onRetry }: { gatewa
 
 /** The one sign-in state: the login ended (an expired login, a sign-out in
  * another tab, a front's sign-in redirect), so no view of it stays. */
-function ConsoleSignInState({ reason, onRetry, gateway, strip }: { reason: "ended" | "signed_out"; onRetry: () => void; gateway: ListedGateway | null; strip: React.ReactNode }): React.JSX.Element {
+function ConsoleSignInState({ reason, onRetry, gateway, strip, look }: { reason: "ended" | "signed_out"; onRetry: () => void; gateway: ListedGateway | null; strip: React.ReactNode; look: ConsolePageDisplay | null }): React.JSX.Element {
   // No caller is signed in: the display choices of the last user of this
   // browser's console stand in.
   const display = useConsoleDisplay({}, null);
@@ -1407,7 +1415,7 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip }: { reason: "ende
   // credential of that gateway and cannot sign in for the person.
   if (gateway) {
     return (
-      <ConsoleGatewayStateFrame strip={strip} testId="console-sign-in" reason={reason}>
+      <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-sign-in" reason={reason}>
         <h1 className="console-sign-in__title">Sign in at {gateway.name}</h1>
         <p className="console-sign-in__text">
           {gateway.name} is another gateway with its own sign-in, and it shows you what its own access rules give you. Sign in there, then come back to this tab.
@@ -7494,9 +7502,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // A gateway the host lists is shown under the strip from its first
   // moment: the person can go back to their own gateway while it loads, and
   // when it cannot be read.
-  if (gateway.listed && loading) return <ConsoleListedGatewayLoading strip={gateway.strip} />;
+  if (gateway.listed && loading) return <ConsoleListedGatewayLoading strip={gateway.strip} look={gateway.display} />;
   if (gateway.listed && error) {
-    return <ConsoleGatewayUnreadState gateway={gateway.listed} strip={gateway.strip} detail={error} onRetry={readListedGatewayAgain} />;
+    return <ConsoleGatewayUnreadState gateway={gateway.listed} strip={gateway.strip} look={gateway.display} detail={error} onRetry={readListedGatewayAgain} />;
   }
   if (loading)
     return (

@@ -996,6 +996,13 @@ await client.update_mob_profile(name, profile, expected_revision=...)
 await client.delete_mob_profile(name, expected_revision=...)
 ```
 
+`MobProfileTools`, the `tools` mapping of a realm profile, takes
+`placed_work_orders: bool`, as the generated `MobToolConfigInput` of a
+definition's profile does: it gives the profile's members that are placed on
+another host the four work order tools
+([Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member)).
+A stored profile that does not set it is returned without the member.
+
 Types:
 
 - `MobProfile`, `MobProfileTools`

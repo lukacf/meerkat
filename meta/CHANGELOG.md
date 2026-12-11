@@ -47,6 +47,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     one, read its occurrences for the member the detail names and write its
     `target` again without it.
 
+- **A person's Console message to an agent on another host is refused
+  (behavior change):** `POST /console/send` and `meta/console/send` on the
+  console RPC answered accepted for an agent whose record places it on
+  another host. The gateway's runtime does not serve such an agent's
+  member, so nothing reached the agent and the send ended as a failed
+  delivery in the timeline. The send is now refused before anything is
+  recorded for it: HTTP 400 `invalid_request` on `POST /console/send` and
+  `-32602` on the console RPC, with the text "invalid request: this agent
+  runs on another host; a person's message is not delivered to an agent on
+  another host". No send frame is written, and a repeat under the same
+  idempotency key is refused the same way. So is a repeat of a key whose
+  send an earlier release accepted for such an agent: the refusal comes
+  before the key is looked up, and the frames that send left are not
+  touched. A
+  console schedule defined for such an agent sends through the same path:
+  its fire is refused the same way, and the occurrence ends
+  `delivery_failed` with failure class `runtime_rejected`, where it ended
+  `completed` with nothing delivered; the schedule itself is not changed,
+  paused or deleted. Not changed: a send to an externally bound agent, a
+  governed send, and a send to a member that is no registered long-term
+  agent. Where such a member runs on another host, a send to it is still
+  answered accepted and fails at its dispatch. Messages between agents are
+  not affected.
+
 - **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
   records nothing (behavior change):** With Core's mob refusing a reconcile
   outside Running, a
@@ -67,6 +91,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   runtime from `UnifiedRuntime::builder().build()` is already activated.
 
 ### Added
+
+- A held identity request shows it when a profile gives its placed agents
+  the work order tools. A mob profile's optional `tools.placed_work_orders`
+  (see the Meerkat changelog) is shown in the rendering of a held identity
+  request as `Work orders on another host: yes`, after the grant gate, only
+  for a profile that sets it, and the profile's digest covers the key. A
+  profile without it is rendered and digested as it was.
 
 - Console: the New agent and Edit forms have a Group field for an agent's
   display group, the section the sidebar, the roster panel and the topology
@@ -669,6 +700,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A work order can be offered to a member by its name where the name is no
+  member id. A member id starts with an ASCII letter or `_` and holds ASCII
+  letters, digits, `-` and `_`. A member whose name has another shape (a
+  colon, a dot or a non-ASCII letter in it, or a digit first) is seated
+  under the member id the mob's name rule gives the name (`team:alice`
+  under `mk--team_calice`). A host whose members are all named in the shape
+  of a member id was not affected. 0.9.21 and 0.9.22 answered an offer that
+  named such a member by its name `authority_not_live`, as for a name no
+  member holds: at the order door (`meta/workgraph/orders/offer` with
+  `acceptor: {kind: "member", member}`, the form the SDKs'
+  `work_order_member` and `workOrderMember` send) and at a member's own
+  `workgraph_order_offer` with the name in the acceptor's key. Only the
+  member id was admitted. The door and a member's offer tool now read the
+  acceptor's member before the offer is decided: a name by the name rule,
+  and a member id (a string that begins with `mk--`) as written, so an
+  offer by the member id is admitted as before. A name that itself begins
+  with `mk--` is read as a member id, as it was. The order is stored under
+  the member's own key, and the member finds it pending and can accept it.
+  The door reads a name inside Core's own designation
+  (`{kind: "local", key}`) the same way. A name no member holds is still
+  answered `authority_not_live`, with the same bytes. Elsewhere a key that
+  names a member is still read as written and takes the member id: the
+  `acceptor` and `offerer` filters of an order list, at a member's tool and
+  at `orders/list` (a key that holds a name selects no order and answers no
+  error), the designations of the register tools (`to`, `participant`,
+  `decider`), and the targets of `workgraph_attention_reassign` and
+  `workgraph_policy_escalate`.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's
@@ -1501,6 +1559,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the create spec rule of this release affects and says what its columns
   mean; a gateway's schedule store is `schedule.sqlite` in its state
   directory.
+
+- Hosts whose people or console schedules send to an agent placed on
+  another host. Such a send was answered accepted and never delivered; it
+  is now refused as an invalid request (see Breaking). A client that took
+  the accepted answer for a delivery must expect the refusal, and a console
+  schedule for such an agent now ends its occurrences `delivery_failed`
+  where they ended `completed`. No send that was delivered before is
+  refused now.
 
 - Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
   run. A stopped or completed mob, and a runtime whose mob still waits for

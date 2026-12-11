@@ -2357,6 +2357,11 @@ pub struct MobHostCapabilityRecord {
     pub mcp: bool,
     pub resolvable_providers: std::collections::BTreeSet<String>,
     pub approval_forwarding: bool,
+    /// The host declared that members placed on it may act on work orders
+    /// offered to them. A record written before this member existed reads
+    /// `false`, and `false` is left out, so such a record keeps its bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_work_orders: bool,
 }
 
 /// Persisted controlling-side record of one bound member host (FLAG-3).
@@ -2439,6 +2444,7 @@ impl MobHostAuthorityRecord {
             mcp: self.capabilities.mcp,
             resolvable_providers: self.capabilities.resolvable_providers.clone(),
             approval_forwarding: self.capabilities.approval_forwarding,
+            member_work_orders: self.capabilities.member_work_orders,
             live_endpoint: self
                 .live_endpoint
                 .clone()
@@ -2630,6 +2636,25 @@ pub struct MobMemberOperatorAuthorityRecord {
     pub managed_mob_scope: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub spawn_profile_scope: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// The controlling host's fact that a placed member was given the work
+/// order tools at one spawn.
+///
+/// It is not stored by itself: it is read from the committed placed-spawn
+/// carrier of the member, whose digest-covered spec carries the tools
+/// ([`MobPlacedSpawnCarrierRecord::committed_work_order_grant`]). A pending
+/// carrier grants nothing, and neither does the carrier of another
+/// generation. It holds a fact, never a bound service or an actor: a work
+/// order request is served by binding the mob's WorkGraph service anew to
+/// the member the machine admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MobMemberWorkOrderGrantRecord {
+    /// Stable member identity the tools were given to.
+    pub agent_identity: String,
+    /// Runtime generation of the spawn that recorded them.
+    pub generation: u64,
 }
 
 /// Durable controlling-side idempotency record for one member-originated
@@ -3309,6 +3334,25 @@ impl MobPlacedSpawnCarrierRecord {
             managed_mob_scope: context.managed_mob_scope.clone(),
             spawn_profile_scope: context.spawn_profile_scope.clone(),
         })
+    }
+
+    /// Project the work order grant only from an exact committed carrier
+    /// whose digest-covered spec carries the work order tools
+    /// (`spec.overlay.work_orders`). It reads that one member and nothing of
+    /// the operator authority: a member with mob tools and no work order
+    /// tools has no grant, and the grant is no operator authority
+    /// ([`Self::committed_operator_authority`] reads the other member).
+    pub fn committed_work_order_grant(&self) -> Option<MobMemberWorkOrderGrantRecord> {
+        if !matches!(self.phase, PlacedSpawnCarrierPhase::Committed(_)) {
+            return None;
+        }
+        self.spec
+            .overlay
+            .work_orders
+            .then(|| MobMemberWorkOrderGrantRecord {
+                agent_identity: self.agent_identity.clone(),
+                generation: self.generation,
+            })
     }
 }
 
@@ -4265,6 +4309,7 @@ pub fn mob_host_authority_persistence_authority_for_record(
             mcp: record.capabilities.mcp,
             resolvable_providers: record.capabilities.resolvable_providers.clone(),
             approval_forwarding: record.capabilities.approval_forwarding,
+            member_work_orders: record.capabilities.member_work_orders,
             live_endpoint: record
                 .live_endpoint
                 .clone()
@@ -4329,6 +4374,7 @@ pub fn sample_mob_host_authority_record(host_id: &str, epoch: u64) -> MobHostAut
             mcp: true,
             resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
             approval_forwarding: false,
+            member_work_orders: false,
         },
         live_endpoint: Some(format!("wss://hosts/{host_id}/live")),
     }
@@ -4920,6 +4966,22 @@ pub trait MobRuntimeMetadataStore: Send + Sync {
             .await?
             .filter(|record| record.generation == generation)
             .and_then(|record| record.committed_operator_authority()))
+    }
+
+    /// Read a placed member's work order grant from the committed canonical
+    /// carrier. Pending carriers never grant, and neither does a carrier of
+    /// another generation.
+    async fn load_committed_placed_member_work_order_grant(
+        &self,
+        mob_id: &MobId,
+        agent_identity: &str,
+        generation: u64,
+    ) -> Result<Option<MobMemberWorkOrderGrantRecord>, MobStoreError> {
+        Ok(self
+            .load_placed_spawn(mob_id, agent_identity)
+            .await?
+            .filter(|record| record.generation == generation)
+            .and_then(|record| record.committed_work_order_grant()))
     }
 
     /// List every principal control-scope grant record for a mob (builder
@@ -7814,6 +7876,44 @@ mod mob_host_authority_record_tests {
         assert_eq!(decoded, live_incapable);
     }
 
+    /// A bound host's declared member work orders is part of its stored
+    /// capability record. The record of a host that declared nothing is the
+    /// record written before the member existed: it reads as not declared
+    /// and is written back without the member.
+    #[test]
+    fn capability_record_keeps_a_declared_member_work_orders_and_omits_an_undeclared_one() {
+        let undeclared = serde_json::json!({
+            "protocol_min": 4,
+            "protocol_max": 4,
+            "engine_version": "engine-test",
+            "durable_sessions": true,
+            "autonomous_members": true,
+            "hard_cancel_member": true,
+            "tracked_input_cancel": true,
+            "memory_store": false,
+            "mcp": true,
+            "resolvable_providers": ["anthropic"],
+            "approval_forwarding": false
+        });
+        let record: MobHostCapabilityRecord = serde_json::from_value(undeclared.clone())
+            .expect("a record without the member must decode");
+        assert_eq!(
+            serde_json::to_value(&record).expect("serialize record"),
+            undeclared,
+            "the record of a host that declared nothing is stored as before"
+        );
+
+        let mut declared = undeclared;
+        declared["member_work_orders"] = serde_json::json!(true);
+        let record: MobHostCapabilityRecord = serde_json::from_value(declared.clone())
+            .expect("a record that holds the declaration must decode");
+        assert_eq!(
+            serde_json::to_value(&record).expect("serialize record"),
+            declared,
+            "a stored declaration is kept"
+        );
+    }
+
     #[test]
     fn recover_signal_restores_the_full_bound_host_fact_set() {
         let record = sample_mob_host_authority_record("host-peer-1", 3);
@@ -7927,6 +8027,7 @@ mod mob_host_authority_record_tests {
                 mcp: rebound_record.capabilities.mcp,
                 resolvable_providers: rebound_record.capabilities.resolvable_providers.clone(),
                 approval_forwarding: rebound_record.capabilities.approval_forwarding,
+                member_work_orders: rebound_record.capabilities.member_work_orders,
                 live_endpoint: rebound_record
                     .live_endpoint
                     .clone()
@@ -7976,6 +8077,7 @@ mod mob_host_authority_record_tests {
                 mcp: record.capabilities.mcp,
                 resolvable_providers: record.capabilities.resolvable_providers.clone(),
                 approval_forwarding: record.capabilities.approval_forwarding,
+                member_work_orders: record.capabilities.member_work_orders,
                 live_endpoint: record
                     .live_endpoint
                     .clone()

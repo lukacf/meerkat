@@ -1406,6 +1406,14 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         .invariants(&["custody_unrestored_members_are_seated"]),
                 ),
                 scenario(
+                    "placed-spawn-member-work-orders",
+                    "a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)",
+                    CoverageClaims::none()
+                        .transitions(&["BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders"])
+                        .effects(&["SpawnMemberWorkOrdersNotDeclared"])
+                        .invariants(&["placed_members_with_work_orders_are_placed"]),
+                ),
+                scenario(
                     "wiring-and-session-binding",
                     "wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices",
                     CoverageClaims::none()

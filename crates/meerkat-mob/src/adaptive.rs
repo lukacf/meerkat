@@ -347,6 +347,10 @@ pub struct FinishResult {
 /// as the `web_search` tool class in the policy evidence, and the member's
 /// build judges it.
 ///
+/// So is a profile's `tools.placed_work_orders` key, for the same reason: a
+/// decision that carries it anyway is parsed like any other key of the tool
+/// table.
+///
 /// So is the `12h` OpenAI prompt-cache TTL (`prompt_cache_options.ttl`), for
 /// the same reason: a decision that carries it anyway is parsed and judged by
 /// the member's build like any other request, which accepts it on the models
@@ -388,7 +392,8 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
     }
     // Nor the tool bundle opt-in, which the released schema does not carry,
     // nor the member tool grant gate and its definition, nor a profile's web
-    // search switch, nor its tool discovery sub-table and its definitions.
+    // search switch, nor its tool discovery sub-table and its definitions,
+    // nor its key for the work order tools of placed members.
     if let Some(properties) = schema
         .pointer_mut("/$defs/ToolConfig/properties")
         .and_then(serde_json::Value::as_object_mut)
@@ -397,6 +402,7 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
         properties.remove("grant_gated");
         properties.remove("web_search");
         properties.remove("discovery");
+        properties.remove("placed_work_orders");
     }
     if let Some(definitions) = schema
         .pointer_mut("/$defs")
@@ -3937,6 +3943,36 @@ mod tests {
         );
         assert!(
             derived.iter().any(|name| name == "web_search"),
+            "{derived:?}"
+        );
+    }
+
+    /// A profile's `tools.placed_work_orders` key is left out of the pinned
+    /// schema, which the released schema does not carry. (Fails-old: the
+    /// derived schema has no such property.)
+    #[cfg(feature = "schema")]
+    #[test]
+    fn layer_decision_schema_leaves_the_placed_work_orders_key_out() {
+        let properties = |schema: &serde_json::Value| {
+            schema
+                .pointer("/$defs/ToolConfig/properties")
+                .and_then(serde_json::Value::as_object)
+                .expect("ToolConfig properties")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let pinned = properties(&layer_decision_schema().expect("canonical schema serializes"));
+        assert!(
+            !pinned.iter().any(|name| name == "placed_work_orders"),
+            "{pinned:?}"
+        );
+        // The derived schema carries the field; the pin is what removes it.
+        let derived = properties(
+            &serde_json::to_value(schemars::schema_for!(LayerDecision)).expect("derived schema"),
+        );
+        assert!(
+            derived.iter().any(|name| name == "placed_work_orders"),
             "{derived:?}"
         );
     }

@@ -378,7 +378,10 @@ tag's archives with `main`'s check. `make release-doctor` checks these lines
 line is the bare command, its step starts with `set -euo pipefail`, and
 neither the step nor its job sets `continue-on-error`); for a publisher,
 that the step right before each upload of archives is that read and nothing
-else, under no condition. The stamp's self-test runs each job's commands in
+else, under no condition. A comment in a step's script ends at its line's
+end, as bash reads it: the line after a comment that ends in a backslash is
+a command, and the check reads it as one. The stamp's self-test runs each
+job's commands in
 a directory that holds exactly what the job checks out, and each publisher's
 read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file

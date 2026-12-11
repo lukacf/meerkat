@@ -5309,14 +5309,20 @@ BARE_ARCHIVE_READ = re.compile(
 )
 
 
+def _continued(line: str) -> bool:
+    """A line that a trailing backslash joins to the next one. A comment line
+    is none: its backslash is part of the comment."""
+    return line.rstrip().endswith("\\") and not line.lstrip().startswith("#")
+
+
 def _logical_command(lines: list[str], index: int) -> str:
     """The command line `index` is part of, as one line: the lines a trailing
     backslash joins it to, before and after."""
     first = index
-    while first > 0 and lines[first - 1].rstrip().endswith("\\"):
+    while first > 0 and _continued(lines[first - 1]):
         first -= 1
     last = index
-    while last + 1 < len(lines) and lines[last].rstrip().endswith("\\"):
+    while last + 1 < len(lines) and _continued(lines[last]):
         last += 1
     return " ".join(line.strip().removesuffix("\\").strip() for line in lines[first : last + 1])
 
@@ -5575,15 +5581,22 @@ WORKFLOW_COMMIT = "${{ github.sha }}"
 
 def _script_commands(script: str) -> list[str]:
     """A shell script's command lines: backslash continuations joined, blank
-    and comment lines dropped."""
+    and comment lines dropped.
+
+    A comment ends at its line's end. Bash joins nothing to a comment line
+    that ends in a backslash, so the line after it is a command of its own:
+    joined to the comment it would be dropped here and run there."""
     commands: list[str] = []
     pending = ""
     for line in script.splitlines():
-        line = f"{pending} {line.strip()}".strip() if pending else line.strip()
+        line = line.strip()
+        if not pending and line.startswith("#"):
+            continue
+        line = f"{pending} {line}".strip() if pending else line
         pending = ""
         if line.endswith("\\"):
             pending = line[:-1].rstrip()
-        elif line and not line.startswith("#"):
+        elif line:
             commands.append(line)
     if pending:
         commands.append(pending)
@@ -6033,6 +6046,10 @@ def check_archive_shape(text: str) -> list[str]:
     run, and one packed before the build jobs read their archives was never
     read at all. So the step right before each upload of archives to the
     release is the read of exactly those archives (_publisher_read_faults).
+    A script's comment lines are stepped over as bash steps over them: a
+    comment ends at its line's end, so the line after a comment that ends in
+    a backslash is a command, in a publisher's read step as in a packing
+    step (_script_commands, _continued).
 
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused

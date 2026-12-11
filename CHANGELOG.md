@@ -430,7 +430,10 @@ them.
   another repository, and, in
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
   and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
-  `runs-on` label is what stands between its quotes. The
+  `runs-on` label is what stands between its quotes. A comment in a step's
+  script ends at its line's end, as bash reads it: the check read the line
+  after a comment that ends in a backslash as more of the comment, and now
+  reads it as the command it is. The
   release guide lists what a pass of the check does not say.
 
 - An approval file store that holds no record is opened without a sync

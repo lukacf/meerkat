@@ -1145,9 +1145,11 @@ describe("identity family on a real gateway", () => {
   // gateway starts again over the same state. The agent's record, the mob's
   // member and what a console is sent then name one group, the one the
   // configuration declares now, and the member is still on the session and
-  // at the generation it had: nothing is seated again for a label. The
-  // member names that group at the first read after the start. A roster
-  // refresh of the running gateway follows a further edit the same way.
+  // at the generation it had: nothing is seated again for a label. Every
+  // read names that group at the first read after the start. A roster
+  // refresh of the running gateway follows a further edit the same way; a
+  // console's snapshot carries it from its second load, so the reads after
+  // the refresh are repeated until they agree.
   it(
     "a declared agent's changed labels are read the same everywhere after a restart",
     { skip },
@@ -1175,11 +1177,10 @@ describe("identity family on a real gateway", () => {
         await declaring(dir, configuration, async (runtime) => {
           const first = await labelsByRead(runtime, "scout", after);
           assert.deepEqual(
-            first.member,
-            after,
-            "the member names its declared labels at the first read after the start",
+            first,
+            everyRead(after),
+            "every read names the declared labels at the first read after the start",
           );
-          assert.deepEqual(await settled(runtime, "scout", after), everyRead(after));
           assert.deepEqual(await seat(runtime), seated);
           configuration.labels = later;
           await runtime.reconcileIdentity();

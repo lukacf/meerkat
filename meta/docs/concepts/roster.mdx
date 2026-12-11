@@ -660,7 +660,9 @@ names is set on the member: a key the member lacks is added, and a key it
 holds under another value takes the declared one. From then on the agent's
 record (`meta/identity/get`), the member list (`meta/list_members`,
 `meta/find_members`) and the Console (the roster, the sidebar and its
-groups, the topology) read the same labels.
+groups, the topology) read the same labels. After a refresh of a running
+gateway the Console's snapshot carries the new labels from its second
+load.
 
 Nothing else about the agent moves. The member keeps its conversation, its
 session and its generation. No member is built, woken or released for a

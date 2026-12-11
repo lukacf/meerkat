@@ -964,9 +964,11 @@ async def test_a_declared_agents_changed_labels_are_read_the_same_everywhere_aft
     mob's member and what a console is sent then name one group, the one
     the configuration declares now, and the member still holds the seat it
     had, on the same session and under the same runtime member id: nothing
-    is seated again for a label. The member names that group at the first
+    is seated again for a label. Every read names that group at the first
     read after the start. A roster refresh of the running gateway follows a
-    further edit the same way."""
+    further edit the same way; a console's snapshot carries it from its
+    second load, so the reads after the refresh are repeated until they
+    agree."""
     before = {"group": "Research", "team": "Research"}
     after = {"group": "Field", "team": "Field"}
     later = {"group": "Review", "team": "Review"}
@@ -977,8 +979,7 @@ async def test_a_declared_agents_changed_labels_are_read_the_same_everywhere_aft
     configuration = LabelledRoster(after)
     async with declaring(tmp_path, configuration) as runtime:
         first = await _labels_by_read(runtime, "scout", after)
-        assert first["member"] == after, first
-        assert await _settled(runtime, "scout", after) == _every_read(after)
+        assert first == _every_read(after), first
         assert await _seat_of(runtime, "scout") == seat
         configuration.declare(later)
         await runtime.reconcile()

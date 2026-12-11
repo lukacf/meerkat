@@ -53,6 +53,7 @@ modules = [
     "agent::state::tests::reasoning_effort_across_a_fallback",
     "agent::structured_output_tests",
     "agent::test_turn_state_handle",
+    "agent::transcript_pass_tests",
     "agent::usage_degradation_tests",
 ]
 tests = [
@@ -284,9 +285,11 @@ tests = [
     "agent::state::tests::foreign_identical_registry_profile_witness_rejects_atomically",
     "agent::state::tests::generated_authority_stage_persists_projection_and_clears_legacy_only_on_success",
     "agent::state::tests::generic_fatal_llm_failure_uses_machine_terminal_cause_and_preserves_detail",
+    "agent::state::tests::governed_authorization::a_compaction_check_after_a_refused_model_operation_measures_the_notice_too",
     "agent::state::tests::governed_authorization::a_compaction_summary_rebuilds_after_a_stale_read_whose_change_completed",
     "agent::state::tests::governed_authorization::a_compaction_summary_waits_out_an_owner_change_in_progress",
     "agent::state::tests::governed_authorization::a_consented_retained_attempt_appends_no_block_the_session_cannot_keep",
+    "agent::state::tests::governed_authorization::a_consented_retained_attempt_whose_effect_is_refused_ends_the_turn_and_keeps_its_notice",
     "agent::state::tests::governed_authorization::a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept",
     "agent::state::tests::governed_authorization::a_controller_request_carries_no_session_reasoning_effort_level",
     "agent::state::tests::governed_authorization::a_controller_summary_carries_no_session_reasoning_effort_level",
@@ -404,6 +407,7 @@ tests = [
     "agent::state::tests::run_usage_and_request_rows_cover_extraction_and_its_retry",
     "agent::state::tests::run_without_primary_channel_still_emits_run_lifecycle_to_tap",
     "agent::state::tests::runtime_attached_content_turn_rejects_resume_pending_before_transcript_or_provider",
+    "agent::state::tests::runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason",
     "agent::state::tests::runtime_committed_compaction_completion_carries_the_staged_summary_source",
     "agent::state::tests::runtime_committed_finalize_failure_refuses_abort_and_retries_atomically",
     "agent::state::tests::runtime_failure_records_exact_machine_terminal_witness",

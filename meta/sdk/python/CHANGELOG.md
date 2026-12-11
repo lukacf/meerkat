@@ -31,6 +31,31 @@ All notable changes to the Python SDK are documented here.
     principal key, and whether the presentation counts for the held decision
     (`data["decision_refusal"]["kind"]`).
   - A mapping is sent as it is, with none of these checks.
+- `MetaBuilder.session_identity_config_root(path)`: the root of the members'
+  comms key pairs, sent as `runtime_options.session_identity_config_root`.
+  With it the gateway keeps each member session's key pair under
+  `<path>/.rkat/session_comms_identity` and looks nowhere else; without it
+  they stay under the per-user default of the account that runs the gateway,
+  as before. The gateway already takes the option, and the Rust builder sets
+  it; the Python builder had no setter, so a host could send the key only
+  from a hand-built `meta/init` payload. A host
+  that keeps its state directory on storage that moves between machines can
+  now keep the key pairs with it: a restored member's comms endpoint must
+  match the one its state recorded, and a start that does not find the key
+  pairs brings every restored member up broken. An empty path is a
+  `ValueError`. The TypeScript builder has the same method,
+  `sessionIdentityConfigRoot(path)`.
+- `HostToolCall.dedupe_key`: the dedupe key of a host tool call, for a
+  handler that declares a `call` parameter. It is a `ToolCallDedupeKey`
+  (`run_id`, `round`, `call_id`, `call_digest`), frozen, so two keys of one
+  call are equal and hash alike. A run that is resumed after a restart sends
+  a call again under the same key; a tool whose effect must not happen twice
+  deduplicates on all four fields. It is `None` for a call made outside a
+  run's tool round, under a gateway that sends no key, and where the key
+  that arrived is not complete: the key never fails a call.
+  `ToolCallDedupeKey` is exported, and `ToolCallDedupeKey.from_wire` reads
+  the `dedupe_key` object of a `callback/call_tool` request. A handler that
+  does not declare `call` is called as before.
 - `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
   observes the gateway's startup phases while `connect()` waits. The handler
   is called once for each `meta/init_progress` phase the gateway names

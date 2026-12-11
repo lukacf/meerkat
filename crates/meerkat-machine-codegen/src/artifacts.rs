@@ -77,6 +77,285 @@ use meerkat_machine_schema::{
     canonical_machine_schemas,
 };
 
+/// A private binding table that always retains complete typed record metadata.
+#[derive(Clone, Default)]
+struct NamedBindings {
+    atoms: BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    records: BTreeMap<String, meerkat_machine_schema::TypedRecordBinding>,
+}
+
+impl std::ops::Deref for NamedBindings {
+    type Target = BTreeMap<String, meerkat_machine_schema::RustTypeAtom>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.atoms
+    }
+}
+
+impl std::ops::DerefMut for NamedBindings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.atoms
+    }
+}
+
+impl FromIterator<(String, meerkat_machine_schema::RustTypeAtom)> for NamedBindings {
+    fn from_iter<T: IntoIterator<Item = (String, meerkat_machine_schema::RustTypeAtom)>>(
+        iter: T,
+    ) -> Self {
+        Self {
+            atoms: iter.into_iter().collect(),
+            records: BTreeMap::new(),
+        }
+    }
+}
+
+/// Crate-owned transition components and their required structural type context.
+/// The materialized schema is never a public typed rendering input.
+pub(crate) struct MachineRenderContext {
+    pub(crate) schema: MachineSchema,
+    named_bindings: NamedBindings,
+    pub(crate) metadata_sha256: String,
+}
+
+impl MachineRenderContext {
+    pub(crate) fn from_typed(
+        typed: &meerkat_machine_schema::TypedMachineSchema,
+    ) -> Result<Self, CompositionTlaError> {
+        typed
+            .validate()
+            .map_err(|error| CompositionTlaError::Compile(error.to_string()))?;
+        let view = typed.view();
+        let named_types = view
+            .named_types
+            .iter()
+            .map(|binding| match binding {
+                meerkat_machine_schema::ResolvedNamedTypeBinding::Legacy(binding) => {
+                    (*binding).clone()
+                }
+                meerkat_machine_schema::ResolvedNamedTypeBinding::Record { name, binding } => {
+                    meerkat_machine_schema::NamedTypeBinding {
+                        name: (*name).clone(),
+                        rust: meerkat_machine_schema::RustTypeAtom::TypePathStruct {
+                            path: binding.path.clone(),
+                            fields: Vec::new(),
+                        },
+                    }
+                }
+            })
+            .collect();
+        let schema = MachineSchema {
+            machine: view.machine.clone(),
+            version: view.version,
+            rust: view.rust.clone(),
+            state: view.state.clone(),
+            inputs: view.inputs.clone(),
+            surface_only_inputs: view.surface_only_inputs.clone(),
+            runtime_internal_inputs: view.runtime_internal_inputs.clone(),
+            tlc_representative_inputs: view.tlc_representative_inputs.clone(),
+            signals: view.signals.clone(),
+            effects: view.effects.clone(),
+            helpers: view.helpers.clone(),
+            derived: view.derived.clone(),
+            command_plans: view.command_plans.clone(),
+            invariants: view.invariants.clone(),
+            transitions: view.transitions.clone(),
+            effect_dispositions: view.effect_dispositions.clone(),
+            named_types,
+            ci_step_limit: view.ci_step_limit,
+            tlc_model: view.tlc_model.clone(),
+            deep_domain_overrides: view.deep_domain_overrides.clone(),
+            input_field_domains: view.input_field_domains.clone(),
+        };
+        let named_bindings = NamedBindings {
+            atoms: schema
+                .named_types
+                .iter()
+                .map(|binding| (binding.name.to_string(), binding.rust.clone()))
+                .collect(),
+            records: typed
+                .record_metadata()
+                .iter()
+                .map(|(name, binding)| (name.to_string(), binding.clone()))
+                .collect(),
+        };
+        let metadata_sha256 = typed
+            .metadata_digest()
+            .map_err(|error| CompositionTlaError::Compile(error.to_string()))?;
+        let context = Self {
+            schema,
+            named_bindings,
+            metadata_sha256,
+        };
+        context.check_canonical_bindings()?;
+        validate_machine_model_domains(&context.schema, &context.named_bindings)?;
+        Ok(context)
+    }
+
+    fn check_canonical_bindings(&self) -> Result<(), CompositionTlaError> {
+        let canonical = meerkat_machine_schema::canonical_typed_machine_schemas();
+        let Some(canonical) = canonical
+            .iter()
+            .find(|candidate| candidate.view().machine == &self.schema.machine)
+        else {
+            return Ok(());
+        };
+        for binding in canonical.view().named_types {
+            let (name, matches) = match binding {
+                meerkat_machine_schema::ResolvedNamedTypeBinding::Legacy(binding) => (
+                    binding.name.as_str(),
+                    !self
+                        .named_bindings
+                        .records
+                        .contains_key(binding.name.as_str())
+                        && self
+                            .named_bindings
+                            .get(binding.name.as_str())
+                            .is_some_and(|atom| {
+                                atom.has_same_composition_domain_shape(&binding.rust)
+                            }),
+                ),
+                meerkat_machine_schema::ResolvedNamedTypeBinding::Record { name, binding } => (
+                    name.as_str(),
+                    self.named_bindings
+                        .records
+                        .get(name.as_str())
+                        .is_some_and(|record| record.fields == binding.fields),
+                ),
+            };
+            if !matches {
+                return Err(CompositionTlaError::CanonicalNamedTypeMismatch {
+                    machine: self.schema.machine.to_string(),
+                    named_type: name.to_owned(),
+                    reason: CanonicalNamedTypeMismatchKind::DomainShape,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A composition's structural catalog cannot be separated from its bindings.
+struct TypedCatalogRenderContext {
+    machines: Vec<MachineSchema>,
+    bindings: NamedBindings,
+    metadata_sha256: BTreeMap<String, String>,
+}
+
+impl TypedCatalogRenderContext {
+    fn new(
+        schema: &CompositionSchema,
+        catalog: &meerkat_machine_schema::TypedMachineCatalog,
+    ) -> Result<Self, CompositionTlaError> {
+        catalog.validate_composition(schema).map_err(|error| {
+            CompositionTlaError::InvalidCompositionForCatalog {
+                composition: schema.name.to_string(),
+                error: error.to_string(),
+            }
+        })?;
+        let mut machines = Vec::new();
+        let mut bindings = NamedBindings::default();
+        let mut metadata_sha256 = BTreeMap::new();
+        for typed in catalog.machines().iter().filter(|machine| {
+            schema
+                .machines
+                .iter()
+                .any(|instance| instance.machine_name.as_str() == machine.view().machine.as_str())
+        }) {
+            let context = MachineRenderContext::from_typed(typed)?;
+            for (name, atom) in &context.named_bindings.atoms {
+                if let Some(previous) = bindings.get(name) {
+                    if !previous.has_same_composition_domain_shape(atom)
+                        || bindings.records.get(name).map(|record| &record.fields)
+                            != context
+                                .named_bindings
+                                .records
+                                .get(name)
+                                .map(|record| &record.fields)
+                    {
+                        return Err(CompositionTlaError::DivergentNamedTypeBinding {
+                            composition: schema.name.to_string(),
+                            named_type: name.clone(),
+                        });
+                    }
+                } else {
+                    bindings.atoms.insert(name.clone(), atom.clone());
+                    if let Some(record) = context.named_bindings.records.get(name) {
+                        bindings.records.insert(name.clone(), record.clone());
+                    }
+                }
+            }
+            metadata_sha256.insert(context.schema.machine.to_string(), context.metadata_sha256);
+            machines.push(context.schema);
+        }
+        Ok(Self {
+            machines,
+            bindings,
+            metadata_sha256,
+        })
+    }
+}
+
+/// Related composition outputs rendered under one complete typed catalog.
+#[derive(Debug)]
+pub struct TypedCompositionArtifacts {
+    pub model: String,
+    pub ci_cfg: String,
+    pub deep_cfg: String,
+    pub driver: Option<String>,
+    pub witness_cfgs: BTreeMap<String, String>,
+    pub metadata_sha256: BTreeMap<String, String>,
+}
+
+pub fn render_typed_composition_artifacts(
+    schema: &CompositionSchema,
+    catalog: &meerkat_machine_schema::TypedMachineCatalog,
+) -> Result<TypedCompositionArtifacts, CompositionTlaError> {
+    let context = TypedCatalogRenderContext::new(schema, catalog)?;
+    let model = CompositionTlaCompiler::new_with_bindings(
+        schema,
+        &context.machines,
+        context.bindings.clone(),
+    )
+    .map_err(CompositionTlaError::Compile)?
+    .render()?;
+    let ci_cfg = render_composition_ci_cfg_from_catalog_with_bindings(
+        schema,
+        false,
+        &context.machines,
+        &context.bindings,
+    );
+    let deep_cfg = render_composition_ci_cfg_from_catalog_with_bindings(
+        schema,
+        true,
+        &context.machines,
+        &context.bindings,
+    );
+    let witness_cfgs = schema
+        .witnesses
+        .iter()
+        .map(|witness| {
+            (
+                composition_witness_cfg_name(witness.name.as_str()),
+                render_composition_witness_cfg_from_catalog_with_bindings(
+                    schema,
+                    witness,
+                    &context.machines,
+                    &context.bindings,
+                ),
+            )
+        })
+        .collect();
+    let driver = render_composition_driver_from_catalog(schema, &context.machines);
+    Ok(TypedCompositionArtifacts {
+        model,
+        ci_cfg,
+        deep_cfg,
+        driver,
+        witness_cfgs,
+        metadata_sha256: context.metadata_sha256,
+    })
+}
+
 /// Fail-closed error for composition/machine TLA model generation.
 ///
 /// The composition CASE builders and helper ordering used to silently emit
@@ -1407,6 +1686,20 @@ fn render_machine_cfg_with_domain_samples(
     if schema.tlc_model.is_some() {
         validate_machine_model(schema)?;
     }
+    render_machine_cfg_with_bindings(
+        schema,
+        deep,
+        domain_samples,
+        &collect_machine_named_bindings(schema),
+    )
+}
+
+fn render_machine_cfg_with_bindings(
+    schema: &MachineSchema,
+    deep: bool,
+    domain_samples: &[(&str, usize)],
+    named_bindings: &NamedBindings,
+) -> Result<String, CompositionTlaError> {
     let mut out = String::new();
     let domains = collect_binding_domains(schema);
     let named_samples = collect_machine_named_type_samples(schema);
@@ -1414,7 +1707,6 @@ fn render_machine_cfg_with_domain_samples(
     // The native SessionId/String bridge deliberately substitutes its sample
     // into a fixed-size Deep string pool; keep that bound for bridge machines.
     let deep_guard_string_samples = deep && !machine_uses_session_id_string_bridge(schema);
-    let named_bindings = collect_machine_named_bindings(schema);
     let sample_cardinality = machine_cfg_sample_cardinality(schema, deep);
     let operator_suffix = if deep { "Deep" } else { "Ci" };
     let uses_u64_max = machine_uses_u64_max(schema);
@@ -1432,7 +1724,7 @@ fn render_machine_cfg_with_domain_samples(
         &domains,
         session_id_cardinality,
         &named_samples,
-        &named_bindings,
+        named_bindings,
     );
     let input_samples = machine_input_sample_constants(schema);
     let typed_samples = machine_input_typed_sample_constants(schema);
@@ -1451,8 +1743,8 @@ fn render_machine_cfg_with_domain_samples(
             ) {
                 continue;
             }
-            if machine_explicit_values(schema, deep, &ty).is_some()
-                || cfg_assignment_requires_model_operator(&ty, &named_bindings)
+            if machine_explicit_values(schema, deep, &ty, named_bindings).is_some()
+                || cfg_assignment_requires_model_operator(&ty, named_bindings)
             {
                 writeln!(
                     &mut out,
@@ -1490,7 +1782,7 @@ fn render_machine_cfg_with_domain_samples(
                         } else {
                             &named_samples
                         },
-                        &named_bindings,
+                        named_bindings,
                         deep_guard_string_samples,
                         session_id_string_bridge_sample.as_deref(),
                     )
@@ -1565,6 +1857,22 @@ fn render_composition_ci_cfg_from_catalog(
     deep: bool,
     machine_catalog: &[MachineSchema],
 ) -> String {
+    let selected = machine_catalog.iter().filter(|machine| {
+        schema
+            .machines
+            .iter()
+            .any(|instance| instance.machine_name.as_str() == machine.machine.as_str())
+    });
+    let bindings = collect_composition_named_bindings(selected);
+    render_composition_ci_cfg_from_catalog_with_bindings(schema, deep, machine_catalog, &bindings)
+}
+
+fn render_composition_ci_cfg_from_catalog_with_bindings(
+    schema: &CompositionSchema,
+    deep: bool,
+    machine_catalog: &[MachineSchema],
+    named_bindings: &NamedBindings,
+) -> String {
     let mut out = String::new();
     let machine_by_name = machine_catalog
         .iter()
@@ -1582,7 +1890,6 @@ fn render_composition_ci_cfg_from_catalog(
         .collect::<BTreeMap<_, _>>();
     let domains = collect_composition_binding_domains(schema, &machine_by_instance);
     let named_samples = collect_composition_named_type_samples(schema, &machine_by_instance);
-    let named_bindings = collect_composition_named_bindings(machine_by_instance.values().copied());
     let operator_suffix = if deep { "Deep" } else { "Ci" };
     let mut instance_invariants = Vec::new();
     let mut obligation_invariants = Vec::new();
@@ -1601,7 +1908,7 @@ fn render_composition_ci_cfg_from_catalog(
         &domains,
         session_id_cardinality,
         &named_samples,
-        &named_bindings,
+        named_bindings,
     );
 
     for instance in &schema.machines {
@@ -1661,7 +1968,7 @@ fn render_composition_ci_cfg_from_catalog(
             } else {
                 default_sample_cardinality(false)
             };
-            if cfg_assignment_requires_model_operator(&ty, &named_bindings) {
+            if cfg_assignment_requires_model_operator(&ty, named_bindings) {
                 writeln!(
                     &mut out,
                     "  {} <- {}",
@@ -1678,7 +1985,7 @@ fn render_composition_ci_cfg_from_catalog(
                         &ty,
                         cardinality,
                         &named_samples,
-                        &named_bindings,
+                        named_bindings,
                         false,
                         session_id_string_bridge_sample.as_deref(),
                     )
@@ -1768,6 +2075,27 @@ fn render_composition_witness_cfg_from_catalog(
     witness: &CompositionWitness,
     machine_catalog: &[MachineSchema],
 ) -> String {
+    let selected = machine_catalog.iter().filter(|machine| {
+        schema
+            .machines
+            .iter()
+            .any(|instance| instance.machine_name.as_str() == machine.machine.as_str())
+    });
+    let bindings = collect_composition_named_bindings(selected);
+    render_composition_witness_cfg_from_catalog_with_bindings(
+        schema,
+        witness,
+        machine_catalog,
+        &bindings,
+    )
+}
+
+fn render_composition_witness_cfg_from_catalog_with_bindings(
+    schema: &CompositionSchema,
+    witness: &CompositionWitness,
+    machine_catalog: &[MachineSchema],
+    named_bindings: &NamedBindings,
+) -> String {
     let mut out = String::new();
     let machine_by_name = machine_catalog
         .iter()
@@ -1786,7 +2114,6 @@ fn render_composition_witness_cfg_from_catalog(
     let domains = collect_composition_binding_domains(schema, &machine_by_instance);
     let named_samples =
         collect_composition_witness_named_type_samples(schema, witness, &machine_by_instance);
-    let named_bindings = collect_composition_named_bindings(machine_by_instance.values().copied());
     let witness_sample_cardinality = schema
         .witness_domain_cardinality
         .max(max_named_sample_cardinality(&named_samples));
@@ -1849,7 +2176,7 @@ fn render_composition_witness_cfg_from_catalog(
             ) {
                 continue;
             }
-            if cfg_assignment_requires_model_operator(&ty, &named_bindings) {
+            if cfg_assignment_requires_model_operator(&ty, named_bindings) {
                 writeln!(
                     &mut out,
                     "  {} <- {}",
@@ -1866,7 +2193,7 @@ fn render_composition_witness_cfg_from_catalog(
                         &ty,
                         witness_sample_cardinality,
                         &named_samples,
-                        &named_bindings,
+                        named_bindings,
                         true,
                     )
                 )
@@ -2032,7 +2359,7 @@ fn profile_sample_cardinality_for_domain(
     profile: &CfgAssignmentOperatorProfile<'_>,
     domain_name: &str,
     ty: &TypeRef,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> usize {
     let sample_cardinality = profile_sample_cardinality(profile, domain_name);
     if profile.suffix == "Ci" && cfg_assignment_requires_model_operator(ty, named_bindings) {
@@ -2055,7 +2382,7 @@ fn session_id_string_bridge_sample(
     domains: &BTreeMap<String, TypeRef>,
     session_id_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> Option<String> {
     if !enabled {
         return None;
@@ -2088,7 +2415,7 @@ fn render_cfg_domain_assignment(
     ty: &TypeRef,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
     include_string_samples: bool,
     session_id_string_bridge_sample: Option<&str>,
 ) -> String {
@@ -2136,14 +2463,14 @@ fn render_cfg_domain_assignment(
 fn push_cfg_assignment_operator_definitions(
     out: &mut String,
     domains: &BTreeMap<String, TypeRef>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
     profile: &CfgAssignmentOperatorProfile<'_>,
 ) -> bool {
     let mut wrote = false;
     for (name, ty) in domains {
         let explicit = profile
             .explicit_values
-            .and_then(|values| profile_explicit_values(values, ty));
+            .and_then(|values| profile_explicit_values(values, ty, named_bindings));
         if cfg_domain_is_skipped_in_cfg(ty)
             || (explicit.is_none() && !cfg_assignment_requires_model_operator(ty, named_bindings))
         {
@@ -2185,14 +2512,24 @@ fn validate_machine_model(schema: &MachineSchema) -> Result<(), CompositionTlaEr
     schema
         .validate()
         .map_err(|error| invalid(error.to_string()))?;
+    validate_machine_model_domains(schema, &collect_machine_named_bindings(schema))
+}
+
+fn validate_machine_model_domains(
+    schema: &MachineSchema,
+    named_bindings: &NamedBindings,
+) -> Result<(), CompositionTlaError> {
+    let invalid = |reason| CompositionTlaError::InvalidTlcModel {
+        machine: schema.machine.to_string(),
+        reason,
+    };
     if let Some(model) = &schema.tlc_model {
         let domains = collect_binding_domains(schema);
         for profile in [&model.ci, &model.deep] {
             for name in profile.named_values.keys() {
-                if !domains.values().any(|ty| match ty {
-                    TypeRef::Named(id) => id == name,
-                    TypeRef::Enum(id) => id.as_str() == name.as_str(),
-                    _ => false,
+                if !domains.values().any(|ty| {
+                    explicit_profile_domain_name(ty, named_bindings).as_deref()
+                        == Some(name.as_str())
                 }) {
                     return Err(invalid(format!(
                         "explicit sample type {name} has no standalone model domain"
@@ -2204,15 +2541,31 @@ fn validate_machine_model(schema: &MachineSchema) -> Result<(), CompositionTlaEr
     Ok(())
 }
 
+fn explicit_profile_domain_name(ty: &TypeRef, bindings: &NamedBindings) -> Option<String> {
+    match ty {
+        TypeRef::Named(name) => Some(name.to_string()),
+        TypeRef::Enum(name) => Some(name.to_string()),
+        TypeRef::Set(inner) => {
+            let element = match inner.as_ref() {
+                TypeRef::Named(name) => name.as_str(),
+                TypeRef::Enum(name) => name.as_str(),
+                _ => return None,
+            };
+            let name = format!("SetOf{element}");
+            // A real named binding wins over the derived-set alias. If that
+            // named domain is unreferenced the renderer rejects the override.
+            (!bindings.contains_key(&name)).then_some(name)
+        }
+        _ => None,
+    }
+}
+
 fn profile_explicit_values<'a>(
     profile: &'a meerkat_machine_schema::MachineTlcProfile,
     ty: &TypeRef,
+    bindings: &NamedBindings,
 ) -> Option<&'a [meerkat_machine_schema::TlcValue]> {
-    let name = match ty {
-        TypeRef::Named(name) => name.as_str(),
-        TypeRef::Enum(name) => name.as_str(),
-        _ => return None,
-    };
+    let name = explicit_profile_domain_name(ty, bindings)?;
     profile
         .named_values
         .iter()
@@ -2224,9 +2577,10 @@ fn machine_explicit_values<'a>(
     schema: &'a MachineSchema,
     deep: bool,
     ty: &TypeRef,
+    bindings: &NamedBindings,
 ) -> Option<&'a [meerkat_machine_schema::TlcValue]> {
     let model = schema.tlc_model.as_ref()?;
-    profile_explicit_values(if deep { &model.deep } else { &model.ci }, ty)
+    profile_explicit_values(if deep { &model.deep } else { &model.ci }, ty, bindings)
 }
 
 fn render_explicit_values(values: &[meerkat_machine_schema::TlcValue]) -> String {
@@ -2268,7 +2622,7 @@ fn render_explicit_value(value: &meerkat_machine_schema::TlcValue) -> String {
 fn render_typed_explicit_values(
     values: &[meerkat_machine_schema::TlcValue],
     ty: &TypeRef,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> String {
     format!(
         "{{{}}}",
@@ -2289,7 +2643,7 @@ fn render_typed_explicit_values(
 fn render_typed_explicit_value(
     value: &meerkat_machine_schema::TlcValue,
     ty: &TypeRef,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> String {
     use meerkat_machine_schema::{RustTypeAtom, TlcValue, TypePathStructFieldAtom};
     match (ty, value) {
@@ -2308,6 +2662,18 @@ fn render_typed_explicit_value(
                 TypeRef::Enum(name) => name.as_str(),
                 _ => unreachable!(),
             };
+            if let Some(record) = bindings.records.get(name) {
+                let fields = record
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let rendered =
+                            render_typed_explicit_value(&values[&field.name], &field.ty, bindings);
+                        format!("{} |-> {rendered}", tla_ident(field.name.as_str()))
+                    })
+                    .collect::<Vec<_>>();
+                return format!("[{}]", fields.join(", "));
+            }
             match require_named_binding(bindings, name) {
                 RustTypeAtom::TypePathStruct { fields, .. } => {
                     let fields = fields
@@ -2404,10 +2770,7 @@ fn cfg_domain_is_skipped_in_cfg(ty: &TypeRef) -> bool {
     )
 }
 
-fn cfg_assignment_requires_model_operator(
-    ty: &TypeRef,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
-) -> bool {
+fn cfg_assignment_requires_model_operator(ty: &TypeRef, named_bindings: &NamedBindings) -> bool {
     match ty {
         TypeRef::Named(name) => {
             require_named_binding(named_bindings, name.as_str()).renders_cfg_hostile_record()
@@ -3347,6 +3710,40 @@ pub struct MachineVerificationArtifacts {
     pub exclusivity_deep_cfg: String,
 }
 
+/// Private typed route: every emitter receives the same validated context.
+pub(crate) fn render_typed_cfg_with_context(
+    context: &MachineRenderContext,
+    deep: bool,
+) -> Result<String, CompositionTlaError> {
+    render_machine_cfg_with_bindings(&context.schema, deep, &[], &context.named_bindings)
+}
+
+/// Private typed route: every emitter receives the same validated context.
+pub(crate) fn render_typed_verification_with_context(
+    context: &MachineRenderContext,
+) -> Result<MachineVerificationArtifacts, CompositionTlaError> {
+    let schema = &context.schema;
+    let model = MachineTlaCompiler::new_with_context(context).render()?;
+    let names = ExclusivityNames::new(schema, &model);
+    let exclusivity_model =
+        MachineTlaCompiler::new_with_context(context).render_exclusivity(&names)?;
+    let render_cfg = |deep: bool| {
+        let samples: &[(&str, usize)] = if !deep && schema.machine.as_str() == "MobMachine" {
+            &[("AgentIdentityValues", 1), ("AgentRuntimeIdValues", 1)]
+        } else {
+            &[]
+        };
+        let cfg = render_machine_cfg_with_bindings(schema, deep, samples, &context.named_bindings)?;
+        instrument_exclusivity_cfg(schema, &cfg, &names)
+    };
+    Ok(MachineVerificationArtifacts {
+        model,
+        exclusivity_model,
+        exclusivity_ci_cfg: render_cfg(false)?,
+        exclusivity_deep_cfg: render_cfg(true)?,
+    })
+}
+
 /// Render related verification files together without re-rendering the original
 /// model for each companion file. Standalone renderers remain available.
 pub fn render_machine_verification_artifacts(
@@ -3426,6 +3823,22 @@ fn instrument_exclusivity_cfg(
             &format!("INVARIANTS\n  {}\n", names.invariant),
             1,
         ))
+}
+
+/// Allocate coverage names from the explicit typed canonical model.
+pub fn render_typed_machine_exclusivity_transition_names(
+    schema: &meerkat_machine_schema::TypedMachineSchema,
+) -> Result<BTreeMap<String, String>, CompositionTlaError> {
+    let context = MachineRenderContext::from_typed(schema)?;
+    let model = MachineTlaCompiler::new_with_context(&context).render()?;
+    Ok(typed_transition_names_with_context(&context, &model))
+}
+
+pub(crate) fn typed_transition_names_with_context(
+    context: &MachineRenderContext,
+    model: &str,
+) -> BTreeMap<String, String> {
+    ExclusivityNames::new(&context.schema, model).actions
 }
 
 /// Map companion coverage back to the schema's transition identities.
@@ -4667,6 +5080,18 @@ fn infer_expr_type(
     helper_returns: &BTreeMap<String, TypeRef>,
     binding_types: &BTreeMap<String, TypeRef>,
 ) -> Option<TypeRef> {
+    infer_expr_type_with_records(expr, field_types, helper_returns, binding_types, None)
+}
+
+/// The typed compiler carries field shapes through nested projections and
+/// collection operations; legacy callers retain their existing inference.
+fn infer_expr_type_with_records(
+    expr: &Expr,
+    field_types: &BTreeMap<String, TypeRef>,
+    helper_returns: &BTreeMap<String, TypeRef>,
+    binding_types: &BTreeMap<String, TypeRef>,
+    records: Option<&NamedBindings>,
+) -> Option<TypeRef> {
     match expr {
         Expr::Bool(_) => Some(TypeRef::Bool),
         Expr::U64(_) | Expr::U64Max => Some(TypeRef::U64),
@@ -4674,7 +5099,42 @@ fn infer_expr_type(
             Some(TypeRef::String)
         }
         Expr::NamedVariant { enum_name, .. } => Some(TypeRef::Enum(enum_name.clone())),
-        Expr::FieldAccess { .. } => None,
+        Expr::FieldAccess { base, field } => {
+            let records = records?;
+            let TypeRef::Named(name) = infer_expr_type_with_records(
+                base,
+                field_types,
+                helper_returns,
+                binding_types,
+                Some(records),
+            )?
+            else {
+                return None;
+            };
+            if let Some(record) = records.records.get(name.as_str()) {
+                return record
+                    .fields
+                    .iter()
+                    .find(|candidate| candidate.name == *field)
+                    .map(|field| field.ty.clone());
+            }
+            let meerkat_machine_schema::RustTypeAtom::TypePathStruct { fields, .. } =
+                records.get(name.as_str())?
+            else {
+                return None;
+            };
+            match &fields
+                .iter()
+                .find(|candidate| candidate.name == *field)?
+                .atom
+            {
+                TypePathStructFieldAtom::String => Some(TypeRef::String),
+                TypePathStructFieldAtom::Named(name) => Some(TypeRef::Named(name.clone())),
+                TypePathStructFieldAtom::OptionalNamed(name) => {
+                    Some(TypeRef::Option(Box::new(TypeRef::Named(name.clone()))))
+                }
+            }
+        }
         Expr::EnumVariantIs { .. } => Some(TypeRef::Bool),
         Expr::EnumStringSetPayload { .. } => Some(TypeRef::Set(Box::new(TypeRef::String))),
         Expr::Field(name) => field_types.get(name.as_str()).cloned(),
@@ -4685,8 +5145,20 @@ fn infer_expr_type(
             else_expr,
             ..
         } => {
-            let then_ty = infer_expr_type(then_expr, field_types, helper_returns, binding_types);
-            let else_ty = infer_expr_type(else_expr, field_types, helper_returns, binding_types);
+            let then_ty = infer_expr_type_with_records(
+                then_expr,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            );
+            let else_ty = infer_expr_type_with_records(
+                else_expr,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            );
             if then_ty == else_ty {
                 then_ty
             } else {
@@ -4708,36 +5180,74 @@ fn infer_expr_type(
         | Expr::Quantified { .. } => Some(TypeRef::Bool),
         Expr::Add(_, _) | Expr::Sub(_, _) | Expr::Len(_) | Expr::Count { .. } => Some(TypeRef::U64),
         Expr::SeqElements(inner) => {
-            match infer_expr_type(inner, field_types, helper_returns, binding_types) {
+            match infer_expr_type_with_records(
+                inner,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            ) {
                 Some(TypeRef::Seq(inner_ty)) => Some(TypeRef::Set(inner_ty)),
                 _ => None,
             }
         }
         Expr::Head(inner) => {
-            match infer_expr_type(inner, field_types, helper_returns, binding_types) {
+            match infer_expr_type_with_records(
+                inner,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            ) {
                 Some(TypeRef::Seq(inner_ty)) => Some(*inner_ty),
                 _ => None,
             }
         }
         Expr::MapKeys(inner) => {
-            match infer_expr_type(inner, field_types, helper_returns, binding_types) {
+            match infer_expr_type_with_records(
+                inner,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            ) {
                 Some(TypeRef::Map(key_ty, _)) => Some(TypeRef::Set(key_ty)),
                 _ => None,
             }
         }
         Expr::MapGet { map, .. } | Expr::MapValue { map, .. } => {
-            match infer_expr_type(map, field_types, helper_returns, binding_types) {
+            match infer_expr_type_with_records(
+                map,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            ) {
                 Some(TypeRef::Map(_, value_ty)) => Some(*value_ty),
                 _ => None,
             }
         }
         Expr::MapLiteral(entries) => entries.first().and_then(|(key, value)| {
-            let key_ty = infer_expr_type(key, field_types, helper_returns, binding_types)?;
-            let value_ty = infer_expr_type(value, field_types, helper_returns, binding_types)?;
+            let key_ty = infer_expr_type_with_records(
+                key,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            )?;
+            let value_ty = infer_expr_type_with_records(
+                value,
+                field_types,
+                helper_returns,
+                binding_types,
+                records,
+            )?;
             Some(TypeRef::Map(Box::new(key_ty), Box::new(value_ty)))
         }),
-        Expr::Some(inner) => infer_expr_type(inner, field_types, helper_returns, binding_types)
-            .map(|inner_ty| TypeRef::Option(Box::new(inner_ty))),
+        Expr::Some(inner) => {
+            infer_expr_type_with_records(inner, field_types, helper_returns, binding_types, records)
+                .map(|inner_ty| TypeRef::Option(Box::new(inner_ty)))
+        }
         Expr::Call { helper, .. } if helper == "mob_machine_step_status_from_frame_node_status" => {
             meerkat_machine_schema::identity::EnumTypeId::parse("StepRunStatus")
                 .ok()
@@ -4745,7 +5255,13 @@ fn infer_expr_type(
         }
         Expr::Call { helper, args } if helper == "session_document_instruction_slot_after_set" => {
             args.first().and_then(|current| {
-                infer_expr_type(current, field_types, helper_returns, binding_types)
+                infer_expr_type_with_records(
+                    current,
+                    field_types,
+                    helper_returns,
+                    binding_types,
+                    records,
+                )
             })
         }
         Expr::Call { helper, .. } if helper == "session_document_instruction_active_bytes" => {
@@ -4765,13 +5281,26 @@ fn infer_expr_type(
         // The Active entries of a slot map: the type of the map it filters.
         Expr::Call { helper, args } if helper == "session_document_instruction_active_slots" => {
             args.get(1).and_then(|values| {
-                infer_expr_type(values, field_types, helper_returns, binding_types)
+                infer_expr_type_with_records(
+                    values,
+                    field_types,
+                    helper_returns,
+                    binding_types,
+                    records,
+                )
             })
         }
         // The retired count per activation key: the type of the row counts.
         Expr::Call { helper, args } if helper == "session_document_activation_retired_after" => {
-            args.first()
-                .and_then(|rows| infer_expr_type(rows, field_types, helper_returns, binding_types))
+            args.first().and_then(|rows| {
+                infer_expr_type_with_records(
+                    rows,
+                    field_types,
+                    helper_returns,
+                    binding_types,
+                    records,
+                )
+            })
         }
         Expr::Call { helper, .. } if helper == "runtime_delivery_recipient_outcomes_after_set" => {
             Some(TypeRef::Map(
@@ -4886,7 +5415,7 @@ fn infer_expr_type(
         }
         Expr::Call { helper, .. } => helper_returns.get(helper).cloned(),
         Expr::SeqLiteral(items) => items.first().and_then(|item| {
-            infer_expr_type(item, field_types, helper_returns, binding_types)
+            infer_expr_type_with_records(item, field_types, helper_returns, binding_types, records)
                 .map(|inner_ty| TypeRef::Seq(Box::new(inner_ty)))
         }),
         Expr::EmptySet => None,
@@ -4950,7 +5479,7 @@ fn render_default_domain_assignment(
     ty: &TypeRef,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
     include_string_samples: bool,
 ) -> String {
     match ty {
@@ -5059,11 +5588,18 @@ fn render_named_type_domain_assignment(
     name: impl AsRef<str>,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> String {
     use meerkat_machine_schema::RustTypeAtom;
 
     let name = name.as_ref();
+    if let Some(record) = named_bindings.records.get(name) {
+        return format!(
+            "{{{}}}",
+            typed_record_samples(record, sample_cardinality, named_samples, named_bindings)
+                .join(", ")
+        );
+    }
     if name == "OperationSource" {
         return format!(
             "{{{}}}",
@@ -5134,7 +5670,7 @@ fn render_enum_type_domain_assignment(
     name: impl AsRef<str>,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> String {
     use meerkat_machine_schema::RustTypeAtom;
 
@@ -5173,7 +5709,7 @@ fn sample_values(
     ty: &TypeRef,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
     include_string_samples: bool,
 ) -> Vec<String> {
     match ty {
@@ -5248,10 +5784,13 @@ fn sample_values_for_named_type(
     name: &str,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> Vec<String> {
     use meerkat_machine_schema::RustTypeAtom;
 
+    if let Some(record) = bindings.records.get(name) {
+        return typed_record_samples(record, sample_cardinality, named_samples, bindings);
+    }
     if name == "OperationSource" {
         return operation_source_samples(sample_cardinality);
     }
@@ -5309,7 +5848,7 @@ fn sample_values_for_enum_type(
     name: &str,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> Vec<String> {
     use meerkat_machine_schema::RustTypeAtom;
 
@@ -5336,7 +5875,7 @@ fn sample_values_for_enum_type(
 
 #[allow(clippy::panic)]
 fn require_named_binding<'a>(
-    bindings: &'a BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &'a NamedBindings,
     name: &str,
 ) -> &'a meerkat_machine_schema::RustTypeAtom {
     bindings
@@ -5357,7 +5896,7 @@ fn string_enum_variant_samples(
 fn render_named_variant_value(
     enum_name: &str,
     variant: &str,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> String {
     let label = tla_string(string_enum_wire_label(enum_name, variant));
     if let Some(meerkat_machine_schema::RustTypeAtom::TypePathEnum {
@@ -5416,7 +5955,7 @@ fn type_path_enum_variant_samples(
     structural_variants: &[TypePathEnumStructuralVariant],
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> Vec<String> {
     let unit_variants_are_records = !structural_variants.is_empty();
     let mut samples = unit_variants
@@ -5495,7 +6034,7 @@ fn type_path_struct_samples(
     fields: &[TypePathStructField],
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> Vec<String> {
     if sample_cardinality == 0 {
         return Vec::new();
@@ -5529,11 +6068,99 @@ fn type_path_struct_samples(
         .collect()
 }
 
+fn typed_record_samples(
+    record: &meerkat_machine_schema::TypedRecordBinding,
+    sample_cardinality: usize,
+    named_samples: &BTreeMap<String, BTreeSet<String>>,
+    bindings: &NamedBindings,
+) -> Vec<String> {
+    if sample_cardinality == 0 {
+        return Vec::new();
+    }
+    if record.fields.is_empty() {
+        return vec!["[]".to_owned()];
+    }
+    let mut fields = Vec::new();
+    for field in &record.fields {
+        // Direct strings keep the legacy structural-field sample pool. Nested
+        // strings continue through the recursive domain sampler below.
+        let values = match &field.ty {
+            TypeRef::String => generic_string_samples(sample_cardinality)
+                .into_iter()
+                .map(tla_string)
+                .collect(),
+            ty => typed_struct_field_samples(ty, sample_cardinality, named_samples, bindings),
+        };
+        if values.is_empty() {
+            return Vec::new();
+        }
+        fields.push((field.name.as_str(), values));
+    }
+    (0..sample_cardinality)
+        .map(|index| {
+            let fields = fields
+                .iter()
+                .map(|(name, values)| format!("{name} |-> {}", values[index % values.len()]))
+                .collect::<Vec<_>>();
+            format!("[{}]", fields.join(", "))
+        })
+        .collect()
+}
+
+/// Values of structural fields, not parameter-domain element samples.
+/// Containers retain their empty representative and bounded singletons. The
+/// enclosing record sampler still zips fields and caps the record count; this
+/// is not a Cartesian expansion or a promise of transition coverage.
+fn typed_struct_field_samples(
+    ty: &TypeRef,
+    sample_cardinality: usize,
+    named_samples: &BTreeMap<String, BTreeSet<String>>,
+    bindings: &NamedBindings,
+) -> Vec<String> {
+    if sample_cardinality == 0 {
+        return Vec::new();
+    }
+    let nested =
+        |ty: &TypeRef| typed_struct_field_samples(ty, sample_cardinality, named_samples, bindings);
+    match ty {
+        TypeRef::Set(inner) => std::iter::once("{}".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("{{{value}}}")),
+            )
+            .collect(),
+        TypeRef::Seq(inner) => std::iter::once("<<>>".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("<<{value}>>")),
+            )
+            .collect(),
+        TypeRef::Map(key, value) => std::iter::once("[x \\in {} |-> None]".to_owned())
+            .chain(
+                nested(key)
+                    .into_iter()
+                    .zip(nested(value))
+                    .map(|(key, value)| format!("[x \\in {{{key}}} |-> {value}]")),
+            )
+            .collect(),
+        TypeRef::Option(inner) => std::iter::once("None".to_owned())
+            .chain(
+                nested(inner)
+                    .into_iter()
+                    .map(|value| format!("Some({value})")),
+            )
+            .collect(),
+        _ => sample_values(ty, sample_cardinality, named_samples, bindings, true),
+    }
+}
+
 fn type_path_struct_field_samples(
     field: &TypePathStructField,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    bindings: &NamedBindings,
 ) -> Vec<String> {
     match &field.atom {
         TypePathStructFieldAtom::String => {
@@ -5571,7 +6198,7 @@ fn render_type_path_enum_structural_samples(
     variants: &[TypePathEnumStructuralVariant],
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> Vec<String> {
     let mut samples = vec![Vec::new()];
     for field in &variant.fields {
@@ -5643,7 +6270,7 @@ fn named_set_payload_samples(
     type_name: &str,
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
-    named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: &NamedBindings,
 ) -> Vec<String> {
     let mut values = if sample_cardinality == 0 {
         Vec::new()
@@ -5713,10 +6340,7 @@ fn string_enum_wire_label(name: &str, variant: &str) -> String {
 /// atom. Schemas reach codegen only after validation, so every
 /// referenced named type has a binding; an unbound name here is a
 /// codegen invariant violation.
-fn named_type_uses_nat_domain(
-    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
-    name: &str,
-) -> bool {
+fn named_type_uses_nat_domain(bindings: &NamedBindings, name: &str) -> bool {
     use meerkat_machine_schema::RustTypeAtom;
     matches!(
         bindings.get(name),
@@ -5725,9 +6349,7 @@ fn named_type_uses_nat_domain(
 }
 
 /// Collect the `NamedTypeId → RustTypeAtom` map for a single machine.
-fn collect_machine_named_bindings(
-    schema: &MachineSchema,
-) -> BTreeMap<String, meerkat_machine_schema::RustTypeAtom> {
+fn collect_machine_named_bindings(schema: &MachineSchema) -> NamedBindings {
     assert_machine_named_bindings_match_canonical(schema);
     schema
         .named_types
@@ -5879,8 +6501,8 @@ fn validate_supplied_catalog(
 /// domain shape across machines (validation enforces this by construction).
 fn collect_composition_named_bindings<'a>(
     machines_by_instance: impl IntoIterator<Item = &'a MachineSchema>,
-) -> BTreeMap<String, meerkat_machine_schema::RustTypeAtom> {
-    let mut merged: BTreeMap<String, meerkat_machine_schema::RustTypeAtom> = BTreeMap::new();
+) -> NamedBindings {
+    let mut merged = NamedBindings::default();
     for machine in machines_by_instance {
         assert_machine_named_bindings_match_canonical(machine);
         for binding in &machine.named_types {
@@ -6036,7 +6658,7 @@ fn type_ref_name(ty: &TypeRef) -> String {
 struct CompositionTlaCompiler<'a> {
     schema: &'a CompositionSchema,
     machine_by_instance: BTreeMap<&'a str, &'a MachineSchema>,
-    named_bindings: BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: NamedBindings,
     fallback_machine: &'a MachineSchema,
     unchanged_frames: RefCell<UnchangedFrameInterner>,
     /// Shared with every machine compiler that renders into this module (see
@@ -6191,6 +6813,21 @@ impl<'a> CompositionTlaCompiler<'a> {
         schema: &'a CompositionSchema,
         machine_catalog: &'a [MachineSchema],
     ) -> Result<Self, String> {
+        let selected = machine_catalog.iter().filter(|machine| {
+            schema
+                .machines
+                .iter()
+                .any(|instance| instance.machine_name.as_str() == machine.machine.as_str())
+        });
+        let bindings = collect_composition_named_bindings(selected);
+        Self::new_with_bindings(schema, machine_catalog, bindings)
+    }
+
+    fn new_with_bindings(
+        schema: &'a CompositionSchema,
+        machine_catalog: &'a [MachineSchema],
+        named_bindings: NamedBindings,
+    ) -> Result<Self, String> {
         let machine_catalog_by_name = machine_catalog
             .iter()
             .map(|machine| (machine.machine.as_str(), machine))
@@ -6209,8 +6846,6 @@ impl<'a> CompositionTlaCompiler<'a> {
                 })?;
             machine_by_instance.insert(instance.instance_id.as_str(), machine);
         }
-        let named_bindings =
-            collect_composition_named_bindings(machine_by_instance.values().copied());
 
         Ok(Self {
             schema,
@@ -6236,10 +6871,14 @@ impl<'a> CompositionTlaCompiler<'a> {
         instance_id: &str,
         helper_prefix: String,
     ) -> MachineTlaCompiler<'_> {
-        MachineTlaCompiler::new_with_helper_prefix(self.machine(instance_id), helper_prefix)
-            .with_phase_symbol(self.phase_var(instance_id))
-            .with_field_env_override(self.machine_field_env(instance_id))
-            .with_option_order_flag(Rc::clone(&self.option_order_used))
+        MachineTlaCompiler::new_with_helper_prefix(
+            self.machine(instance_id),
+            helper_prefix,
+            self.named_bindings.clone(),
+        )
+        .with_phase_symbol(self.phase_var(instance_id))
+        .with_field_env_override(self.machine_field_env(instance_id))
+        .with_option_order_flag(Rc::clone(&self.option_order_used))
     }
 
     fn render_unchanged_vars(&self, out: &mut String, prefix: &str, vars: &[String]) {
@@ -9756,7 +10395,7 @@ impl ExclusivityNames {
 
 struct MachineTlaCompiler<'a> {
     schema: &'a MachineSchema,
-    named_bindings: BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+    named_bindings: NamedBindings,
     helper_defs: Vec<String>,
     helper_counter: usize,
     helper_prefix: Option<String>,
@@ -9767,6 +10406,8 @@ struct MachineTlaCompiler<'a> {
     /// API populates this after resolving the actual finite domain closure.
     guard_prefix_admitted: BTreeSet<String>,
     guard_binding_orders: BTreeMap<String, Vec<String>>,
+    /// Private admission only: unused payloads with certified nonempty domains.
+    guard_dead_bindings: BTreeMap<String, BTreeSet<String>>,
     /// Set when an ordering comparison renders through `OptionLt` /
     /// `OptionLe`; the module then defines them. Shared by every compiler
     /// that renders into the same module.
@@ -9775,9 +10416,17 @@ struct MachineTlaCompiler<'a> {
 
 impl<'a> MachineTlaCompiler<'a> {
     fn new(schema: &'a MachineSchema) -> Self {
+        Self::new_with_bindings(schema, collect_machine_named_bindings(schema))
+    }
+
+    fn new_with_context(context: &'a MachineRenderContext) -> Self {
+        Self::new_with_bindings(&context.schema, context.named_bindings.clone())
+    }
+
+    fn new_with_bindings(schema: &'a MachineSchema, named_bindings: NamedBindings) -> Self {
         Self {
             schema,
-            named_bindings: collect_machine_named_bindings(schema),
+            named_bindings,
             helper_defs: Vec::new(),
             helper_counter: 0,
             helper_prefix: None,
@@ -9786,14 +10435,19 @@ impl<'a> MachineTlaCompiler<'a> {
             unchanged_frames: UnchangedFrameInterner::default(),
             guard_prefix_admitted: BTreeSet::new(),
             guard_binding_orders: BTreeMap::new(),
+            guard_dead_bindings: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
 
-    fn new_with_helper_prefix(schema: &'a MachineSchema, helper_prefix: impl Into<String>) -> Self {
+    fn new_with_helper_prefix(
+        schema: &'a MachineSchema,
+        helper_prefix: impl Into<String>,
+        named_bindings: NamedBindings,
+    ) -> Self {
         Self {
             schema,
-            named_bindings: collect_machine_named_bindings(schema),
+            named_bindings,
             helper_defs: Vec::new(),
             helper_counter: 0,
             helper_prefix: Some(helper_prefix.into()),
@@ -9802,6 +10456,7 @@ impl<'a> MachineTlaCompiler<'a> {
             unchanged_frames: UnchangedFrameInterner::default(),
             guard_prefix_admitted: BTreeSet::new(),
             guard_binding_orders: BTreeMap::new(),
+            guard_dead_bindings: BTreeMap::new(),
             option_order_used: Rc::default(),
         }
     }
@@ -9825,7 +10480,7 @@ impl<'a> MachineTlaCompiler<'a> {
         let mut out = String::new();
         let constants = collect_binding_domains(self.schema);
         let named_samples = collect_machine_named_type_samples(self.schema);
-        let named_bindings = collect_machine_named_bindings(self.schema);
+        let named_bindings = self.named_bindings.clone();
 
         pushln!(&mut out, "---- MODULE model ----");
         pushln!(&mut out, "EXTENDS TLC, Naturals, Sequences, FiniteSets");
@@ -10239,6 +10894,18 @@ impl<'a> MachineTlaCompiler<'a> {
                         } else {
                             domain
                         };
+                    let domain = if let Some(names) = exclusivity.filter(|_| {
+                        self.guard_dead_bindings
+                            .get(transition.name.as_str())
+                            .is_some_and(|dead| dead.contains(binding.as_str()))
+                    }) {
+                        let mut occupied = names.occupied.clone();
+                        occupied.extend(binding_env.values().cloned());
+                        let choice = fresh_tla_name(&mut occupied, "exclusivity_dead_payload");
+                        format!("{{CHOOSE {choice} \\in {domain} : TRUE}}")
+                    } else {
+                        domain
+                    };
                     let local = binding_env
                         .get(binding.as_str())
                         .cloned()
@@ -13422,6 +14089,13 @@ impl<'a> MachineTlaCompiler<'a> {
             else {
                 return None;
             };
+            if let Some(binding) = self.named_bindings.records.get(record.as_str()) {
+                return binding
+                    .fields
+                    .iter()
+                    .find(|candidate| candidate.name == *field)
+                    .map(|field| field.ty.clone());
+            }
             let meerkat_machine_schema::RustTypeAtom::TypePathStruct { fields, .. } =
                 self.named_bindings.get(record.as_str())?
             else {
@@ -13455,7 +14129,17 @@ impl<'a> MachineTlaCompiler<'a> {
             .chain(self.schema.derived.iter())
             .map(|helper| (helper.name.clone(), helper.returns.clone()))
             .collect::<BTreeMap<String, _>>();
-        infer_expr_type(expr, &field_types, &helper_returns, binding_types)
+        if self.named_bindings.records.is_empty() {
+            infer_expr_type(expr, &field_types, &helper_returns, binding_types)
+        } else {
+            infer_expr_type_with_records(
+                expr,
+                &field_types,
+                &helper_returns,
+                binding_types,
+                Some(&self.named_bindings),
+            )
+        }
     }
 
     fn type_renders_as_set(&self, ty: &TypeRef) -> bool {

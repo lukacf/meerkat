@@ -3255,6 +3255,16 @@
         ]
       }
     ],
+    "specs/machines/typed-catalog.sha256.json": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/xtask/src/machines/typed_projections.rs"
+        ]
+      }
+    ],
     "tests/fixtures/": [
       {
         "package": "xtask",

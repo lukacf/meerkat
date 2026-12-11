@@ -1,0 +1,61 @@
+{
+  "assets": {
+    "checksums-trailing.sha256": {
+      "bytes": 684,
+      "sha256": "80cefffbed54c8667e350f74db9f82f859306a70be14a90dad35e96f7a1183d1"
+    },
+    "checksums.sha256": {
+      "bytes": 1062,
+      "sha256": "e28e42067bc6ccd2c583b3dd3173939b2035ab171128404944c839441e12fe56"
+    },
+    "index-trailing.json": {
+      "bytes": 468,
+      "sha256": "7461654e768f8d7828ecf5ccc49909b1d37a1c6d259399fe6aff9d5610cce9b1"
+    },
+    "index.json": {
+      "bytes": 656,
+      "sha256": "45cf798233d50e0ff1a3c43fe81e95cc51d14320c765c4436ec4718a6cc55e79"
+    }
+  },
+  "binaries": {
+    "x86_64-unknown-linux-gnu": {
+      "meta_gateway": 617759440,
+      "rpc_gateway": 635717184
+    }
+  },
+  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.22",
+  "storage_reports": {
+    "cases": {
+      "boot-apply": "the same directory, --apply",
+      "boot-dry": "after the first boot of the starter agent team package on the 0.9.22 runtime (rpc_gateway, meerkat-meta 0.9.22), before its --apply, dry run",
+      "boot-dry2": "the same directory after --apply, dry run",
+      "empty-dry": "a new empty state directory, dry run",
+      "predecessor-dry": "a directory holding an empty mobkit_metadata.sqlite3, dry run"
+    },
+    "command": "meta_gateway storage-migrate --state-dir {state_dir} --json [--apply]",
+    "normalized": "the recorded state directory replaced by {state_dir}; re-serialized as indented JSON with ASCII escapes",
+    "recorded": {
+      "boot-apply": {
+        "exit_code": 0,
+        "sha256": "fe083467af614035e83102f2aa08cbe6460a03b115403f245e1179fa87ff2bdb"
+      },
+      "boot-dry": {
+        "exit_code": 0,
+        "sha256": "be0b9550a0fbf404a3c3b7bdceaeed97d4ca21e75604b31366c4eb5b50efaa89"
+      },
+      "boot-dry2": {
+        "exit_code": 0,
+        "sha256": "b693217da51d5076145dfd8cc233a14e6ff839110321db15a683c7944241d2b7"
+      },
+      "empty-dry": {
+        "exit_code": 0,
+        "sha256": "9a06c1accd482da83c72453c233985eaccc17ba52e0e0c0c9433cf7048de033c"
+      },
+      "predecessor-dry": {
+        "exit_code": 1,
+        "sha256": "c25adad12f29803f4c954f5bcc90843fc01d3d31f108be58b2b59834cb367264"
+      }
+    },
+    "tool": "meta_gateway 0.9.22 x86_64-unknown-linux-gnu from meta-gateway-0.9.22-x86_64-unknown-linux-gnu.tar.gz"
+  }
+}

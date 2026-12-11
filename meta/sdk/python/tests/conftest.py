@@ -87,6 +87,10 @@ _GATEWAY_CASES = {
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[session_builder]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[agent_customizer]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[session_builder]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[agent_customizer]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[session_builder]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[agent_customizer]",
     ),
     "test_identity_family_real_gateway.py": (
         "test_list_names_every_agent_the_same_way",
@@ -117,12 +121,24 @@ _GATEWAY_CASES = {
         "test_a_policy_without_a_matching_rule_denies_the_change",
         "test_params_the_gateway_cannot_read_are_the_familys_refusal",
     ),
+    # One of this file's ten rows. The other nine make real model turns and
+    # need a provider key, which no lane supplies.
+    "test_identity_first_downstream_e2e.py": (
+        "test_lazy_gateway_init_seats_every_identity_without_building_it",
+    ),
     "test_init_protocol_real_gateway.py": (
         "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
         "test_the_gateway_names_its_startup_phases_to_the_init_progress_handler",
     ),
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",
+    ),
+    # Three of this file's fifteen rows. The other twelve need an rkat built
+    # from the tree as well, which `make test-python` does not name.
+    "test_mob_hosts_real_gateway.py": (
+        "test_a_mob_without_hosts_lists_none",
+        "test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears",
+        "test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind",
     ),
     "test_profile_capabilities_real_gateway.py": (
         "test_real_gateway_reset_reprofile_materializes_shell_tools",
@@ -131,8 +147,15 @@ _GATEWAY_CASES = {
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),
+    "test_run_homes.py": (
+        "test_a_gateway_started_as_most_files_start_it_keeps_its_key_pair_under_the_runs_homes",
+        "test_a_run_started_under_other_homes_leaves_them_empty",
+    ),
     "test_schedule_fire_bootstrap_real_gateway.py": (
         "test_stored_schedule_completes_before_public_build_returns",
+    ),
+    "test_session_identity_config_root_real_gateway.py": (
+        "test_the_agents_key_pair_is_kept_under_the_root_the_builder_names",
     ),
     "test_terminal_usage_real_gateway.py": (
         "test_a_run_of_two_model_calls_reports_each_call_and_the_session_total",
@@ -173,6 +196,17 @@ def pytest_configure(config):
         if not binary.strip() or not Path(binary).is_file() or not os.access(binary, os.X_OK):
             raise pytest.UsageError("--require-gateway-cases needs META_GATEWAY_BIN to name an executable file")
         config.pluginmanager.register(_GatewayCaseReceipt(config.rootpath))
+    # Before a test module is imported: the run gets homes of its own, so
+    # that no gateway of a row writes under the caller's (run_homes).
+    from . import run_homes
+
+    run_homes.enter()
+
+
+def pytest_unconfigure(config):
+    from . import run_homes
+
+    run_homes.leave()
 
 
 def pytest_terminal_summary(terminalreporter):

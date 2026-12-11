@@ -1,9 +1,9 @@
 import React from "react";
-import type { ConsoleAgent } from "../types";
+import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
 import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
 import { resetOffered, restartOffered } from "../lib/side-chat";
-import { AGENT_BUCKET_ORDER as BUCKET_ORDER, bucketOf, type AgentBucket } from "../lib/agent-buckets";
+import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
 import { agentStateWord as stateWord, isAgentRetired as isRetired, isAgentWorking as isWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import {
@@ -103,6 +103,10 @@ interface RosterPanelProps {
   /** helper identity -> the identity that started it (from the topology read;
    * the live snapshot drops `spawned_by`). */
   lineage?: Readonly<Record<string, string>>;
+  /** The console's `agent_list` configuration: its `group_by` selectors,
+   * fallback group and section order section the roster as they section the
+   * sidebar and the topology. */
+  agentListConfig?: ConsoleAgentListConfig | null;
   /** Changes of the team's long-term agents (New agent, Edit, Archive,
    * Unarchive, Remove), where the gateway serves them to this viewer. */
   identityChanges?: IdentityChangesApi | null;
@@ -128,7 +132,8 @@ const AGENT_CHANGE_WORDS: Record<OpenAgentChange, string> = {
   remove: "Remove",
 };
 
-type Bucket = AgentBucket;
+/** A roster section: the one section rule's answer (agent-buckets.ts). */
+type Bucket = string;
 type Filter = "all" | Bucket;
 /** A glance figure's filter: who is working, idle, or needs attention. */
 type StateFilter = "working" | "idle" | "attention";
@@ -282,7 +287,13 @@ interface RosterEntry {
   spawnedBy: string;
 }
 
-function rosterEntry(agent: ConsoleAgent, ledger: ActivityLedgerReader, nowMs: number, lineage?: Readonly<Record<string, string>>): RosterEntry {
+function rosterEntry(
+  agent: ConsoleAgent,
+  section: Bucket,
+  ledger: ActivityLedgerReader,
+  nowMs: number,
+  lineage?: Readonly<Record<string, string>>,
+): RosterEntry {
   const activity = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity);
   const working = agentWorking(agent, activity);
@@ -290,7 +301,7 @@ function rosterEntry(agent: ConsoleAgent, ledger: ActivityLedgerReader, nowMs: n
     agent,
     key: agentKey(agent),
     name: agentDisplayTitle(agent),
-    bucket: bucketOf(agent),
+    bucket: section,
     activity,
     health,
     working,
@@ -330,6 +341,7 @@ export function RosterPanel({
   now,
   defaultOpenMemberId,
   lineage,
+  agentListConfig,
   identityChanges,
 }: RosterPanelProps): React.JSX.Element {
   const [creating, setCreating] = React.useState(false);
@@ -353,18 +365,33 @@ export function RosterPanel({
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
 
-  // The ledger's version and the clock re-derive the entries.
-  const entries = React.useMemo(
-    () => agents.map((agent) => rosterEntry(agent, ledger, nowMs, lineage)),
+  // The ledger's version and the clock re-derive the entries. Each agent's
+  // section comes from the one section rule the sidebar and the topology use,
+  // over its spawn chain (a helper is listed with the agent that started it).
+  const sectionRule = agentSectionRuleFor(agentListConfig);
+  const entries = React.useMemo(() => {
+    const byReference = new Map<string, ConsoleAgent>();
+    for (const agent of agents) {
+      for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
+        if (reference && !byReference.has(reference)) byReference.set(reference, agent);
+      }
+    }
+    const byMember = new Map(agents.map((agent) => [agent.member_id, agent] as const));
+    const parentOf = (memberId: string) => {
+      const agent = byMember.get(memberId);
+      const parent = agent ? byReference.get(spawnedByOf(agent, lineage)) : undefined;
+      return parent && parent.member_id !== memberId ? parent : undefined;
+    };
+    return agents.map((agent) =>
+      rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, lineage));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agents, ledger.version, nowMs, lineage],
-  );
+  }, [agents, ledger.version, nowMs, lineage, sectionRule]);
 
   const buckets = React.useMemo(() => {
     const counts = new Map<Bucket, number>();
     for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
-    return BUCKET_ORDER.filter((bucket) => counts.has(bucket)).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
-  }, [entries]);
+    return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
+  }, [entries, sectionRule]);
 
   const rows = React.useMemo(() => {
     const needle = query.trim().toLowerCase();

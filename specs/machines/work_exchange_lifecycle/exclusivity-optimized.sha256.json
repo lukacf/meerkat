@@ -1,6 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "WorkExchangeLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
@@ -8,8 +9,48 @@
     "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
     "config_sha256": "88ea8b4fa48f6409653fc6806e18b1e3b08c92e6c5bd2f04e8d1e35b3bb97508",
     "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
-    "output_companion_sha256": "1ba2d52cf1b5c174e6c65309644961bdd1a071f06789884fc4e10ae0eb0fb0e0",
+    "output_companion_sha256": "197a32156061f324ddfbd954f78eef6cb6804044e4252fe1e0381d39baf93b89",
     "admitted_transitions": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
       "ApplyBeforeARead": [
         "0..2",
         "BOOLEAN",
@@ -66,7 +107,106 @@
         "MapStringU64Values",
         "MapStringU64Values"
       ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "BeginApply": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
         "0..2",
         "BOOLEAN",
         "BOOLEAN"
@@ -74,6 +214,24 @@
       "BeginLaunch": [
         "0..2",
         "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
         "BOOLEAN"
       ],
       "ClassifyOfferAppliedDeclaring": [
@@ -201,6 +359,16 @@
         "StringValues",
         "StringValues"
       ],
+      "ClassifyOfferNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
       "ClassifyOfferOverNoTableDeclaring": [
         "StringValues",
         "StringValues",
@@ -251,6 +419,28 @@
         "StringValues",
         "StringValues"
       ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferWhileReading": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "StringValues"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "StringValues"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "StringValues"
+      ],
+      "ClassifyRowWhileReading": [
+        "StringValues"
+      ],
       "ClassifySeverMayBeAskedDeclaring": [
         "StringValues",
         "StringValues",
@@ -276,11 +466,107 @@
         "StringValues",
         "0..2"
       ],
+      "ClassifySeverNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverWhileReading": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseWhileReading": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
       "EndRecordRead": [
         "0..2",
         "BOOLEAN"
       ],
       "EndRecordReadCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
         "0..2",
         "BOOLEAN"
       ],
@@ -347,6 +633,64 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "StringValues"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "StringValues"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "StringValues"
+      ],
+      "MobLoadedUnderACandidate": [
+        "StringValues"
+      ],
+      "OpenAgainCandidate": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainDeclaring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainIdle": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainMarked": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainReading": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainRefused": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainSettling": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainUnresolved": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
       "OpenCandidate": [
         "BOOLEAN",
         "BOOLEAN",
@@ -373,6 +717,70 @@
         "MapStringU64Values",
         "MapStringU64Values"
       ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "PinUnchangedOverAnotherDeclaration": [
         "MapStringStringValues",
         "MapStringStringValues",
@@ -382,6 +790,11 @@
         "MapStringU64Values"
       ],
       "SettleBeforeARead": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleByACandidate": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
@@ -396,6 +809,33 @@
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
       ],
+      "SettleNotSettled": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "WorkExchangeWriteEndValues"
+      ],
       "SettleOverUnreadable": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
@@ -407,6 +847,41 @@
         "WorkExchangeGraphReadingValues"
       ],
       "SettleWithdrawn": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
@@ -425,6 +900,46 @@
       "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "row",
+        "pair",
+        "generation"
+      ],
       "ApplyBeforeARead": [
         "revision"
       ],
@@ -465,11 +980,128 @@
         "read_at",
         "now"
       ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
       "BeginApply": [
         "revision"
       ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
       "BeginLaunch": [
         "revision"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
+        "another_gateways_row"
       ],
       "ClassifyOfferAppliedDeclaring": [
         "mob",
@@ -596,6 +1228,16 @@
         "name",
         "member_ref"
       ],
+      "ClassifyOfferNotOpenClosed": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
       "ClassifyOfferOverNoTableDeclaring": [
         "mob",
         "name",
@@ -646,6 +1288,28 @@
         "member_ref",
         "name"
       ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferWhileReading": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "row"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "row"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "row"
+      ],
+      "ClassifyRowWhileReading": [
+        "row"
+      ],
       "ClassifySeverMayBeAskedDeclaring": [
         "row",
         "pair",
@@ -671,11 +1335,107 @@
         "pair",
         "generation"
       ],
+      "ClassifySeverNotOpenClosed": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverWhileReading": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseWhileReading": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
       "EndRecordRead": [
         "revision"
       ],
       "EndRecordReadCandidate": [
         "revision"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "revision",
+        "readable"
       ],
       "EndRecordReadUnreadable": [
         "revision",
@@ -720,6 +1480,64 @@
       "LaunchWithoutRevision": [
         "revision"
       ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadedUnderACandidate": [
+        "mob"
+      ],
+      "OpenAgainCandidate": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainDeclaring": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainIdle": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainMarked": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainReading": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainRefused": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainSettling": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
       "OpenCandidate": [
         "keeps_document",
         "withdrawn_limit"
@@ -744,6 +1562,70 @@
         "read_at",
         "now"
       ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
       "PinUnchangedOverAnotherDeclaration": [
         "accepting",
         "offering",
@@ -757,6 +1639,11 @@
         "sending_graph",
         "receiving_graph"
       ],
+      "SettleByACandidate": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
       "SettleHoldsOpenHalf": [
         "row",
         "sending_graph",
@@ -766,6 +1653,33 @@
         "row",
         "sending_graph",
         "receiving_graph"
+      ],
+      "SettleNotSettled": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "end"
       ],
       "SettleOverUnreadable": [
         "row",
@@ -781,6 +1695,556 @@
         "row",
         "sending_graph",
         "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ]
+    },
+    "dead_bindings": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ApplyByACandidate": [
+        "revision"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "revision"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
+        "another_gateways_row"
+      ],
+      "ClassifyOfferNotOpenClosed": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferWhileReading": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "row"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "row"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "row"
+      ],
+      "ClassifyRowWhileReading": [
+        "row"
+      ],
+      "ClassifySeverNotOpenClosed": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverWhileReading": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseWhileReading": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "readable",
+        "revision"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "revision"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "revision"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "revision"
+      ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadedUnderACandidate": [
+        "mob"
+      ],
+      "OpenAgainCandidate": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainDeclaring": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainIdle": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainMarked": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainRefused": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainSettling": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "SettleByACandidate": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleNotSettled": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "end"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
       ]
     }
   },
@@ -791,8 +2255,48 @@
     "model_sha256": "0b995106598f56b8a36a873914c1e004f59a40009825f7ab971af85694ad7a92",
     "config_sha256": "1c701665460c317e0f39282b5209fb6118908bde171a56a8f5f71da0db07e424",
     "incoming_companion_sha256": "8dd1f2451181142ee20c8d6da54ef42db7577925ab35a42e78b1c76f24eba555",
-    "output_companion_sha256": "1ba2d52cf1b5c174e6c65309644961bdd1a071f06789884fc4e10ae0eb0fb0e0",
+    "output_companion_sha256": "197a32156061f324ddfbd954f78eef6cb6804044e4252fe1e0381d39baf93b89",
     "admitted_transitions": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
       "ApplyBeforeARead": [
         "0..2",
         "BOOLEAN",
@@ -849,7 +2353,106 @@
         "MapStringU64Values",
         "MapStringU64Values"
       ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "BeginApply": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
         "0..2",
         "BOOLEAN",
         "BOOLEAN"
@@ -857,6 +2460,24 @@
       "BeginLaunch": [
         "0..2",
         "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "BOOLEAN"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
         "BOOLEAN"
       ],
       "ClassifyOfferAppliedDeclaring": [
@@ -984,6 +2605,16 @@
         "StringValues",
         "StringValues"
       ],
+      "ClassifyOfferNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
       "ClassifyOfferOverNoTableDeclaring": [
         "StringValues",
         "StringValues",
@@ -1034,6 +2665,28 @@
         "StringValues",
         "StringValues"
       ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyOfferWhileReading": [
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "StringValues"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "StringValues"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "StringValues"
+      ],
+      "ClassifyRowWhileReading": [
+        "StringValues"
+      ],
       "ClassifySeverMayBeAskedDeclaring": [
         "StringValues",
         "StringValues",
@@ -1059,11 +2712,107 @@
         "StringValues",
         "0..2"
       ],
+      "ClassifySeverNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifySeverWhileReading": [
+        "StringValues",
+        "StringValues",
+        "0..2"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ClassifyUseWhileReading": [
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "WorkExchangeUsageValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues"
+      ],
       "EndRecordRead": [
         "0..2",
         "BOOLEAN"
       ],
       "EndRecordReadCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
         "0..2",
         "BOOLEAN"
       ],
@@ -1130,6 +2879,64 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "StringValues"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "StringValues"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "StringValues"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "StringValues"
+      ],
+      "MobLoadedUnderACandidate": [
+        "StringValues"
+      ],
+      "OpenAgainCandidate": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainDeclaring": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainIdle": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainMarked": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainReading": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainRefused": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainSettling": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "OpenAgainUnresolved": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "0..2"
+      ],
       "OpenCandidate": [
         "BOOLEAN",
         "BOOLEAN",
@@ -1156,6 +2963,70 @@
         "MapStringU64Values",
         "MapStringU64Values"
       ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringU64Values"
+      ],
       "PinUnchangedOverAnotherDeclaration": [
         "MapStringStringValues",
         "MapStringStringValues",
@@ -1165,6 +3036,11 @@
         "MapStringU64Values"
       ],
       "SettleBeforeARead": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleByACandidate": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
@@ -1179,6 +3055,33 @@
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
       ],
+      "SettleNotSettled": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "WorkExchangeWriteEndValues"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "WorkExchangeWriteEndValues"
+      ],
       "SettleOverUnreadable": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
@@ -1190,6 +3093,41 @@
         "WorkExchangeGraphReadingValues"
       ],
       "SettleWithdrawn": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "StringValues",
+        "WorkExchangeGraphReadingValues",
+        "WorkExchangeGraphReadingValues"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
         "StringValues",
         "WorkExchangeGraphReadingValues",
         "WorkExchangeGraphReadingValues"
@@ -1208,6 +3146,46 @@
       "model:None": "[tag |-> \"none\", value |-> \"none\"]"
     },
     "binding_orders": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "row",
+        "pair",
+        "generation"
+      ],
       "ApplyBeforeARead": [
         "revision"
       ],
@@ -1248,11 +3226,128 @@
         "read_at",
         "now"
       ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
       "BeginApply": [
         "revision"
       ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
+        "revision",
+        "for_launch",
+        "another_gateways_row"
+      ],
       "BeginLaunch": [
         "revision"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
+        "another_gateways_row"
       ],
       "ClassifyOfferAppliedDeclaring": [
         "mob",
@@ -1379,6 +3474,16 @@
         "name",
         "member_ref"
       ],
+      "ClassifyOfferNotOpenClosed": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
       "ClassifyOfferOverNoTableDeclaring": [
         "mob",
         "name",
@@ -1429,6 +3534,28 @@
         "member_ref",
         "name"
       ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyOfferWhileReading": [
+        "mob",
+        "name",
+        "member_ref"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "row"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "row"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "row"
+      ],
+      "ClassifyRowWhileReading": [
+        "row"
+      ],
       "ClassifySeverMayBeAskedDeclaring": [
         "row",
         "pair",
@@ -1454,11 +3581,107 @@
         "pair",
         "generation"
       ],
+      "ClassifySeverNotOpenClosed": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifySeverWhileReading": [
+        "row",
+        "pair",
+        "generation"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
+      "ClassifyUseWhileReading": [
+        "pair",
+        "row",
+        "generation",
+        "mob",
+        "usage",
+        "member",
+        "counterpart",
+        "member_ref",
+        "seat"
+      ],
       "EndRecordRead": [
         "revision"
       ],
       "EndRecordReadCandidate": [
         "revision"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "revision",
+        "readable"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "revision",
+        "readable"
       ],
       "EndRecordReadUnreadable": [
         "revision",
@@ -1503,6 +3726,64 @@
       "LaunchWithoutRevision": [
         "revision"
       ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadedUnderACandidate": [
+        "mob"
+      ],
+      "OpenAgainCandidate": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainDeclaring": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainIdle": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainMarked": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainReading": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainRefused": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainSettling": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "speaks",
+        "keeps_document",
+        "withdrawn_limit"
+      ],
       "OpenCandidate": [
         "keeps_document",
         "withdrawn_limit"
@@ -1527,6 +3808,70 @@
         "read_at",
         "now"
       ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "accepting",
+        "offering",
+        "member_mob",
+        "member_name",
+        "read_at",
+        "now"
+      ],
       "PinUnchangedOverAnotherDeclaration": [
         "accepting",
         "offering",
@@ -1540,6 +3885,11 @@
         "sending_graph",
         "receiving_graph"
       ],
+      "SettleByACandidate": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
       "SettleHoldsOpenHalf": [
         "row",
         "sending_graph",
@@ -1549,6 +3899,33 @@
         "row",
         "sending_graph",
         "receiving_graph"
+      ],
+      "SettleNotSettled": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "end"
       ],
       "SettleOverUnreadable": [
         "row",
@@ -1564,6 +3941,556 @@
         "row",
         "sending_graph",
         "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
+        "row",
+        "sending_graph",
+        "receiving_graph"
+      ]
+    },
+    "dead_bindings": {
+      "AdoptSettledOutOfOrderCandidate": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderClosed": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderDeclaring": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderIdle": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderMarked": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderRefused": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderSettling": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "AdoptSettledOutOfOrderUnresolved": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ApplyByACandidate": [
+        "revision"
+      ],
+      "ApplyRouteNotServedCandidate": [
+        "revision"
+      ],
+      "ApplyWrittenForTheLaunch": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderCandidate": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderClosed": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderDeclaring": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderIdle": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderReading": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderRefused": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderSettling": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "ApplyWrittenOutOfOrderUnresolved": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "BeginDeclarationOutOfOrderClosed": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderDeclaring": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderMarked": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderReading": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderRefused": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderSettling": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "BeginDeclarationOutOfOrderUnresolved": [
+        "another_gateways_row",
+        "for_launch",
+        "revision"
+      ],
+      "ClassifyChangeNotOpenClosed": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeNotOpenRefused": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderDeclaring": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderMarked": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderReading": [
+        "another_gateways_row"
+      ],
+      "ClassifyChangeOutOfOrderSettling": [
+        "another_gateways_row"
+      ],
+      "ClassifyOfferNotOpenClosed": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferNotOpenRefused": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferUnderNoTableCandidate": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyOfferWhileReading": [
+        "member_ref",
+        "mob",
+        "name"
+      ],
+      "ClassifyRowNotOpenClosed": [
+        "row"
+      ],
+      "ClassifyRowNotOpenRefused": [
+        "row"
+      ],
+      "ClassifyRowUnderNoTableCandidate": [
+        "row"
+      ],
+      "ClassifyRowWhileReading": [
+        "row"
+      ],
+      "ClassifySeverNotOpenClosed": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverNotOpenRefused": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverUnderNoTableCandidate": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifySeverWhileReading": [
+        "generation",
+        "pair",
+        "row"
+      ],
+      "ClassifyUseNotOpenClosed": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseNotOpenRefused": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseUnderNoTableCandidate": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "ClassifyUseWhileReading": [
+        "counterpart",
+        "generation",
+        "member",
+        "member_ref",
+        "mob",
+        "pair",
+        "row",
+        "seat",
+        "usage"
+      ],
+      "EndRecordReadOutOfOrderCandidate": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderClosed": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderDeclaring": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderIdle": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderMarked": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderRefused": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderSettling": [
+        "readable",
+        "revision"
+      ],
+      "EndRecordReadOutOfOrderUnresolved": [
+        "readable",
+        "revision"
+      ],
+      "LaunchBeforeAReadCandidate": [
+        "revision"
+      ],
+      "LaunchRouteNotServedCandidate": [
+        "revision"
+      ],
+      "LaunchTakenTwiceCandidate": [
+        "revision"
+      ],
+      "MobLoadBeganOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadBeganOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadBeganUnderACandidate": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderClosed": [
+        "mob"
+      ],
+      "MobLoadedOutOfOrderRefused": [
+        "mob"
+      ],
+      "MobLoadedUnderACandidate": [
+        "mob"
+      ],
+      "OpenAgainCandidate": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainDeclaring": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainIdle": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainMarked": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainReading": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainRefused": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainSettling": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "OpenAgainUnresolved": [
+        "keeps_document",
+        "speaks",
+        "withdrawn_limit"
+      ],
+      "PinUnchangedForTheLaunch": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderCandidate": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderClosed": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderIdle": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderMarked": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderReading": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderRefused": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderSettling": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOutOfOrderUnresolved": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "PinUnchangedOverAnotherDeclaration": [
+        "accepting",
+        "member_mob",
+        "member_name",
+        "now",
+        "offering",
+        "read_at"
+      ],
+      "SettleByACandidate": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleNotSettled": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderCandidate": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderClosed": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderDeclaring": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderIdle": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderMarked": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderReading": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderRefused": [
+        "end"
+      ],
+      "SettleNotSettledOutOfOrderUnresolved": [
+        "end"
+      ],
+      "SettleWithdrawnOutOfOrderClosed": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderDeclaring": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderMarked": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderReading": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderRefused": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderSettling": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
+      ],
+      "SettleWithdrawnOutOfOrderUnresolved": [
+        "receiving_graph",
+        "row",
+        "sending_graph"
       ]
     }
   }

@@ -1,6 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "WorkWaitLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
@@ -8,7 +9,7 @@
     "model_sha256": "dc065c6a427dd1541828eec258ef80678fc0ccddc84d41789a02c755c0275094",
     "config_sha256": "b57b556560b419c9f89429ed472747ce418e5720342386141963f83719e2b351",
     "incoming_companion_sha256": "7c2e1f75a7b2b0fcc60197f82d538f2120130fa8b07b9239d2d01941d404e359",
-    "output_companion_sha256": "6e91f5635736b6d778491edce457c28deba679905c8a651eb384d17fd49f09b5",
+    "output_companion_sha256": "4376897b71e07583811f2c3ae12dd7ef0200f92c419ef7acb3812d96244e0d05",
     "admitted_transitions": {
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "WorkWaitWakeRecipientValues",
@@ -102,6 +103,10 @@
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
       ],
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "WorkWaitWakeRecipientValues",
+        "(0..2 \\cup {604800002})"
+      ],
       "ObserveConditionMetSatisfied": [
         "0..2"
       ],
@@ -111,11 +116,27 @@
       "ObserveConditionMetWaiting": [
         "0..2"
       ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "0..2",
+        "BOOLEAN"
+      ],
       "ObserveDeadlineNotDue": [
         "0..2",
         "BOOLEAN"
       ],
+      "ObserveDeadlineSatisfied": [
+        "0..2",
+        "BOOLEAN"
+      ],
       "ObserveEvidenceCountAboveBaseline": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveEvidenceCountItemClosed": [
         "0..2",
         "0..2"
       ],
@@ -129,6 +150,9 @@
       ],
       "ObserveEvidenceCountTimedOut": [
         "0..2",
+        "0..2"
+      ],
+      "ObserveItemClosedItemClosed": [
         "0..2"
       ],
       "ObserveItemClosedSatisfied": [
@@ -239,6 +263,16 @@
       "OwnerNotFoundWaiterWakeTooEarlyTimedOut": [
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "WorkWaitWakeRecipientValues",
+        "(0..2 \\cup {604800002})"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "WorkWaitWakeRecipientValues"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "WorkWaitWakeRecipientValues"
       ]
     },
     "domain_recipes": {
@@ -341,6 +375,10 @@
         "recipient",
         "observed_at_utc_ms"
       ],
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "recipient",
+        "observed_at_utc_ms"
+      ],
       "ObserveConditionMetSatisfied": [
         "at_utc_ms"
       ],
@@ -350,11 +388,27 @@
       "ObserveConditionMetWaiting": [
         "at_utc_ms"
       ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
       "ObserveDeadlineNotDue": [
         "observed_at_utc_ms",
         "owner_holds_item"
       ],
+      "ObserveDeadlineSatisfied": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
       "ObserveEvidenceCountAboveBaseline": [
+        "evidence_count",
+        "at_utc_ms"
+      ],
+      "ObserveEvidenceCountItemClosed": [
         "evidence_count",
         "at_utc_ms"
       ],
@@ -368,6 +422,9 @@
       ],
       "ObserveEvidenceCountTimedOut": [
         "evidence_count",
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedItemClosed": [
         "at_utc_ms"
       ],
       "ObserveItemClosedSatisfied": [
@@ -478,6 +535,74 @@
       "OwnerNotFoundWaiterWakeTooEarlyTimedOut": [
         "recipient",
         "observed_at_utc_ms"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "recipient",
+        "observed_at_utc_ms"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "recipient"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "recipient"
+      ]
+    },
+    "dead_bindings": {
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "observed_at_utc_ms",
+        "recipient"
+      ],
+      "ObserveConditionMetSatisfied": [
+        "at_utc_ms"
+      ],
+      "ObserveConditionMetTimedOut": [
+        "at_utc_ms"
+      ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineSatisfied": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveEvidenceCountItemClosed": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveEvidenceCountNotAboveBaseline": [
+        "at_utc_ms"
+      ],
+      "ObserveEvidenceCountSatisfied": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveEvidenceCountTimedOut": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveItemClosedItemClosed": [
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedSatisfied": [
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedTimedOut": [
+        "at_utc_ms"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "observed_at_utc_ms",
+        "recipient"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "recipient"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "recipient"
       ]
     }
   },
@@ -488,7 +613,7 @@
     "model_sha256": "dc065c6a427dd1541828eec258ef80678fc0ccddc84d41789a02c755c0275094",
     "config_sha256": "dbdc2f7c914b32843ee7e79468968fb313959af0ce66671cf8ced45f4191a369",
     "incoming_companion_sha256": "7c2e1f75a7b2b0fcc60197f82d538f2120130fa8b07b9239d2d01941d404e359",
-    "output_companion_sha256": "6e91f5635736b6d778491edce457c28deba679905c8a651eb384d17fd49f09b5",
+    "output_companion_sha256": "4376897b71e07583811f2c3ae12dd7ef0200f92c419ef7acb3812d96244e0d05",
     "admitted_transitions": {
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "WorkWaitWakeRecipientValues",
@@ -582,6 +707,10 @@
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
       ],
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "WorkWaitWakeRecipientValues",
+        "(0..2 \\cup {604800002})"
+      ],
       "ObserveConditionMetSatisfied": [
         "0..2"
       ],
@@ -591,11 +720,27 @@
       "ObserveConditionMetWaiting": [
         "0..2"
       ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "0..2",
+        "BOOLEAN"
+      ],
       "ObserveDeadlineNotDue": [
         "0..2",
         "BOOLEAN"
       ],
+      "ObserveDeadlineSatisfied": [
+        "0..2",
+        "BOOLEAN"
+      ],
       "ObserveEvidenceCountAboveBaseline": [
+        "0..2",
+        "0..2"
+      ],
+      "ObserveEvidenceCountItemClosed": [
         "0..2",
         "0..2"
       ],
@@ -609,6 +754,9 @@
       ],
       "ObserveEvidenceCountTimedOut": [
         "0..2",
+        "0..2"
+      ],
+      "ObserveItemClosedItemClosed": [
         "0..2"
       ],
       "ObserveItemClosedSatisfied": [
@@ -719,6 +867,16 @@
       "OwnerNotFoundWaiterWakeTooEarlyTimedOut": [
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "WorkWaitWakeRecipientValues",
+        "(0..2 \\cup {604800002})"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "WorkWaitWakeRecipientValues"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "WorkWaitWakeRecipientValues"
       ]
     },
     "domain_recipes": {
@@ -821,6 +979,10 @@
         "recipient",
         "observed_at_utc_ms"
       ],
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "recipient",
+        "observed_at_utc_ms"
+      ],
       "ObserveConditionMetSatisfied": [
         "at_utc_ms"
       ],
@@ -830,11 +992,27 @@
       "ObserveConditionMetWaiting": [
         "at_utc_ms"
       ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
       "ObserveDeadlineNotDue": [
         "observed_at_utc_ms",
         "owner_holds_item"
       ],
+      "ObserveDeadlineSatisfied": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
       "ObserveEvidenceCountAboveBaseline": [
+        "evidence_count",
+        "at_utc_ms"
+      ],
+      "ObserveEvidenceCountItemClosed": [
         "evidence_count",
         "at_utc_ms"
       ],
@@ -848,6 +1026,9 @@
       ],
       "ObserveEvidenceCountTimedOut": [
         "evidence_count",
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedItemClosed": [
         "at_utc_ms"
       ],
       "ObserveItemClosedSatisfied": [
@@ -958,6 +1139,74 @@
       "OwnerNotFoundWaiterWakeTooEarlyTimedOut": [
         "recipient",
         "observed_at_utc_ms"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "recipient",
+        "observed_at_utc_ms"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "recipient"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "recipient"
+      ]
+    },
+    "dead_bindings": {
+      "NeverDeliveredHereWakeNotOwedWaiting": [
+        "observed_at_utc_ms",
+        "recipient"
+      ],
+      "ObserveConditionMetSatisfied": [
+        "at_utc_ms"
+      ],
+      "ObserveConditionMetTimedOut": [
+        "at_utc_ms"
+      ],
+      "ObserveDeadlineAlreadyTimedOut": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineItemClosed": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveDeadlineSatisfied": [
+        "observed_at_utc_ms",
+        "owner_holds_item"
+      ],
+      "ObserveEvidenceCountItemClosed": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveEvidenceCountNotAboveBaseline": [
+        "at_utc_ms"
+      ],
+      "ObserveEvidenceCountSatisfied": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveEvidenceCountTimedOut": [
+        "at_utc_ms",
+        "evidence_count"
+      ],
+      "ObserveItemClosedItemClosed": [
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedSatisfied": [
+        "at_utc_ms"
+      ],
+      "ObserveItemClosedTimedOut": [
+        "at_utc_ms"
+      ],
+      "OwnerNotFoundWakeNotOwedWaiting": [
+        "observed_at_utc_ms",
+        "recipient"
+      ],
+      "RecordWakeDeliveredWaiting": [
+        "recipient"
+      ],
+      "RecordWakeUndeliverableWaiting": [
+        "recipient"
       ]
     }
   }

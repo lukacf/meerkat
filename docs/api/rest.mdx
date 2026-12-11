@@ -1937,7 +1937,12 @@ session's client before the turn, so a turn's own error never carries this
 data. A turn of a session the server holds live that fails at its provider
 request's authorization on such an account is a failed turn: it answers
 `TURN_ABANDONED` with the typed turn error as `details.error`, whose
-`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+`retryable` is `false` and whose `reason` names the binding to sign in to:
+`reason_type` `auth_reauth_required`, `binding_key` (the session's binding,
+as `<realm>/<binding>`) and `message`. Earlier releases answered
+`reason_type` `llm_auth_error` there; a credential the provider refuses
+while Meerkat still holds it as usable keeps that reason. The status and the
+code are unchanged.
 An input that is abandoned before its turn completes (the runtime's other
 abandoned outcome) answers `INTERNAL_ERROR` with the text
 `turn abandoned: <reason>` and no `details`: from that outcome's turn error

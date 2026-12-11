@@ -263,6 +263,8 @@ const STATUS_SAMPLES: Record<string, Record<string, unknown>> = {
 
 const comms = (extra: Record<string, unknown> = {}) =>
   ({ type: "comms", kind: "message", direction: "incoming", ...extra });
+const externalEvent = (extra: Record<string, unknown> = {}) =>
+  ({ type: "external_event", source: "s", event_type: "e", ...extra });
 const toolConfig = (payload: Record<string, unknown> = {}) => ({
   type: "tool_config",
   payload: { operation: "add", target: "tool", settled: true, status_info: STATUS_SAMPLES.warning_failed_closed,
@@ -307,10 +309,47 @@ describe("every value of every list is accepted where the projection decides by 
     ...Object.values(CONTENT_SAMPLES).flat().map(block =>
       [`comms content ${block.type}${block.source ? `[${block.source}]` : ""}`, [comms({ content: [block] })]] as
         [string, Array<Record<string, unknown>>]),
+    ...Object.values(CONTENT_SAMPLES).flat().map(block =>
+      [`external_event content ${block.type}${block.source ? `[${block.source}]` : ""}`,
+        [externalEvent({ content: [block] })]] as [string, Array<Record<string, unknown>>]),
   ];
   for (const [name, blocks, kind] of cases) {
     test(name, () => expect(projected(blocks, kind)).toBe(true));
   }
+});
+
+describe("one refused element refuses its whole list", () => {
+  // Each list is tried with the refused element last and first, so a check of
+  // one end of the list alone cannot pass for a check of every element.
+  const refused = { type: "image", media_type: "image/png", source: "inline" };
+  const refusedBlock = { type: "background_job", job_id: "job", status: "not_a_status" };
+  test("a comms content list", () => {
+    expect(projected([comms({ content: [CONTENT_SAMPLES.text[0], refused] })]), "refused last").toBe(false);
+    expect(projected([comms({ content: [refused, CONTENT_SAMPLES.text[0]] })]), "refused first").toBe(false);
+  });
+  test("an external event's content list", () => {
+    expect(projected([externalEvent({ content: [CONTENT_SAMPLES.text[0], refused] })]), "refused last").toBe(false);
+    expect(projected([externalEvent({ content: [refused, CONTENT_SAMPLES.text[0]] })]), "refused first").toBe(false);
+  });
+  test("a notice's block list", () => {
+    expect(projected([comms(), refusedBlock]), "refused last").toBe(false);
+    expect(projected([refusedBlock, comms()]), "refused first").toBe(false);
+  });
+});
+
+describe("what the wire schema admits is projected", () => {
+  // The wire schema's content lists carry no minItems and an inline source's
+  // data no minLength: an empty list and empty inline data are valid values.
+  test("an empty content list", () => {
+    expect(projected([comms({ content: [] })]), "comms").toBe(true);
+    expect(projected([externalEvent({ content: [] })]), "external event").toBe(true);
+  });
+  test("inline media with empty data", () => {
+    const image = { ...CONTENT_SAMPLES.image.find(block => block.source === "inline")!, data: "" };
+    const video = { ...CONTENT_SAMPLES.video.find(block => block.source === "inline")!, data: "" };
+    expect(projected([comms({ content: [image] })]), "image").toBe(true);
+    expect(projected([comms({ content: [video] })]), "video").toBe(true);
+  });
 });
 
 describe("a tag is an own key of its table, never an inherited name", () => {
@@ -322,6 +361,8 @@ describe("a tag is an own key of its table, never an inherited name", () => {
       expect(projected([comms({ content: [{ ...CONTENT_SAMPLES.video[0], source: inherited }] })]),
         "video source").toBe(false);
       expect(projected([toolConfig({ status_info: { kind: inherited, error: "e" } })]), "status kind").toBe(false);
+      expect(projected([externalEvent({ content: [{ type: inherited, text: "t" }] })]),
+        "external event content type").toBe(false);
     });
   }
 });

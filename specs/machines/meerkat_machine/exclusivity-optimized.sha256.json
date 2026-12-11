@@ -1,14 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "MeerkatMachine",
+  "typed_metadata_sha256": "7a8f5598e52b26d70dbba9e60b5d459a0d0f7ae325634d43cbbc0d6329caa0cb",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "768be4d6ba2e6f037ac2090e8ae467744b5318a082446d71a55e817c6a7d53cb",
-    "config_sha256": "caf288452d9bcf168578a2eacdff51b4fc8000281d46f48b4134bdb616a494f1",
-    "incoming_companion_sha256": "6cd143bfea5185cb37ceee0f133ad21565f04ba2b1a85ecb51ae154e54a7a56f",
-    "output_companion_sha256": "96ba7beba0e627d6ef81be937138c1e67cce020ad42eea78a9b3ba8efccecf73",
+    "model_sha256": "b90fe60ef969ff93cf1de84a875820266ecee7362cc8cf2387ce314f839f6cf7",
+    "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
+    "incoming_companion_sha256": "96e7a0640baa6c11eb911fbec82e235a13c9794767bc5c0fbb961a53295a9404",
+    "output_companion_sha256": "611cc276eb2676b86eeba7ebb8f10815c669590f42f96b1a7073702f599aa7ed",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -1501,7 +1502,6 @@
       "cfg:RuntimeEventKindValues": "{\"InputLifecycle\", \"RunLifecycle\", \"RuntimeStateChange\", \"Topology\", \"Projection\"}",
       "cfg:RuntimeLifecycleObservedStateValues": "{\"Initializing\", \"Idle\", \"Attached\", \"Running\", \"Retired\", \"Stopped\", \"Destroyed\"}",
       "cfg:SessionIdValues": "{}",
-      "cfg:SessionLlmIdentityValues": "{}",
       "cfg:StringValues": "{}",
       "cfg:SupervisorCleanupCommandKindValues": "{\"Retire\", \"Observe\", \"Destroy\", \"Revoke\"}",
       "cfg:TerminalCauseClassValues": "{\"Missing\", \"Unknown\", \"BudgetExhausted\", \"TimeBudgetExceeded\", \"RetryExhausted\", \"StructuredOutputValidationFailed\", \"OtherFailure\"}",
@@ -2890,10 +2890,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "768be4d6ba2e6f037ac2090e8ae467744b5318a082446d71a55e817c6a7d53cb",
-    "config_sha256": "1055c3c319bf48ab38c2585f720a6ce9b6ecde486e5d074411b1085781b94652",
-    "incoming_companion_sha256": "6cd143bfea5185cb37ceee0f133ad21565f04ba2b1a85ecb51ae154e54a7a56f",
-    "output_companion_sha256": "37bc53d74ed40ae84cc6946114de703c9591c87a84e6b43c8d68e1491db96a6c",
+    "model_sha256": "b90fe60ef969ff93cf1de84a875820266ecee7362cc8cf2387ce314f839f6cf7",
+    "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
+    "incoming_companion_sha256": "96e7a0640baa6c11eb911fbec82e235a13c9794767bc5c0fbb961a53295a9404",
+    "output_companion_sha256": "cacfe9b57417553d6475f49ed442f377166a7acb0baa5aaea0a39f374f5741c9",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -8169,6 +8169,30 @@
         "StringValues",
         "StringValues"
       ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnAttached": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnIdle": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnRunning": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
       "ObserveLiveProviderTurnStartedRunning": [
         "StringValues",
         "AgentRuntimeIdValues",
@@ -10697,258 +10721,6 @@
         "RunIdValues",
         "InputLaneValues"
       ],
-      "RequestFiniteSwitchTurnAcceptedAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnAcceptedIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnAcceptedRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedAttached": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedIdle": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedRunning": [
-        "StringValues",
-        "StringValues",
-        "0..2",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
       "RequestLiveMediaHealthAttached": [
         "StringValues",
         "StringValues",
@@ -11008,240 +10780,6 @@
         "StringValues",
         "StringValues",
         "0..2"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedAttached": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedIdle": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedRunning": [
-        "StringValues",
-        "StringValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionRoutingSwitchApprovalReasonValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "OptionTargetReasoningEffortVerdictValues",
-        "OptionSessionLlmIdentityValues"
       ],
       "RequeueBlockedLiveDelegationAttached": [
         "StringValues",
@@ -12970,126 +12508,6 @@
         "LiveExecutionModeValues",
         "BOOLEAN",
         "BOOLEAN"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionDrainingAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionDrainingIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionDrainingRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionRetiredRetired": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionStopDeferredAttached": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionStopDeferredRunning": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionStoppedStopped": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
-      ],
-      "ResolveLiveOpenAdmissionUnregisteredIdle": [
-        "StringValues",
-        "StringValues",
-        "SessionLlmIdentityValues",
-        "OptionLiveMemberTurnReasoningValues"
       ],
       "ResolveLiveWebrtcAnswerAdmissionAcceptedAttached": [
         "StringValues",
@@ -16708,13 +16126,6 @@
       "SpawnDrainStopped": [
         "DrainModeValues"
       ],
-      "StageDeferredSession": [
-        "SessionIdValues",
-        "BOOLEAN",
-        "BOOLEAN",
-        "SessionLlmIdentityValues",
-        "BOOLEAN"
-      ],
       "StageExperimentalLiveExecutionAttached": [
         "StringValues",
         "StringValues",
@@ -17867,10 +17278,6 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
-      "UpdateDeferredSessionLlmIdentity": [
-        "SessionIdValues",
-        "SessionLlmIdentityValues"
-      ],
       "WaitAttached": [
         "SessionIdValues"
       ],
@@ -17942,7 +17349,6 @@
       "cfg:LiveDelegationWorkerOwnershipValues": "{\"OwnedMember\", \"ExistingMember\"}",
       "cfg:LiveDelegationWorkerTerminalKindValues": "{\"Completed\", \"Cancelled\", \"Failed\", \"Blocked\"}",
       "cfg:LiveExecutionModeValues": "{\"FunctionBridge\", \"ClientContext\"}",
-      "cfg:LiveMemberTurnReasoningValues": "{\"None\", \"Low\", \"Medium\", \"High\", \"Xhigh\", \"Max\"}",
       "cfg:LlmRetryFailureKindValues": "{\"RateLimited\", \"NetworkTimeout\", \"CallTimeout\", \"RetryableProviderError\"}",
       "cfg:McpServerIdValues": "{\"mcpserverid_1\", \"mcpserverid_2\"}",
       "cfg:MeerkatExecutionTerminalValues": "{\"Completed\", \"Rejected\", \"Failed\", \"TimedOut\", \"Unrecoverable\", \"Cancelled\", \"Superseded\"}",
@@ -17971,7 +17377,6 @@
       "cfg:PeerSendStateValues": "{\"Queued\", \"Running\", \"Finished\", \"RunFailed\", \"EndedWithoutRun\", \"EndedUnfinished\", \"Superseded\", \"Coalesced\", \"OutcomeUnknown\"}",
       "cfg:PeerTerminalDispositionValues": "{\"Completed\", \"Failed\"}",
       "cfg:PreRunPhaseValues": "{\"Idle\", \"Attached\", \"Retired\"}",
-      "cfg:ProviderValues": "{\"Anthropic\", \"OpenAI\", \"Gemini\", \"SelfHosted\", \"Other\"}",
       "cfg:RecoveredInputKindValues": "{\"Prompt\", \"PeerMessage\", \"PeerRequest\", \"PeerResponseProgress\", \"PeerResponseTerminal\", \"FlowStep\", \"ExternalEvent\", \"Continuation\", \"Operation\"}",
       "cfg:RecoveredInputNormalizationReasonKindValues": "{\"QueueAccepted\", \"RollbackStaged\", \"BoundaryReceiptCommitted\", \"MissingBoundaryReceipt\", \"ResumableRun\"}",
       "cfg:RecoveredInputObservedPhaseValues": "{\"Accepted\", \"Queued\", \"Staged\", \"Applied\", \"AppliedPendingConsumption\", \"Consumed\", \"Superseded\", \"Coalesced\", \"Abandoned\"}",
@@ -18002,11 +17407,7 @@
       "cfg:RuntimeEventKindValues": "{\"InputLifecycle\", \"RunLifecycle\", \"RuntimeStateChange\", \"Topology\", \"Projection\"}",
       "cfg:RuntimeLifecycleObservedStateValues": "{\"Initializing\", \"Idle\", \"Attached\", \"Running\", \"Retired\", \"Stopped\", \"Destroyed\"}",
       "cfg:SessionIdValues": "{\"sessionid_1\", \"sessionid_2\"}",
-      "cfg:SessionLlmCapabilitySurfaceStatusValues": "{\"Unresolved\", \"Resolved\"}",
-      "cfg:SessionLlmCapabilitySurfaceValues": "{\"sessionllmcapabilitysurface_1\", \"sessionllmcapabilitysurface_2\"}",
-      "cfg:SessionLlmIdentityValues": "{\"sessionllmidentity_1\", \"sessionllmidentity_2\"}",
       "cfg:SessionResidencyOwnerValues": "{\"Session\", \"Composition\"}",
-      "cfg:SessionToolVisibilityStateValues": "{\"sessiontoolvisibilitystate_1\", \"sessiontoolvisibilitystate_2\"}",
       "cfg:StarterJobEndApplierValues": "{\"LiveAttempt\", \"RecoveryPass\", \"CancelEntry\", \"StartCall\"}",
       "cfg:StarterJobEndKindValues": "{\"Completed\", \"Failed\", \"Cancelled\", \"WorkerLost\", \"NeedsAttention\"}",
       "cfg:StarterWorkKindValues": "{\"Unbound\", \"Retained\"}",
@@ -18040,12 +17441,10 @@
       "model:OptionInputTerminalKindValues": "{None} \\cup {Some(x) : x \\in InputTerminalKindValues}",
       "model:OptionLiveBoundaryDeliveryValues": "{None} \\cup {Some(x) : x \\in LiveBoundaryDeliveryValues}",
       "model:OptionLiveChannelDegradationReasonValues": "{None} \\cup {Some(x) : x \\in LiveChannelDegradationReasonValues}",
-      "model:OptionLiveMemberTurnReasoningValues": "{None} \\cup {Some(x) : x \\in LiveMemberTurnReasoningValues}",
       "model:OptionLlmRetryFailureKindValues": "{None} \\cup {Some(x) : x \\in LlmRetryFailureKindValues}",
       "model:OptionMobToolCallerProvenanceValues": "{None} \\cup {Some(x) : x \\in MobToolCallerProvenanceValues}",
       "model:OptionPeerIdValues": "{None} \\cup {Some(x) : x \\in PeerIdValues}",
       "model:OptionPreRunPhaseValues": "{None} \\cup {Some(x) : x \\in PreRunPhaseValues}",
-      "model:OptionProviderValues": "{None} \\cup {Some(x) : x \\in ProviderValues}",
       "model:OptionRecoveredInputNormalizationReasonKindValues": "{None} \\cup {Some(x) : x \\in RecoveredInputNormalizationReasonKindValues}",
       "model:OptionRecoveredPeerResponseTerminalApplyIntentValues": "{None} \\cup {Some(x) : x \\in RecoveredPeerResponseTerminalApplyIntentValues}",
       "model:OptionRecoveredRunApplyBoundaryValues": "{None} \\cup {Some(x) : x \\in RecoveredRunApplyBoundaryValues}",
@@ -18058,8 +17457,6 @@
       "model:OptionRuntimeCompletionTerminalObservationValues": "{None} \\cup {Some(x) : x \\in RuntimeCompletionTerminalObservationValues}",
       "model:OptionRuntimeEpochIdValues": "{None} \\cup {Some(x) : x \\in RuntimeEpochIdValues}",
       "model:OptionRuntimeLifecycleObservedStateValues": "{None} \\cup {Some(x) : x \\in RuntimeLifecycleObservedStateValues}",
-      "model:OptionSessionLlmCapabilitySurfaceValues": "{None} \\cup {Some(x) : x \\in SessionLlmCapabilitySurfaceValues}",
-      "model:OptionSessionLlmIdentityValues": "{None} \\cup {Some(x) : x \\in SessionLlmIdentityValues}",
       "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
       "model:OptionSupervisorRotationRejectionKindValues": "{None} \\cup {Some(x) : x \\in SupervisorRotationRejectionKindValues}",
       "model:OptionTargetReasoningEffortVerdictValues": "{None} \\cup {Some(x) : x \\in TargetReasoningEffortVerdictValues}",
@@ -23218,6 +22615,30 @@
         "fence_token",
         "generation"
       ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnAttached": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnIdle": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnRunning": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
       "ObserveLiveProviderTurnStartedRunning": [
         "interaction_id",
         "provider_turn_ref",
@@ -25678,225 +25099,6 @@
         "run_id",
         "lane"
       ],
-      "RequestFiniteSwitchTurnAcceptedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "turns",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnAcceptedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "turns",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnAcceptedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "turns",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedAttached": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedIdle": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedRunning": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "turns",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
-      ],
       "RequestLiveMediaHealthAttached": [
         "output_id",
         "session_id",
@@ -25954,207 +25156,6 @@
         "address",
         "signing_public_key",
         "epoch"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "approval_reason",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning": [
-        "inspected_current_identity",
-        "target_reasoning_effort",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedAttached": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedIdle": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedRunning": [
-        "inspected_current_identity",
-        "request_id",
-        "target_model",
-        "target_realtime_capable",
-        "requires_approval",
-        "approval_available",
-        "approval_denied",
-        "approval_reason",
-        "realtime_detach_allowed",
-        "target_reasoning_effort"
       ],
       "RequeueBlockedLiveDelegationAttached": [
         "channel_id",
@@ -27793,126 +26794,6 @@
         "requested_mode",
         "function_bridge_available",
         "client_context_available"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionAcceptedRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionChannelAlreadyBoundRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionDrainingAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionDrainingIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionDrainingRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionRetiredRetired": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionRevokedChannelIdRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionSessionAlreadyBoundRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionStopDeferredAttached": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionStopDeferredRunning": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionStoppedStopped": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionUnregisteredIdle": [
-        "session_id",
-        "channel_id",
-        "llm_identity",
-        "member_turn_reasoning"
       ],
       "ResolveLiveWebrtcAnswerAdmissionAcceptedAttached": [
         "session_id",
@@ -31246,13 +30127,6 @@
       "SpawnDrainStopped": [
         "mode"
       ],
-      "StageDeferredSession": [
-        "keep_alive",
-        "has_comms_name",
-        "session_id",
-        "llm_identity",
-        "machine_archived_resume_authorized"
-      ],
       "StageExperimentalLiveExecutionAttached": [
         "pending_receipt",
         "channel_id",
@@ -32400,10 +31274,6 @@
         "session_id",
         "keep_alive",
         "has_comms_name"
-      ],
-      "UpdateDeferredSessionLlmIdentity": [
-        "session_id",
-        "llm_identity"
       ],
       "WaitAttached": [
         "session_id"
@@ -33744,174 +32614,6 @@
       "RecordLiveCommandRejectedStopped": [
         "command"
       ],
-      "RequestFiniteSwitchTurnAcceptedAttached": [
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnAcceptedIdle": [
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnAcceptedRunning": [
-        "realtime_detach_allowed"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnApprovalDeniedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnApprovalUnavailableRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnReasoningEffortRefusedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnScopedConflictRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestFiniteSwitchTurnTranscriptUnsupportedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedAttached": [
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedIdle": [
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnAcceptedRunning": [
-        "realtime_detach_allowed"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalDeniedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnApprovalUnavailableRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnPendingConflictRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedAttached": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedIdle": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
-      "RequestUntilChangedSwitchTurnTranscriptUnsupportedRunning": [
-        "realtime_detach_allowed",
-        "target_model",
-        "target_realtime_capable"
-      ],
       "ReserveStarterJobEndedTurnWithheldRunning": [
         "runtime_running"
       ],
@@ -34203,14 +32905,6 @@
       ],
       "ResolveLiveDelegationCancellationAfterTerminalStopped": [
         "outcome"
-      ],
-      "ResolveLiveOpenAdmissionRetiredRetired": [
-        "llm_identity",
-        "member_turn_reasoning"
-      ],
-      "ResolveLiveOpenAdmissionStoppedStopped": [
-        "llm_identity",
-        "member_turn_reasoning"
       ],
       "ResolveMobOperatorCreateAuthorityAbsent": [
         "audit_invocation_id",

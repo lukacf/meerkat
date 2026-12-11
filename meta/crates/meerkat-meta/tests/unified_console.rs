@@ -37,6 +37,7 @@ use meerkat_meta::{
     UnifiedRuntime, build_runtime_decision_state, console_json_router,
     handle_console_rest_json_route,
 };
+use meerkat_mob::event::MobEventKind;
 use meerkat_mob::ids::AgentIdentity as MobMemberId;
 use meerkat_mob::{MobDefinition, MobRuntimeMode, MobStorage, SpawnMemberSpec};
 use serde_json::{Value, json};
@@ -3706,4 +3707,342 @@ rust_bundles = ["parked"]
         "the parked turn has no terminal frame after the accepted cursor {accepted_cursor}: \
          the lifecycle projection's stop took the post-stop drain's share of the window"
     );
+}
+
+/// The frames of kickoff records (`member_kickoff_updated`) among `frames`,
+/// in the order of the records' places in the mob's journal.
+fn kickoff_frames(frames: &[Value]) -> Vec<Value> {
+    let mut kickoff: Vec<Value> = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "member_kickoff_updated")
+        .cloned()
+        .collect();
+    kickoff.sort_by_key(|frame| frame["payload"]["mob_event_cursor"].as_u64());
+    kickoff
+}
+
+/// What each kickoff frame among `frames` says of its record: the frame's
+/// id, the record's place in the journal and its phase.
+fn kickoff_frames_say(frames: &[Value]) -> Vec<(String, u64, String)> {
+    kickoff_frames(frames)
+        .iter()
+        .map(|frame| {
+            (
+                frame["id"].as_str().expect("a frame has an id").to_string(),
+                frame["payload"]["mob_event_cursor"]
+                    .as_u64()
+                    .expect("a kickoff frame names its record's place"),
+                frame["payload"]["phase"]
+                    .as_str()
+                    .expect("a kickoff frame names its record's phase")
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Whether the last kickoff frame among `frames` is of a record that ends a
+/// kickoff.
+fn the_kickoff_ended(frames: &[Value]) -> bool {
+    kickoff_frames_say(frames)
+        .last()
+        .is_some_and(|(_, _, phase)| matches!(phase.as_str(), "started" | "failed" | "cancelled"))
+}
+
+/// The kickoff records the journal of `runtime`'s mob holds of `member`, as
+/// their frames would say them ([`kickoff_frames_say`]): the id a record's
+/// frame has (the mob, its incarnation and the record's place), the place
+/// and the phase.
+async fn kickoff_records_of(runtime: &UnifiedRuntime, member: &str) -> Vec<(String, u64, String)> {
+    let handle = runtime.mob_handle();
+    let member = meerkat_meta::member_comms_id::mob_member_id(member);
+    let mut records = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = handle
+            .poll_events(after, 512)
+            .await
+            .expect("the journal is read");
+        let Some(last) = page.last() else {
+            return records;
+        };
+        after = last.cursor;
+        for event in &page {
+            if let MobEventKind::MemberKickoffUpdated {
+                member: of,
+                kickoff,
+            } = &event.kind
+                && *of == member
+            {
+                let phase = serde_json::to_value(kickoff.phase).expect("a phase serializes");
+                records.push((
+                    format!(
+                        "member-kickoff:{}:{}:{}",
+                        handle.mob_id(),
+                        handle.incarnation(),
+                        event.cursor
+                    ),
+                    event.cursor,
+                    phase.as_str().expect("a phase is a word").to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// A member with no first message, in the mob's default runtime mode.
+fn member_with_no_first_message(member_id: &str) -> SpawnMemberSpec {
+    SpawnMemberSpec::from_wire(
+        "lead".to_string(),
+        MobMemberId::from(member_id).to_string(),
+        None,
+        None,
+        None,
+    )
+}
+
+/// A member needs no first message to have a kickoff. Its mob runs one for a
+/// fresh member of the default runtime mode at every spawn, and the member's
+/// Console timeline holds one frame for each record of it. A turn-driven
+/// member spawned with no first message has no kickoff: the journal holds no
+/// record of one and its timeline no such frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_spawned_with_no_first_message_has_a_frame_for_each_record_of_its_kickoff() {
+    const MEMBER: &str = "unprompted";
+    const TURN_DRIVEN: &str = "unprompted-turn-driven";
+    let fixture = build_runtime_fixture().await;
+    let app = fixture
+        .runtime
+        .build_reference_app_router(decision_state(false));
+
+    let mut turn_driven = member_with_no_first_message(TURN_DRIVEN);
+    turn_driven.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+    fixture
+        .runtime
+        .spawn(turn_driven)
+        .await
+        .expect("a turn-driven member with no first message spawns");
+    // The member of the default mode is spawned second: the journal's reader
+    // has passed the turn-driven member's spawn once it wrote this member's
+    // last frame.
+    fixture
+        .runtime
+        .spawn(member_with_no_first_message(MEMBER))
+        .await
+        .expect("a member with no first message spawns");
+
+    let frames =
+        wait_for_timeline(&app, MEMBER, "the kickoff's last frame", the_kickoff_ended).await;
+    let records = kickoff_records_of(&fixture.runtime, MEMBER).await;
+    assert_eq!(
+        records
+            .iter()
+            .map(|(_, _, phase)| phase.as_str())
+            .collect::<Vec<_>>(),
+        ["pending", "starting", "started"],
+        "control: the mob ran a kickoff for the member, which was given no first message, and \
+         recorded each phase of it"
+    );
+    assert_eq!(
+        kickoff_frames_say(&frames),
+        records,
+        "the member's timeline holds one frame for each record of its kickoff"
+    );
+
+    assert_eq!(
+        kickoff_records_of(&fixture.runtime, TURN_DRIVEN).await,
+        Vec::new(),
+        "control: a turn-driven member spawned with no first message has no kickoff"
+    );
+    assert_eq!(
+        kickoff_frames(&query_conversation_frames(&app, TURN_DRIVEN).await),
+        Vec::<Value>::new(),
+        "and its timeline holds no kickoff frame"
+    );
+
+    let shutdown = fixture.runtime.shutdown().await;
+    assert_mob_stop_allows_boundary_cancel(shutdown.mob_stop);
+}
+
+/// A host adopts a member's identity, and from then on the mob keeps the
+/// member as the identity's declaration says: when the declaration changes
+/// it retires the member and spawns it again on the same session (an
+/// identity reconcile spawn). That spawn runs no kickoff. The journal holds
+/// no kickoff record of it, and the member's timeline holds the frames of
+/// its first kickoff and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_its_mob_spawns_again_from_an_adopted_declaration_has_no_kickoff_frame_of_that_spawn()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const MEMBER: &str = "declared";
+    const LATER: &str = "spawned-after-the-replacement";
+    // Identity adoption needs a runtime with a store.
+    let fixture = build_store_backed_runtime_fixture().await;
+    let app = fixture
+        .runtime
+        .build_reference_app_router(decision_state(false));
+    let handle = fixture.runtime.mob_handle();
+    let member = meerkat_meta::member_comms_id::mob_member_id(MEMBER);
+
+    // The member's first spawn is an ordinary one, with the kickoff of a
+    // fresh member.
+    fixture
+        .runtime
+        .spawn(member_with_no_first_message(MEMBER))
+        .await
+        .expect("the member spawns");
+    let first = kickoff_frames_say(
+        &wait_for_timeline(
+            &app,
+            MEMBER,
+            "the first kickoff's last frame",
+            the_kickoff_ended,
+        )
+        .await,
+    );
+    assert_eq!(
+        first,
+        kickoff_records_of(&fixture.runtime, MEMBER).await,
+        "control: the member's first spawn ran a kickoff, with a frame for each record of it"
+    );
+    let seat = handle
+        .get_member(&member)
+        .await?
+        .ok_or("the member is on the roster")?;
+    let session = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .ok_or("the member has a session")?;
+    let mob_id = handle.mob_id().to_string();
+
+    let rpc = |id: &str, method: &str, params: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+    };
+    // An adoption states the member as the roster holds it: its runtime mode
+    // and its labels.
+    let adoption = post_console_rpc(
+        &app,
+        &rpc(
+            "adopt",
+            "mob/adopt_member_identity_declaration",
+            json!({
+                "mob_id": mob_id,
+                "agent_identity": MEMBER,
+                "request_id": "adopt-kickoff-frames-1",
+                "precondition": "expected_absent",
+                "declaration_scope": "kickoff-frames-test",
+                "declaration_revision": 1,
+                "session": {
+                    "session_id": session.to_string(),
+                    "lineage_id": format!("session:{session}"),
+                    "lineage_generation": 0,
+                    "authority_policy": "require_existing"
+                },
+                "member": {
+                    "profile_name": "lead",
+                    "runtime_mode": seat.runtime_mode,
+                    "labels": seat.labels,
+                    "execution": { "execution": "controlling_session" }
+                },
+                "owned_wiring": [],
+                "convergence": { "kind": "drain", "max_wait_ms": 5000 }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(adoption["error"], Value::Null, "{adoption:#?}");
+    assert_eq!(adoption["result"]["adoption"]["outcome"], json!("adopted"));
+
+    // A changed declaration: the mob replaces the member to realize it.
+    let apply = post_console_rpc(
+        &app,
+        &rpc(
+            "apply",
+            "mob/apply_member_tool_declaration",
+            json!({
+                "mob_id": mob_id,
+                "agent_identity": MEMBER,
+                "request_id": "apply-kickoff-frames-1",
+                "expected_intent_revision": 1,
+                "declaration": tool_declaration_enabling_shell(),
+                "convergence": { "kind": "drain", "max_wait_ms": 5000 }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(apply["error"], Value::Null, "{apply:#?}");
+    assert_eq!(apply["result"]["commit"]["desired_revision"], json!(2));
+
+    // The member spawned again holds a later generation, once the mob has
+    // realized the declaration's second revision.
+    let mut read = Value::Null;
+    let mut replaced = None;
+    for _ in 0..600 {
+        read = post_console_rpc(
+            &app,
+            &rpc(
+                "realized",
+                "mob/member_tool_declaration",
+                json!({ "mob_id": mob_id, "agent_identity": MEMBER }),
+            ),
+        )
+        .await;
+        let realized = read["result"]["convergence"]["active_intent_revision"].as_u64() == Some(2);
+        let now = handle.get_member(&member).await?;
+        if realized
+            && let Some(now) = now
+            && now.generation > seat.generation
+        {
+            replaced = Some(now);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let replaced = replaced.ok_or_else(|| {
+        format!("the mob did not spawn the member again for its changed declaration: {read:#}")
+    })?;
+    assert_eq!(
+        handle.resolve_bridge_session_id(&member).await.as_ref(),
+        Some(&session),
+        "control: the member spawned again is on the session of the first"
+    );
+    assert_eq!(
+        replaced.runtime_mode, seat.runtime_mode,
+        "control: and of the runtime mode that owed the first spawn its kickoff"
+    );
+
+    // A member spawned after the replacement: the journal's reader has
+    // passed the replacement once it wrote this member's last frame.
+    fixture
+        .runtime
+        .spawn(member_with_no_first_message(LATER))
+        .await
+        .expect("the later member spawns");
+    wait_for_timeline(
+        &app,
+        LATER,
+        "the later member's last kickoff frame",
+        the_kickoff_ended,
+    )
+    .await;
+
+    assert_eq!(
+        kickoff_records_of(&fixture.runtime, MEMBER).await,
+        first,
+        "the mob ran no kickoff for the member it spawned again: the journal holds the records \
+         of the first spawn's kickoff and no other"
+    );
+    assert_eq!(
+        kickoff_frames_say(&query_conversation_frames(&app, MEMBER).await),
+        first,
+        "and the member's timeline holds the frames of its first kickoff and no other"
+    );
+
+    let shutdown = fixture.runtime.shutdown().await;
+    assert_mob_stop_allows_boundary_cancel(shutdown.mob_stop);
+    Ok(())
 }

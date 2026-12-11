@@ -5,6 +5,7 @@ use super::guard_prefix_controls::fixture;
 use crate::private_machine_codegen::{
     MachineGuardPrefixAdmission, MachineVerificationArtifacts,
     render_machine_guard_prefix_admission, render_machine_verification_artifacts,
+    render_typed_machine_guard_prefix_admission, render_typed_machine_verification_artifacts,
 };
 use meerkat_machine_schema::identity::{FieldId, InputVariantId, TransitionId};
 use meerkat_machine_schema::{
@@ -188,8 +189,9 @@ fn changed_model_config_or_checked_companion_cannot_use_dead_proof() {
 
 #[test]
 fn real_runtime_effect_payloads_are_only_unused_in_the_generated_tla_relation() {
-    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
-    let transition = schema
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let view = schema.view();
+    let transition = view
         .transitions
         .iter()
         .find(|arm| arm.name.as_str() == "ClassifyRuntimeAuthorityReconciliation")
@@ -199,8 +201,8 @@ fn real_runtime_effect_payloads_are_only_unused_in_the_generated_tla_relation() 
         !transition.emit.is_empty(),
         "runtime effects are outside the TLA-only proof"
     );
-    let files = render_machine_verification_artifacts(&schema).expect("canonical");
-    let proof = render_machine_guard_prefix_admission(
+    let files = render_typed_machine_verification_artifacts(&schema).expect("canonical");
+    let proof = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,

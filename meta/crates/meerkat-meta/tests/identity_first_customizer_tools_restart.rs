@@ -3797,6 +3797,233 @@ async fn a_console_roster_walk_reads_the_status_of_a_live_worker() {
     runtime.shutdown().await;
 }
 
+/// Spawn `name` into the mob `mob_id` below the registration from the
+/// profile `profile`, turn-driven, with one turn of work; wait until that
+/// turn has ended, and answer the member's session. The turn carries
+/// [`HELPER_MESSAGE`], so the agent-spawn rows' model records the request.
+async fn spawn_below_with_a_turn(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &CreatorModel,
+    mob_id: &meerkat_mob::MobId,
+    profile: &str,
+    name: &str,
+) -> String {
+    let mobs = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    let turn = format!("{HELPER_MESSAGE} turn of {name}");
+    let mut spec = meerkat_mob::SpawnMemberSpec::host_root(
+        ProfileName::from(profile),
+        meerkat_mob::AgentIdentity::from(name),
+    )
+    .with_initial_message(meerkat_core::ContentInput::Text(turn.clone()));
+    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    mobs.mob_spawn_spec(mob_id, spec)
+        .await
+        .unwrap_or_else(|error| panic!("spawn {name} into {mob_id} with its work: {error}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !model
+        .helper_turns
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|recorded| recorded.contains(&turn))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the turn of {name} in {mob_id}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let handle = mobs
+        .handle_for(mob_id)
+        .await
+        .unwrap_or_else(|error| panic!("the handle of {mob_id}: {error}"));
+    settled_session(&handle, name).await
+}
+
+/// Wait (bounded) until the runtime holds the mob `mob_id` below the
+/// registration with its member `name` not materialized, and answer the
+/// mob's handle. The mob binds the member to `session`, the session it held
+/// before the restart.
+async fn restored_below_not_materialized(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    mob_id: &meerkat_mob::MobId,
+    name: &str,
+    session: &str,
+) -> meerkat_mob::MobHandle {
+    let mobs = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    let member = meerkat_mob::AgentIdentity::from(name);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let handle = loop {
+        if let Ok(handle) = mobs.handle_for(mob_id).await
+            && handle.member_unmaterialized(&member)
+        {
+            break handle;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restart left {name} of {mob_id} not materialized"
+        );
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        handle
+            .resolve_bridge_session_id(&member)
+            .await
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some(session),
+        "{mob_id} binds {name} to the session it held"
+    );
+    handle
+}
+
+/// Whether a history pass reads the session `session_id` inside
+/// [`NO_HISTORY_PASS_WINDOW`]: what the Console store keeps of its last pass
+/// moves from `before`.
+async fn a_history_pass_starts(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    session_id: &str,
+    before: Option<&str>,
+) -> bool {
+    let deadline = Instant::now() + NO_HISTORY_PASS_WINDOW;
+    loop {
+        if history_pass_mark(runtime, session_id).await.as_deref() != before {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A member of a mob below the registration that is not materialized is
+/// read like one of the registration's own mob. Two such mobs: one that an
+/// agent of the registration made (as its `mob_create` makes one), with a
+/// worker, and that agent's implicit mob (as its first `delegate` makes
+/// it), with a helper of the `delegate` profile.
+///
+/// The Console's roster walk reads every mob the Console lists by that
+/// mob's own handle, before any policy decides what a caller is shown, and
+/// asks no status of either member. The list of identities lists the worker
+/// and starts no history pass of its session: it finds the member in the
+/// mob it is of, by the mob its record names. The row reads the three facts
+/// before it fails on any, so one run says all three. An explicit read of
+/// the worker's timeline after it does start a pass, in the record the row
+/// watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_and_a_list_read_nothing_of_a_member_of_a_mob_below_that_is_not_materialized() {
+    const MOB_ID: &str = "customizer-tools-restart-read-below";
+    const WORKER: &str = "below-read-worker";
+    const DELEGATE: &str = "below-read-delegate";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = CreatorModel::new(MOB_ID);
+
+    // The first lifetime: each of the two members runs one turn, so its
+    // session holds a history. Every handle of this lifetime stays in the
+    // block: a restart over the same directory opens only once they are gone.
+    let (owned, worker_session, delegate_session) = {
+        let runtime = boot_agent_spawn(MOB_ID, &state, model.clone()).await;
+        let owned = creator_owns_mobs(&runtime, &format!("{MOB_ID}-child")).await;
+        let worker_session =
+            spawn_below_with_a_turn(&runtime, &model, &owned.child, "worker", WORKER).await;
+        let delegate_session =
+            spawn_below_with_a_turn(&runtime, &model, &owned.implicit, "delegate", DELEGATE).await;
+        custody_wait::teardown_settled(&runtime.shutdown().await);
+        (owned, worker_session, delegate_session)
+    };
+
+    let runtime = boot_agent_spawn(MOB_ID, &state, model.clone()).await;
+    let child =
+        restored_below_not_materialized(&runtime, &owned.child, WORKER, &worker_session).await;
+    let implicit =
+        restored_below_not_materialized(&runtime, &owned.implicit, DELEGATE, &delegate_session)
+            .await;
+    let worker = meerkat_mob::AgentIdentity::from(WORKER);
+    let delegate = meerkat_mob::AgentIdentity::from(DELEGATE);
+
+    // The gates hold every status read of the two members from before the
+    // router is built: the router's first roster walk reads both mobs.
+    let (mut worker_reached, worker_release) = hold_member_status_reads(WORKER);
+    let (mut delegate_reached, delegate_release) = hold_member_status_reads(DELEGATE);
+    let app = runtime.build_console_json_router(open_console_decisions());
+    // The first experience read waits for the router's first roster walk.
+    let experience = console_experience(&app).await;
+    // The experience read starts the next walk when none is under way:
+    // that walk has the time to reach the gates too.
+    sleep(Duration::from_secs(1)).await;
+    let walk_asked_worker = worker_reached.try_recv().is_ok();
+    let walk_asked_delegate = delegate_reached.try_recv().is_ok();
+    drop(worker_release);
+    drop(delegate_release);
+
+    let before = history_pass_mark(&runtime, &worker_session).await;
+    let reply = console_rpc(&app, "meta/console/list_identities", serde_json::json!({})).await;
+    assert!(
+        answered_a_result(&reply),
+        "the list answers a result: {reply}"
+    );
+    let listed = reply["result"]["identities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the list answers identities: {reply}"));
+    let record = listed
+        .iter()
+        .find(|identity| identity["session_id"] == worker_session.as_str())
+        .unwrap_or_else(|| panic!("the list holds the worker of the mob below: {reply}"));
+    assert_eq!(
+        record["labels"]["source_mob_id"],
+        owned.child.as_str(),
+        "the record names the mob its member is of: {record}"
+    );
+    let list_started_a_pass =
+        a_history_pass_starts(&runtime, &worker_session, before.as_deref()).await;
+    assert!(
+        !walk_asked_worker && !walk_asked_delegate && !list_started_a_pass,
+        "of two members of mobs below that are not materialized: the Console's roster walk \
+         asked Core for the member status of the worker of the mob an agent made \
+         ({walk_asked_worker}) and of the helper of the implicit mob ({walk_asked_delegate}), \
+         each of which reads a committed session; the list started a history pass of the \
+         worker's session ({list_started_a_pass})"
+    );
+    assert!(
+        child.member_unmaterialized(&worker) && implicit.member_unmaterialized(&delegate),
+        "the walk or the list woke a member of a mob below"
+    );
+    let name = record["identity"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the record names its identity: {record}"))
+        .to_string();
+    // The walk did read the mob below: the experience document shows its
+    // worker with the progress Core's own record gives it.
+    let recorded = child
+        .member_recorded_progress(&worker)
+        .await
+        .unwrap_or_else(|| panic!("Core records a progress of the worker of the mob below"));
+    assert_eq!(
+        experience_agent(&experience, &name)["progress"],
+        serde_json::to_value(recorded).expect("progress json"),
+        "{experience}"
+    );
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        &name,
+        &worker_session,
+        before.as_deref(),
+    )
+    .await;
+    drop(child);
+    drop(implicit);
+    runtime.shutdown().await;
+}
+
 /// An event log that records every event the runtime persists.
 #[derive(Clone, Default)]
 struct RecordedEventLog(Arc<std::sync::Mutex<Vec<meerkat_meta::PersistedEvent>>>);

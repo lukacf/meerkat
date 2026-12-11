@@ -202,6 +202,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- Member hosts: a work order for an agent placed on a member host. The
+  WorkGraph stays with the gateway, so an agent built on a member host has
+  none of its own. Four work order tools now reach it there
+  (`workgraph_order_pending`, `workgraph_order_get`, `workgraph_order_accept`,
+  `workgraph_order_decline`), so that the host can hand it work and it
+  answers the offer as itself; a call travels to the gateway's host and runs
+  there as that agent. Both sides choose it, and a deployment that chooses
+  nothing behaves as before: the mob's definition sets
+  `placed_work_orders = true` in the profile's tool table, and the member
+  host is started with `rkat mob host --member-work-orders`, which the bind's
+  answer and the hosts list report as `capabilities.member_work_orders`
+  (`member_work_orders`, `memberWorkOrders` in the SDKs). The gateway takes
+  the key with the definition it is given, so no SDK call and no gateway
+  option is added. The host's side is the calls it has:
+  `meta/workgraph/exchanges/apply` with the placed agent as an acceptor pins
+  its seat, `meta/workgraph/orders/offer` hands it an order, and after the
+  agent's own turn accepted it the order reads `accepted`. A placed agent of
+  a profile without the key is offered no order tool, the declaration reports
+  it not pinned (`no_live_seat`) and an offer to it is refused `-32061`
+  (`authority_not_live`); a placed agent of a profile with the key is refused
+  on a host that was started without the option, and by a gateway whose
+  WorkGraph is switched off, before anything is sent to the host. Held by
+  four rows in each SDK's member host suite, against a real gateway and a
+  real `rkat mob host`. The RPC page's section "A work order for a placed
+  agent" has the calls; Meerkat's mobs guide ("Work order tools for a placed
+  member") has the rules of the four tools.
+
 - The Console shows a member's kickoff from the member's own record. The
   gateway writes one Console frame for each phase a mob records of a
   member's kickoff (kind `member_kickoff_updated`, under the member's
@@ -1238,6 +1265,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sets `tools.mob` (the reconcile answers such an agent `refused`). Parity
   with a local agent is the aim; plan a placed agent without the three for
   now.
+- Gateways that give a profile's placed agents the work order tools
+  (`placed_work_orders` in a mob's definition). Both the gateway and the
+  member host run this release: a member host of an earlier release never
+  states the option, so no agent of such a profile is placed on it. Give a
+  member host its option (`rkat mob host --member-work-orders`) only after
+  every gateway that binds it runs this release. What follows was run on a
+  gateway built without this change, which reads a host's answers with the
+  decoder 0.9.22 has (by source): its bind of a host that declares member
+  work orders does not end (`MobHostOutcomeUncertainError`, `actor_stopped`),
+  a message to an agent is refused until the gateway is started again, the
+  host stays `requested`, a revoke of it is refused, and every later bind of
+  it ends the same way, also after the host is started again without the
+  option. A gateway of this release started on the same state binds the
+  host. Such a gateway also takes a definition that has the key and places
+  the profile's agents without the tools; by source, a 0.9.22 gateway reports
+  the key as an unknown key of the tool table, as a warning, and resumes a
+  stored definition that has the key without it. Before a gateway or a
+  member host goes back to an earlier release, retire the placed agents that
+  were given the tools while their host can be reached: each host keeps such
+  an agent's spec in its stored record, and an earlier release refuses a
+  spec that states the tools. Meerkat's mobs guide ("Work order tools for a
+  placed member") has the steps for both hosts.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,

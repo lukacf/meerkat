@@ -922,7 +922,7 @@ The events are given once, to the first turn that starts.
 | JSON-RPC `session/create`, `turn/start` | The `session/event` notifications of the first turn. A request that sent `"session_events": false` reads `skill_resolution_failures` in its answer instead. |
 | REST `POST /sessions`, `POST /sessions/{id}/messages` | `skill_resolution_failures` in the answer. |
 | MCP `meerkat_run`, `meerkat_resume` | The event notifications of a call that asked for `stream` on a transport that can deliver them. Any other call reads `skill_resolution_failures` in the tool answer. |
-| `rkat run`, `rkat resume` | One line on stderr for each skill: the stream's own line for a run that streams, a warning line after a run that does not (see [the CLI reference](/cli/commands)). With `--output json` the answer carries `skill_resolution_failures`, with or without `--stream`, and the warning line is not printed. |
+| `rkat run`, with or without `--resume` | One line on stderr for each skill: the stream's own line for a run that streams, a warning line after a run that does not (see [the CLI reference](/cli/commands)). With `--output json` the answer carries `skill_resolution_failures`, with or without `--stream`, and the warning line is not printed. |
 | Python and TypeScript SDK | `RunResult.skill_resolution_failures` and `RunResult.skillResolutionFailures`, whichever way the call was made. |
 | Mob members | The member's event stream only. No spawn answer, tool answer or `mob/turn_start` answer names it. A member placed on a member host is built the same way since 0.9.23: its launch does not fail on a skill that host cannot resolve, and the event is in the member's event log on that host from the launch on, where the mob's supervisor reads the member's events. |
 

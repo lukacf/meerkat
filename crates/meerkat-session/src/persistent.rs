@@ -68979,7 +68979,7 @@ mod tests {
                 .await
                 .expect("list the sessions under the member's labels");
             // Newest first, as the attention is given.
-            listed.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+            listed.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
             assert_eq!(
                 listed
                     .iter()

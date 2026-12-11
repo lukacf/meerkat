@@ -2636,11 +2636,12 @@ them.
   every member it does not know there. Everywhere else a 0.9.22 host ignores
   the key and does not keep it where it writes the profile again: in a
   definition file (its parse reports the key as an unknown key of the tool
-  table, a warning), in a realm profile sent to the JSON-RPC
-  `mob/profile/create` or `mob/profile/update`, and in a stored definition
-  it resumes. Members of the profile are then placed without the work order
-  tools. The members that were placed with the tools are covered by the note
-  below: retire them before a host of either side goes back.
+  table, a warning), in a mobpack's `definition.json`, in a realm profile
+  sent to the JSON-RPC `mob/profile/create` or `mob/profile/update`, and in
+  a stored definition it resumes. Members of the profile are then placed
+  without the work order tools. The members that were placed with the tools
+  are covered by the note below: retire them before a host of either side
+  goes back.
 
 - Member work orders on a member host are off unless the host's operator
   turns them on (`rkat mob host --member-work-orders`). A host that is not
@@ -2657,6 +2658,11 @@ them.
   controller ends the same way, also after the member host is started
   again without the option. Such a controller cannot drop the bind
   either: its revoke of the host is refused while the bind is unfinished.
+  This is by a run of a controller built without this change and by the
+  0.9.22 source, not by a run of that release: there the same capability
+  record refuses a member it does not know, a bind answer that cannot be
+  decoded leaves the bind uncertain, and a revoke is refused while a bind
+  is unfinished.
   The bind ends once the controlling host runs this release: with the
   member host started without the option, the host is then bound and
   declares nothing.

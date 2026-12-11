@@ -1323,6 +1323,15 @@ function ConsoleAppAuthority(props: ConsoleAppProps & { gateway: ConsoleGatewayS
     return () => window.removeEventListener("focus", retry);
   }, [signedOut, reachRefused, restart]);
   const listed = props.gateway.listed;
+  // The page reads the gateways its own gateway named to the person signed
+  // in there. Once that sign-in has ended the page follows no list: it
+  // reads no other gateway, and sends none the browser's credentials, until
+  // its own gateway names them again. Forgotten as the sign-in state is
+  // put on the page, before anything else can happen in it.
+  const forgetListed = props.gateway.onListed;
+  React.useLayoutEffect(() => {
+    if (signedOut && !listed) forgetListed([], "");
+  }, [signedOut, listed, forgetListed]);
   if (reachRefused && listed) return <ConsoleReachRefusedState gateway={listed} strip={props.gateway.strip} look={props.gateway.display} onRetry={() => restart(false)} />;
   if (signedOut) return <ConsoleSignInState reason={signedOut} onRetry={() => restart(false)} gateway={listed} strip={props.gateway.strip} look={props.gateway.display} />;
   return <ConsoleAppInstance key={generation} {...props} callerHandlers={handlers} />;

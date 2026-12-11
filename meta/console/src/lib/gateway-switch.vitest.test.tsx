@@ -476,6 +476,38 @@ describe("the look of the page", () => {
 });
 
 describe("the page's own gateway", () => {
+  it("names the gateways the page reads: once the sign-in there has ended, the page reads no listed gateway until it names them again", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    let signedIn = true;
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (!String(input).startsWith(EAST) && !signedIn ? json({ error: "unauthorized", message: "sign in" }, 401) : routed(input, init)))(globalThis.fetch));
+    const readsOfEast = () => sent.filter((request) => request.gateway === "east").length;
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+
+    // The sign-in at the page's own gateway ends: its next read is answered 401.
+    const whenItEnded = readsOfEast();
+    signedIn = false;
+    act(() => { home.push({ identity: "planner", kind: "state_changed", payload: {} }); });
+    await screen.findByTestId("console-sign-in");
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    // The person comes back to the tab, which reads a listed gateway at once
+    // while a list stands: none does, and nothing is asked of EAST from the
+    // moment the sign-in state is on the page.
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(readsOfEast()).toBe(whenItEnded);
+
+    // Signed in again, the page's own gateway names the list again.
+    signedIn = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+    expect(readsOfEast()).toBeGreaterThan(whenItEnded);
+  });
+
   it("is never put into the refused state: its typed refusal is the request's own error, and the console goes on", async () => {
     // A host that lists its own console's origin, behind a front that rewrites
     // the Host header, has its own page's writes refused while its access

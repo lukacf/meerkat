@@ -228,10 +228,13 @@ function withRecipient(segments: FrameSegment[], recipient: string | undefined):
   return next;
 }
 
-/** A copy's rank as the one a row shows: live and sent copies before saved
- * history copies, a message's sending end before its receiving end. */
-function copyRank(frame: ConsoleFrame, end: MessageEnd | null): number {
+/** A copy's rank as the one a row shows: a first-hand copy before a
+ * second-hand one (a member's own kickoff record before a peer's notice of
+ * it), live and sent copies before saved history copies, a message's sending
+ * end before its receiving end. */
+function copyRank(frame: ConsoleFrame, classified: ClassifiedFrame, end: MessageEnd | null): number {
   let rank = 0;
+  if (classified.secondHand) rank += 1;
   if (frame.sourceKind === "session_history") rank += 2;
   if (end?.end === "receive") rank += 4;
   return rank;
@@ -273,7 +276,7 @@ function entryOf(
     ...(frameRunId(frame) ? { runId: frameRunId(frame) } : {}),
     ...(message?.refused ? { refused: true } : {}),
     message,
-    rank: copyRank(frame, message),
+    rank: copyRank(frame, classified, message),
   };
 }
 

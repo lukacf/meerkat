@@ -91,6 +91,7 @@ export {
 export {
   AGENT_SEATS,
   AGENT_TOOL_REASONS,
+  DISPLAY_GROUP_LABEL,
   IDENTITY_CHANGES,
   IDENTITY_OUTCOMES,
   INSTRUCTION_NEXT_SESSION_REASONS,
@@ -548,6 +549,7 @@ export {
   parseAgentBuildDraft,
   agentBuildDraftToDict,
   parseIdentityStatus,
+  parseConsoleIdentityRecord,
   parseWakeRefusal,
   parseReplacedSession,
   parseIdentityConvergence,
@@ -857,6 +859,7 @@ export type {
   AgentBuildDraft,
   AgentBuildDraftToolOptions,
   IdentityStatus,
+  ConsoleIdentityRecord,
   IdentityViewState,
   WakeRefusal,
   ReplacedSession,

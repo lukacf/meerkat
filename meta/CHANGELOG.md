@@ -371,22 +371,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     to learn its session. For a member that is not materialized that
     status read reads the committed session from the store; on a slow
     store its callers are answered at its one-second deadline while the
-    read goes on behind them. The three reads now take the session from
-    the mob's roster and ask for no status. The tools read of such a
-    member answered an internal error (`resolved_tools failed: internal
+    read goes on behind them. For such a member the three reads now take
+    the session from the mob's own record of its members and ask for no
+    status; every other member is read as before. The tools read of such
+    a member answered an internal error (`resolved_tools failed: internal
     error: session not found: <session id>`) on the Console and over
     JSON-RPC stdio; it now answers `tools_source: "no_build_recorded"`
     with the member's session and no tools, as for a registered identity
     with no recorded build: such a member keeps no tool record. The
     answers of the routing and of the guidance status read are unchanged.
-    The three reads keep Core's admission of a member status read: a
-    handle without the `list` scope, and a mob whose actor has ended, are
-    refused with the reason and the text they were refused with. One
-    answer differs: while a mob's shutdown drains, the three reads were
-    refused with the mob's shutting-down text, and they now answer from
-    the roster's last entry for the member, which may name a member that
-    is draining. That answer says which session the member holds, not
-    that the member is live.
+    For such a member the three reads keep Core's admission of a member
+    status read: a handle without the `list` scope, and a mob whose actor
+    has ended, are refused with the reason and the text they were refused
+    with. One answer differs: while a mob's shutdown drains, the three
+    reads of such a member were refused with the mob's shutting-down
+    text, and they now answer as at any other time. That answer says
+    which session the member holds, not that the member is live.
   - `meta/console/inspect_identity`, the Console's `meta/status_identity`
     of a member that is no registered identity, and
     `meta/console/list_identities` each asked for a history pass of the
@@ -405,6 +405,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     record of the member's progress, which is what that status read
     answered (idle, healthy, the last progress recorded): the roster shows
     the same.
+- Over JSON-RPC stdio, `meta/identity/resolved_tools` of a registered
+  identity whose status Core could not read is refused with that read's own
+  error, as the Console's read already was. It answered from the member's
+  session: the member's live tools, or an internal error for a member that
+  is not live.
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1

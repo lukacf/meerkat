@@ -2159,8 +2159,9 @@ impl MetaConsoleAggregator {
                             )
                             .await
                             {
-                                Ok(AfterLagRecovery::GoOnFromTheNewest) => live_rx = newest,
-                                Ok(AfterLagRecovery::KeepTheReceiver) => {}
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(()) => live_rx = newest,
                                 // The lagged receiver is kept: it still
                                 // holds the events after the one the
                                 // recovery could not write.
@@ -12368,38 +12369,45 @@ fn requested_member_match(
     }
 }
 
-/// What a live projection does with its receiver after a recovery from a
-/// lag that did not fail.
-enum AfterLagRecovery {
-    /// The recovery lost nothing or said what was lost, and wrote what the
-    /// store still holds: the projection goes on from the channel's newest
-    /// event.
-    GoOnFromTheNewest,
-    /// The registration had no position to recover from. What its store
-    /// holds was replayed and no loss was said, so the lagged receiver goes
-    /// on delivering what its channel still holds.
-    KeepTheReceiver,
-}
-
 /// The events a runtime registered for the default mob missed while its
 /// live projection lagged. A mob's registration recovers its own
 /// ([`recover_lagged_mob_events`]).
 ///
-/// A position the store no longer holds is a loss: it is said in one gap
-/// marker, and what the store still holds is written after it.
+/// A lag lost events: the channel dropped what its receiver had not taken.
+/// The recovery replays from the registration's position, the log's stored
+/// watermark. Where the store no longer holds that position, or the
+/// registration has none (its log took none of its events), the loss is
+/// said in one gap marker and what the store still holds is written after
+/// it.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     console_events: &ConsoleEventStore,
-) -> ConsoleLogResult<AfterLagRecovery> {
+) -> ConsoleLogResult<()> {
     let policy = capture_host_payload_policy(&inner, runtime_key, None)?;
     let watermark = inner
         .store
         .source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent)
         .await?;
-    let held = match console_events.replay_all(watermark.as_deref()).await {
+    let replay = match watermark.as_deref() {
+        Some(position) => console_events
+            .replay_all(Some(position))
+            .await
+            .map_err(|err| {
+                format!(
+                    "{}:{}:{}",
+                    err.error, err.stream, err.requested_last_event_id
+                )
+            }),
+        // No position was asked for, as a mob's registration says it.
+        None => Err(format!(
+            "lagged:{}:",
+            crate::console_contracts::ALL_EVENTS_STREAM_NAME
+        )),
+    };
+    let held = match replay {
         Ok(events) => events,
-        Err(err) => {
+        Err(reason) => {
             // The gap marker is the default mob's and is appended whatever
             // the registry holds by now, as before a frame was told its
             // writer: it names no mob, so it needs no registration.
@@ -12407,10 +12415,7 @@ async fn recover_lagged_source_events(
                 &inner,
                 runtime_key,
                 None,
-                format!(
-                    "{}:{}:{}",
-                    err.error, err.stream, err.requested_last_event_id
-                ),
+                reason,
                 policy,
                 FrameWriter::NoRegistration,
             )
@@ -12423,11 +12428,7 @@ async fn recover_lagged_source_events(
     for envelope in held {
         project_console_event(inner.clone(), runtime_key, envelope).await?;
     }
-    Ok(if watermark.is_some() {
-        AfterLagRecovery::GoOnFromTheNewest
-    } else {
-        AfterLagRecovery::KeepTheReceiver
-    })
+    Ok(())
 }
 
 async fn append_source_gap(

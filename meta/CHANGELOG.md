@@ -396,7 +396,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and are older than the store keeps, up to 61,440 in a stock runtime, are
   inside the declared gap instead of written late; their text still reaches
   the timeline from the session history passes. A recovery that cannot write
-  an event keeps its old place in the channel, as before.
+  an event keeps its old place in the channel, as before. A runtime whose
+  log has taken none of its events when it lags (its first write failed)
+  now says that loss in a gap marker too, as a mob beside the default mob
+  did; before, the events its channel had dropped were lost unsaid.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension

@@ -16447,6 +16447,486 @@ mod tests {
         assert_eq!(offers(&bare), 0, "{bare:?}");
     }
 
+    // -----------------------------------------------------------------------
+    // A preloaded skill that does not resolve (`preload_skills`)
+    // -----------------------------------------------------------------------
+
+    /// A router whose realm configures the plugin's skills as a repository:
+    /// `alpha` and `beta` resolve there, and no other name does.
+    async fn test_router_with_the_plugins_skills(
+        plugin: &SkillResourcePlugin,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, notif_rx, temp) = test_router_reading_the_config_store(llm).await;
+        skill_resource_call(
+            &router,
+            "config/patch",
+            serde_json::json!({ "skills": { "repositories": [plugin.repository()] } }),
+        )
+        .await;
+        (router, notif_rx, temp)
+    }
+
+    /// What an answer or an event says of a skill the build left out
+    /// because the repository has no such skill.
+    fn skill_left_out(skill: &str) -> serde_json::Value {
+        serde_json::json!({
+            "skill_key": SkillResourcePlugin::key(skill),
+            "reason": { "reason_type": "not_found", "key": SkillResourcePlugin::key(skill) },
+        })
+    }
+
+    /// The `session/event` payloads written until the run of `session`
+    /// completes, in order.
+    async fn session_events_until_the_run_completes(
+        notif_rx: &mut mpsc::Receiver<RpcNotification>,
+    ) -> Vec<serde_json::Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut payloads = Vec::new();
+            loop {
+                let notif = notif_rx.recv().await.expect("notification");
+                if notif.method != "session/event" {
+                    continue;
+                }
+                let payload = notification_params!(notif)["event"]["payload"].clone();
+                let completed = payload["type"] == "run_completed";
+                payloads.push(payload);
+                if completed {
+                    break payloads;
+                }
+            }
+        })
+        .await
+        .expect("the run's events are written to the connection")
+    }
+
+    /// `session/create` with a preloaded skill that does not resolve creates
+    /// the session with the skills that do and runs its first turn. A
+    /// request that did not take the turn's events (`session_events: false`)
+    /// is told which skill was left out in its answer, beside the run
+    /// result, and is written no `session/event` for it. The next turn's
+    /// answer says nothing of it.
+    #[tokio::test]
+    async fn a_create_that_took_no_events_names_the_preloaded_skill_it_left_out() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, mut notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(created["text"], "ok", "the run went on: {created}");
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the answer names the skill that was left out: {created}"
+        );
+
+        let next = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(next["text"], "ok");
+        assert!(
+            next.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {next}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok(notif) = notif_rx.try_recv() {
+            assert_ne!(
+                notif.method, "session/event",
+                "a request that opted out is written no session event: {notif:?}"
+            );
+        }
+    }
+
+    /// A request that takes its turn's events reads the same report from
+    /// them: the `skill_resolution_failed` event is written before the run's
+    /// own events, once, and the answer does not say it a second time.
+    #[tokio::test]
+    async fn a_create_that_took_its_events_reads_the_skill_left_out_from_them() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, mut notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(created["text"], "ok", "the run went on: {created}");
+        assert!(
+            created.get("skill_resolution_failures").is_none(),
+            "the events say it; the answer does not say it again: {created}"
+        );
+
+        let events = session_events_until_the_run_completes(&mut notif_rx).await;
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        let reports: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "skill_resolution_failed")
+            .map(|event| {
+                serde_json::json!({ "skill_key": event["skill_key"], "reason": event["reason"] })
+            })
+            .collect();
+        assert_eq!(reports, [skill_left_out("gamma")], "{kinds:?}");
+        assert_eq!(
+            kinds.first(),
+            Some(&serde_json::json!("skill_resolution_failed")),
+            "the report precedes the run's own events: {kinds:?}"
+        );
+    }
+
+    /// A keep-alive create answers once its session is built, with a result
+    /// that holds no turn, while its first turn runs on. That answer is the
+    /// only one the request gets, so a request that takes no events is told
+    /// in it which preloaded skill the build left out.
+    #[cfg(feature = "comms")]
+    #[tokio::test]
+    async fn a_keep_alive_create_that_took_no_events_names_the_skill_left_out_when_it_answers() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "keep_alive": true,
+                "comms_name": "preload-keep-alive",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(
+            created["turns"], 0,
+            "the create answered when its session was built: {created}"
+        );
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the answer names the skill that was left out: {created}"
+        );
+    }
+
+    /// A create whose preloaded skills all resolve answers the run result
+    /// with no such member, events taken or not.
+    #[tokio::test]
+    async fn a_create_that_left_no_skill_out_answers_no_such_member() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+        for session_events in [false, true] {
+            let created = skill_resource_call(
+                &router,
+                "session/create",
+                serde_json::json!({
+                    "prompt": "hello",
+                    "preload_skills": [SkillResourcePlugin::key("alpha")],
+                    "session_events": session_events,
+                }),
+            )
+            .await;
+            assert_eq!(created["text"], "ok");
+            assert!(
+                created.get("skill_resolution_failures").is_none(),
+                "session_events {session_events}: {created}"
+            );
+        }
+    }
+
+    /// A deferred create runs no turn: its own answer names the session and
+    /// has no such member. Its first `turn/start` is the first turn after
+    /// the build, so that turn's answer, for a request that took no events,
+    /// names the skill the build left out. The second turn's answer does
+    /// not.
+    #[tokio::test]
+    async fn a_deferred_creates_first_turn_names_the_skill_left_out_and_its_second_does_not() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        assert!(
+            created.get("text").is_none(),
+            "setup: the deferred create ran no turn: {created}"
+        );
+        assert!(
+            created.get("skill_resolution_failures").is_none(),
+            "a create that ran no turn answers no such member: {created}"
+        );
+
+        let first = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "hello",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(first["text"], "ok", "the run went on: {first}");
+        assert_eq!(
+            first["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first turn's answer names the skill that was left out: {first}"
+        );
+
+        let second = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(second["text"], "ok");
+        assert!(
+            second.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {second}"
+        );
+    }
+
+    /// Fails its first provider call with a refusal that is not retried and
+    /// answers "ok" to every later one.
+    #[derive(Default)]
+    struct FailsItsFirstCallLlmClient {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for FailsItsFirstCallLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Box::pin(stream::iter(vec![Err(LlmError::InvalidRequest {
+                    message: "synthetic provider refusal".to_string(),
+                })]));
+            }
+            Box::pin(stream::iter(vec![
+                Ok(meerkat_client::LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                }),
+                Ok(meerkat_client::LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        meerkat_core::Provider::Anthropic,
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Anthropic
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A router as [`test_router_with_the_plugins_skills`] makes one, whose
+    /// model fails its first call.
+    async fn test_router_whose_first_model_call_fails(
+        plugin: &SkillResourcePlugin,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let llm = Arc::new(FailsItsFirstCallLlmClient::default());
+        let (router, notif_rx, temp) = test_router_reading_the_config_store(llm).await;
+        skill_resource_call(
+            &router,
+            "config/patch",
+            serde_json::json!({ "skills": { "repositories": [plugin.repository()] } }),
+        )
+        .await;
+        (router, notif_rx, temp)
+    }
+
+    /// A caller that takes no events learns which skill the build left out
+    /// although the first turn failed. A failed turn has no run result to
+    /// carry the list and does not use it up: the answer of the second
+    /// turn, the first that ends with a result, names the skill, and the
+    /// third turn's answer does not.
+    #[tokio::test]
+    async fn a_failed_first_turn_leaves_the_skill_left_out_to_the_second_turns_answer() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        let turn = |prompt: &'static str| {
+            make_request(
+                "turn/start",
+                serde_json::json!({
+                    "session_id": created["session_id"],
+                    "prompt": prompt,
+                    "session_events": false,
+                }),
+            )
+        };
+
+        let failed = router
+            .dispatch(turn("hello"))
+            .await
+            .expect("the first turn answers");
+        assert!(
+            failed.error.is_some(),
+            "setup: the first turn fails at its model call: {failed:?}"
+        );
+
+        let second = router
+            .dispatch(turn("again"))
+            .await
+            .expect("the second turn answers");
+        assert!(second.error.is_none(), "the second turn runs: {second:?}");
+        let second = result_value(&second);
+        assert_eq!(second["text"], "ok", "the run went on: {second}");
+        assert_eq!(
+            second["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first answer with a run result names the skill that was left out: {second}"
+        );
+
+        let third = router
+            .dispatch(turn("once more"))
+            .await
+            .expect("the third turn answers");
+        assert!(third.error.is_none(), "the third turn runs: {third:?}");
+        let third = result_value(&third);
+        assert!(
+            third.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {third}"
+        );
+    }
+
+    /// A keep-alive create that takes no events names the skill in the
+    /// answer it writes when its session is built, and that answer settles
+    /// what the build owes. Its first turn runs on and fails here; the next
+    /// turn, which ends with a result, does not name the skill a second
+    /// time.
+    #[cfg(feature = "comms")]
+    #[tokio::test]
+    async fn a_keep_alive_create_that_named_the_skill_left_out_leaves_no_later_answer_to_name_it() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "keep_alive": true,
+                "comms_name": "preload-keep-alive-settled",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(
+            created["turns"], 0,
+            "setup: the create answered when its session was built: {created}"
+        );
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "setup: the create's answer names the skill that was left out: {created}"
+        );
+
+        // The create's own first turn fails at its model call. The next
+        // turn waits for it and is the first that ends with a result.
+        let next = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(next["text"], "ok", "the run went on: {next}");
+        assert!(
+            next.get("skill_resolution_failures").is_none(),
+            "the create's answer named the skill; no later answer names it again: {next}"
+        );
+    }
+
     /// A declaration that is wrong without a look at the file system is
     /// refused at the write as invalid params whose typed data names the
     /// configuration key and a reason code, through `config/patch` and

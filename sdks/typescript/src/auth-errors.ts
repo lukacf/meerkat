@@ -84,3 +84,48 @@ export function authErrorDetail(error: unknown): WireAuthErrorDetail | undefined
     ? (detail as WireAuthErrorDetail)
     : undefined;
 }
+
+/**
+ * `reason_type` of a failed turn whose sign-in must be made again (see
+ * `signInRequired`).
+ */
+export const AUTH_REAUTH_REQUIRED_REASON = "auth_reauth_required";
+
+/**
+ * A turn failed because its binding's sign-in must be made again.
+ * `bindingKey` names the binding the session runs on, as
+ * `<realm>/<binding>`: sign in again for it (`rkat auth login`, or the
+ * host's own login flow), then send the turn again. `message` states the
+ * same facts in one line; it holds none of the provider's own words.
+ */
+export interface SignInRequired {
+  readonly bindingKey: string;
+  readonly message: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The binding whose sign-in must be made again, for a failed turn.
+ *
+ * A turn that ends because the runtime holds that its credential requires a
+ * new sign-in fails with the provider failure code (JSON-RPC `-32010`) and
+ * `error.data` `{error: {kind: "llm_failure", reason: {reason_type:
+ * "auth_reauth_required", binding_key, message}, ...}}`, which the SDK keeps
+ * as `details`. Branch on it, never on the error text. `undefined` for any
+ * other error: a credential the provider refuses while the runtime requires
+ * no new sign-in keeps the reason `llm_auth_error`.
+ */
+export function signInRequired(error: unknown): SignInRequired | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const details = (error as { details?: unknown }).details;
+  if (!isRecord(details) || !isRecord(details.error)) return undefined;
+  const reason = details.error.reason;
+  if (!isRecord(reason) || reason.reason_type !== AUTH_REAUTH_REQUIRED_REASON) return undefined;
+  const bindingKey = reason.binding_key;
+  const message = reason.message;
+  if (typeof bindingKey !== "string" || typeof message !== "string") return undefined;
+  return { bindingKey, message };
+}

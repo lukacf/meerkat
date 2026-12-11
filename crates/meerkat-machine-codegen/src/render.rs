@@ -34,7 +34,45 @@ pub const GENERATED_COVERAGE_START: &str = "<!-- GENERATED_COVERAGE_START -->";
 #[cfg(not(test))]
 pub const GENERATED_COVERAGE_END: &str = "<!-- GENERATED_COVERAGE_END -->";
 
+/// Keep the rich context attached even in emitters that only inspect its
+/// transition components or Rust aliases.
+enum MachineRenderInput<'a> {
+    Legacy(&'a MachineSchema),
+    #[cfg(not(test))]
+    Typed(&'a super::artifacts::MachineRenderContext),
+}
+
+impl<'a> MachineRenderInput<'a> {
+    fn schema(&self) -> &'a MachineSchema {
+        match self {
+            Self::Legacy(schema) => schema,
+            #[cfg(not(test))]
+            Self::Typed(context) => &context.schema,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn metadata_digest(&self) -> Option<&'a str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Typed(context) => Some(&context.metadata_sha256),
+        }
+    }
+}
+
 pub fn render_machine_module(schema: &MachineSchema) -> String {
+    render_machine_module_inner(MachineRenderInput::Legacy(schema))
+}
+
+#[cfg(not(test))]
+pub(crate) fn render_typed_machine_module(
+    context: &super::artifacts::MachineRenderContext,
+) -> String {
+    render_machine_module_inner(MachineRenderInput::Typed(context))
+}
+
+fn render_machine_module_inner(source: MachineRenderInput<'_>) -> String {
+    let schema = source.schema();
     let mut out = String::new();
     let module_name = format!("Machine_{}", tla_ident(&schema.machine));
 
@@ -346,6 +384,13 @@ pub fn render_machine_kernel_module(
     schema: &MachineSchema,
 ) -> Result<String, MachineKernelRenderError> {
     render_canonical_stub_modeled_module(schema)
+}
+
+#[cfg(not(test))]
+pub(crate) fn render_typed_machine_kernel_module(
+    context: &super::artifacts::MachineRenderContext,
+) -> Result<String, MachineKernelRenderError> {
+    render_kernel_module_inner(MachineRenderInput::Typed(context))
 }
 
 #[cfg(not(test))]
@@ -2171,6 +2216,14 @@ fn public_transition_enum_variants(
 fn render_canonical_stub_modeled_module(
     schema: &MachineSchema,
 ) -> Result<String, MachineKernelRenderError> {
+    render_kernel_module_inner(MachineRenderInput::Legacy(schema))
+}
+
+#[cfg(not(test))]
+fn render_kernel_module_inner(
+    source: MachineRenderInput<'_>,
+) -> Result<String, MachineKernelRenderError> {
+    let schema = source.schema();
     let mut out = String::new();
     let module_name = machine_slug(&schema.machine);
     let catalog_fn = format!("catalog::dsl::dsl_{module_name}_machine");
@@ -2185,12 +2238,23 @@ fn render_canonical_stub_modeled_module(
         "#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::implicit_clone, clippy::unnecessary_cast, clippy::redundant_clone, clippy::zero_sized_map_values)]"
     );
     pushln!(&mut out);
-    pushln!(
-        &mut out,
-        "pub fn schema() -> meerkat_machine_schema::MachineSchema {{"
-    );
-    pushln!(&mut out, "    meerkat_machine_schema::{catalog_fn}()");
-    pushln!(&mut out, "}}");
+    if let Some(digest) = source.metadata_digest() {
+        pushln!(
+            &mut out,
+            "/// SHA-256 of the versioned record metadata used for this projection."
+        );
+        pushln!(
+            &mut out,
+            "pub const TYPED_RECORDS_METADATA_SHA256: &str = {digest:?};"
+        );
+    } else {
+        pushln!(
+            &mut out,
+            "pub fn schema() -> meerkat_machine_schema::MachineSchema {{"
+        );
+        pushln!(&mut out, "    meerkat_machine_schema::{catalog_fn}()");
+        pushln!(&mut out, "}}");
+    }
     pushln!(&mut out);
 
     let named_type_aliases = collect_machine_named_types(schema);
@@ -3143,6 +3207,17 @@ fn rust_initial_value_expr(expr: &Expr, ty: &TypeRef) -> String {
 
 #[cfg(not(test))]
 pub fn render_generated_kernel_mod(schemas: &[MachineSchema]) -> String {
+    render_generated_kernel_mod_inner(schemas, false)
+}
+
+/// Include the explicit opt-in Meerkat record projection beside legacy modules.
+#[cfg(not(test))]
+pub fn render_generated_kernel_mod_with_typed(schemas: &[MachineSchema]) -> String {
+    render_generated_kernel_mod_inner(schemas, true)
+}
+
+#[cfg(not(test))]
+fn render_generated_kernel_mod_inner(schemas: &[MachineSchema], typed: bool) -> String {
     let mut out = String::new();
     pushln!(
         &mut out,
@@ -3155,6 +3230,10 @@ pub fn render_generated_kernel_mod(schemas: &[MachineSchema]) -> String {
     module_slugs.sort();
     for slug in module_slugs {
         pushln!(&mut out, "pub mod {slug};");
+        if typed && slug == "meerkat" {
+            pushln!(&mut out, "#[cfg(feature = \"typed-records\")]");
+            pushln!(&mut out, "pub mod meerkat_typed;");
+        }
     }
     out
 }

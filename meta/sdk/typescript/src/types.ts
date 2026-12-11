@@ -5043,6 +5043,67 @@ function parseIdentityViewParts(d: Record<string, unknown>): {
   };
 }
 
+/**
+ * One member of the roster as the Console lists it
+ * (`meta/console/list_identities`). `sessionId` is the member's current
+ * durable binding, which makes the listing the identity to session map.
+ *
+ * `labels` are display data, as the Console shows them. Under `role` it
+ * lists the member's role in its mob (the name of its profile), whatever
+ * label named `role` the member carries; an agent with no live member is
+ * listed with its profile there, unless its declared labels name a role.
+ * No label is instruction authority: a member's instructions come from the
+ * mob definition the runtime was started with and the projected roster.
+ */
+export interface ConsoleIdentityRecord {
+  readonly identity: string;
+  readonly displayName: string;
+  /** The key of the runtime that holds the member. */
+  readonly runtimeKey: string;
+  /** The member's runtime id there, the `agentRuntimeId` of its status. */
+  readonly runtimeMemberId: string;
+  /** `addressable`, `hidden`, `retired_readable` or `unreachable`. */
+  readonly visibility: string;
+  readonly addressable: boolean;
+  /** The member's health as the gateway words it (`ready`, for one). */
+  readonly health: string;
+  /** The member's current session; `null` when it has none. */
+  readonly sessionId: string | null;
+  /** The members it is wired to. */
+  readonly topologyPeers: readonly string[];
+  readonly labels: Readonly<Record<string, string>>;
+  /**
+   * Core's mob member id of the identity's last binding (Meta's comms-safe
+   * encoding of the identity), as on {@link IdentityStatus.memberId}; `null`
+   * when unknown, and for a raw runtime-alias record.
+   */
+  readonly memberId: string | null;
+}
+
+/**
+ * A record of `meta/console/list_identities`. A record that names no
+ * identity is refused: nothing could be addressed by it.
+ */
+export function parseConsoleIdentityRecord(raw: unknown): ConsoleIdentityRecord {
+  const d = asRecord(raw);
+  if (typeof d.identity !== "string") {
+    throw new ContractMismatchError("a Console identity record names no identity");
+  }
+  return {
+    identity: d.identity,
+    displayName: String(d.display_name ?? ""),
+    runtimeKey: String(d.runtime_key ?? ""),
+    runtimeMemberId: String(d.runtime_member_id ?? ""),
+    visibility: String(d.visibility ?? ""),
+    addressable: d.addressable === true,
+    health: String(d.health ?? ""),
+    sessionId: typeof d.session_id === "string" ? d.session_id : null,
+    topologyPeers: asStringArray(d.topology_peers),
+    labels: asStringRecord(d.labels),
+    memberId: typeof d.member_id === "string" ? d.member_id : null,
+  };
+}
+
 export function identityConvergenceToDict(
   convergence: IdentityConvergence,
 ): Record<string, unknown> {

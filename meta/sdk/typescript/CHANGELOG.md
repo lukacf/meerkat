@@ -73,6 +73,32 @@
     `AgentRecord.displayGroup` does.
   - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
     members, `display_group` and `clear_display_group`, with the same rule.
+- `rt.listIdentities()`: the roster as the Console lists it
+  (`meta/console/list_identities`), one `ConsoleIdentityRecord` per member.
+  Each record names the member's current session (`sessionId`), which makes
+  the listing the identity to session map. Beside it a record holds
+  `identity`, `displayName`, `memberId`, `runtimeKey`, `runtimeMemberId`,
+  `visibility`, `addressable`, `health`, `topologyPeers` and `labels`. The
+  Python SDK has the call as `list_identities()`; the TypeScript SDK had
+  none.
+  - The gateway serves the listing on its Console HTTP route alone, and the
+    call carries no token. So only a Console the host opened
+    (`consoleAuthRequired(false)`) answers it. A Console that requires a
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
+  - Before the gateway is started the call rejects with `NotConnectedError`.
+    An answer that is no JSON-RPC answer is a `TransportError`, as is a
+    route that cannot be reached. A record that names no identity is a
+    `ContractMismatchError`.
+  - `labels` are display data: under `role` the Console lists the member's
+    role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
+  - The listing is the host's whichever mob is named: the call is on the
+    runtime, not on a `MobHandle`.
+  - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.
 - `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
   handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
   `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,

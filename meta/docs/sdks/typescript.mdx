@@ -1023,6 +1023,51 @@ cross-mob delivery between gateways) or in tests that need a provider key.
 The methods for agents created at run time (meta/identity) need a 0.9.15
 gateway: upgrade the gateway before the SDKs that call them.
 
+## The roster as the Console lists it
+
+`rt.listIdentities()` reads every member of the roster in one call, as the
+Console lists it
+([`meta/console/list_identities`](/api/rpc#meta%2Fconsole%2Flist_identities)).
+Each `ConsoleIdentityRecord` names the member's current session, so the
+listing is the identity to session map:
+
+```typescript
+const roster = await rt.listIdentities();
+const sessionOf = new Map(roster.map((member) => [member.identity, member.sessionId]));
+```
+
+| Member | Meaning |
+|---|---|
+| `identity`, `displayName` | The member's name and its display name |
+| `sessionId` | Its current session; `null` when it has none |
+| `memberId` | Core's mob member id of its last binding, as on `IdentityStatus.memberId`; `null` when unknown |
+| `runtimeKey`, `runtimeMemberId` | The key of the runtime that holds the member, and the member's runtime id there (the `agentRuntimeId` of its status) |
+| `visibility`, `addressable` | `addressable`, `hidden`, `retired_readable` or `unreachable`, and whether the member can be addressed |
+| `health` | Its health as the gateway words it (`ready`, for one) |
+| `topologyPeers` | The members it is wired to |
+| `labels` | Its labels as the Console shows them |
+
+`labels` are display data. Under `role` the Console lists the member's role
+in its mob (the name of its profile), whatever label named `role` the member
+carries; an agent with no live member is listed with its profile there,
+unless its declared labels name a role. No label is instruction authority.
+
+The gateway serves the listing on its Console HTTP route alone, and the call
+carries no token. So only a Console the host opened
+(`consoleAuthRequired(false)`) answers it. A Console that requires a
+signed-in caller, which is the default, refuses it, and the call rejects
+with the gateway's error: an `RpcError` with the code `-32600` and the data
+`kind` `unauthenticated`. Before the gateway is started the call rejects
+with `NotConnectedError`. An answer that is no JSON-RPC answer is a
+`TransportError`, as is a route that cannot be reached.
+
+The listing is a read model, and for a moment after a change it can lag. An
+answer can predate an agent created a moment before, or hold only that
+agent's member record: its name in place of its display name and of its
+runtime id, and no `memberId`. A caller that lists right after a create
+reads again until the record names its `memberId`. Call the listing once
+around a start or a reconcile, not inside build or tool callbacks.
+
 ## Realm MCP administration
 
 The stdio gateway lets its host administer the installation realm's own MCP
@@ -1934,8 +1979,8 @@ sent. The handle of the launch's own mob reads it before one call only, a
 `queryEvents` whose query names a mob, and refuses that query without it:
 such a gateway would answer the query without an error and for its own mob.
 
-`rt.jobs`, `rt.monitors` and the realm MCP calls are the host's whichever mob
-is named; they stay on the runtime.
+`rt.jobs`, `rt.monitors`, the realm MCP calls and `rt.listIdentities()` are
+the host's whichever mob is named; they stay on the runtime.
 
 **Providers under a host with more than one mob.** The three callbacks that
 build a member name the member's mob: `customizeBuild`'s

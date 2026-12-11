@@ -60,6 +60,19 @@ class WireRunResult:
 
 
 @dataclass
+class WireSkillResolutionFailure:
+    """A skill a session's build asked for and left out."""
+    skill_key: Optional[dict[str, Any]] = None
+    reason: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class WireRunAnswer(WireRunResult):
+    """Run result and, beside it, the skills the session's build left out."""
+    skill_resolution_failures: Optional[list[WireSkillResolutionFailure]] = None
+
+
+@dataclass
 class WireToolResult:
     """Tool result transcript item."""
     tool_use_id: str = ''

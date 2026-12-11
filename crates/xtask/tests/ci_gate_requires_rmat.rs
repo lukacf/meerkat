@@ -1740,6 +1740,10 @@ if [ -n "${MEERKAT_GUARD_PERMUTATION_CONTROLS:-}" ]; then
     mkdir -p "$MEERKAT_GUARD_PERMUTATION_CONTROLS"
     printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PERMUTATION_CONTROLS/fixture.txt"
 fi
+if [ -n "${MEERKAT_DEAD_BINDING_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_DEAD_BINDING_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_DEAD_BINDING_CONTROLS/fixture.txt"
+fi
 if [ -n "$FAIL_CONTROL" ]; then
     case "$*" in *"$FAIL_CONTROL"*) exit 42 ;; esac
 fi
@@ -1797,6 +1801,11 @@ if failure and failure in line:
                         .expect("name")
                         .to_string_lossy()
                         .starts_with("meerkat-guard-permutation-controls.")
+                    || path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .starts_with("meerkat-dead-binding-controls.")
             })
             .collect::<std::collections::BTreeSet<_>>()
     };
@@ -1812,6 +1821,7 @@ if failure and failure in line:
             .env("TMPDIR", root)
             .env_remove("MEERKAT_GUARD_PREFIX_CONTROLS")
             .env_remove("MEERKAT_GUARD_PERMUTATION_CONTROLS")
+            .env_remove("MEERKAT_DEAD_BINDING_CONTROLS")
             .env("CALLS", &calls_path)
             .env("FAIL_CONTROL", fail_control)
             .env("FAIL_TLC", if fail_tlc { "1" } else { "0" })
@@ -1826,8 +1836,12 @@ if failure and failure in line:
         let after = roots();
         let retained = after.difference(&before).collect::<Vec<_>>();
         let expected_status = match fail_control {
-            "--lib guard_prefix_controls::" | "--lib guard_permutation_controls::" => Some(42),
-            "--suite guard-prefix" | "--suite guard-permutation" => Some(44),
+            "--lib guard_prefix_controls::"
+            | "--lib guard_permutation_controls::"
+            | "--lib guard_dead_binding_controls::" => Some(42),
+            "--suite guard-prefix" | "--suite guard-permutation" | "--suite dead-binding" => {
+                Some(44)
+            }
             _ => None,
         };
         if let Some(status) = expected_status {
@@ -1864,12 +1878,15 @@ if failure and failure in line:
         .expect("groups");
     let mut semantic_calls = 0;
     let mut structural_enum_calls = 0;
-    let mut operation_source_calls = 0;
     let mut guard_permutation_exports = 0;
     let mut guard_permutation_drivers = 0;
+    let mut dead_binding_exports = 0;
+    let mut dead_binding_drivers = 0;
     let mut guard_prefix_exports = 0;
     let mut guard_prefix_drivers = 0;
     let mut guard_prefix_parsers = 0;
+    let mut operation_source_calls = 0;
+    let mut session_llm_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1882,6 +1899,9 @@ if failure and failure in line:
     let mut live_token_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
+    let mut deep_handoff_calls = 0;
+    let mut deep_source_calls = 0;
+    let mut deep_overlay_calls = 0;
     let mut finite_approval_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
@@ -1904,11 +1924,6 @@ if failure and failure in line:
             .count();
         assert_eq!(structural_enums, usize::from(name == "session_document"));
         structural_enum_calls += structural_enums;
-        let operation_sources = calls
-            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
-            .count();
-        assert_eq!(operation_sources, usize::from(name == "session_document"));
-        operation_source_calls += operation_sources;
         let guard_exports = calls.matches("--lib guard_prefix_controls::").count();
         let guard_drivers = calls
             .matches("python verify-exclusivity-guard-prefix.py --suite guard-prefix ")
@@ -1934,6 +1949,13 @@ if failure and failure in line:
         );
         guard_permutation_exports += permutation_exports;
         guard_permutation_drivers += permutation_drivers;
+        let dead_exports = calls.matches("--lib guard_dead_binding_controls::").count();
+        let dead_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite dead-binding ")
+            .count();
+        assert_eq!((dead_exports, dead_drivers), (expected, expected));
+        dead_binding_exports += dead_exports;
+        dead_binding_drivers += dead_drivers;
         if name == "workgraph" {
             let chain = [
                 "--lib workgraph_claim_witness_tlc_controls",
@@ -1942,6 +1964,29 @@ if failure and failure in line:
                 "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
                 "--lib guard_permutation_controls::",
                 "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+                "--lib guard_dead_binding_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite dead-binding ",
+            ];
+            let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
+            assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        let operation_sources = calls
+            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count();
+        assert_eq!(operation_sources, usize::from(name == "session_document"));
+        operation_source_calls += operation_sources;
+        let session_llms = calls
+            .matches("--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls")
+            .count();
+        assert_eq!(session_llms, usize::from(name == "session_document"));
+        session_llm_calls += session_llms;
+        if name == "session_document" {
+            let chain = [
+                "--test artifacts_semantic_model exclusivity_",
+                "--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure",
+                "--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure",
+                "--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls",
+                "--lib exclusivity_tlc_oom_is_a_visible_failure",
             ];
             let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
             assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
@@ -2002,6 +2047,21 @@ if failure and failure in line:
         let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
         assert_eq!(handoffs, usize::from(name == "meerkat"));
         handoff_calls += handoffs;
+        let deep_handoffs = calls
+            .matches("--lib deep_handoff_domain_tlc_controls")
+            .count();
+        assert_eq!(deep_handoffs, usize::from(name == "meerkat"));
+        deep_handoff_calls += deep_handoffs;
+        let deep_sources = calls
+            .matches("--lib deep_operation_source_tlc_controls")
+            .count();
+        assert_eq!(deep_sources, usize::from(name == "meerkat"));
+        deep_source_calls += deep_sources;
+        let deep_overlays = calls
+            .matches("--lib deep_peer_overlay_tlc_controls")
+            .count();
+        assert_eq!(deep_overlays, usize::from(name == "meerkat"));
+        deep_overlay_calls += deep_overlays;
         let finite_approvals = calls
             .matches("--lib finite_switch_approval_tlc_controls")
             .count();
@@ -2039,7 +2099,6 @@ if failure and failure in line:
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
     assert_eq!(structural_enum_calls, 1);
-    assert_eq!(operation_source_calls, 1);
     assert_eq!(
         (
             guard_prefix_exports,
@@ -2052,26 +2111,40 @@ if failure and failure in line:
         (guard_permutation_exports, guard_permutation_drivers),
         (1, 1)
     );
+    assert_eq!((dead_binding_exports, dead_binding_drivers), (1, 1));
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 19);
+    assert_eq!(all.matches("nextest run").count(), 24);
     for marker in [
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
         "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
         "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+        "--lib guard_dead_binding_controls::",
+        "python verify-exclusivity-guard-prefix.py --suite dead-binding ",
     ] {
         assert_eq!(all.matches(marker).count(), 1, "no-group control {marker}");
     }
     assert_eq!(
         all.matches("python verify-exclusivity-guard-prefix.py ")
             .count(),
-        2
+        3
     );
     assert_eq!(
         all.matches("python test_exclusivity_guard_prefix.py ")
             .count(),
         1
+    );
+    assert_eq!(operation_source_calls, 1);
+    assert_eq!(session_llm_calls, 1);
+    assert_eq!(
+        all.matches("--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls")
+            .count(),
+        1
+    );
+    assert_eq!(
+        (deep_handoff_calls, deep_source_calls, deep_overlay_calls),
+        (1, 1, 1)
     );
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
@@ -2081,6 +2154,9 @@ if failure and failure in line:
     run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
+    run("meerkat", "deep_handoff_domain_tlc_controls", false);
+    run("meerkat", "deep_operation_source_tlc_controls", false);
+    run("meerkat", "deep_peer_overlay_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);
@@ -2092,35 +2168,71 @@ if failure and failure in line:
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "test_exclusivity_guard_prefix.py", false);
     assert!(!failed.contains("--lib guard_prefix_controls::"));
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--lib guard_prefix_controls::", false);
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--suite guard-prefix", false);
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--lib guard_permutation_controls::", false);
     assert!(failed.contains("--suite guard-prefix"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--suite guard-permutation", false);
     assert!(failed.contains("--lib guard_permutation_controls::"));
     assert!(failed.contains("--suite guard-prefix"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
+    let failed = run("workgraph", "--lib guard_dead_binding_controls::", false);
+    assert!(failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--suite dead-binding"));
+    let failed = run("workgraph", "--suite dead-binding", false);
+    assert!(failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(failed.contains("--suite guard-permutation"));
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
-    assert!(!failed.contains("structural_enum_domains"));
     assert!(!failed.contains("operation_source_domains"));
+    assert!(!failed.contains("structural_enum_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
     assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
-    let failed = run("session_document", "operation_source_domains", false);
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    let failed = run(
+        "session_document",
+        "operation_source_domains_validate_complete_records_and_reject_field_erasure",
+        false,
+    );
+    assert!(!failed.contains("session_llm_generated_helpers_and_malformed_shape_controls"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     assert!(!failed.contains("--lib guard_prefix_controls::"));
+    let failed = run(
+        "session_document",
+        "session_llm_generated_helpers_and_malformed_shape_controls",
+        false,
+    );
+    assert_eq!(
+        failed
+            .matches("operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count(),
+        1
+    );
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
         "session_document",
         "exclusivity_tlc_oom_is_a_visible_failure",

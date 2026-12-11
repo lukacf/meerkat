@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
+import { loadNonRustReaders, WHOLE_CHECKOUT } from "./ci-non-rust-readers.mjs";
 import { testFeaturesOf } from "./ci-products.mjs";
 import { namesRepoScripts } from "./rust-source-text.mjs";
 import { testSourcePaths as sharedTestSourcePaths } from "./rust-test-selector.mjs";
@@ -156,6 +157,20 @@ const resolvedDependencyPackageIds = new Map(
   (metadata.resolve?.nodes ?? []).map((node) => [
     node.id,
     new Set((node.deps ?? []).map((dep) => dep.pkg)),
+  ]),
+);
+// The same, for the dependencies a library or binary gets: those Cargo's
+// default resolve links as normal dependencies. A dependency that is optional
+// for the library and also a dev-dependency is in the set above (through its
+// dev edge) but not in this one.
+const resolvedNormalDependencyPackageIds = new Map(
+  (metadata.resolve?.nodes ?? []).map((node) => [
+    node.id,
+    new Set(
+      (node.deps ?? [])
+        .filter((dep) => (dep.dep_kinds ?? [{ kind: null }]).some((kind) => (kind.kind ?? null) === null))
+        .map((dep) => dep.pkg),
+    ),
   ]),
 );
 
@@ -606,13 +621,17 @@ function externalCrateLabel(dep) {
   return `@${repository}//:${pkg.name}-${pkg.version}`;
 }
 
+// `forTest` says which `all_crate_deps` the target takes: a test takes the
+// normal and the dev dependencies, a library or binary the normal ones only.
 function optionalExternalDeps(
   pkg,
   features = requiredTargetFeatures.get(pkg.id) ?? new Set(),
+  forTest = false,
 ) {
   const labels = new Set();
   const alreadyResolved = resolvedFeatures.get(pkg.id) ?? new Set();
-  const alreadyResolvedDependencyIds = resolvedDependencyPackageIds.get(pkg.id) ?? new Set();
+  const alreadyResolvedDependencyIds =
+    (forTest ? resolvedDependencyPackageIds : resolvedNormalDependencyPackageIds).get(pkg.id) ?? new Set();
   for (const feature of features) {
     if (alreadyResolved.has(feature)) continue;
     for (const expansion of pkg.features?.[feature] ?? []) {
@@ -620,10 +639,13 @@ function optionalExternalDeps(
       if (!depName) continue;
       const dep = pkg.dependencies.find((candidate) => candidate.name === depName && candidate.source !== null);
       const externalPkg = dep ? externalCratePackage(dep) : null;
-      // `all_crate_deps` already owns every dependency in Cargo's default
-      // resolved graph, even when a second feature also expands to it. Add an
-      // explicit label only for a package absent from that graph; otherwise
-      // the same label appears twice once the second feature is selected.
+      // The target's `all_crate_deps` already owns every dependency Cargo's
+      // default resolve gives a target of its kind, even when a second
+      // feature also expands to it. Add an explicit label only for a package
+      // absent from that set; otherwise the same label appears twice once
+      // the second feature is selected. A package the default resolve links
+      // as a dev-dependency only is absent for a library and present for a
+      // test.
       if (!dep || !externalPkg || alreadyResolvedDependencyIds.has(externalPkg.id)) continue;
       const label = externalCrateLabel(dep);
       if (label) labels.add(label);
@@ -788,10 +810,51 @@ while (agentFactoryConsumerDependencyStack.length) {
   agentFactoryConsumerDependencyStack.push(...localNormalDependencyPackages(pkg));
 }
 
+// A test links one copy of every crate. The tests of a package that links
+// the agent factory variants reach its local dev-dependencies too, and what
+// those build on: a dev-dependency left on its public label would bring the
+// public meerkat-core with it, next to the variant the test already links
+// (meerkat-mob's tests and meerkat-store-conformance: "multiple different
+// versions of crate `meerkat_core`"). Such a dev-dependency gets a variant
+// when it builds on a crate that has one.
+const agentFactoryTestDevDependencyKeys = new Set();
+{
+  const variantBaseKeys = new Set([
+    ...agentFactoryGraphKeys,
+    ...agentFactoryConsumerDependencyKeys,
+  ]);
+  const buildsOnVariant = (pkg, seen = new Set()) => {
+    const key = packageKey(pkg);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return localNormalDependencyPackages(pkg).some((dep) =>
+      variantBaseKeys.has(packageKey(dep)) || buildsOnVariant(dep, seen)
+    );
+  };
+  const stack = [];
+  for (const pkg of localPackages.values()) {
+    if (!agentFactoryTestConsumerKeys.has(packageKey(pkg))) continue;
+    for (const dep of pkg.dependencies) {
+      if (dep.source !== null || dep.kind !== "dev") continue;
+      const local = byName.get(dep.name);
+      if (local) stack.push(local);
+    }
+  }
+  while (stack.length) {
+    const pkg = stack.pop();
+    const key = packageKey(pkg);
+    if (agentFactoryTestDevDependencyKeys.has(key)) continue;
+    if (!buildsOnVariant(pkg)) continue;
+    agentFactoryTestDevDependencyKeys.add(key);
+    stack.push(...localNormalDependencyPackages(pkg));
+  }
+}
+
 const agentFactoryVariantKeys = new Set([
   ...agentFactoryGraphKeys,
   ...agentFactoryConsumerDependencyKeys,
   ...agentFactoryDevTestConsumerKeys,
+  ...agentFactoryTestDevDependencyKeys,
 ]);
 
 function shouldGenerateAgentFactoryVariantForKey(key) {
@@ -854,6 +917,7 @@ const agentFactoryFacadeVariantAliasVisibility = listExpr(
     ...agentFactoryConsumerKeys,
     ...agentFactoryConsumerDependencyKeys,
     ...agentFactoryTestConsumerKeys,
+    ...agentFactoryTestDevDependencyKeys,
   ])]
     .filter((key) => key !== ".")
     .map((key) => `//${packageDirForKey(key)}:__pkg__`)
@@ -1192,6 +1256,13 @@ function workspaceDataLabels(target, source = targetScanSource(target)) {
   if (source.includes('"clippy.toml"')) {
     labels.add("//:clippy_config");
   }
+  // ci/ holds the product list, the release-candidate declaration and the CI
+  // tables. The readers inventory's guard does not scan for it (ROOT_DIRS of
+  // scripts/ci-non-rust-readers-guard.mjs has no "ci"), so a test that names
+  // a path under it is found here.
+  if (source.includes('"ci/')) {
+    labels.add(rootReaderDirLabel("ci/"));
+  }
   if (source.includes("tools/buildbuddy/")) {
     labels.add("//tools/buildbuddy:lane_scripts");
   }
@@ -1437,6 +1508,91 @@ function compileData(target, packageRoot, includeTests) {
   };
 }
 
+// Repository files a test reads at run time, by the readers inventory
+// (scripts/ci-non-rust-readers.json; scripts/ci-non-rust-readers-guard.mjs
+// regenerates it from the sources and fails on any difference). The scans of
+// workspaceDataLabels and needsPackageRunfiles find a test's runfiles by
+// needles in its source text, and a test that spells a path another way gets
+// no runfile: tests written while no Bazel lane ran read ci/products.json,
+// .github/actions/**, another crate's sources and artifacts/schemas without
+// one. The inventory names every repository path a Rust target reads outside
+// its own crate, so a test target takes the labels of its rows as well.
+const nonRustReaderPaths = new Map();
+for (const entry of loadNonRustReaders().entries) {
+  // A `package` row of a library is a read of its shipped code (a document
+  // an include macro compiles in, which compileData() carries, or a path a
+  // command walks when run for real); its unit tests read the `target` rows.
+  if (entry.target === "lib" && entry.scope !== "target") continue;
+  const key = `${entry.package}\u0000${entry.target}`;
+  if (!nonRustReaderPaths.has(key)) nonRustReaderPaths.set(key, new Set());
+  nonRustReaderPaths.get(key).add(entry.path);
+}
+
+// Bazel packages that are no workspace member and still own files a test
+// reads: the label that carries each of their files.
+const nonMemberPackageFileLabels = new Map([
+  ["tools/buildbuddy", (file) => (file === "BUILD.bazel" ? "//tools/buildbuddy:build_file" : "//tools/buildbuddy:lane_scripts")],
+]);
+
+// Directories of the root package that a test reads whole: the root BUILD
+// declares one filegroup for each (writeRootBuild).
+const rootReaderDirs = new Map();
+function rootReaderDirLabel(dir) {
+  let name = rootReaderDirs.get(dir);
+  if (!name) {
+    name = `reader_dir_${dir.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "")}`;
+    if ([...rootReaderDirs.values()].includes(name)) {
+      throw new Error(`two reader directories map to the filegroup name ${name}; one is ${dir}`);
+    }
+    rootReaderDirs.set(dir, name);
+  }
+  return `//:${name}`;
+}
+
+// The data labels of a target's inventory rows. `targetKey` is the
+// inventory's target name: `test:NAME` for an integration test, `lib` for
+// the unit tests of the library.
+function readerDataLabels(pkg, targetKey) {
+  const labels = new Set();
+  for (const path of nonRustReaderPaths.get(`${pkg.name}\u0000${targetKey}`) ?? []) {
+    if (path === WHOLE_CHECKOUT) {
+      labels.add("//:workspace_runfiles");
+      continue;
+    }
+    const isDirectory = path.endsWith("/");
+    const absolute = resolve(root, path);
+    // A row whose path is gone names nothing to read; the guard fails on it.
+    if (!existsSync(absolute)) continue;
+    const bazelPackage = bazelPackageDirOwning(isDirectory ? resolve(absolute, "_") : absolute);
+    if (bazelPackage === root) {
+      if (isDirectory) {
+        labels.add(rootReaderDirLabel(path));
+      } else {
+        rootIncludedFiles.add(path);
+        labels.add(`//:${path}`);
+      }
+      continue;
+    }
+    const bazelPackageDir = relative(root, bazelPackage).replaceAll("\\", "/");
+    const file = isDirectory ? "" : relative(bazelPackage, absolute).replaceAll("\\", "/");
+    const nonMember = nonMemberPackageFileLabels.get(bazelPackageDir);
+    if (nonMember) {
+      labels.add(nonMember(file));
+    } else if (memberPackageDirs.has(bazelPackageDir)) {
+      labels.add(
+        file === "BUILD.bazel" || file === "BUILD"
+          ? `//${bazelPackageDir}:build_file`
+          : `//${bazelPackageDir}:package_runfiles`,
+      );
+    } else {
+      throw new Error(
+        `${pkg.name} ${targetKey} reads ${path}, owned by Bazel package //${bazelPackageDir}, which has no label for it; add one to nonMemberPackageFileLabels`,
+      );
+    }
+  }
+  return [...labels].sort();
+}
+
 // The `live` tag marks tests that need a real provider (keys, network). Every
 // Bazel CI lane filters it out; the live lanes name their targets
 // explicitly. It is an explicit opt-in: a test is live when it requires the
@@ -1508,6 +1664,14 @@ function testTagsFromName(pkg, target) {
 // the cargo-equivalent lanes run Cargo in the workspace copy, and Cargo reads
 // every workspace member (a member glob such as meta/crates/* that matches
 // nothing fails the whole workspace).
+// The directories of the workspace's member packages: each is a Bazel
+// package that declares `package_runfiles` and `build_file`.
+const memberPackageDirs = new Set(
+  [...localPackages.values(), ...inTreePathPackages, ...productPackages]
+    .map((pkg) => relative(root, packageDir(pkg)).replaceAll("\\", "/"))
+    .filter((dir) => dir !== ""),
+);
+
 const packageRunfileLabels = [
   ...new Set(
     [...localPackages.values(), ...inTreePathPackages, ...productPackages]
@@ -1617,11 +1781,22 @@ function workspaceLintRustcFlags() {
 // single-threaded is the nearest libtest equivalent of that isolation; the
 // binaries still run in parallel with each other on the executors.
 const SINGLE_THREADED_TEST_ENV = [`        "RUST_TEST_THREADS": "1",`];
-// Unit binaries with hundreds of tokio tests, measured serially.
+// The test-thread stack: the workspace floor of .cargo/config.toml
+// (RUST_MIN_STACK), and more for the unit tests of a package whose feature
+// union here needs it. The facade's union carries the GPT Live features, and
+// 22 of its GPT Live tests overflow 8 MiB in a debug build and pass at
+// 32 MiB: GPT_LIVE_TEST_STACK of scripts/ci-cargo-lanes.mjs, under which the
+// Cargo suites that compile those features run (and `make test-all`).
+const WORKSPACE_TEST_STACK_BYTES = 8 * 1024 * 1024;
+const UNIT_TEST_STACK_BYTES = new Map([["meerkat", 32 * 1024 * 1024]]);
+// Unit binaries with hundreds of tokio tests, measured serially, and
+// meerkat-machine-codegen's, whose tests render whole TLA models one after
+// another (612 s on an n2d-standard-64 executor on 2026-12-07).
 const LARGE_UNIT_TEST_PACKAGES = new Set([
   "meerkat",
   "meerkat-core",
   "meerkat-live",
+  "meerkat-machine-codegen",
   "meerkat-mcp-server",
   "meerkat-mob",
   "meerkat-mob-mcp",
@@ -1630,6 +1805,56 @@ const LARGE_UNIT_TEST_PACKAGES = new Set([
   "meerkat-runtime",
   "xtask",
 ]);
+// The time budgets of the single-threaded native tests. A size's own timeout
+// ("medium" 300 s, "large" 900 s) fitted smaller binaries. On 2026-12-07, on
+// n2d-standard-64 executors, seven targets ran past it: the unit tests of
+// meerkat-runtime (3,880 tests; 874 s on a 192-core host) and of meerkat-mob
+// and the facade's policy canary past 900 s, and meerkat's job_composition,
+// meerkat-mob-mcp's delegate_owns_its_wait (393 s), meerkat-machine-codegen's
+// unit tests and its render_contracts past 300 s; the unit tests of meerkat
+// and xtask took 754 s and 743 s. A timeout only bounds a hang, and a budget
+// that a test outgrows by a few rows fails the lane for no defect. So a fast
+// test takes the timeout one class above its size, and the large unit
+// binaries, with the tests named where their size is set, the class above
+// that; the size stays the test's resource class.
+const FAST_TEST_TIMEOUT = "long";
+const LARGE_TEST_TIMEOUT = "eternal";
+
+// Shards of the test targets that run for minutes on their one test thread.
+// A shard is a run of the same binary over every Nth test of its listing
+// (tools/bazel/test_launcher.sh), on an executor of its own, so the target's
+// wall time is its slowest shard's and no test runs twice. The counts aim at
+// shards of three to five minutes from each target's whole time on
+// n2d-standard-64 executors on 2026-12-07 (seconds, the sum of its shards):
+// unit tests of meerkat-mob 1,892 (5,337 tests), meerkat-runtime 1,483
+// (3,880), meerkat 755, xtask 730, meerkat-machine-codegen 602, meerkat-rpc
+// 409, meerkat-mob-mcp 295; the facade's policy canary 1,038 (two of its
+// three nested Cargo builds take 480 each, and neighbours in the listing go
+// to different shards) and job_composition 684; meerkat-machine-codegen's
+// render_contracts 607; meerkat-mob-mcp's delegate_owns_its_wait 394;
+// meerkat-mob's long_run_conformance 396 (nine tests); xtask's
+// machines_contracts 700, measured beside the TLC rows. Every count is a
+// prime: families of tests named alike repeat with a period, and six shards
+// gathered the slow member of meerkat-runtime's families of three on two of
+// them (526 s and 429 s against 84 s). A target that one test dominates
+// gains nothing from shards and has none (xtask's rmat_strict, 391 s).
+const UNIT_TEST_SHARDS = new Map([
+  ["meerkat", 5],
+  ["meerkat-machine-codegen", 5],
+  ["meerkat-mob", 7],
+  ["meerkat-mob-mcp", 2],
+  ["meerkat-rpc", 3],
+  ["meerkat-runtime", 7],
+  ["xtask", 5],
+]);
+const INTEGRATION_TEST_SHARDS = new Map([
+  ["meerkat:agent_builder_policy_canary", 5],
+  ["meerkat:job_composition", 5],
+  ["meerkat-machine-codegen:render_contracts", 5],
+  ["meerkat-mob:long_run_conformance", 3],
+  ["meerkat-mob-mcp:delegate_owns_its_wait", 2],
+  ["xtask:machines_contracts", 5],
+]);
 
 // Modules of a unit test binary that run as a test target of their own, on
 // that same binary (no second compile): the unit target skips them, so each
@@ -1637,6 +1862,13 @@ const LARGE_UNIT_TEST_PACKAGES = new Set([
 // time, their store fence gaps and dispatch waits at the host store
 // contract's floors, so with the rest of the facade's unit tests run
 // single-threaded they would leave the unit target too little of its 900 s.
+// meerkat-mob's failed-cleanup rows need a process of their own for another
+// reason: they find the spawn they hold back in a registry of the whole
+// process (SPAWN_PROVISIONED_COMPLETIONS_HELD), which holds the sessions of
+// every earlier test of the binary too. nextest gives each test a process;
+// after the other unit tests, in one process, the cancelled-respawn row took
+// an earlier test's session for its own and failed ("a Stop whose pending
+// spawn cleanup did not settle does not answer Ok", 2026-12-07).
 // `filter` is the libtest filter both targets pass: the module's path.
 const UNIT_TEST_MODULE_TARGETS = new Map([
   [
@@ -1645,6 +1877,15 @@ const UNIT_TEST_MODULE_TARGETS = new Map([
       {
         name: "meerkat_host_store_fence_unit_test",
         filter: "service_factory::host_store_fence_tests::",
+      },
+    ],
+  ],
+  [
+    "meerkat-mob",
+    [
+      {
+        name: "meerkat_mob_failed_cleanup_unit_test",
+        filter: "runtime::tests::member_wake_rows::socket_listener_rows::failed_cleanup_rows::",
       },
     ],
   ],
@@ -1805,8 +2046,9 @@ function writeRootBuild(fastTestLabels, e2eSystemTestLabels, surfaceFeatureMatri
     ``,
     ...(rootIncludedFiles.size
       ? [
-          `# Root-package files that crates embed through include macros; see`,
-          `# compileData() in scripts/generate-bazel-rust-builds.mjs.`,
+          `# Root-package files that crates embed through include macros (see`,
+          `# compileData() in scripts/generate-bazel-rust-builds.mjs) or that a`,
+          `# test reads (readerDataLabels(), from scripts/ci-non-rust-readers.json).`,
           `exports_files(`,
           `    [`,
           ...[...rootIncludedFiles].sort().map((file) => `        ${q(file)},`),
@@ -1814,6 +2056,34 @@ function writeRootBuild(fastTestLabels, e2eSystemTestLabels, surfaceFeatureMatri
           `    visibility = ["//visibility:public"],`,
           `)`,
           ``,
+        ]
+      : []),
+    ...(rootReaderDirs.size
+      ? [
+          `# Directories of the root package that a test reads whole, by the`,
+          `# readers inventory (scripts/ci-non-rust-readers.json).`,
+          ...[...rootReaderDirs].sort(([a], [b]) => a.localeCompare(b)).flatMap(([dir, name]) => [
+            `filegroup(`,
+            `    name = ${q(name)},`,
+            `    srcs = glob(`,
+            `        [${q(`${dir}**`)}],`,
+            `        exclude = [`,
+            `            "**/node_modules/**",`,
+            `            "**/*.log",`,
+            `            "**/secrets.env",`,
+            `            "**/*credential*.json",`,
+            `            "**/*credentials*.json",`,
+            `            "**/*service-account*.json",`,
+            `            "**/*service_account*.json",`,
+            `            "**/BUILD",`,
+            `            "**/BUILD.bazel",`,
+            `        ],`,
+            `        allow_empty = True,`,
+            `    ),`,
+            `    visibility = ["//visibility:public"],`,
+            `)`,
+            ``,
+          ]),
         ]
       : []),
     `filegroup(`,
@@ -2284,7 +2554,7 @@ for (const pkg of localPackages.values()) {
       : rule === "rust_binary" || rule === "rust_proc_macro"
       ? productionCrateFeaturesExpr(key, targetCrateFeatures, productionCrateFeaturesFor(key, pkg))
       : listExpr(targetCrateFeatures);
-    const optionalExternal = optionalExternalDeps(pkg, targetCrateFeatures);
+    const optionalExternal = optionalExternalDeps(pkg, targetCrateFeatures, isTest);
     const selfLibraryLabel = packageLabel(pkg);
     // A binary links its own library and normal dependencies only: Cargo never
     // gives a bin target its package's dev-dependencies.
@@ -2447,7 +2717,7 @@ for (const pkg of localPackages.values()) {
       if (needsPackageRunfiles(target) || extraData.includes(currentPackageRunfiles) || usesTrybuild) {
         data.unshift(":package_runfiles");
       }
-      const env = [`        "RUST_MIN_STACK": "8388608",`, ...SINGLE_THREADED_TEST_ENV];
+      const env = [`        "RUST_MIN_STACK": "${WORKSPACE_TEST_STACK_BYTES}",`, ...SINGLE_THREADED_TEST_ENV];
       if (devDependsOnMcpTestServer(pkg)) {
         data.push(MCP_TEST_SERVER_BIN);
         env.push(`        "${MCP_TEST_SERVER_ENV}": "$(rootpath ${MCP_TEST_SERVER_BIN})",`);
@@ -2456,35 +2726,65 @@ for (const pkg of localPackages.values()) {
         attrs.splice(attrs.length - 1, 0, `    exec_properties = {"test.network": "external"},`);
       }
       attrs.splice(attrs.length - 1, 0, `    tags = ${listExpr([...new Set(tags)].sort())},`);
+      // The size (resource class, and a default timeout) and, where that
+      // default no longer fits, the timeout itself (FAST_TEST_TIMEOUT).
+      let testSize = null;
+      let testTimeout = null;
       if (key === "meerkat" && target.name === "agent_builder_policy_canary") {
-        attrs.splice(attrs.length - 1, 0, `    size = "large",`);
+        // The canary rows are cold nested Cargo builds of a downstream
+        // crate, one after another on the one test thread: 687 s on a
+        // 192-core host and past the 900 s of "large" on an n2d-standard-64
+        // executor (2026-12-07).
+        testSize = "large";
+        testTimeout = LARGE_TEST_TIMEOUT;
       } else if (key === "xtask" && target.name === "machines_contracts") {
         // Checks every machine and composition contract. Fresh remote runs
         // took 264-274s against the 300s "medium" budget and timed out at
         // 300s in the 2026-09-27 nightly; a release tag always runs it fresh
-        // (the version bump changes every rustc_env).
-        attrs.splice(attrs.length - 1, 0, `    size = "large",`);
-      } else if (key === "xtask" && (target.name === "rmat_strict" || target.name === "rmat_audit")) {
-        // Strict RMAT walks every workspace source through syn (and now
-        // resolves ownership anchors against a full workspace type index);
-        // the 60s "small" budget times out on remote executors.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // (the version bump changes every rustc_env). On 2026-12-07 it took
+        // 700 s on an n2d-standard-64 executor.
+        testSize = "large";
+        testTimeout = LARGE_TEST_TIMEOUT;
+      } else if (key === "xtask" && target.name === "rmat_strict") {
+        // Strict RMAT walks every workspace source through syn and resolves
+        // ownership anchors against a full workspace type index, in one
+        // test on one thread. It outgrew the 300s "medium" budget on the
+        // remote executors: 417 s on an n2d-standard-64 executor on
+        // 2026-12-07.
+        testSize = "large";
+      } else if (key === "xtask" && target.name === "rmat_audit") {
+        // Walks every workspace source through syn; the 60s "small" budget
+        // times out on remote executors.
+        testSize = "medium";
       } else if (key === "meerkat-mob" && target.name === "long_run_conformance") {
         // The long run, compacted long run and durable worker conformance
         // chapters run every row over a fresh store, a killed child process
         // and a restart per row: minutes per test, and nine tests.
-        attrs.splice(attrs.length - 1, 0, `    size = "enormous",`);
+        testSize = "enormous";
       } else if (key === "meerkat-machine-codegen" && target.name === "render_contracts") {
         // Renders the full canonical machine and composition catalog (the
         // mob seam model alone is ~100k TLA lines) once per contract, 36
         // times over: 52s on a 192-core host, past the 60s "small" budget on
-        // the remote executors.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // the remote executors. By 2026-12-07 it held 64 tests and took
+        // 574 s on an n2d-standard-64 executor.
+        testSize = "medium";
+        testTimeout = LARGE_TEST_TIMEOUT;
+      } else if (key === "meerkat" && target.name === "job_composition") {
+        // 103 rows of job ends, wake turns and archives on one test thread:
+        // 676 s on an n2d-standard-64 executor on 2026-12-07.
+        testSize = "medium";
+        testTimeout = LARGE_TEST_TIMEOUT;
       } else if (tags.includes("fast")) {
         // Single-threaded (see SINGLE_THREADED_TEST_ENV): the 60s "small"
-        // budget no longer fits a binary that used to spread over 30 cores.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // budget no longer fits a binary that used to spread over 30 cores,
+        // and "medium"'s own 300s no longer fits every one of them.
+        testSize = "medium";
+        testTimeout = FAST_TEST_TIMEOUT;
       }
+      if (testSize) attrs.splice(attrs.length - 1, 0, `    size = ${q(testSize)},`);
+      if (testTimeout) attrs.splice(attrs.length - 1, 0, `    timeout = ${q(testTimeout)},`);
+      const testShards = INTEGRATION_TEST_SHARDS.get(`${key}:${target.name}`);
+      if (testShards) attrs.splice(attrs.length - 1, 0, `    shard_count = ${testShards},`);
       if (usesTrybuild) {
         data.push("//:workspace_runfiles");
         data.push("@rules_rust//rust/toolchain:current_cargo_files");
@@ -2560,6 +2860,10 @@ for (const pkg of localPackages.values()) {
         if (readRustSource(target.src_path).includes("rev-parse")) {
           env.push(`        "WORKSPACE_ROOT": ".",`);
         }
+      }
+      // The repository files the readers inventory says this test reads.
+      for (const label of readerDataLabels(pkg, `test:${target.name}`)) {
+        data.push(label === currentPackageRunfiles ? ":package_runfiles" : label);
       }
       attrs.splice(attrs.length - 1, 0, `    data = ${listExpr([...new Set(data)])},`);
       if (env.length) {
@@ -2691,9 +2995,15 @@ for (const pkg of localPackages.values()) {
       const unitLocalDeps = shouldRewriteAgentFactoryDepsFor(key, true)
         ? rewriteAgentFactoryDeps(localDeps(pkg, false, true))
         : localDeps(pkg, false, true);
+      // The unit test takes the dev-dependencies too (externalNormalWithDev),
+      // so its explicit optional labels are the ones absent from that wider
+      // set; the library's own list would name a dev-dependency twice.
+      const unitOwnDeps = [
+        ...new Set([...targetDeps, ...optionalExternalDeps(pkg, targetCrateFeatures, true)]),
+      ].sort();
       const unitBaseDeps = shouldRewriteAgentFactoryDepsFor(key, true)
-        ? rewriteAgentFactoryDeps(depsWithOptionalExternal)
-        : depsWithOptionalExternal;
+        ? rewriteAgentFactoryDeps(unitOwnDeps)
+        : unitOwnDeps;
       const unitDeps = [
         ...new Set([
           ...unitBaseDeps,
@@ -2717,13 +3027,20 @@ for (const pkg of localPackages.values()) {
         ...workspaceDataLabels(target, crateScanSource(target, dir)).filter(
           (label) => label !== currentPackageRunfiles,
         ),
+        // The repository files the readers inventory says the library's own
+        // tests read.
+        ...readerDataLabels(pkg, "lib").filter((label) => label !== currentPackageRunfiles),
       ];
-      const unitEnv = [`        "RUST_MIN_STACK": "8388608",`, ...SINGLE_THREADED_TEST_ENV];
+      const unitEnv = [
+        `        "RUST_MIN_STACK": "${UNIT_TEST_STACK_BYTES.get(key) ?? WORKSPACE_TEST_STACK_BYTES}",`,
+        ...SINGLE_THREADED_TEST_ENV,
+      ];
       // Single-threaded, so the heavy binaries need the 900s budget: the
       // first real unit lane timed the facade and live crates out at 60s
       // while their tests hung behind sandbox failures, and mob/rpc/rest run
       // hundreds of tokio tests each.
       const unitSize = LARGE_UNIT_TEST_PACKAGES.has(key) ? "large" : "medium";
+      const unitTimeout = LARGE_UNIT_TEST_PACKAGES.has(key) ? LARGE_TEST_TIMEOUT : FAST_TEST_TIMEOUT;
       const unitFeatures = crateFeaturesFor(key, pkg);
       // WebRTC tests bind UDP sockets and run ICE over loopback; the unit
       // lane's default sandbox has no network at all, so they failed and the
@@ -2786,6 +3103,8 @@ for (const pkg of localPackages.values()) {
         `    rustc_env = {\n${unitRustcEnv.join("\n")}\n    },`,
         `    tags = ${listExpr(["fast", "unit"])},`,
         `    size = ${q(unitSize)},`,
+        `    timeout = ${q(unitTimeout)},`,
+        ...(UNIT_TEST_SHARDS.has(key) ? [`    shard_count = ${UNIT_TEST_SHARDS.get(key)},`] : []),
         ...(unitNeedsNetwork ? [`    exec_properties = {"test.network": "external"},`] : []),
         `    data = ${listExpr([...new Set(unitData)].sort())},`,
         `    env = {\n${unitEnv.join("\n")}\n    },`,
@@ -2815,14 +3134,23 @@ for (const pkg of localPackages.values()) {
       packageFastTests.push(`:${unitName}`);
       for (const spec of moduleTargets) {
         needsShellTestLoad = true;
+        // A module target runs the unit binary from a shell script, not as a
+        // rust_test, so it names the manifest directory itself, as rules_rust
+        // does in a rust_test's run environment: rows that read their
+        // crate's sources look them up under CARGO_MANIFEST_DIR.
+        const moduleEnv = [
+          ...unitEnv,
+          `        "CARGO_MANIFEST_DIR": ${q(relative(root, dir).replaceAll("\\", "/"))},`,
+        ];
         const moduleAttrs = [
           `    name = ${q(spec.name)},`,
           `    srcs = ${listExpr([UNIT_TEST_MODULE_RUNNER])},`,
           `    args = ${listExpr([`$(rootpath :${unitName})`, spec.filter])},`,
           `    tags = ${listExpr(["fast", "unit"])},`,
           `    size = ${q(unitSize)},`,
+          `    timeout = ${q(unitTimeout)},`,
           `    data = ${listExpr([`:${unitName}`, ...[...new Set(unitData)].sort()])},`,
-          `    env = {\n${unitEnv.join("\n")}\n    },`,
+          `    env = {\n${moduleEnv.join("\n")}\n    },`,
         ];
         rules.push(`sh_test(\n${moduleAttrs.join("\n")}\n)`);
         fastTestLabels.push(`//${relative(root, dir)}:${spec.name}`);
@@ -3023,10 +3351,19 @@ for (const pkg of localPackages.values()) {
     // BuildBuddy pool does not pack it with a heavy cargo-equivalent action,
     // and sizes TLC to that reservation (workers, heap) rather than to the
     // whole machine it may share.
+    // The sweep's per-run cap is nightly.yml's (machine-verify job,
+    // TLC_RUN_CAP_SECS), for the reason given there: SessionDocumentMachine's
+    // ci.cfg generates about 156 million states and does not fit the
+    // checker's default 900 s on every runner. With four workers it took
+    // 551 s on a 192-core host and was killed at 900 s on an n2d-standard-64
+    // executor (115.8 of 156.2 million states generated, beside three other
+    // runs of the sweep: about 1,215 s projected). A run that reaches the cap
+    // still fails as TLC INCOMPLETE.
     for (const [name, part, cpu, memory, tlcEnv] of [
       ["machine_verify_all_tlc_test", "machine-verify", "16", "48GB",
         `"TLC_WORKERS": "16",
-        "TLC_HEAP_BUDGET_MB": "40000",`],
+        "TLC_HEAP_BUDGET_MB": "40000",
+        "TLC_RUN_CAP_SECS": "1800",`],
       ["machine_verify_audits_a_tlc_test", "audits-a", "8", "24GB",
         `"TLC_WORKERS": "8",
         "JAVA_TOOL_OPTIONS": "-Xmx16g",`],

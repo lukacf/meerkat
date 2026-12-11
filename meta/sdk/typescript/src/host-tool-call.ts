@@ -1,6 +1,7 @@
 /**
- * The time limit of a host tool call, and what a handler is told when the
- * gateway cuts the call.
+ * One call of a host tool, as its handler sees it: the call's time limit,
+ * what the handler is told when the gateway cuts the call, and the call's
+ * dedupe key.
  *
  * A host tool is a tool the host application serves to its agents. When an
  * agent calls one, the gateway sends `callback/call_tool` and waits for the
@@ -34,6 +35,23 @@
  * A promise cannot be cancelled, so a handler that ignores the signal runs
  * on, and its late answer is dropped. A work that must outlast the limit is
  * a detached tool (`DetachedJobExecution`).
+ *
+ * A call an agent's run makes in a tool round carries its dedupe key
+ * ({@link HostToolCall.dedupeKey}). Delivery is at least once: a run that is
+ * resumed after a restart sends the calls of a round whose results were not
+ * committed again, as new requests under the same key. A tool whose effect
+ * must not happen twice deduplicates on the key:
+ *
+ * ```ts
+ * opts.registerTool("charge", async (args, _requester, call) => {
+ *   const key = call?.dedupeKey;
+ *   if (key !== undefined) {
+ *     const receipt = await receipts.find(key); // the host's own record
+ *     if (receipt !== undefined) return receipt; // this call, sent again
+ *   }
+ *   return chargeAndRecord(args, key);
+ * });
+ * ```
  */
 
 /** The reasons of a cut the stock gateway and this SDK name. */
@@ -90,6 +108,25 @@ export class HostToolCallCutError extends Error implements HostToolCallCut {
 }
 
 /**
+ * The dedupe key of one host tool call.
+ *
+ * The gateway sends it with a call that an agent's run made in a tool round:
+ * `runId` is the run, `round` the zero-based index of the round in the run,
+ * `callId` the call's id as the model gave it, and `callDigest` a digest of
+ * the tool's name and the call's arguments (64 lowercase hex characters). A
+ * run that is resumed after a restart sends the call again under the same
+ * key, so a tool whose effect must not happen twice deduplicates on all four
+ * members. On the wire the members are `run_id`, `round`, `call_id` and
+ * `call_digest`.
+ */
+export interface ToolCallDedupeKey {
+  readonly runId: string;
+  readonly round: number;
+  readonly callId: string;
+  readonly callDigest: string;
+}
+
+/**
  * One call of a host tool, a tool handler's optional third argument.
  *
  * `timeLimitMs` is what the call had left when the gateway sent it, in
@@ -98,16 +135,48 @@ export class HostToolCallCutError extends Error implements HostToolCallCut {
  * without one). `signal` aborts when the gateway (or this SDK's own
  * backstop) stopped waiting for the call; its reason is then a
  * {@link HostToolCallCutError}.
+ *
+ * `dedupeKey` is the call's {@link ToolCallDedupeKey}: the same for a call
+ * that a resumed run sends again. A call made outside a run's tool round has
+ * none, and neither has a call of a gateway that sends none (an older
+ * gateway).
  */
 export interface HostToolCall {
   readonly tool: string;
   readonly timeLimitMs: number | null;
   readonly signal: AbortSignal;
+  readonly dedupeKey?: ToolCallDedupeKey;
 }
 
 /** A positive whole number of milliseconds, or `null`. */
 export function parseMilliseconds(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Parse the `dedupe_key` of a `callback/call_tool` request. Unknown members
+ * are ignored; an absent value, or one that is not a complete key, is
+ * `undefined`: the key is advisory and never fails the call.
+ */
+export function parseToolCallDedupeKey(value: unknown): ToolCallDedupeKey | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const {
+    run_id: runId,
+    round,
+    call_id: callId,
+    call_digest: callDigest,
+  } = value as Record<string, unknown>;
+  if (
+    typeof runId !== "string" ||
+    typeof round !== "number" ||
+    !Number.isSafeInteger(round) ||
+    round < 0 ||
+    typeof callId !== "string" ||
+    typeof callDigest !== "string"
+  ) {
+    return undefined;
+  }
+  return { runId, round, callId, callDigest };
 }
 
 /**

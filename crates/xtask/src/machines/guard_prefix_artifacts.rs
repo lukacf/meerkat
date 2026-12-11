@@ -9,15 +9,22 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use meerkat_machine_codegen::render_machine_verification_artifacts;
+use meerkat_machine_codegen::MachineVerificationArtifacts;
+#[cfg(test)]
+use meerkat_machine_codegen::{
+    render_machine_verification_artifacts, render_typed_machine_artifacts,
+};
+#[cfg(test)]
 use meerkat_machine_schema::MachineSchema;
+use meerkat_machine_schema::TypedMachineSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::VerifyProfile;
-use crate::private_machine_codegen::{
-    CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission, render_machine_guard_prefix_admission,
-};
+use crate::private_machine_codegen::{CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission};
+
+#[cfg(test)]
+use crate::private_machine_codegen::render_machine_guard_prefix_admission;
 
 pub(super) const MANIFEST_NAME: &str = "exclusivity-optimized.sha256.json";
 const RECEIPT_NAME: &str = "guard-prefix-admission.json";
@@ -67,6 +74,8 @@ struct ProfileDigest {
     admitted_transitions: BTreeMap<String, Vec<String>>,
     domain_recipes: BTreeMap<String, String>,
     binding_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dead_bindings: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +83,8 @@ struct ProfileDigest {
 struct Manifest {
     version: u32,
     schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed_metadata_sha256: Option<String>,
     ci: ProfileDigest,
     deep: ProfileDigest,
 }
@@ -84,10 +95,54 @@ struct Candidate {
     digest: ProfileDigest,
 }
 
+/// Projection identity is explicit and stays attached through preparation and
+/// dispatch. A legacy schema is never upgraded through a machine-name lookup.
+#[derive(Clone, Copy)]
+enum Projection<'a> {
+    #[cfg(test)]
+    Legacy(&'a MachineSchema),
+    Typed(&'a TypedMachineSchema),
+}
+
+impl<'a> Projection<'a> {
+    fn machine(self) -> &'a str {
+        match self {
+            #[cfg(test)]
+            Self::Legacy(schema) => schema.machine.as_str(),
+            Self::Typed(schema) => schema.view().machine.as_str(),
+        }
+    }
+
+    fn metadata_digest(self) -> Result<Option<String>> {
+        match self {
+            #[cfg(test)]
+            Self::Legacy(_) => Ok(None),
+            Self::Typed(schema) => Ok(Some(schema.metadata_digest()?)),
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            #[cfg(test)]
+            Self::Legacy(_) => 1,
+            Self::Typed(_) => 2,
+        }
+    }
+
+    fn private(self) -> Result<CanonicalGuardPrefixInputs<'a>> {
+        match self {
+            #[cfg(test)]
+            Self::Legacy(schema) => Ok(CanonicalGuardPrefixInputs::new(schema)?),
+            Self::Typed(schema) => Ok(CanonicalGuardPrefixInputs::from_typed(schema)?),
+        }
+    }
+}
+
 fn sha256(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(test)]
 fn candidate(
     schema: &MachineSchema,
     profile: RequestedProfile,
@@ -99,6 +154,26 @@ fn candidate(
     Ok(candidate_from_admission(
         profile, model, incoming, config, admission,
     ))
+}
+
+fn projected_candidate(
+    projection: Projection<'_>,
+    profile: RequestedProfile,
+    model: &str,
+    incoming: &str,
+    config: &str,
+) -> Result<Candidate> {
+    match projection {
+        #[cfg(test)]
+        Projection::Legacy(schema) => candidate(schema, profile, model, incoming, config),
+        Projection::Typed(_) => Ok(candidate_from_admission(
+            profile,
+            model,
+            incoming,
+            config,
+            projection.private()?.admit(model, incoming, config)?,
+        )),
+    }
 }
 
 fn candidate_from_admission(
@@ -115,6 +190,7 @@ fn candidate_from_admission(
         admitted_transitions,
         domain_recipes,
         binding_orders,
+        dead_bindings,
     ) = match admission {
         Some(admission) => (
             admission.model,
@@ -123,11 +199,13 @@ fn candidate_from_admission(
             admission.transitions,
             admission.domain_recipes,
             admission.binding_orders,
+            admission.dead_bindings,
         ),
         None => (
             incoming.to_owned(),
             None,
             Disposition::Original,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -144,6 +222,7 @@ fn candidate_from_admission(
         admitted_transitions,
         domain_recipes,
         binding_orders,
+        dead_bindings,
     };
     Candidate { output, digest }
 }
@@ -162,9 +241,26 @@ fn ensure_deterministic(first: &Candidate, second: &Candidate) -> Result<()> {
 /// Each entry is generated twice with fresh compiler/resolver state. The public
 /// and private canonical renderings are compared once and shared only within
 /// this call; optimized output and proof are independently computed each time.
+#[cfg(test)]
 pub(super) fn render_manifest(schema: &MachineSchema) -> Result<String> {
-    let canonical = render_machine_verification_artifacts(schema)?;
-    let private = CanonicalGuardPrefixInputs::new(schema)?;
+    render_projected_manifest(
+        Projection::Legacy(schema),
+        &render_machine_verification_artifacts(schema)?,
+    )
+}
+
+pub(super) fn render_typed_manifest(
+    schema: &TypedMachineSchema,
+    canonical: &MachineVerificationArtifacts,
+) -> Result<String> {
+    render_projected_manifest(Projection::Typed(schema), canonical)
+}
+
+fn render_projected_manifest(
+    projection: Projection<'_>,
+    canonical: &MachineVerificationArtifacts,
+) -> Result<String> {
+    let private = projection.private()?;
     ensure!(
         private.matches(
             &canonical.model,
@@ -192,8 +288,9 @@ pub(super) fn render_manifest(schema: &MachineSchema) -> Result<String> {
         Ok(first.digest)
     };
     let manifest = Manifest {
-        version: 1,
-        schema: schema.machine.to_string(),
+        version: projection.version(),
+        schema: projection.machine().to_owned(),
+        typed_metadata_sha256: projection.metadata_digest()?,
         ci: render(RequestedProfile::Ci, &canonical.exclusivity_ci_cfg)?,
         deep: render(RequestedProfile::Deep, &canonical.exclusivity_deep_cfg)?,
     };
@@ -205,7 +302,7 @@ pub(super) fn render_manifest(schema: &MachineSchema) -> Result<String> {
 pub(super) struct PreparedInputs<'a> {
     directory: tempfile::TempDir,
     original_dir: PathBuf,
-    schema: &'a MachineSchema,
+    projection: Projection<'a>,
     profile: RequestedProfile,
     model: String,
     incoming: String,
@@ -226,7 +323,9 @@ impl PreparedInputs<'_> {
         )
         .context("decode committed guard-prefix digest manifest")?;
         ensure!(
-            manifest.version == 1 && manifest.schema == self.schema.machine.as_str(),
+            manifest.version == self.projection.version()
+                && manifest.schema == self.projection.machine()
+                && manifest.typed_metadata_sha256 == self.projection.metadata_digest()?,
             "guard-prefix manifest version/schema mismatch"
         );
         let expected = match self.profile {
@@ -238,8 +337,8 @@ impl PreparedInputs<'_> {
             "guard-prefix output or input drift for requested {:?} profile",
             self.profile
         );
-        let regenerated = candidate(
-            self.schema,
+        let regenerated = projected_candidate(
+            self.projection,
             self.profile,
             &self.model,
             &self.incoming,
@@ -335,6 +434,7 @@ pub(super) fn finish(prepared: Option<PreparedInputs<'_>>, capture: &mut super::
 /// Input/read/render/staging refusal retains the existing admission fallback.
 /// Once returned, committed drift, nondeterminism, and staged corruption MUST
 /// be verified outside that fallback, before dispatching any TLC child.
+#[cfg(test)]
 pub(super) fn prepare<'a>(
     original_dir: &Path,
     schema: &'a MachineSchema,
@@ -344,9 +444,38 @@ pub(super) fn prepare<'a>(
     prepare_in(original_dir, schema, profile, artifact_root.as_deref())
 }
 
+pub(super) fn prepare_typed<'a>(
+    original_dir: &Path,
+    schema: &'a TypedMachineSchema,
+    profile: VerifyProfile,
+) -> Result<Option<PreparedInputs<'a>>> {
+    let artifact_root = std::env::var_os("MEERKAT_GUARD_PREFIX_ARTIFACT_DIR").map(PathBuf::from);
+    prepare_projection_in(
+        original_dir,
+        Projection::Typed(schema),
+        profile,
+        artifact_root.as_deref(),
+    )
+}
+
+#[cfg(test)]
 fn prepare_in<'a>(
     original_dir: &Path,
     schema: &'a MachineSchema,
+    profile: VerifyProfile,
+    artifact_root: Option<&Path>,
+) -> Result<Option<PreparedInputs<'a>>> {
+    prepare_projection_in(
+        original_dir,
+        Projection::Legacy(schema),
+        profile,
+        artifact_root,
+    )
+}
+
+fn prepare_projection_in<'a>(
+    original_dir: &Path,
+    projection: Projection<'a>,
     profile: VerifyProfile,
     artifact_root: Option<&Path>,
 ) -> Result<Option<PreparedInputs<'a>>> {
@@ -354,19 +483,20 @@ fn prepare_in<'a>(
     let model = fs::read_to_string(original_dir.join("model.tla"))?;
     let incoming = fs::read_to_string(original_dir.join("exclusivity.tla"))?;
     let config = fs::read_to_string(original_dir.join(profile.config_name()))?;
-    let expected = candidate(schema, profile, &model, &incoming, &config)?;
+    let expected = projected_candidate(projection, profile, &model, &incoming, &config)?;
     if expected.digest.disposition == Disposition::Original {
         // Custom imports remain in the original directory. No manifest is
         // required for inputs for which no optimized output will be dispatched.
         eprintln!(
             "guard-prefix admission: {} uses original directory (unmatched inputs or no proved beneficial transition)",
-            schema.machine
+            projection.machine()
         );
         return Ok(None);
     }
     let decision = serde_json::json!({
         "version": 1,
-        "schema": schema.machine.as_str(),
+        "schema": projection.machine(),
+        "typed_metadata_sha256": projection.metadata_digest()?,
         "admission": "optimized",
         "reason": "canonical model, config and companion; total nonempty typed domain closure",
         "profile": expected.digest.admission_profile,
@@ -374,7 +504,8 @@ fn prepare_in<'a>(
         "admitted_transitions": expected.digest.admitted_transitions,
         "domain_recipes": expected.digest.domain_recipes,
         "binding_orders": expected.digest.binding_orders,
-        "evaluation_scope": "exhaustive safety Next; per-tuple guard and Checked argument order unchanged",
+        "dead_bindings": expected.digest.dead_bindings,
+        "evaluation_scope": "exhaustive safety Next; guard and Checked argument order unchanged; certified dead_bindings select one in-domain representative and preserve the generated TLA state/Checked relation and error presence, not tuple multiplicity or runtime emitted-effect payload equivalence",
         "diagnostic_order": "when distinct parameter tuples are invalid, their first reported diagnostic may differ",
         "digests": expected.digest,
     });
@@ -399,7 +530,7 @@ fn prepare_in<'a>(
     Ok(Some(PreparedInputs {
         directory,
         original_dir: original_dir.to_owned(),
-        schema,
+        projection,
         profile,
         model,
         incoming,
@@ -433,16 +564,90 @@ mod tests {
         directory
     }
 
+    fn write_typed_fixture(schema: &TypedMachineSchema) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("typed fixture");
+        let canonical = render_typed_machine_artifacts(schema).expect("typed canonical");
+        let manifest =
+            render_typed_manifest(schema, &canonical.verification).expect("typed manifest");
+        for (name, value) in [
+            ("model.tla", &canonical.verification.model),
+            ("exclusivity.tla", &canonical.verification.exclusivity_model),
+            (
+                "exclusivity-ci.cfg",
+                &canonical.verification.exclusivity_ci_cfg,
+            ),
+            (
+                "exclusivity-deep.cfg",
+                &canonical.verification.exclusivity_deep_cfg,
+            ),
+            (MANIFEST_NAME, &manifest),
+        ] {
+            fs::write(directory.path().join(name), value).expect("write typed fixture");
+        }
+        directory
+    }
+
+    #[test]
+    fn typed_manifest_binds_metadata_even_when_formal_bytes_overlap_legacy() {
+        let mut legacy = integrity_fixture();
+        // This fixture has no effects; remove inherited disposition entries too.
+        legacy.effect_dispositions.clear();
+        let typed = TypedMachineSchema::try_new(legacy.clone(), BTreeMap::new())
+            .expect("explicit metadata-empty typed projection");
+        let original = write_fixture(&legacy);
+        let legacy_manifest =
+            fs::read(original.path().join(MANIFEST_NAME)).expect("legacy manifest");
+        let canonical = render_typed_machine_artifacts(&typed).expect("typed artifacts");
+        fs::write(
+            original.path().join(MANIFEST_NAME),
+            render_typed_manifest(&typed, &canonical.verification).expect("typed manifest"),
+        )
+        .expect("write typed provenance");
+        let prepared = prepare_typed(original.path(), &typed, VerifyProfile::Ci)
+            .expect("prepare typed overlap")
+            .expect("admitted");
+        prepared
+            .verify_before_dispatch()
+            .expect("matching typed provenance");
+
+        let mut manifest: Manifest = serde_json::from_slice(
+            &fs::read(original.path().join(MANIFEST_NAME)).expect("typed manifest"),
+        )
+        .expect("manifest");
+        assert_eq!(manifest.version, 2);
+        assert_eq!(
+            manifest.typed_metadata_sha256,
+            Some(typed.metadata_digest().expect("metadata"))
+        );
+        manifest.typed_metadata_sha256 = Some("stale metadata digest".to_owned());
+        fs::write(
+            original.path().join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).expect("serialize"),
+        )
+        .expect("mutate only metadata");
+        let calls = std::cell::Cell::new(0);
+        assert!(dispatch_verified(Some(&prepared), || calls.set(calls.get() + 1)).is_err());
+        assert_eq!(calls.get(), 0);
+
+        // Identical model/config bytes cannot turn a legacy expectation into a
+        // typed expectation merely by being stored under the same machine id.
+        fs::write(original.path().join(MANIFEST_NAME), legacy_manifest)
+            .expect("restore legacy manifest");
+        assert!(dispatch_verified(Some(&prepared), || calls.set(calls.get() + 1)).is_err());
+        assert_eq!(calls.get(), 0);
+    }
+
     #[test]
     fn both_canonical_profiles_have_deterministic_checked_output() {
-        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
-        let original = write_fixture(&schema);
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+        let original = write_typed_fixture(&schema);
+        let canonical = render_typed_machine_artifacts(&schema).expect("typed canonical again");
         assert_eq!(
-            render_manifest(&schema).expect("again"),
+            render_typed_manifest(&schema, &canonical.verification).expect("again"),
             fs::read_to_string(original.path().join(MANIFEST_NAME)).expect("manifest")
         );
         for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
-            prepare(original.path(), &schema, profile)
+            prepare_typed(original.path(), &schema, profile)
                 .expect("prepare")
                 .expect("admitted")
                 .verify_before_dispatch()
@@ -584,6 +789,12 @@ mod tests {
             .binding_orders
             .insert("unjustified".into(), vec!["x".into()]);
         assert!(ensure_deterministic(&first, &changed_proof).is_err());
+        let mut changed_dead_proof = first.clone();
+        changed_dead_proof
+            .digest
+            .dead_bindings
+            .insert("unjustified".into(), vec!["x".into()]);
+        assert!(ensure_deterministic(&first, &changed_dead_proof).is_err());
     }
 
     #[test]

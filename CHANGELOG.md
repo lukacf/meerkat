@@ -76,6 +76,37 @@ them.
   delivery for an unregistered session go on (see Fixed). No signature
   changes, and `JobCompositionError` is `#[non_exhaustive]`.
 
+- Behaviour-only (not measured by the gate): a failed turn says in its typed
+  reason when a sign-in has to be made again. When a turn's provider request
+  fails on authentication and Meerkat's own record of the session's sign-in
+  says that a new one is required, the turn error's `reason` is
+  `auth_reauth_required`, with `binding_key` (the session's binding as
+  `<realm>/<binding>`) and `message`. For such a turn the reason was
+  `llm_auth_error` and is the new reason now: a caller that matched
+  `llm_auth_error` to learn of this case no longer finds it there. No type,
+  wire shape or schema changes, and the reason with its members was already
+  released. Nothing else of the answer changes: the kind stays
+  `llm_failure`, `retryable` stays `false`, and JSON-RPC answers `-32010`,
+  REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
+  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
+  text, as before. The MCP server's answer now also carries the turn error
+  as `data.error`, and `rkat run` prints one more line on stderr that names
+  the binding and the command to sign in. The reason names the binding
+  alone: it holds no provider text, no auth profile and no account. A
+  credential the provider refuses while that record still holds it as
+  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
+  session whose host keeps no such record. A session that runs on a model
+  fallback target answers the reason for the target's binding; a turn that
+  starts on such a target while its credential is not usable is held with
+  `model_fallback_resume_held`, as before. The run's failed event is
+  unchanged and does not carry the requirement: its report names the turn's
+  terminal cause, a failed turn whose cause is an LLM failure, as for every
+  LLM failure, and no LLM reason, neither `llm_auth_error` nor the new one.
+  A host that watches only events therefore does not see that a sign-in is
+  needed; the turn's error says it. New readers: `sign_in_required(error)`
+  in the Python SDK and `signInRequired(error)` in the TypeScript and Web
+  SDKs.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -97,6 +128,38 @@ them.
   is written. `CompactionConfig`, the compactor's own configuration, and the
   `Compactor` trait are unchanged.
 
+- Behaviour-only (not measured by the gate): a turn that fails because the
+  session refused a tool call's session effect is answered with
+  `data.error.kind` `fatal_failure`, where it was `runtime_apply_failure`
+  (on a realm with SQLite stores the answer carried no turn error at all:
+  see Fixed). The JSON-RPC code stays `-32603`, and the message loses its
+  `agent error: ` prefix. A caller that matched `runtime_apply_failure` for
+  this failure meets `fatal_failure`. The session behind the answer keeps
+  the failed turn in its history, where it kept nothing of it, and a
+  session created with a deferred first turn is still there after such a
+  first turn, where it was gone and answered `session not found` (see
+  Fixed). Both kinds were already in the turn error vocabulary of the
+  Python and TypeScript SDKs, which treat them alike.
+
+- **Schedules that create a session (behavior change):** a create spec (`create` of a `materialize_on_demand_session` target) that earlier releases took is refused from this release when it carries one of the members below, and a schedule already stored with such a spec no longer builds its session. A host or an agent that wrote such a spec notices.
+  - Refused on every door: among `labels` and the labels of `peer_meta`, the keys a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id` and `agent_identity`) and any key that is `meerkat` or begins with `meerkat.`, in any letter case; in `app_context`, a top-level key that is `meerkat` or begins with `meerkat.`; a label key the host keeps for itself (`ScheduleService::reserve_session_label`); a `comms_name` of a mob member's form (`<mob>/<role>/<member>`); and a `realm_id` that is not the schedule's own realm, which is the realm the host's schedule service states. Where the service states none, any `realm_id` is refused. The key `profile_name` is refused in a create spec only: the doors that create a session take it as a label, as before.
+  - Refused from an agent's schedule tools as well: any `comms_name`, a `realm_id` that is not the realm the agent's own session was built in, and any `instance_id`, `backend` or `config_generation`. `keep_alive` stays the agent's to write. These are judged when an agent writes or resumes a schedule and not when a schedule fires, since a stored spec does not say who wrote it.
+  - What answers, each with a message that names the member:
+
+    | Where | Answer |
+    |-------|--------|
+    | An agent's schedule tools: `meerkat_schedule_create`, `meerkat_schedule_update`, and `meerkat_schedule_resume` of a schedule that holds such a spec | The tool call fails as a policy denial with the code `schedule_session_spec_not_allowed`; nothing is stored or resumed |
+    | RPC `schedule/create` and `schedule/update` | Invalid params (`-32602`) |
+    | REST `POST /schedules` and `PATCH /schedules/{id}` | `400` |
+    | The schedule tools called by the host: the MCP server's, `schedule/call`, a tool call the host makes itself | Invalid arguments (`-32602`) |
+    | Rust: `ScheduleService::create`, `update` and `update_and_resume` | `ScheduleDomainError::InvalidSchedule` |
+    | The fire of a schedule stored earlier | The occurrence ends `delivery_failed` with failure class `target_materialization_failed`; no session is built |
+
+  - A schedule stored by an earlier release with such a spec fired until now and built its session as the spec said; with a `realm_id`, in the realm it named. From this release it builds none: each of its occurrences ends `delivery_failed` as above. The schedule itself is not changed, paused or deleted. It stays active, and the host's doors read, list, pause, resume, rename and delete it as before. To repair it, read its occurrences (`schedule/occurrences`, `GET /schedules/{id}/occurrences`, `meerkat_schedule_occurrences`) for the member the detail names and write the schedule's `target` again without that member; the occurrences planned from the new target build their session. A target that an earlier fire already bound to a session is delivered to that session as before.
+  - Rust hosts that build their own `ScheduleService` state its realm with `ScheduleService::stand_in_realm`. Until they do, a create spec that names any realm is refused, and one that names none is taken and built as before. `PersistenceBundle::schedule_service()` states the realm the bundle was opened with.
+
+- **Rust hosts with their own `SessionService` wrapper that serves mob members (behavior change):** `SessionService` has a new provided method, `read_mob_member_binding`, whose default answers `SessionError::Unsupported("read_mob_member_binding")`. Forward it to the service the wrapper wraps (`self.inner.read_mob_member_binding(id).await`); a session service of the host's own answers the member binding the session's build stated (`SessionBuildOptions::mob_member_binding`). A host with its own agent builder changes nothing: for a session they run, `EphemeralSessionService` and `PersistentSessionService` answer the binding the built session records and, where its builder recorded none, the one its build stated. A wrapper that does not forward it fails the turn of a mob member that an active WorkGraph attention binding targets, once the service lists a session under the member's `mob_id` and `agent_identity` labels: the turn's preparation ends as `WorkGraphAttentionTurnOverlayError::SessionRead` carrying that error, before any model call. On a mob member's executor the apply fails as a rejected primitive whose message names the method, and the runtime offers the input again up to its stage-attempt cap and then abandons it; on a host's own turn door (RPC, REST, the MCP server) the turn fails as an internal error with the same text. `PersistentSessionService` and `EphemeralSessionService` answer the method, and the stock wrappers of `rkat`, `rkat-rpc` and Meta forward it. What reads it is under Fixed: "WorkGraph attention reads what a listed session was built as".
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -111,6 +174,14 @@ them.
   about 3 KiB a turn, and nothing in a stock host reads it.
 
 ### Added
+
+- `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
+  `TypeRef`, adds `Serialize` and `Deserialize` to the catalog types
+  `Provider`, `AuthBindingRef`, `SessionLlmIdentity`,
+  `SessionToolVisibilityState`, `SessionLlmCapabilitySurface`, and
+  `SessionToolVisibilityDelta`, moves `serde_json` into normal dependencies
+  and adds `sha2`, and lets `MachineSchema::validate` accept a type-checked
+  set-valued CI sample for a set-typed input.
 
 - One controller restart is exercised with two recoveries at once: a turn
   pending on a member host that lost its outcome record, and an agent record
@@ -205,9 +276,57 @@ them.
   See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
   notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
 
+- `PersistentSessionService::session_summary(id)` answers what `list`
+  answers for one session, read from that session's own entry of the
+  session catalog: `None` where the listing leaves the session out (no
+  entry, archived, its runtime retired or destroyed). A caller that asks
+  about one session should ask it and not list: over a host store `list`
+  waits for every save in flight in the realm, and `session_summary` does
+  not wait for a save of the session. It is a method of the persistent
+  service's own type. The `SessionService` trait, the ephemeral service and
+  every wire shape are unchanged.
+
+- `meerkat-auth-core` can say how far a failed refresh request got.
+  `exchange_refresh_token_with_progress` sends the same request as
+  `exchange_refresh_token` and returns the same error inside a
+  `TokenRequestFailure`, beside a `TokenRequestProgress`: no connection, no
+  response status, or the status the endpoint answered. Both types are open
+  (`#[non_exhaustive]`). The existing functions and `OAuthError` are
+  unchanged.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
+
+- `meerkat_machine_kernels::generated::meerkat_typed` adds an explicit typed
+  projection of MeerkatMachine behind the `typed-records` Cargo feature, off
+  by default. Its `SessionLlmIdentity`, `SessionLlmCapabilitySurface`,
+  `SessionToolVisibilityState` and `SessionToolVisibilityDelta` use complete
+  records and object-shaped serde. The existing `generated::meerkat` types
+  keep their String tuple constructors, `.0`, `From<String>`, `From<&str>`,
+  `Display` and string-shaped serde; their 33 affected carrier APIs remain
+  intact. Both projections use the same transition definitions. Opting in
+  requires constructing the record fields: no opaque-string conversion or
+  automatic stored-data migration is provided. The feature avoids compiling
+  the typed module when off; the module's source still ships in the crate.
+
+- `meerkat-machine-schema` adds opaque `TypedMachineSchema` and
+  `TypedMachineCatalog` APIs with validated recursive record metadata and
+  explicit typed factories. Their rich views retain record field types
+  without exposing a raw-schema extraction API. Typed generation records
+  the metadata digest. Existing `MachineSchema`, `NamedTypeBinding` and
+  `TypePathStructFieldAtom` layouts remain unchanged, including the latter's
+  three `String`, `Named` and `OptionalNamed` variants.
+
+- With `test-oracle`, the new opt-in
+  `GeneratedMachineKernel::new_typed` constructor retains typed record
+  metadata and compares a canonically bound `ToolName` string payload with
+  a plain `String` symmetrically in `Expr::Eq` and `Expr::Neq`, matching the
+  production `ToolName` comparison. This applies only to the exact
+  `meerkat_core::types::ToolName` binding. The existing
+  `GeneratedMachineKernel::new` comparison and string-binding behavior stay
+  unchanged; `KernelValue` equality/order and map/set key identity remain
+  nominal in both modes.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -220,10 +339,70 @@ them.
   into the request. A mapping is sent as it is, as before. The client
   checks neither form: the server answers for both.
 
+- A session that starts without one of its preloaded skills now says which
+  skill it left out to every caller, not only to one that reads the right
+  events. A preloaded skill that does not resolve where the session is built
+  (no source has a skill of that key, or its source cannot load it) never
+  stopped a session on a stock surface: the build leaves it out, the session
+  starts with the others and the build reports the skill with a
+  `skill_resolution_failed` event. Until now that event waited for the first
+  turn. A session that ran no turn never showed it, `rkat run --stream` did
+  not show it, and a caller that read only an answer saw nothing.
+  - The event is on the session's event stream, and in its durable event
+    log, as soon as the session is built, and the events of the first turn
+    after the build begin with it, once. `rkat run --stream` shows it.
+  - An answer read without events names the skills in a new member,
+    `skill_resolution_failures` (a list of `skill_key` and typed `reason`),
+    beside the run result: JSON-RPC `session/create` and `turn/start` for a
+    request that sent `"session_events": false`, REST `POST /sessions` and
+    `POST /sessions/{id}/messages`, MCP `meerkat_run` and `meerkat_resume`
+    unless the call asked for `stream` on a transport that can deliver
+    notifications, and `rkat run` and `rkat resume` with `--output json`,
+    with or without `--stream`.
+    It is written only when a skill was left out, and only on the answers of
+    one turn, the first turn after the build that ends with a run result, so
+    every other answer is byte for byte what it was. Every request that turn
+    applied at its start reads it, and no request of a later turn does; a
+    turn that ends in an error has no run result to carry the list and does
+    not use it up. A JSON-RPC `keep_alive` create reads it in the answer it
+    writes when the build is done, and that answer stands in the turn's
+    place: no later answer names the skills again.
+  - `rkat run` and `rkat resume` say it on stderr in the text and HTML
+    outputs, one line for each skill, and still exit 0: a run that streams
+    shows the stream's own `skill failed` line, and a run that does not
+    prints `Warning: preloaded skill <key> was left out, the run went on
+    without it: <reason>`.
+  - Python `RunResult.skill_resolution_failures` and TypeScript
+    `RunResult.skillResolutionFailures` hold the list whichever way the call
+    was made: from the answer on a call that does not stream, from the events
+    the stream delivered on one that does. `None`, or an absent property,
+    means nothing was reported; a server before 0.9.23 never reports on a
+    call that does not stream. TypeScript adds the guard
+    `isSkillResolutionFailed`.
+  - In a mob the report stays on the member's event stream: no spawn answer,
+    tool answer or `mob/turn_start` answer names it.
+  - Rust: `meerkat_core::SkillResolutionFailure`,
+    `meerkat_contracts::{WireRunAnswer, WireSkillResolutionFailure}`, and
+    `build_skill_resolution_failures`,
+    `build_skill_resolution_failures_for_input` and
+    `settle_build_skill_resolution_failures` on `EphemeralSessionService`
+    and `PersistentSessionService`. The list is never part of `RunResult`
+    and is stored nowhere. `rpc-methods.json` names `WireRunAnswer` as the
+    result of `session/create` and `turn/start`; with nothing left out its
+    JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
+    for the build's warning log line.
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
 ### Changed
+
+- The private TLC exclusivity renderer now selects one in-domain representative
+  for each payload binding proved unused by the complete generated transition
+  and competing guards. Unproved domains retain full enumeration. Distinct states,
+  the successor relation, and the presence of evaluation errors are preserved;
+  generated-state counts may shrink, and the first error among invalid tuples
+  may be reported in a different order.
 
 - The Ci transition-exclusivity audit limits MeerkatMachine's empty pair
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
@@ -242,10 +421,7 @@ them.
   - **After the member moved.** The member is woken in the session it is in
     when the wake arrives, and no longer in the session the claim names. A
     claim that names a session that has since ended no longer ends the wake
-    as `undeliverable` while the member goes on in another session. One
-    surface differs: the JSON-RPC server's session host answers nothing for
-    an archived session, as it does for a schedule's session target, so
-    there the wake of an archived session ends as before.
+    as `undeliverable` while the member goes on in another session.
   - **The form of the wake.** It is a member's wake: it is delivered by the
     mob's host inside a fired occurrence of the wait's timer or its carrier,
     its facts are the last line of the prompt, and a host that binds an
@@ -267,10 +443,63 @@ them.
     woken as sessions, as before. `SurfaceScheduleMobHost::member_keyed` is
     asked with the id that record names.
 
+- JSON-RPC server: a schedule whose session target is a mob member's
+  session, and a WorkGraph wait whose holder a claim names by the session
+  owner key of such a session, follow the member once that session is
+  archived, as they do on the REST server, the MCP server, the CLI and the
+  runtime-backed session host. Asked whose member's session a missing
+  session target was, the server's schedule host answered nothing for an
+  archived session: a due occurrence ended by the schedule's
+  missing-target policy (`skipped`, or `misfired` with `target_missing`),
+  and the wake of such a holder ended as `undeliverable`. It now answers
+  the member the stored session names, and the mob's host probes and
+  delivers as for a schedule that targets the member: a member that goes
+  on in another session (a worker's respawn gives its successor a new
+  one) is reached there, and a member whose life ended is still a missing
+  target. To keep a schedule from following the member, pause or delete
+  it. A session that is no member's, and a member's session that is not
+  archived, are answered as before.
+
+- WorkGraph tools of a mob member: a member's work graph call names the
+  member by the binding its mob seated it with, and a session resolver the
+  host installed (`WorkGraphService::with_attention_realm_resolver`) is no
+  longer asked for it (see Fixed). An embedder's own resolver is still asked
+  for the sessions that are not mob members. The stock resolver's answer for
+  a member's session is the same key, so with it no answer of a call
+  changes.
+
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
   domain is proved. Map contents, guard order, and transition effects stay
   unchanged; partial or unproved domains retain the original enumeration.
+
+- The `skill_resolution_failed` events of a session's build are published
+  when the build ends, and the first turn that starts after the build hands
+  them to its own caller once, before its other events. Two readers receive
+  events they did not receive before: `rkat run --stream` and
+  `rkat resume --stream` print the stream's `skill failed` line for a
+  `--skill` that does not resolve, and a reader of REST
+  `GET /sessions/{id}/events` receives the event of a build that a
+  `POST /sessions/{id}/messages` ran (the server builds a session it does
+  not hold live again there). The same holds for any caller of the session
+  service that gives the first turn an event sink. A reader of the
+  session's event stream (JSON-RPC `session/stream_open`, the durable event
+  log) finds the event before the first turn's `run_started` and still
+  once; the JSON-RPC `session/event` notifications of a first turn carried
+  it before and carry it once. A build sends no other event before it ends,
+  so no other event moves.
+  - The REST OpenAPI document (`rest-openapi.json`) no longer has a
+    `WireRunResult` component: `POST /sessions` and
+    `POST /sessions/{id}/messages` name `WireRunAnswer`, which has the same
+    members and the new list, and no route names the old one. The wire is
+    unchanged; a client generated from the document gets its model renamed.
+  - The warning a build logs when it leaves preloaded skills out has a new
+    text, `preloaded skills do not resolve on the current surface and were
+    left out; emitted a typed SkillResolutionFailed for each`, with the
+    skills' keys in the field `dropped_skills` beside `dropped_skill_count`.
+    The text it had, `persisted active skills are unavailable on the current
+    surface; emitted typed SkillResolutionFailed recovery signal`, is gone:
+    a log match on it stops matching.
 
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
@@ -348,6 +577,74 @@ them.
   deploying guide's container example and the quickstart's manual download
   now check the archive before unpacking it and take only its one binary.
 
+- **The release's archive read is held in more spellings, and an `rkat-rpc`
+  archive no SDK could download is refused.** Nothing changes for a release
+  as it is built today; the release's own checks are stricter.
+  `scripts/check-release-archive-shape`, which every build job and each
+  publisher runs on an archive before it is uploaded, now also refuses an
+  `rkat-rpc` archive larger than the 256 MiB the SDKs download at most
+  (0.9.22's are 107 to 132 MiB). Such an archive had a shape every read
+  took, and only the digest stamp refused it, after publication. The
+  contract check of the release workflow (`make release-doctor`, check
+  `archive-shape`) now refuses a workflow line it cannot read (a quoted key
+  such as `"if": false`, a space before a key's colon, a flow mapping, an
+  alias), where it used to step over the line and pass; reads an upload's
+  condition and patterns as the runner and the release action do (a status
+  function's name and an input's name in any case, `success()` refused
+  with the other three, `files` split on commas); and holds that, as far
+  as a command's own words show it, a
+  file reaches a release through the release action or the semver
+  baseline's upload alone, that a publisher's read runs this repository's
+  check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
+  variable, in a job whose `runs-on` is the one label the check holds (an
+  Ubuntu image GitHub hosts) and that sets no container, and on the
+  runner's own search path,
+  that a publisher's steps
+  before its read are the ones the check holds by name, and that no
+  archive is written again after its read by `tar` in any spelling or by
+  `zip`. Where a list of what to refuse kept growing, the check holds a
+  list of what is there: a publisher's job keys (no container, service,
+  matrix or job-level `env`) and its `runs-on` label, the keys of its steps
+  that use an action (no `env`), the names under the
+  workflow's own `env`, and a publisher's steps after its upload as well as
+  before its read; a step, a key or a name added to the workflow is added
+  to the check's list in the same change. It reads an action's input by
+  its name in any case, as the runner takes it (`Files` is the release
+  action's `files`), and also refuses an input named twice, a job whose
+  keys do not stand at column 4, a job that calls a reusable workflow of
+  another repository, and, in
+  the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
+  release guide lists what a pass of the check does not say.
+
+- An approval file store that holds no record is opened without a sync
+  call once it exists. Up to 0.9.22 every open of `approvals.json` synced
+  each directory from the filesystem root down to the store, then the store
+  file and its directory, also for a realm that had never stored an
+  approval: 13 sync calls at every host start for a realm directory 11
+  levels deep. The open that creates the store still does that, once. A
+  later open that finds the store file without a record, and without the
+  marker of an unfinished commit, still resolves the path and opens every
+  directory of it, and syncs none: that store was published behind those
+  barriers, and a record is only ever added or replaced, never removed. A
+  host that opened the store this way syncs the chain of directories once:
+  before the first record it stores is acknowledged, and before it serves
+  a record or settles an unfinished commit of another owner of the file. A
+  store that holds a record is opened as before, at every open. The
+  chain's directory syncs are now issued together: each is still made,
+  also after another has failed, and each must succeed. A directory on the
+  path that cannot be opened is reported at the start, as before. What
+  moves is the report of a directory that opens and cannot be synced, for a
+  store that exists without a record: it fails the first approval the host
+  stores, or the first read that would serve a record, with nothing
+  written, where it used to leave the approval service unavailable from
+  the start. `rkat realm delete` and `rkat realm prune` now sync the realms
+  root after each realm they remove, and report a removal whose sync fails
+  as failed; until now a removal reached the disk only when something else
+  synced that directory, which the walk at a sibling realm's open did by
+  the way. The file's format and the store's files are unchanged, and on a
+  platform without a directory barrier the store still refuses to open.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
@@ -370,6 +667,63 @@ them.
   four. The request sent to the model, the measures a
   `Compactor` is given and the observations a host reads are the same byte
   for byte, and no public type or signature changes.
+  Measured on a transcript of about 16,000 rows (92 MB), a turn with one
+  model call took 327 ms where it took 472 ms, and a turn with five model
+  calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
+  shared build machine under load).
+
+- A process that has not read a session's event log answers a bounded read
+  of the log's last rows from the end of the log. A restore reads the last
+  sixteen rows of every restored session's log, and a process that had not
+  read the log built the log's sparse index for that page, which reads and
+  validates every row: about half of the restore of a session with 1,540
+  turns (0.50 s of 0.96 s for an event log of 207 MB in 57,648 rows,
+  release build). The read relies on the log's durable head, checked
+  against the file and held to the log's last row. A log without a current
+  head, a page that ends before the log does, more than 64 rows or more
+  than 4 MiB of them, and a row that cannot be read are left to the indexed
+  read, which validates the whole log as before; non-Unix platforms always
+  take that read. The validation is not removed, it moves: it is made once
+  per process and log by the first read or exact append that needs the
+  index. Where the event projection is installed (it writes a session's
+  events to the log and the derived session files), that is the
+  projection's pass for the first event after the restore: it appends the
+  event's row and then reads the log back from that row, with an unbounded
+  read, which builds the index. So the validation starts with the
+  session's first event after the restore and runs in the projection,
+  beside the turn: about half a second at that size, once per session and
+  process, and growing with the log. The rows of that turn and the derived
+  session files reach disk that much later; the turn's own result does not
+  wait, nor do the session's live events, which are published before the
+  projection handles them (read from the source). An interaction terminal
+  (`InteractionComplete`, `InteractionFailed`,
+  `InteractionCallbackPending`) is appended before it is published live,
+  with an exact append that needs the same index: one published after that
+  validation does not wait for the log, and one published while it runs
+  waits for the rest of it (the second read from the source, not run). A
+  process that stops inside that time has not appended the rows the
+  projection still holds. Whether they reach the log then depends on the
+  stop waiting for the event log's writes, as it did for the few
+  milliseconds this took before. A terminal is kept either way: the
+  runtime commits it to the interaction's outbox before it is published,
+  and the next start publishes what an outbox still holds, which appends
+  the row once. A damaged row elsewhere in a log is reported by the first
+  indexed read or exact append, and no longer by a read of the log's last
+  rows: such a read answers the last page, and the next exact append is
+  refused with the damaged row's error.
+
+- An exact append to a session's event log (an interaction terminal, a
+  batch of them, a transcript rewrite receipt) by a process that holds no
+  index of that log validates the log before it takes the event store's
+  append lock, and under the lock uses the index it built, or builds it
+  again where the log changed in between. Every session of a store shares
+  that lock. Until now such an append read the whole log under it, so the
+  appends of every other session of the store waited for the read. A
+  restore built the index, so this met a session only after the store had
+  dropped its index (it keeps those of 256 logs); with the entry above it
+  would have met a restored session's first exact append wherever no read
+  of the log had built the index before it (a terminal that a start
+  publishes from an outbox is one such).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -408,15 +762,152 @@ them.
   case in which no registration follows: a delivery routed while the
   archive held its recovered registration is applied at that next pass.
 
+- Over a host store, a read of a session no longer waits for a save of
+  that session. A save changes Core's memory of the session first and holds
+  the session until the host has answered, and until now every read of the
+  session waited for that answer. What a reader can rely on now:
+  1. A read is never told a state the host did not hold.
+  2. While a save's call is outstanding, the session's status answers at
+     once the state before that save, and from the moment the host has
+     answered the save's batch, that save's state. The status is the
+     session's entry as `list` gives it (`session_summary(id)`, see Added)
+     and the lifecycle record its runtime reads. That holds for every kind
+     of save and in every state of the session, also for a session that has
+     not been loaded since the process started and for one whose stored
+     document is damaged. A status read answers its state or the error it
+     meets.
+  3. A read built from the session's document does the same once the
+     document is in memory: `read(id)`, which JSON-RPC's `session/read`
+     makes, `read_history`, the transcript revisions and the instruction
+     activation records. When a save is the session's first use in the
+     process it loads the document from the host before it sends its batch,
+     and such a read waits for that load and not for the batch.
+  4. Once a save's call has returned successfully, every read that begins
+     after it answers that save's state or a later one. After a save that
+     failed, or whose outcome is unknown, every read of the session answers
+     the session's typed refusal until the realm is reopened, a read that
+     was waiting for the session at that moment included.
+  5. After a crash the host holds the state the last read reported or a
+     later one, never an older one.
+
+  What these reads report is the last committed state, so it can be one
+  save behind the session. Still waiting for saves in flight: `list(query)`
+  and every other read that answers for every session of the realm, a read
+  with an argument of its own (one input's state, one receipt), and every
+  call that changes the session. In memory this costs about 1.3 KB for the
+  status of each session a read or a call has named since the open, nothing
+  for a session nothing has asked about, about 0.8 KB for an id that names
+  no session once a read or a call names it, and about 4 KB in the status's
+  place once the session's document is in memory, whatever the document's
+  length. While a save of a new document is outstanding, the previous
+  document stays in memory beside the new one until the batch settled: a
+  whole document of 64 KiB or more was kept for that time already, and a
+  whole document under 64 KiB and a segmented document are now kept too.
+  The figures were measured on the in-memory test host in an unoptimised
+  build. The session contracts reference (read and list) states the five
+  points, and the host store reference (Reads While A Save Is In Flight)
+  says what Core keeps to answer this way.
+
+- Turns on a GitHub Copilot device sign-in keep running while the sign-in's
+  own renewal gets no answer. When the renewal request timed out or failed
+  on the network before any answer, or GitHub's token endpoint answered
+  408, 429 or a 5xx, the Copilot token already minted from the sign-in
+  keeps serving until it expires, and the renewal is tried again 30 seconds
+  later. Such a turn used to fail on authentication and was not retried.
+  Once no valid token is left, the turn fails with a retryable error
+  (network timeout, connection reset, rate limited or server error), which
+  the agent loop retries. A refused renewal still requires a new sign-in
+  and keeps no token serving, and a session build during the outage still
+  fails as `source_unavailable`. This is for a session whose own binding is
+  the sign-in: a session that runs on it as a model fallback target is
+  still held before a request while the renewal is pending.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
 ### Fixed
 
+- The Python and TypeScript SDKs read history rows that hold the system
+  notices Core writes after a restart and at a fork. Their history validators
+  checked a notice's kind and its blocks' types against lists written by hand
+  that lacked the kind `tool_process_recovery` and the block types
+  `tool_process_interrupted` and `fork_boundary`, so a session history page,
+  a transcript revision or a mob member's history (Python: also one session
+  message) that held such a notice was refused as `INVALID_RESPONSE`: a
+  forked session's history from its first page, a session interrupted
+  during a tool process after its restart (the kind since 0.8.49, the fork
+  block since 0.9.5). Both lists now name every kind and
+  block type the generated wire types name, and a test in each SDK fails when
+  they differ (TypeScript also at compile time). The two new block types are
+  checked for their required fields; a variant Core does not know inside them
+  is accepted, as Core accepts it.
+
+- The Python and TypeScript SDKs read the history of a voice session that
+  holds a snapshot of an assistant turn still speaking. Both history
+  validators required a `stop_reason` on every assistant row and accepted only
+  `spoken` and `unknown` as a transcript block's source, but Core writes such a
+  snapshot with no stop reason and its transcript marked `spoken_unmeasured`
+  (both since 0.8.40), so the page that held it was refused as
+  `INVALID_RESPONSE`. A missing stop reason is now accepted (one that is
+  present is still checked), `spoken_unmeasured` is accepted, and both lists
+  are held equal to the generated wire types like the notice lists above.
+
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A model fallback to a GPT-5.6 or GPT-6 model is committed. A fallback
+  whose target was an OpenAI catalog model that gives its requests a
+  prompt-cache key naming the model (the eleven GPT-5.6 and GPT-6 rows) was
+  staged and then skipped with the reason `request_unsupported`, whatever
+  the failing model: the retries ran on the failing model, the target was
+  never asked, and the turn ended with the failing model's failure. Before
+  a fallback is committed its request is rebuilt for the target and judged
+  once more, and there the target's own request defaults were read as
+  requirements of the caller that the target did not keep. A field of the
+  request that equals a default the target's request carries is no
+  requirement of the caller now: the request rebuilt for the target is
+  admitted, and so is a failed request that names a provider parameter
+  with the value the target's own default already carries. A
+  provider-specific parameter the caller set
+  (`provider_params.provider_tag`) that the target does not carry still
+  skips the target, with the same reason. A target without
+  request defaults of its own (a custom model, or a catalog model whose row
+  names no prompt-cache default, such as GPT-5.5) fell back before and
+  still does. Every release since 0.8.49 has this defect.
+
+- A Rust embedding that drives an agent itself (`Agent::run`, with no
+  runtime in front of it) can run that agent again after a run that failed
+  on a refused session effect. A tool call can ask the session to record
+  something (a deferred tool request, for one), and the generated authority
+  can refuse it. The agent returned that failure without ending its turn,
+  so the same agent refused every later run before any model call
+  (`runtime turn-state handle rejected StartConversationRun`, the turn
+  machine rejecting `Prepare` from the phase `Running`) until it was built
+  again. The turn now ends as a failed turn before the error is returned,
+  in a tool round and in a retained consent attempt, and likewise when the
+  turn's machine refuses a declaration of no action. The calls of the
+  failed round keep the results their tools returned, so a later request
+  sends each call with its result; before, the round's calls stayed in the
+  session without one. A session behind the runtime (JSON-RPC, REST, MCP)
+  met the same failure in a way that depended on its realm's stores, and
+  all of it is repaired. On a realm with SQLite stores the session lost
+  its registration: the failed turn was answered `-32603`
+  `runtime completion waiter failed: runtime session unregistered before
+  terminal failure` (`data.reason` `completion_authority_unavailable`, no
+  turn error), its input was not consumed, and the session's next
+  `turn/start` was answered `-32603` `session <id> became serving without
+  exact attachment authority`. On a realm with JSONL stores the turn was
+  answered as a failed turn (`runtime_apply_failure`), its input was not
+  consumed, and the session ran its next turn; with stores in memory the
+  session ran on as well and kept nothing of the failed turn. Now the
+  turn ends as a failed turn (`fatal_failure`) with every store: its input
+  is consumed after one attempt, the session keeps the turn (its prompt,
+  the model's call and the call's result) and runs its next turn. And a
+  session created with a deferred first turn (`initial_turn: "deferred"`)
+  whose first turn fails this way is kept and runs its next turn, where it
+  was torn down and the next `turn/start` was answered `session not found`.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -436,6 +927,32 @@ them.
   builds the member again on the same session, and its work reports to that
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
+
+- A mob member's work graph call no longer waits on a read of the member's
+  own session. A work graph tool call whose answer depends on its caller
+  (every write, such as `workgraph_create`, `workgraph_update`,
+  `workgraph_add_evidence` and `workgraph_close`, and `workgraph_events`
+  with `exclude_own`) resolved that caller in the dispatch by asking the
+  host's session resolver, which for a mob reads the member's session
+  through the session service. While the member's own run was in a lap that
+  read could stay unanswered, and the write waited until the tool timeout;
+  `workgraph_get`, `workgraph_list`, `workgraph_ready` and
+  `workgraph_snapshot`, which depend on no caller, were answered
+  throughout. On a host that uses named audiences those four resolve the
+  caller too and could wait the same way. A member's work graph tools are
+  built by its mob for the member it seats, so the mob now states the
+  member on that tool surface and each call is bound to the member's key
+  directly: no resolver is asked and no session is read for a member's work
+  graph call, a write or a read. The key is the one the member's binding
+  lowers to, which is what the stock resolver answered for the member's
+  session, so the `actor` of a write's event, the audiences a call is
+  judged by and the event feed without the caller's own events are
+  unchanged. For an embedder that builds a tool surface for one agent,
+  `WorkGraphToolSurface::with_caller` states its caller and
+  `WorkGraphService::for_caller_in_session` binds a call to a caller the
+  host states. Not covered: on the JSON-RPC server a standalone session's
+  work graph call still resolves its caller by a read of the session.
+  0.9.20 to 0.9.22 have this defect.
 
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
@@ -467,6 +984,28 @@ them.
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
 
+- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
+  evaluates the peer projection and host/peer comparison used by
+  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
+  valid placed-member recovery. Duplicate member peers and host IDs used
+  as member peers remain refused; production transitions and stored formats
+  are unchanged.
+
+- A session whose unregister is still running is no longer logged as a
+  fault. Where many sessions were stopped at once on a busy host, some logged
+  `WARN runtime-loop exit teardown did not complete; the registration is
+  detached until an explicit resume completes its unregister` with
+  `error=Unregister teardown is still in progress`, a moment before the host
+  reported its cleanup complete. Nothing had failed and nothing needed a
+  resume: the watcher of a session's runtime loop waits two seconds for the
+  unregister it joins, and the end of that wait cancels nothing. That case is
+  now one INFO line, `runtime-loop exit teardown is still in progress; the
+  unregister it joined runs on under its coordinator and needs no resume`.
+  The warning is unchanged for a teardown that failed, which does leave its
+  registration detached until a resume. That holds for one that fails after
+  the two seconds as well: the watcher goes on waiting for the unregister's
+  end and warns then. Earlier releases log the warning in both cases.
+
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
   by the rule a holder named by a member owner key
@@ -481,6 +1020,45 @@ them.
     the session is not woken in a member's place: the wake stays owed and
     the host asks again, unless the session has ended, which ends the wake
     as before.
+
+- A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as the refusal it carries. Such an answer
+  used to count as one that could not be decoded, so a refused refresh was
+  tried again at every use and never asked for a new sign-in. It is now a
+  token endpoint error with its status and code: a code the credential
+  lifecycle lists as permanent (`invalid_grant`, for one) requires a new
+  sign-in, and any other code is held as temporary, as the same code under
+  an error status is. This holds for every OAuth token request
+  (authorization code and refresh) of every provider. Only the code is kept
+  of such an answer.
+
+- Schedules that create a session: the keys a host keeps for itself and the
+  realm of the created session are the host's to decide, and a create spec
+  no longer decides them. What is refused, what answers at each door and
+  what to do about a schedule stored earlier are under Breaking.
+  - The keys a host keeps for itself are no member of a create spec: the
+    label and app-context keys every host reserves, the label keys a mob
+    states for its member (the new
+    `meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`, `profile_name` among
+    them), and the label keys a host adds with the new
+    `ScheduleService::reserve_session_label`. A spec
+    that carries one is refused when it is written, from a session's turn
+    and through the host's own doors, and builds no session at a fire.
+  - A create spec no longer places the session in another realm: a
+    `realm_id` other than the schedule's own realm is refused when the spec
+    is written and builds no session at a fire. A spec that names no realm
+    is built as before.
+  - `rkat-rest` and `rkat-mcp` take their schedule service from the
+    persistence bundle they were opened with, as `rkat` and `rkat-rpc` do,
+    so the service of each of the four states the realm of its bundle.
+
+- WorkGraph attention reads what a listed session was built as: when a
+  session service lists more than one session under a mob member's `mob_id`
+  and `agent_identity` labels, a listed session counts as the member's by
+  its typed member binding (the new provided
+  `SessionService::read_mob_member_binding`), no longer by the labels. A
+  session the service does not list yet, one that is still being created,
+  is bound by the labels its creator passed, as before.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
@@ -511,6 +1089,17 @@ them.
   request again: nothing runs twice, and the user has to ask again. A refused
   delegation gets no answer on the voice channel; how the voice model carries
   on after one is not established.
+
+- A member placed on a member host starts without a preloaded skill that
+  host cannot resolve, as a member spawned on the controlling host does, and
+  reports it: the `skill_resolution_failed` event that names the skill is in
+  the member's event log on that host from the launch on, where the mob's
+  supervisor reads the member's events. Until now such a launch failed with
+  `Failed to preload skill`, unless it carried the member's
+  operator-instruction snapshot. A fresh launch now always mints its session
+  on a session carrier of the pre-assigned id, which is how every stock
+  surface builds a new session; a launch whose skills all resolve is built
+  as it was.
 
 - On a GPT Live voice channel, words the user speaks later in a call no longer
   count as the rest of an earlier request. When the voice model delegates what
@@ -594,6 +1183,34 @@ them.
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
 
+- A stop and resume of a mob in one process no longer answers an internal
+  error when the mob has an owner and an external member. An external
+  member is bound to a peer process and to no local session; it is spawned
+  under a session its host supplies, and that session owns the member's
+  operation. A mob has an owner when it was created for a session. After a
+  stop, a resume on the same handle bound the member's operation a second
+  time, under the mob's owner. A peer has one live operation binding, and
+  the one the member's spawn had reserved was still live, so the second
+  binding was refused and the resume answered
+  `internal error: member peer '<id>' is already bound to a different or
+  exact placed lifecycle operation`. The member stayed on the roster,
+  MobMachine held no restore failure for it, and a retirement after the
+  failed resume succeeded. It made no difference whether the member had
+  been spawned under the mob's owner or under another session. A resume
+  now keeps the binding the member's spawn reserved, with the operation
+  where the spawn registered it, as it keeps a session member's binding
+  under the session that spawned it; it moves no binding, and a member
+  without one is bound as before. Not affected: a mob without an owner
+  (its resume binds no operation for such a member), a cold start (a new
+  process holds none of the earlier one's bindings), a resume after a cold
+  start, and members placed on a member host. Before this release a
+  process restart clears it: the mob starts from its store and serves the
+  member. One case is left as it was: a binding whose owner's operations
+  registry is no longer live (sealed, or retired with its owner) is not
+  kept, and a resume still answers the same error for it. By source the
+  path is in 0.9.0 through 0.9.22; it was run on the development tree
+  only. No error code, wire shape or public type changes.
+
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at
   the end of its task, after the step that made the mob managed, and the
@@ -668,6 +1285,42 @@ them.
   stored wait that its call never judged: where the timer had already run,
   that wait is timed out when a host starts or another wait schedule of
   the store runs (the entry under Known issues).
+
+- JSON-RPC no longer lists every session of the realm to answer for one.
+  `session/read`, and the lookup of a session's owner that the router makes
+  before a session-scoped method, listed the whole session catalog and
+  picked one entry out of it: one `session/read` on a SQLite realm of 10,
+  100 and 1,000 sessions read 21, 201 and 2,001 catalog rows, and reads 3
+  at each of those sizes now. Over a host store the listing waits for every
+  save in flight in the realm and refuses while any session's scope
+  refuses. So a read of one session waited for another session's save, and
+  a read of a healthy session answered an error (`failed to list
+  runtime-owned session catalog`) while another session's save had failed.
+  Both now read the one session's catalog entry (`session_summary`, see
+  Added): a session is read while another session's save is outstanding,
+  and beside a session that refuses. `session/list` lists as before, and
+  still waits and refuses that way. The row counts were taken in an
+  unoptimised build with a counter that is not in the product.
+
+- JSON-RPC: a `turn/start` for a session created with
+  `"initial_turn": "deferred"` is no longer answered `-32001` (`session not
+  found`) when it arrives while the session's first `turn/start` is still
+  building the session. 0.9.22 has this defect: the first turn takes the
+  staged session's capacity, and until its build has made the session live
+  a second request found neither, although the session existed and was
+  listed, so a caller read the answer as a lost session. Such a request now
+  waits for that build and is then admitted as one sent later is: queued
+  behind the first turn once the session is built, or as the session's
+  first turn when the build failed, after the failed turn's own cleanup. A
+  build that has not ended after 30 seconds answers it `-32002`
+  (`SESSION_BUSY`), which is retryable. The same holds for a `turn/start`
+  sent to the session of a `session/create` that runs its first turn, read
+  off `session/list` while that turn builds it: a create refused before its
+  build still leaves no session, and the waiting request is then answered
+  `-32001`. `session/read`, `session/input_status`, `session/stream_open`,
+  `session/external_event` and `turn/interrupt` answered in that time
+  before and are unchanged. REST and the MCP server build a session when
+  they create it and never had the window.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -745,6 +1398,12 @@ them.
   to this release, read the realm's configuration and state the key again
   if it is gone. Nothing a session stores depends on the key, so sessions
   resume either way.
+
+- Schedules that create a session: the scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement for the schedule store that lists
+  the stored schedules the create spec rule of this release affects, and
+  says what its columns mean.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

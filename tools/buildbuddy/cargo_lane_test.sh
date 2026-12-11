@@ -14,10 +14,12 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
     host_triple="aarch64-apple-darwin"
     cargo_nextest_repo="cargo_nextest_darwin_arm64"
+    node_repo="node_darwin_arm64"
     ;;
   Linux-x86_64)
     host_triple="x86_64-unknown-linux-gnu"
     cargo_nextest_repo="cargo_nextest_linux_x86_64"
+    node_repo="node_linux_x86_64"
     ;;
   *)
     echo "unsupported BuildBuddy cargo lane host: $(uname -s)-$(uname -m)" >&2
@@ -111,6 +113,37 @@ configure_cargo_nextest() {
   export CARGO_NEXTEST
 }
 
+# A package's test selection as every Cargo test lane passes it: the package
+# and its test features (scripts/core-workspace-args.mjs --tests -p NAME, run
+# with the pinned Node from runfiles; the Makefile's TEST_PACKAGES is the same
+# call). No dev-dependency turns those features on, and a test build without
+# them does not compile in this repository (the crates' test-feature
+# canaries, armed by .cargo/config.toml).
+test_package_args=()
+load_test_package_args() {
+  local package="$1"
+  local node_bin selection arg
+  node_bin="$(find "${TEST_SRCDIR}" -path "*${node_repo}/bin/node" \( -type f -o -type l \) | head -1)"
+  if [[ -z "${node_bin}" ]]; then
+    echo "pinned Node runfile was not found" >&2
+    exit 127
+  fi
+  selection="$(CARGO="${CARGO}" "${node_bin}" scripts/core-workspace-args.mjs --tests -p "${package}")" || {
+    echo "cannot derive the test selection of ${package} (scripts/core-workspace-args.mjs)" >&2
+    exit 1
+  }
+  test_package_args=()
+  while IFS= read -r arg; do
+    if [[ -n "${arg}" ]]; then
+      test_package_args+=("${arg}")
+    fi
+  done <<<"${selection}"
+  if [[ "${#test_package_args[@]}" -eq 0 ]]; then
+    echo "scripts/core-workspace-args.mjs --tests -p ${package} printed no selection" >&2
+    exit 1
+  fi
+}
+
 # meerkat's MCP tests spawn the exact mcp-test-server binary named by
 # MEERKAT_MCP_TEST_SERVER and fail without it (the Bazel-native targets set it
 # from runfiles). Build it with the lane's cargo and target dir and name the
@@ -143,8 +176,18 @@ run_feature_matrix_lane() {
     test-feature-matrix-meerkat-gemini-jsonl)
       "${CARGO}" check -p meerkat --no-default-features --features gemini,jsonl-store
       ;;
+    test-feature-matrix-meerkat-skills)
+      "${CARGO}" check -p meerkat --no-default-features --features skills
+      "${CARGO}" check -p meerkat --no-default-features --features skills,comms
+      ;;
     test-feature-matrix-meerkat-all-providers-check)
       "${CARGO}" check -p meerkat --features all-providers,comms,mcp
+      ;;
+    # Facade persistence without jsonl-store while meerkat-store/jsonl is on,
+    # as feature unification from any sibling crate does: the backend match
+    # must stay exhaustive with its typed refusal arm (E0004 otherwise).
+    test-feature-matrix-meerkat-session-store-jsonl)
+      "${CARGO}" check -p meerkat --no-default-features --features session-store,meerkat-store/jsonl
       ;;
     test-feature-matrix-mob-minimal)
       "${CARGO}" check -p meerkat-mob --no-default-features
@@ -153,17 +196,19 @@ run_feature_matrix_lane() {
       "${CARGO}" check -p meerkat-mob --no-default-features --features runtime-adapter
       ;;
     # As `make test-feature-matrix-lib` runs it: nextest, one process per
-    # test (see the Native unit lanes in BUILD.bazel). Run as one `cargo test`
-    # process, the 0.9 graph failed tests that pass in isolation (a reviewed
-    # connector's grant refused as ConfigurationUnavailable, head-canonical
-    # brain-swap turns past their 5 s settle budget), and local single-process
-    # runs failed a different set each time; the cause is not established.
-    # Under nextest the whole selection passed locally.
+    # test (see the Native unit lanes in BUILD.bazel), with the facade's test
+    # features. Run as one `cargo test` process, the 0.9 graph failed tests
+    # that pass in isolation (a reviewed connector's grant refused as
+    # ConfigurationUnavailable, head-canonical brain-swap turns past their
+    # 5 s settle budget), and local single-process runs failed a different
+    # set each time; the cause is not established. Under nextest the whole
+    # selection passed locally.
     test-feature-matrix-meerkat-all-providers-tests)
       configure_cargo_nextest
+      load_test_package_args meerkat
       export_mcp_test_server_fixture
-      "${CARGO_NEXTEST}" nextest run -p meerkat --features all-providers,comms,mcp \
-        --lib --tests --no-fail-fast
+      "${CARGO_NEXTEST}" nextest run "${test_package_args[@]}" \
+        --features all-providers,comms,mcp --no-fail-fast
       ;;
     *)
       echo "unknown cargo-equivalent feature-matrix lane: ${feature_lane}" >&2
@@ -173,13 +218,17 @@ run_feature_matrix_lane() {
 }
 
 case "${lane}" in
+  # As `make test-minimal` runs it.
   test-minimal)
     "${CARGO}" check -p meerkat-core
     "${CARGO}" check -p meerkat-client --no-default-features
     "${CARGO}" check -p meerkat-store --no-default-features
     "${CARGO}" check -p meerkat-tools --no-default-features
     "${CARGO}" check -p meerkat --no-default-features
-    "${CARGO}" test -p meerkat-core --lib --tests
+    "${CARGO}" check -p rkat --no-default-features
+    configure_cargo_nextest
+    load_test_package_args meerkat-core
+    "${CARGO_NEXTEST}" nextest run "${test_package_args[@]}"
     ;;
   test-feature-matrix-lib)
     for feature_lane in \
@@ -188,7 +237,9 @@ case "${lane}" in
       test-feature-matrix-tools-comms-mcp \
       test-feature-matrix-meerkat-openai-memory \
       test-feature-matrix-meerkat-gemini-jsonl \
+      test-feature-matrix-meerkat-skills \
       test-feature-matrix-meerkat-all-providers-check \
+      test-feature-matrix-meerkat-session-store-jsonl \
       test-feature-matrix-mob-minimal \
       test-feature-matrix-mob-runtime-adapter \
       test-feature-matrix-meerkat-all-providers-tests; do

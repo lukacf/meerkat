@@ -1,28 +1,603 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "WorkGraphLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
-    "admission_profile": null,
-    "disposition": "original",
+    "admission_profile": "ci",
+    "disposition": "optimized",
     "model_sha256": "7df63059ff395d06782648f22fa29f308108d5c4767937375dd86c1995e1996f",
     "config_sha256": "3657d8bf8ea48c7fd5a5c6dabf7edd62a67137e9028643c220dbd878468ba666",
     "incoming_companion_sha256": "b9a3280d34683fcd145b1758e74b832304b3052ce5c45a24bc8b0d06978893f6",
-    "output_companion_sha256": "b9a3280d34683fcd145b1758e74b832304b3052ce5c45a24bc8b0d06978893f6",
-    "admitted_transitions": {},
-    "domain_recipes": {},
-    "binding_orders": {}
+    "output_companion_sha256": "3658f798e8df0456bbcbad7aedb1ebae822c7823d6b903a3c8b5bd57a2d5e75f",
+    "admitted_transitions": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinFailed": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinOpen": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "0..2",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:NatValues": "{1}",
+      "cfg:WorkCompletionPolicyValues": "{\"SelfAttest\", \"HostConfirmed\", \"PrincipalConfirmed\", \"Supervisor\", \"ReviewerQuorum\"}",
+      "cfg:WorkEdgeKindValues": "{\"Blocks\", \"Parent\", \"Related\", \"Supersedes\", \"DerivedFrom\"}",
+      "cfg:WorkGraphErrorKindValues": "{\"NotFound\", \"AttentionNotFound\", \"StaleRevision\", \"Conflict\", \"InvalidTransition\", \"InvalidInput\", \"InvalidTimestampMillis\", \"NamespaceAssignmentRequired\", \"Store\", \"UnsupportedBackend\", \"AttentionTargetRealmMismatch\", \"BackingStoreUnavailable\", \"UnpairedAdmissionIdentity\", \"SchemaMismatch\", \"AttentionMarkNotMade\", \"CommitNotKnown\"}",
+      "cfg:WorkItemKeyValues": "{\"workitemkey_1\"}",
+      "cfg:WorkLifecycleStateValues": "{\"Absent\", \"Open\", \"InProgress\", \"Blocked\", \"Completed\", \"Cancelled\", \"Failed\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinFailed": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinOpen": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ]
+    },
+    "dead_bindings": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinFailed": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinOpen": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ]
+    }
   },
   "deep": {
     "requested_profile": "deep",
-    "admission_profile": null,
-    "disposition": "original",
+    "admission_profile": "deep",
+    "disposition": "optimized",
     "model_sha256": "7df63059ff395d06782648f22fa29f308108d5c4767937375dd86c1995e1996f",
     "config_sha256": "fda1eaf980384d4f4008e83de48c25ae256bf442f4264c9ef13d4e2291ea8b14",
     "incoming_companion_sha256": "b9a3280d34683fcd145b1758e74b832304b3052ce5c45a24bc8b0d06978893f6",
-    "output_companion_sha256": "b9a3280d34683fcd145b1758e74b832304b3052ce5c45a24bc8b0d06978893f6",
-    "admitted_transitions": {},
-    "domain_recipes": {},
-    "binding_orders": {}
+    "output_companion_sha256": "3658f798e8df0456bbcbad7aedb1ebae822c7823d6b903a3c8b5bd57a2d5e75f",
+    "admitted_transitions": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "BOOLEAN",
+        "WorkLifecycleStateValues"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinFailed": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyChildJoinOpen": [
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "0..2",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:WorkCompletionPolicyValues": "{\"SelfAttest\", \"HostConfirmed\", \"PrincipalConfirmed\", \"Supervisor\", \"ReviewerQuorum\"}",
+      "cfg:WorkEdgeKindValues": "{\"Blocks\", \"Parent\", \"Related\", \"Supersedes\", \"DerivedFrom\"}",
+      "cfg:WorkGraphErrorKindValues": "{\"NotFound\", \"AttentionNotFound\", \"StaleRevision\", \"Conflict\", \"InvalidTransition\", \"InvalidInput\", \"InvalidTimestampMillis\", \"NamespaceAssignmentRequired\", \"Store\", \"UnsupportedBackend\", \"AttentionTargetRealmMismatch\", \"BackingStoreUnavailable\", \"UnpairedAdmissionIdentity\", \"SchemaMismatch\", \"AttentionMarkNotMade\", \"CommitNotKnown\"}",
+      "cfg:WorkItemKeyValues": "{\"workitemkey_1\", \"workitemkey_2\"}",
+      "cfg:WorkLifecycleStateValues": "{\"Absent\", \"Open\", \"InProgress\", \"Blocked\", \"Completed\", \"Cancelled\", \"Failed\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "blocker_present",
+        "blocker_lifecycle_phase"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinFailed": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyChildJoinOpen": [
+        "active_child_count",
+        "failed_child_count",
+        "cancelled_child_count"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "now_utc_ms",
+        "child_join_satisfied"
+      ]
+    },
+    "dead_bindings": {
+      "ClassifyBlockerSatisfactionAbsent": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionBlocked": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionCancelled": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionCompleted": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionFailed": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionInProgress": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyBlockerSatisfactionOpen": [
+        "blocker_lifecycle_phase",
+        "blocker_present"
+      ],
+      "ClassifyChildJoinAbsent": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinBlocked": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinCancelled": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinCompleted": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinFailed": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinInProgress": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyChildJoinOpen": [
+        "active_child_count",
+        "cancelled_child_count",
+        "failed_child_count"
+      ],
+      "ClassifyReadinessInProgressInProgress": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableAbsent": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableBlocked": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableCancelled": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableCompleted": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessNotClaimableFailed": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ],
+      "ClassifyReadinessOpenOpen": [
+        "child_join_satisfied",
+        "now_utc_ms"
+      ]
+    }
   }
 }

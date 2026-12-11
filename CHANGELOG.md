@@ -341,9 +341,11 @@ them.
   a placed member. It is off unless both hosts choose it: the controlling
   host names the profiles whose placed members get the tools
   (`MobBuilder::with_placed_member_work_order_tools`, Rust hosts), and the
-  member host states that it serves them. A mob that names no profile places
-  every member as before, with the same spec bytes, and a member host that
-  does not serve the tools refuses a member that was given them. A named
+  member host states that it serves them. The controlling host's choice is
+  that Rust builder call and nothing else: no JSON-RPC, REST or MCP method,
+  no SDK call and no gateway setting makes it. A mob that names no profile
+  places every member as before, with the same spec bytes, and a member host
+  that does not serve the tools refuses a member that was given them. A named
   profile needs a WorkGraph service on its mob: without one its placed spawn
   is refused before anything is sent, with the build error a local member's
   build ends with when no namespace grant is issued for its WorkGraph tools.

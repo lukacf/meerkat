@@ -4524,10 +4524,13 @@ can be offered work by a colleague and answer the offer as itself:
 Both hosts choose it, and a deployment that chooses nothing behaves as before:
 
 - The controlling host names the profiles whose placed members get the tools:
-  `MobBuilder::with_placed_member_work_order_tools(["worker"])`. A member of
-  a named profile that is spawned with a placement is compiled with the
-  tools, and the mob gives it a seat, so a colleague's offer to it is
-  admitted as an offer to a local member is. The spec of a member whose
+  `MobBuilder::with_placed_member_work_order_tools(["worker"])`. That Rust
+  builder call is the only way to make the choice: no JSON-RPC, REST or MCP
+  method, no SDK call and no gateway setting makes it, so a controlling host
+  that is not written in Rust cannot give a placed member the tools. A
+  member of a named profile that is spawned with a placement is compiled
+  with the tools, and the mob gives it a seat, so a colleague's offer to it
+  is admitted as an offer to a local member is. The spec of a member whose
   profile is not named is, byte for byte, the spec earlier releases compile,
   and such a member has no seat: an offer to it is refused
   `authority_not_live`. The choice is the builder's and is kept nowhere else,

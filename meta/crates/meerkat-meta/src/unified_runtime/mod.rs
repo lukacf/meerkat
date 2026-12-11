@@ -6041,9 +6041,55 @@ async fn subscribe_with_no_place(
     };
     let end = events.latest_cursor().await?;
     let subscription = events
-        .subscribe_after(end.saturating_sub(kickoff_records.tail_events()))
+        .subscribe_after(kickoff_tail_start(end, kickoff_records))
         .await?;
     Ok((subscription, end))
+}
+
+// The cursor a reader that writes the records of its members' kickoffs and
+// has no place of its own subscribes after, `end` being the journal's end
+// as it stood: its tail's events before that end.
+fn kickoff_tail_start(end: u64, kickoff_records: &member_kickoff_frame::KickoffRecords) -> u64 {
+    end.saturating_sub(kickoff_records.tail_events())
+}
+
+// The subscription of a reader that has no place of its own in the journal,
+// with the end of its tail and the cursor the subscription began after.
+struct BegunWithNoPlace {
+    subscription: meerkat_mob::MobEventsSubscription,
+    tail_end: u64,
+    began_after: u64,
+}
+
+// `subscribe_with_no_place`, with the cursor the subscription began after.
+// A reader whose subscription ends before it showed an event reads on from
+// that cursor: it is shown what the ended subscription would have shown it,
+// and its tail stays the tail it began with.
+async fn begin_with_no_place(
+    events: &meerkat_mob::runtime::MobEventsView,
+    kickoff_records: Option<&member_kickoff_frame::KickoffRecords>,
+) -> Result<BegunWithNoPlace, MobError> {
+    let Some(kickoff_records) = kickoff_records else {
+        // A reader that writes no record of a kickoff subscribes at the
+        // journal's end as it stands at its subscribe, and the subscribe
+        // does not say where that was. The end is read first: the
+        // subscription begins at this cursor or after it, so reading on
+        // from it shows every event the subscription would have shown, and
+        // an event written between the two reads as well.
+        let end_before = events.latest_cursor().await?;
+        let (subscription, tail_end) = subscribe_with_no_place(events, None).await?;
+        return Ok(BegunWithNoPlace {
+            subscription,
+            tail_end,
+            began_after: end_before,
+        });
+    };
+    let (subscription, tail_end) = subscribe_with_no_place(events, Some(kickoff_records)).await?;
+    Ok(BegunWithNoPlace {
+        subscription,
+        tail_end,
+        began_after: kickoff_tail_start(tail_end, kickoff_records),
+    })
 }
 
 /// [`run_mob_events_subscription_of_a_host`], with the creates noted when
@@ -6081,58 +6127,23 @@ async fn run_mob_events_subscription_since(
     // began: the events up to it are its tail. A reader that reads on from
     // its stored place has none.
     let mut tail_end = 0;
-    let mut subscription = match resume_cursor {
-        Some(cursor) => match events.subscribe_after(cursor).await {
-            Ok(sub) => sub,
-            Err(MobError::StaleEventCursor {
-                after_cursor,
-                latest_cursor,
-            }) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    after_cursor,
-                    latest_cursor,
-                    "mob_events subscription: persisted cursor is past ledger frontier; resuming at latest"
-                );
-                match subscribe_with_no_place(&events, kickoff_records.as_ref()).await {
-                    Ok((sub, end)) => {
-                        tail_end = end;
-                        sub
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            mob_id = %mob_id,
-                            error = %err,
-                            "mob_events subscription: failed to subscribe at latest after stale-cursor recovery"
-                        );
-                        return;
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    error = %err,
-                    "mob_events subscription: failed to resume from persisted cursor"
-                );
-                return;
-            }
-        },
-        None => match subscribe_with_no_place(&events, kickoff_records.as_ref()).await {
-            Ok((sub, end)) => {
-                tail_end = end;
-                sub
-            }
-            Err(err) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    error = %err,
-                    "mob_events subscription: initial subscribe failed"
-                );
-                return;
-            }
-        },
-    };
+    // The cursor the reader reads on from when it subscribes: its stored
+    // place at first, then the cursor of the last event a subscription
+    // showed it. A reader with no stored place has none until its first
+    // subscription stands; from then on, and until an event is shown, it is
+    // the cursor that subscription began after.
+    //
+    // A subscription ends when a read of the journal fails under it (the
+    // mob's subscription stops at its first failed read) or the journal's
+    // live feed closes, and a subscribe is refused while the journal does
+    // not answer. The mob is still the runtime's then and writes its later
+    // events to the journal, so the reader subscribes again, after a pause,
+    // and reads on: every event after that cursor is shown once, in the
+    // journal's order. The reader ends when its task is ended: at the close
+    // of the mob's entry, or at shutdown.
+    let mut read_on_from = resume_cursor;
+    let mut pause = MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE;
+    let mut outage_logged = false;
 
     // A launch that does not speak for its composition (a candidate) is
     // shown the mob's events and moves nothing with them in the metadata
@@ -6142,72 +6153,154 @@ async fn run_mob_events_subscription_since(
     // candidate only holds, among them. And it releases no idle-retire
     // opt-in: that launch's own pump releases it when it is shown the event.
     let mut cursor_left_logged = false;
-    while let Some(event) = subscription.event_rx.recv().await {
-        // The tail of a reader with no place of its own: events the mob
-        // recorded before the reader began. The reader does one thing with
-        // them, which is to write the records of kickoffs among them, each
-        // once by its place. Nothing else of the reader is shown them, and
-        // they do not move its stored place: they were never its to read on
-        // from, and its next start without a place reads them again.
-        if event.cursor <= tail_end {
+    loop {
+        // `Ok(None)`: the reader has no place of its own. None is stored
+        // for it, or the one it has lies past the journal's end.
+        let with_its_place = match read_on_from {
+            Some(cursor) => match events.subscribe_after(cursor).await {
+                Ok(subscription) => Ok(Some(subscription)),
+                Err(MobError::StaleEventCursor {
+                    after_cursor,
+                    latest_cursor,
+                }) => {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        after_cursor,
+                        latest_cursor,
+                        "mob_events subscription: persisted cursor is past ledger frontier; resuming at latest"
+                    );
+                    // That cursor is no place in this journal: a further
+                    // attempt does not ask for it again.
+                    read_on_from = None;
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            },
+            None => Ok(None),
+        };
+        let subscribed = match with_its_place {
+            Ok(Some(subscription)) => Ok(subscription),
+            Ok(None) => begin_with_no_place(&events, kickoff_records.as_ref())
+                .await
+                .map(|begun| {
+                    tail_end = begun.tail_end;
+                    read_on_from = Some(begun.began_after);
+                    begun.subscription
+                }),
+            Err(err) => Err(err),
+        };
+        let mut subscription = match subscribed {
+            Ok(subscription) => subscription,
+            Err(err) => {
+                if !outage_logged {
+                    outage_logged = true;
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        error = %err,
+                        "mob_events subscription: a subscribe was refused; the reader tries \
+                         again until the journal answers"
+                    );
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE);
+                continue;
+            }
+        };
+        while let Some(event) = subscription.event_rx.recv().await {
+            if outage_logged {
+                outage_logged = false;
+                tracing::info!(
+                    mob_id = %mob_id,
+                    cursor = event.cursor,
+                    "mob_events subscription: the reader is shown the mob's events again"
+                );
+            }
+            pause = MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE;
+            read_on_from = Some(event.cursor);
+            // The tail of a reader with no place of its own: events the mob
+            // recorded before the reader began. The reader does one thing with
+            // them, which is to write the records of kickoffs among them, each
+            // once by its place. Nothing else of the reader is shown them, and
+            // they do not move its stored place: they were never its to read on
+            // from, and its next start without a place reads them again.
+            if event.cursor <= tail_end {
+                if let Some(kickoff_records) = kickoff_records.as_ref() {
+                    kickoff_records.record(&handle, &event).await;
+                }
+                continue;
+            }
+            let envelope = store.project_mob_event(&event).await;
+            // Idle-retire opt-ins follow the members they were set for: a
+            // retirement from ANY surface (hand retire, operator retire, reset,
+            // destroy) releases the opt-in bound to exactly the retired session.
+            if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
+                overrides.observe_mob_event(&mob_id, &event).await;
+            }
+            // The end of a member's seat asks the carrier of work orders
+            // between two mobs for a pass: an order that names the seat ends
+            // then, and no timer looks for it.
+            carry_for_an_ended_seat(&handle, &work_orders, &event);
+            // What follows the end of a member private to a person is done, or
+            // held for the composition's follower, before the cursor moves past
+            // the event: a durable cursor shows the event again after a stop in
+            // between.
+            let _held = private_owners
+                .observe_mob_event_since(&handle, &event, &admitted_at_start)
+                .await;
+            if !speaks_for_composition {
+                if !cursor_left_logged {
+                    cursor_left_logged = true;
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        cursor = envelope.cursor,
+                        "candidate launch census: the mob event cursor is not written; the events \
+                         this launch is shown, from this one on, are shown again to the \
+                         authoritative launch at its next start"
+                    );
+                }
+                continue;
+            }
+            // The record of a member's kickoff is an event of the mob's Console
+            // events, written before the cursor moves past it: a stop in between
+            // shows the reader the record again, and it is then written once all
+            // the same, by the place in the journal its event's id names. A
+            // candidate launch never comes here: the Console log is the
+            // authoritative launch's.
             if let Some(kickoff_records) = kickoff_records.as_ref() {
                 kickoff_records.record(&handle, &event).await;
             }
-            continue;
-        }
-        let envelope = store.project_mob_event(&event).await;
-        // Idle-retire opt-ins follow the members they were set for: a
-        // retirement from ANY surface (hand retire, operator retire, reset,
-        // destroy) releases the opt-in bound to exactly the retired session.
-        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
-            overrides.observe_mob_event(&mob_id, &event).await;
-        }
-        // The end of a member's seat asks the carrier of work orders
-        // between two mobs for a pass: an order that names the seat ends
-        // then, and no timer looks for it.
-        carry_for_an_ended_seat(&handle, &work_orders, &event);
-        // What follows the end of a member private to a person is done, or
-        // held for the composition's follower, before the cursor moves past
-        // the event: a durable cursor shows the event again after a stop in
-        // between.
-        let _held = private_owners
-            .observe_mob_event_since(&handle, &event, &admitted_at_start)
-            .await;
-        if !speaks_for_composition {
-            if !cursor_left_logged {
-                cursor_left_logged = true;
+            if let Err(err) = persistent_metadata
+                .set_subscription_cursor(&mob_id, envelope.cursor)
+                .await
+            {
                 tracing::warn!(
                     mob_id = %mob_id,
                     cursor = envelope.cursor,
-                    "candidate launch census: the mob event cursor is not written; the events \
-                     this launch is shown, from this one on, are shown again to the \
-                     authoritative launch at its next start"
+                    error = %err,
+                    "mob_events subscription: failed to persist cursor; continuing"
                 );
             }
-            continue;
         }
-        // The record of a member's kickoff is an event of the mob's Console
-        // events, written before the cursor moves past it: a stop in between
-        // shows the reader the record again, and it is then written once all
-        // the same, by the place in the journal its event's id names. A
-        // candidate launch never comes here: the Console log is the
-        // authoritative launch's.
-        if let Some(kickoff_records) = kickoff_records.as_ref() {
-            kickoff_records.record(&handle, &event).await;
-        }
-        if let Err(err) = persistent_metadata
-            .set_subscription_cursor(&mob_id, envelope.cursor)
-            .await
-        {
+        if !outage_logged {
+            outage_logged = true;
             tracing::warn!(
                 mob_id = %mob_id,
-                cursor = envelope.cursor,
-                error = %err,
-                "mob_events subscription: failed to persist cursor; continuing"
+                read_on_from = ?read_on_from,
+                "mob_events subscription: the subscription ended under the reader; it \
+                 subscribes again and reads on from the last event it was shown"
             );
         }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE);
     }
 }
+
+// The reader of a mob's journal pauses before it subscribes again: this long
+// after the first subscription that ended or subscribe that was refused, and
+// twice as long after each further one in a row, up to the longest pause. An
+// event the reader is shown puts the pause back to the first.
+const MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE: Duration = Duration::from_millis(250);
+const MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 /// How long the pass asked for at a seat's end waits for the mob to say
 /// that the seat ended. A mob writes the event of a seat's end first, then

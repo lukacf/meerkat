@@ -4472,7 +4472,10 @@ carry `session_id`, and they carry the SAME `interaction_id` and `run_id` the
 live frames carried: meerkat persists the message identity onto committed
 transcript messages and the backfill stamps it back (null only for messages
 that predate that persistence). Identity queries and every session-bearing
-live frame can trigger backfill, and a history twin of a tool-only assistant
+live frame can trigger backfill (an identity query triggers none for a member
+that is not materialized in the gateway's process: its history is read when
+its timeline is asked for, and after its next run), and a history twin of a
+tool-only assistant
 step arrives as an `interaction_complete` with empty text, so matching by
 `interaction_id` alone does NOT separate live completions from history. Any
 consumer correlating completions MUST exclude `source.kind ==
@@ -6603,7 +6606,7 @@ recorded answer also `record_revision` and `published_at_ms`:
 |----------------|---------|
 | `live` | The member is live in this process: `tools` are its live session's visible tools, as its next model request carries them. |
 | `recorded` | The member is not materialized in this process: `tools` are those its last build on this session had, from the identity's tool record. `record_revision` increases with every record written (it counts record writes and is not the identity's `generation`), and `published_at_ms` is when this one was. The read woke nothing. |
-| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. |
+| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. A member that is no registered identity (one spawned at runtime) keeps no tool record: while it is not materialized it answers `no_build_recorded` too, with its session. |
 
 The vocabulary may grow: treat an unknown value like `no_build_recorded`
 read as "not a live list", and keep it. Every build of the member writes its
@@ -6611,6 +6614,17 @@ record, so after the member's first delivery the answer is the full list,
 also across restarts. `meta/identity/warm` builds a member and writes its
 record without a turn. An answer from a gateway that predates the field has
 no `tools_source`, and is a live read.
+
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer names the session
+the member holds and is no sign that the member is live or takes work.
+
+A registered identity whose status read fails is refused with that read's
+own error, such as `-32052` (`identity_history_unavailable`), on the Console
+and over stdio: the read never answers from the member's session in its
+place.
 
 A `live` answer is read through the member's session, which answers between
 two of its commands, and a run is one command. A member that is inside a
@@ -6734,6 +6748,12 @@ expected state after a restart, not a defect. A fleet sweep should address an
 identity before reading, and label its coverage post-address rather than
 post-restart.
 
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer is about the
+session the member holds and is no sign that the member is live.
+
 Failures carry a machine-readable discriminator so a sweep can classify an
 identity rather than only fail it:
 
@@ -6741,7 +6761,7 @@ identity rather than only fail it:
 |----------|---------|
 | `runtime_unsupported` | The session service exposes no runtime adapter. Configuration, not state. |
 | `no_current_session` | The roster reports no current session. **Covers two cases this surface cannot distinguish:** an identity materialized but never addressed (the normal state at boot), and an identity that does not exist at all. A caller must not read this as proof the identity exists. |
-| `member_lookup_failed` | The mob could not resolve the member at all. A roster failure, not a session claim. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). A roster failure, not a session claim. |
 | `session_not_held` | A session resolved **and** meerkat answered `NotFound` for it. A real defect. |
 | `upstream_read_failed` | A session resolved and the upstream read failed some other way. Diagnoses nothing. |
 | `invalid_identity` | No usable identity was supplied. |
@@ -6768,7 +6788,11 @@ Where the current session of an identity stands with each guidance the
 product gives it, such as the guidance on work orders: whether the session
 was given the text, at which version, and how; or why it has not been yet.
 The read is of the session's committed document. It wakes nothing: a member
-Core holds Dormant is answered from its stored session.
+Core holds Dormant is answered from its stored session. For a member that
+is no registered identity and is not materialized, the session is the one
+the mob's own record of its members binds it to, and such a member is
+answered the same way while the mob's shutdown is draining: the answer is no
+sign that the member is live.
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
@@ -6813,7 +6837,7 @@ Failures carry the same discriminator shape as
 |----------|---------|
 | `runtime_unsupported` | The mob's runtime has no session service. Configuration, not state. |
 | `no_current_session` | The roster reports no current session: an identity never addressed, or one that does not exist (this surface cannot tell those apart). A session that does not exist has been told nothing; its first build decides. |
-| `member_lookup_failed` | The mob could not resolve the member at all. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). |
 | `durability_unavailable` | The sessions of this runtime are not durable, so there is no committed document to read. |
 | `malformed_state` | The stored guidance state does not parse. It is never read as empty. |
 | `status_not_on_wire` | The stored guidance state parses and holds a status this build has no wire form for. The whole read is refused: the record is never answered as another status and never left out. |

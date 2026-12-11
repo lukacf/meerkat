@@ -131,7 +131,11 @@ async fn a_write_that_did_not_begin_is_written_again(
     let machine = machine_over(&inner, write_path);
     let session_id = registered_with_runtime_loop(&machine).await;
     let refusal = busy_where_the_write_begins();
-    let asked_before = inner.atomic_input_persist_attempts();
+    // The session has a runtime loop, which takes the admitted input up and
+    // writes for it as soon as the admission lets the driver go. The count
+    // is of the admission's own write, which is over with the attempt the
+    // store takes, and not of everything the store is asked for.
+    inner.count_next_atomic_input_write();
     inner.refuse_next_atomic_input_persists((0..refusals).map(|_| write_not_begun(&refusal)));
 
     let input = keyed_prompt(FIRST_TEXT, FIRST_KEY);
@@ -146,7 +150,7 @@ async fn a_write_that_did_not_begin_is_written_again(
          {admitted:?}"
     );
     assert_eq!(
-        inner.atomic_input_persist_attempts() - asked_before,
+        inner.counted_atomic_input_write_attempts(),
         refusals + 1,
         "{write_path:?}: the store was asked once for each refusal and once more"
     );
@@ -208,11 +212,11 @@ async fn a_write_that_never_begins_degrades_as_a_failed_write_does(write_path: A
     let inner = InMemoryRuntimeStore::new();
     let machine = machine_over(&inner, write_path);
     let session_id = registered_with_runtime_loop(&machine).await;
-    let asked_before = inner.atomic_input_persist_attempts();
+    inner.count_next_atomic_input_write();
     inner.refuse_next_atomic_input_persists((0..3).map(|_| write_not_begun(&refusal)));
     let never_begun = admit_then_admit_again(&machine, &session_id).await;
     assert_eq!(
-        inner.atomic_input_persist_attempts() - asked_before,
+        inner.counted_atomic_input_write_attempts(),
         3,
         "{write_path:?}: one write and two further attempts, no more"
     );
@@ -267,7 +271,7 @@ async fn a_write_that_failed_any_other_way_is_not_written_again() {
             let inner = InMemoryRuntimeStore::new();
             let machine = machine_over(&inner, write_path);
             let session_id = registered_with_runtime_loop(&machine).await;
-            let asked_before = inner.atomic_input_persist_attempts();
+            inner.count_next_atomic_input_write();
             inner.refuse_next_atomic_input_persists([failure.clone()]);
 
             let admitted = admit(&machine, &session_id, keyed_prompt(FIRST_TEXT, FIRST_KEY)).await;
@@ -279,7 +283,7 @@ async fn a_write_that_failed_any_other_way_is_not_written_again() {
                 "{write_path:?}, {failure}: the admission refuses typed: {admitted:?}"
             );
             assert_eq!(
-                inner.atomic_input_persist_attempts() - asked_before,
+                inner.counted_atomic_input_write_attempts(),
                 1,
                 "{write_path:?}, {failure}: the store was asked once"
             );

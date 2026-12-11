@@ -237,6 +237,122 @@ describe("a console whose host lists a second gateway", () => {
   });
 });
 
+describe("a console whose host lists two gateways", () => {
+  const WEST = "https://west.example.test";
+  const WEST_ENTRY = { id: "west", name: "West operations", base_url: WEST };
+
+  it("goes from one listed gateway straight to the other: each is shown as its own, and a message goes to the one shown, as the person that gateway knows", async () => {
+    const home = homeGateway({ gateways: [EAST_ENTRY, WEST_ENTRY] });
+    const east = eastGateway();
+    const west = createTwoRootGateway({
+      addressing: false,
+      moreLaunchMembers: ["west-only"],
+      experience: { access: { available: true, enabled: true, subject: "ada@example.test" } },
+    });
+    twoGateways(home, east);
+    // WEST beside them, and each listed gateway knows the person by a caller
+    // of its own. Every send is recorded with where it went and what it named.
+    const sends: Array<{ gateway: string; caller: unknown; credentials: unknown; text: string }> = [];
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      const gateway = url.startsWith(EAST) ? "east" : url.startsWith(WEST) ? "west" : "home";
+      let rpc: { id?: unknown; method?: string; params?: Record<string, unknown> } = {};
+      try { rpc = typeof init.body === "string" ? JSON.parse(init.body) : {}; } catch { rpc = {}; }
+      if (rpc.method === "meta/console/send") {
+        sends.push({ gateway, caller: rpc.params?.expected_caller_scope, credentials: init.credentials, text: String(init.body) });
+      }
+      if (gateway !== "home" && rpc.method === "meta/console/whoami") {
+        return json({ jsonrpc: "2.0", id: rpc.id, result: { actor: { kind: "person", principal: "operator@example.test", assurance: "person_authenticated" }, posture: "enforced", can_administer: true, approver_ids: [], caller_scope: `caller-${gateway}` } }, 200);
+      }
+      return gateway === "west" ? west.fetch(url.slice(WEST.length), init) : routed(input, init);
+    })(globalThis.fetch));
+    const write = async (text: string) => {
+      const composer = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+      await act(async () => {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter" });
+        await Promise.resolve();
+      });
+      await settle();
+    };
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    await write("A note for the east gateway");
+    await waitFor(() => expect(sends.length).toBe(1));
+
+    // Straight to WEST, without the page's own gateway in between.
+    await act(async () => { fireEvent.click(await screen.findByTestId("console-gateway-west")); });
+    await screen.findByTestId("sidebar-agent:west-only");
+    await settle(500);
+    expect(screen.queryByTestId("sidebar-agent:east-only")).toBeNull();
+    expect(screen.getByTestId("console-gateway-west").getAttribute("aria-current")).toBe("true");
+    expect(screen.queryByText("A note for the east gateway")).toBeNull();
+    await write("A note for the west gateway");
+    await waitFor(() => expect(sends.length).toBe(2));
+
+    expect(sends.map(({ gateway, caller, credentials }) => ({ gateway, caller, credentials }))).toEqual([
+      { gateway: "east", caller: "caller-east", credentials: "include" },
+      { gateway: "west", caller: "caller-west", credentials: "include" },
+    ]);
+    expect(sends[0].text).toContain("A note for the east gateway");
+    expect(sends[1].text).toContain("A note for the west gateway");
+    // Neither listed gateway holds the other's note, and the page's own holds neither.
+    const holds = (gateway: TwoRootGateway, text: string) => gateway.requests.filter((request) => JSON.stringify(request).includes(text));
+    expect(holds(east, "west gateway")).toEqual([]);
+    expect(holds(west, "east gateway")).toEqual([]);
+    expect([...holds(home, "east gateway"), ...holds(home, "west gateway")]).toEqual([]);
+
+    // And straight back: EAST is its own again.
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(screen.queryByTestId("sidebar-agent:west-only")).toBeNull();
+  });
+});
+
+describe("a console given its own gateway's whole address, as the stock page gives it", () => {
+  it("asks its own gateway without the credentials mode and a listed gateway with it, and sends a message to the one shown", async () => {
+    const OWN = window.location.origin;
+    const home = homeGateway();
+    const east = eastGateway();
+    const sent = twoGateways(home, east);
+    const holds = (gateway: TwoRootGateway, text: string) => gateway.requests.filter((request) => JSON.stringify(request).includes(text));
+    const write = async (text: string) => {
+      const composer = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+      await act(async () => {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter" });
+        await Promise.resolve();
+      });
+      await settle();
+    };
+    render(<ConsoleApp baseUrl={OWN} />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+    await write("A note for the page's own gateway");
+    await waitFor(() => expect(holds(home, "page's own gateway").length).toBeGreaterThan(0));
+
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    await write("A note for the listed gateway");
+    await waitFor(() => expect(holds(east, "listed gateway").length).toBeGreaterThan(0));
+    await settle(500);
+
+    const toHome = sent.filter((request) => request.gateway === "home");
+    const toEast = sent.filter((request) => request.gateway === "east");
+    // Its own gateway was asked by its whole address, never with the mode.
+    expect(toHome.length).toBeGreaterThan(0);
+    expect(toHome.filter((request) => !request.path.startsWith(OWN))).toEqual([]);
+    expect(toHome.filter((request) => request.credentials === "include")).toEqual([]);
+    expect(toEast.filter((request) => request.credentials !== "include")).toEqual([]);
+    expect(holds(home, "listed gateway")).toEqual([]);
+    expect(holds(east, "page's own gateway")).toEqual([]);
+  });
+});
+
 describe("a listed gateway that asks for a sign-in", () => {
   it("says so in the strip, and shown it offers that gateway's own sign-in and nothing of it", async () => {
     let signedIn = false;
@@ -442,6 +558,31 @@ describe("the look of the page", () => {
     act(() => { east.push({ identity: "planner", kind: "state_changed", payload: {} }); });
     const state = await screen.findByTestId("console-sign-in");
     expect(state.parentElement?.getAttribute("data-cc-theme")).toBe(chosen);
+  });
+
+  it("frames the page's own sign-in state in the look kept for the page's own gateway, also after a listed gateway was shown", async () => {
+    // A view without a caller takes the look of the last user of this
+    // browser's console at the page's own gateway. A listed gateway that was
+    // shown meanwhile does not take that place: it keeps no look of its own
+    // in this page.
+    let signedIn = true;
+    twoGateways(homeGateway(), eastGateway());
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (!String(input).startsWith(EAST) && !signedIn ? json({ error: "unauthorized", message: "sign in" }, 401) : routed(input, init)))(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    const first = themeOf();
+    await toggleTheme();
+    const chosen = themeOf();
+    expect(chosen).not.toBe(first);
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    // The page's own sign-in ends; back at its own gateway the page shows its sign-in state.
+    signedIn = false;
+    await show("home");
+    const state = await screen.findByTestId("console-sign-in");
+    expect(state.getAttribute("data-cc-theme")).toBe(chosen);
   });
 
   describe("configured by the page's own gateway, with no choice of the person's", () => {
@@ -697,6 +838,33 @@ describe("what this browser keeps for a gateway", () => {
     await homeIsShown();
     await screen.findByText("Saved in this browser until sent");
     expect(east.requests.filter((request) => JSON.stringify(request).includes(NOTE))).toEqual([]);
+  });
+
+  it("is kept under that gateway also where the host names a storage namespace for the page: a draft written for an agent of the page's own gateway is not in the composer of the same-named agent of a listed gateway", async () => {
+    // The namespace is the host's for its own gateway. A listed gateway's
+    // console is given the gateway's address and nothing else of the host's,
+    // so what it keeps is keyed by that address, not by the namespace.
+    twoGateways(homeGateway(), eastGateway());
+    const HOME_DRAFT = "A draft for the planner of the page's own gateway";
+    const EAST_DRAFT = "A draft for the planner of the listed gateway";
+    render(<ConsoleApp baseUrl="" storageNamespace="host-namespace" />);
+    const composer = await homeIsShown() as HTMLTextAreaElement;
+    await settle(500);
+    await act(async () => { fireEvent.change(composer, { target: { value: HOME_DRAFT } }); });
+    await settle(900);
+
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    const there = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+    await settle(500);
+    expect(there.value).toBe("");
+    await act(async () => { fireEvent.change(there, { target: { value: EAST_DRAFT } }); });
+    await settle(900);
+
+    await show("home");
+    const back = await homeIsShown() as HTMLTextAreaElement;
+    await settle(500);
+    expect(back.value).toBe(HOME_DRAFT);
   });
 });
 

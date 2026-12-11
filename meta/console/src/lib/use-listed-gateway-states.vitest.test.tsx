@@ -161,6 +161,32 @@ describe("the states of the listed gateways", () => {
     expect(hook.result.current).toEqual({ east: { kind: "signed_in", agents: 4 } });
   });
 
+  it("takes no answer of a read made for a list or a view that has ended: a gateway that left the list stays forgotten, and the one the page came to show keeps what it had", async () => {
+    // Both reads are unanswered when WEST leaves the list and the page comes
+    // to show EAST. Each answers afterwards, with what was true of a list
+    // and a view that are no more.
+    let releaseEast: (answer: Response) => void = () => {};
+    let releaseWest: (answer: Response) => void = () => {};
+    const { readsOf } = gateways({
+      [EAST.baseUrl]: () => new Promise<Response>((resolve) => { releaseEast = resolve; }),
+      [WEST.baseUrl]: () => new Promise<Response>((resolve) => { releaseWest = resolve; }),
+    });
+    const hook = renderHook(
+      ({ listed, shown }: { listed: ListedGateway[]; shown: string | null }) => useListedGatewayStates(listed, shown),
+      { initialProps: { listed: [EAST, WEST], shown: null as string | null } },
+    );
+    await answered();
+    expect([readsOf(EAST), readsOf(WEST)]).toEqual([1, 1]);
+    expect(hook.result.current).toEqual({});
+    hook.rerender({ listed: [EAST], shown: "east" });
+    await answered();
+    releaseWest(signedIn(9));
+    releaseEast(json({ error: "unauthorized" }, 401));
+    await answered();
+    expect(hook.result.current).toEqual({});
+    expect([readsOf(EAST), readsOf(WEST)]).toEqual([1, 1]);
+  });
+
   it("forgets a gateway that leaves the list, and reads nothing once the list is empty", async () => {
     const { requests, readsOf } = gateways({ [EAST.baseUrl]: () => signedIn(3), [WEST.baseUrl]: () => signedIn(1) });
     const hook = renderHook(({ listed }: { listed: ListedGateway[] }) => useListedGatewayStates(listed, null), { initialProps: { listed: [EAST, WEST] } });

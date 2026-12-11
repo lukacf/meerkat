@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CONSOLE_GATEWAYS_LIMIT, CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
+import { createHttpConsoleTransport } from "./headless";
 import {
   consoleRequestCredentials,
   consoleRequestUrl,
@@ -21,6 +22,7 @@ const WEST: ListedGateway = { id: "west", name: "West operations", baseUrl: "htt
 
 afterEach(() => {
   noteListedGateways([]);
+  vi.unstubAllGlobals();
 });
 
 describe("the form of a listed gateway's address", () => {
@@ -288,6 +290,23 @@ describe("the document of a listed gateway as this page takes it", () => {
     expect(experienceOfListedGateway({ console_config: { title: "East" } })).toEqual({ console_config: { title: "East" } });
     expect(experienceOfListedGateway(null)).toBeNull();
     expect(experienceOfListedGateway("text")).toBe("text");
+  });
+
+  it("is what this package's transport of a listed gateway hands on, while its transport of the page's own gateway hands on the document as answered", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      asked.push(String(input));
+      return new Response(JSON.stringify(answered), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const listed = await createHttpConsoleTransport({ baseUrl: EAST.baseUrl, listedGateway: true }).loadExperience() as Record<string, any>;
+    expect(listed).toEqual(experienceOfListedGateway(answered));
+    expect(listed.console_config.panel_modules).toBeUndefined();
+    expect(listed.gateways).toBeUndefined();
+    const own = await createHttpConsoleTransport({ baseUrl: "" }).loadExperience();
+    expect(own).toEqual(answered);
+    expect(asked).toHaveLength(2);
+    expect(asked[0].startsWith(`${EAST.baseUrl}/console/experience`)).toBe(true);
+    expect(asked[1].startsWith("/console/experience")).toBe(true);
   });
 
   it("leaves out a sidebar button that names a page of that gateway, and keeps its other buttons", () => {

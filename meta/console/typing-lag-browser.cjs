@@ -1377,6 +1377,7 @@ async function composerRowsCheck(browser, baseUrl, panes) {
     window.__windowErrors = [];
     window.addEventListener("error", (event) => window.__windowErrors.push(String(event.message)));
     window.__composerFrames = [];
+    window.__composerFrameFacts = { painted: 0, cut: 0 };
     // A draft that changes after a frame's callback and before this read
     // (a render between the two) is in the page but was not in that frame:
     // such a read is not a painted state and is left out. The draft's copy
@@ -1415,6 +1416,14 @@ async function composerRowsCheck(browser, baseUrl, panes) {
         ),
       });
       if (window.__composerFrames.length > 6000) window.__composerFrames.shift();
+      // Counted over every painted frame of the page: lines of the draft out
+      // of view in a textarea that cannot be scrolled by hand. The mark of a
+      // draft that fits takes the scrollbar away; this is the frame in which
+      // it would have done so for a draft that does not fit.
+      window.__composerFrameFacts.painted += 1;
+      if (textarea.scrollHeight - textarea.clientHeight > line / 2 && style.overflowY === "hidden") {
+        window.__composerFrameFacts.cut += 1;
+      }
     };
     const tick = () => {
       draftChangedSinceFrame = false;
@@ -1552,6 +1561,29 @@ async function composerRowsCheck(browser, baseUrl, panes) {
     if (width === 1440 && resized.lines !== 10) failures.push(`composer ${where}${label}: the draft has ${resized.lines} lines, not the ten it had`);
   }
   await clear();
+  // A word with no space in it (an address, a path) wraps where the input
+  // ends: the composer's measure breaks it where the textarea does, at every
+  // key of its way back under the cap.
+  const unbroken = "abcdefghij".repeat(4);
+  wrapped = await composerState(page, first);
+  for (const upTo of [3, 11]) {
+    for (let chunks = 0; chunks < 400 && wrapped.lines < upTo; chunks += 1) {
+      await page.keyboard.type(unbroken);
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `one word without a space wrapped to ${upTo} or more`, edge);
+    if (wrapped.breaks !== 1) failures.push(`composer ${where}one word: the draft holds ${wrapped.breaks} line breaks`);
+  }
+  const perKeyWord = await everyKey(page, first, edge, async () => {
+    await page.keyboard.press("Backspace");
+  }, (state) => state.lines <= 9);
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the word deleted a key at a time down to 9 wrapped lines: ` +
+      `${perKeyWord.keys} keys judged, ${perKeyWord.failed} with the input not as its draft${perKeyWord.words}\n`,
+  );
+  for (const [kind, count] of perKeyWord.kinds) failures.push(`composer ${where}the word deleted a key at a time: ${kind} (${count} keys)`);
+  if (perKeyWord.keys < 50) failures.push(`composer ${where}the word deleted a key at a time: only ${perKeyWord.keys} keys were judged`);
+  await clear();
   if (panes === 1) {
     // While a reply streams into the transcript, which follows its live
     // edge: each line still has its row in the frame it is typed in, so no
@@ -1650,45 +1682,63 @@ async function composerRowsCheck(browser, baseUrl, panes) {
   }
   const windowErrors = await page.evaluate(() => window.__windowErrors);
   for (const message of [...errors, ...windowErrors]) failures.push(`composer ${where}page error: ${message}`);
+  // Over every painted frame of this page: no frame with lines of the draft
+  // out of view in a textarea that could not be scrolled by hand.
+  const framesOf = async (label, least) => {
+    const facts = await page.evaluate(() => window.__composerFrameFacts);
+    process.stdout.write(
+      `[typing-lag-browser] composer ${where}${label}: ${facts.painted} painted frames read, ` +
+        `${facts.cut} with lines out of view and no way to scroll\n`,
+    );
+    if (facts.cut > 0) failures.push(`composer ${where}${label}: ${facts.cut} painted frame(s) had lines of the draft out of view and no way to scroll`);
+    if (facts.painted < least) failures.push(`composer ${where}${label}: only ${facts.painted} painted frames were read`);
+  };
+  await framesOf("every frame so far", 200);
   if (panes === 1) {
     // A draft the console saved, restored when the page is loaded again: the
-    // input is as tall as the draft in the first frame that shows it.
-    await page.goto(`${baseUrl}/?turns=60`);
-    await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
-    await page.click(first);
-    for (let line = 1; line <= 7; line += 1) {
-      if (line > 1) await newline();
-      await page.keyboard.type(`saved ${line}`);
+    // input is as tall as the draft in the first frame that shows it. Seven
+    // lines, which fit, and twelve, which scroll in an input of ten.
+    for (const [count, word, tall] of [[7, "saved", 7], [12, "long", 10]]) {
+      const name = `a saved draft of ${count} lines`;
+      await page.goto(`${baseUrl}/?turns=60${count === 7 ? "" : "&keep=1"}`);
+      await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+      await page.click(first);
+      await clear();
+      for (let line = 1; line <= count; line += 1) {
+        if (line > 1) await newline();
+        await page.keyboard.type(`${word} ${line}`);
+      }
+      // The console saves a draft once the typing has paused, in the tab's
+      // session storage. Wait for the saved draft itself, not for a time by
+      // which it should have been saved.
+      const saved = await page
+        .waitForFunction((last) => {
+          const storage = window.sessionStorage;
+          for (let index = 0; index < storage.length; index += 1) {
+            if ((storage.getItem(storage.key(index)) ?? "").includes(last)) return true;
+          }
+          return false;
+        }, `${word} ${count}`, { timeout: 15_000 })
+        .then(() => true, () => false);
+      if (!saved) failures.push(`composer ${name}: the console did not save the draft within 15 s`);
+      await page.goto(`${baseUrl}/?turns=60&keep=1`);
+      await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+      await page.waitForFunction((sel) => (document.querySelector(sel)?.value.length ?? 0) > 0, first, { timeout: 15_000 }).catch(() => {});
+      const restored = await composerState(page, first);
+      failures.push(...judgeComposer(`${name}, the page loaded again`, restored, restored.offEdge));
+      if (restored.breaks !== count) failures.push(`composer ${name}: the page loaded again holds ${restored.breaks} line(s) of the ${count} saved`);
+      const shown = await page.evaluate(() => window.__composerFrames.filter((frame) => frame.chars > 0));
+      const other = shown.filter((frame) => Math.abs(frame.rows - tall) > 0.05).length;
+      process.stdout.write(
+        `[typing-lag-browser] composer ${name}: ${shown.length} frames showed it, the first with the input ` +
+          `${shown.length ? fmt2(shown[0].rows) : "?"} line(s) tall, ${other} with another height than ${tall} lines\n`,
+      );
+      if (shown.length === 0) failures.push(`composer ${name}: no frame showed the saved draft`);
+      else if (Math.abs(shown[0].rows - tall) > 0.05) failures.push(`composer ${name}: the first frame that showed it painted the input ${fmt2(shown[0].rows)} lines tall`);
+      await framesOf(`${name}, every frame of the page loaded again`, 1);
+      const laterErrors = await page.evaluate(() => window.__windowErrors);
+      for (const message of laterErrors) failures.push(`composer ${name}, page error: ${message}`);
     }
-    // The console saves a draft once the typing has paused, in the tab's
-    // session storage. Wait for the saved draft itself, not for a time by
-    // which it should have been saved.
-    const saved = await page
-      .waitForFunction(() => {
-        const storage = window.sessionStorage;
-        for (let index = 0; index < storage.length; index += 1) {
-          if ((storage.getItem(storage.key(index)) ?? "").includes("saved 7")) return true;
-        }
-        return false;
-      }, null, { timeout: 15_000 })
-      .then(() => true, () => false);
-    if (!saved) failures.push("composer a saved draft: the console did not save the draft within 15 s");
-    await page.goto(`${baseUrl}/?turns=60&keep=1`);
-    await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
-    await page.waitForFunction((sel) => (document.querySelector(sel)?.value.length ?? 0) > 0, first, { timeout: 15_000 }).catch(() => {});
-    const restored = await composerState(page, first);
-    failures.push(...judgeComposer("a saved draft, the page loaded again", restored, restored.offEdge));
-    if (restored.breaks !== 7) failures.push(`composer a saved draft: the page loaded again holds ${restored.breaks} line(s) of the 7 saved`);
-    const shown = await page.evaluate(() => window.__composerFrames.filter((frame) => frame.chars > 0));
-    const notSeven = shown.filter((frame) => Math.abs(frame.rows - 7) > 0.05).length;
-    process.stdout.write(
-      `[typing-lag-browser] composer a saved draft: ${shown.length} frames showed it, the first with the input ` +
-        `${shown.length ? fmt2(shown[0].rows) : "?"} line(s) tall, ${notSeven} with another height than seven lines\n`,
-    );
-    if (shown.length === 0) failures.push("composer a saved draft: no frame showed the saved draft");
-    else if (Math.abs(shown[0].rows - 7) > 0.05) failures.push(`composer a saved draft: the first frame that showed it painted the input ${fmt2(shown[0].rows)} lines tall`);
-    const laterErrors = await page.evaluate(() => window.__windowErrors);
-    for (const message of laterErrors) failures.push(`composer a saved draft, page error: ${message}`);
   }
   await context.close();
   return failures;

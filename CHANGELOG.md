@@ -515,6 +515,22 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- A tool configuration notice states its change once. The text of a
+  `tool_scope` system notice repeated the change: the notice's own line,
+  `Tool configuration changed at turn boundary: <status>`, was followed by
+  the rendering of its typed block, `Tool configuration changed: <status>`,
+  with the same status. Where the notice's own line already holds the
+  block's status, the block's line is left out. The same holds for a stored
+  `mcp` notice of an earlier session whose own line holds its block's
+  status word: `MCP server <name> is pending.` loses the line
+  `Tool configuration changed: pending`. This is the text every
+  reader of a notice is given: the model in its next request, a stored
+  transcript, the CLI, hooks and compaction see one line less. The typed
+  block and its payload are unchanged, and a notice whose own line does not
+  hold the block's status still carries both lines. Connect's product
+  checks recognise the notice in both forms, the one line and the two lines
+  an earlier Core writes.
+
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   mob member's session is woken as that member (see Fixed), which changes
   what a deployment reads for such a holder. A holder that is a session no

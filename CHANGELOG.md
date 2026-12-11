@@ -206,6 +206,34 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- `MobMcpState::set_composition_authority` says whose launch a mob-tool
+  state serves. A state told `MobCompositionAuthority::NonAuthoritative` (a
+  launch that certifies a composition without acting for it, beside the
+  launch that speaks, over the same stores) schedules no temporary council
+  recovery sweep, no fork_off re-link, no local forked-participant sweeper
+  and no sweep over the dormant mob stores, and its scavenge of orphaned
+  child mobs does nothing. A load of a stored mob does none of a load's
+  duties on the store: an empty store's files stay, the child mob of an
+  archived owner is held (hold token
+  `teardown_left_to_the_launch_that_speaks`) and not torn down, and a mob
+  whose history leaves a destroy to finish is not resumed into it; its store
+  is kept as found, quarantined for that state. The set's own builder hands
+  the authority on, so a mob the set builds itself is built as that launch's
+  and its actor reconciles no identity intent. The mob tools were not told
+  whether their launch speaks, so until now a state did all of this for
+  every launch. A state nobody told behaves as before, and the first pass
+  that asks binds that answer: the authority is said once, before the
+  state's first verb, and a call after that is an error. Not gated: the
+  explicit verbs a host calls itself (`relink_detached_councils`,
+  `relink_restored_fork_children`, a council's `sweep_unfinished`), the
+  WorkGraph Flow reconciler that a `MobMcpDispatcher` starts, the restart
+  reconciler of a live delegation coordinator, and the WorkGraph pursuit of
+  a state that was given one (`with_workgraph_pursuit`,
+  `with_workgraph_host_start_pursuit`): before such a state creates or
+  loads a mob it still runs the attention ledger's host start step, once in
+  the process, and it binds the pursuit of every mob that becomes managed,
+  which makes that mob's start-time pass.
+
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
@@ -248,6 +276,29 @@ them.
   `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
   and `GoogleBackendKind::documents_extended_thinking_levels` are new in
   `meerkat-core` (see Breaking for the tag's new field).
+
+- Model fallback is visible on the command line. `rkat run -v` and
+  `rkat run --stream` print one line for each model-fallback event: a
+  skipped target with its reason, the staged switch, the committed switch
+  and a failure of the fallback target the session runs on. They printed
+  nothing for the four events, so a run that tried its chain and stayed on
+  the failing model showed its retries only. The providers page lists the
+  eleven skip reasons, the failures that consult the chain and the
+  failures that never fall back ("What a fallback reports").
+
+- Python and TypeScript SDKs: the four `model_fallback_*` events are typed.
+  Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the `AgentEvent` union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did: code that
+  reads one as an `UnknownEvent` (`type` and `data` in Python, the wire
+  fields on the object in TypeScript) is unchanged.
 
 - **A host can switch the near-compaction notice off and keep the handover
   tool.** A session whose context nears a compaction is told once, by a
@@ -618,6 +669,16 @@ them.
   on the route that client observes (see Fixed), and that is known only
   after the commit. `request_reasoning_effort_resolved` stays the record
   of what a request was sent with.
+
+- Rust embeddings: `model_fallback_committed` and a fallback attempt's
+  `request_reasoning_lowered` are published on the channel the run was
+  started with. An embedding that runs an agent with another channel than
+  the agent was built with (`run_with_events` on an agent built with a
+  default event channel) read these two on the build's channel and now
+  reads them on the run's channel, beside the run's other events. Stock
+  surfaces build and run an agent with one channel and see no difference.
+  A fallback whose run was interrupted before its commit was confirmed is
+  still published on the build's channel when it is settled.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
@@ -1125,6 +1186,20 @@ them.
   target's client applies by default (see Changed for the order of the
   reports).
 
+- Model fallback: a target that was staged and then not switched to,
+  because the store refused the switch, is reported. The run went on with
+  the previous model, and the event stream showed `model_fallback_staged`
+  and nothing after it: the refusal was a log line. The staged event is
+  now followed by `model_fallback_skipped` for that target, with the
+  reason `admission_unavailable`.
+
+- Model fallback, Rust embeddings: a target that is skipped while its
+  switch is being made is reported on the channel the run was started
+  with. Those skips went to the channel the agent was built with, so an
+  embedding that runs an agent with another channel saw the skips of the
+  selection and missed these. Stock surfaces build and run an agent with
+  one channel and see no difference.
+
 - A Rust embedding that drives an agent itself (`Agent::run`, with no
   runtime in front of it) can run that agent again after a run that failed
   on a refused session effect. A tool call can ask the session to record
@@ -1182,6 +1257,19 @@ them.
   once. The driver's other input writes that meet a busy begin fail as
   before; their reason text now carries `Store write did not begin:` before
   the store's answer.
+
+- A session whose executor stop could not be recorded can be reloaded. When
+  the runtime store failed the record of a stop, the stop answered the reload
+  refusal and the session's registration was marked as needing a durability
+  reload, as for any failed write. That reload was then refused every time
+  (`RecoveryRepairBlocked`, "still has an owned teardown coordinator"): a
+  registration keeps the record of its last stop after the stop has ended,
+  and the reload took any such record for a teardown still in flight. The
+  session stayed unusable in that process. A stop now refuses the reload only
+  while it has not ended, at every entry of the reload: one whose result is
+  in, a failure included, no longer stands in its way. The reload's other
+  refusals stand as they were. The same holds for a session whose stop was
+  recorded and whose registration needed a reload afterwards.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one

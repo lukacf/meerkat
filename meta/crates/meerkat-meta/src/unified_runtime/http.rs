@@ -1473,7 +1473,7 @@ mod tests {
             })
         );
 
-        let mut unknown = before.clone();
+        let mut unknown = before;
         let refused = meerkat_mob::MobError::Internal("the entries were not listed".to_string());
         let said = refused.to_string();
         write_retrying_members(&mut unknown, &Err(refused));

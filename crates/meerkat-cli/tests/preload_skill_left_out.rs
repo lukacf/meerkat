@@ -9,8 +9,12 @@
 //! text and HTML outputs, in the member `skill_resolution_failures` of the
 //! JSON output, and once among the streamed lines of `--stream`. A resumed
 //! run (`rkat run --resume`) says the same of the session it rebuilds.
+//!
+//! `--skill` is a flag of a build with the `skills` feature. A build without
+//! it has no such flag and refuses the argument before any session starts,
+//! so these rows are compiled only with the feature.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "skills"))]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

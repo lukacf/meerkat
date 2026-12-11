@@ -2453,14 +2453,17 @@ them.
   until the entry is gone; for a mob definition when one of its members is
   built) and the two ways to take an entry out. Without the entry the
   catalog row serves the model with its own limits and effort levels, and
-  a request states a reasoning effort (`medium` when none is named); an
-  entry of your own cannot declare reasoning, so a request through it
-  carried no reasoning member. After going back to 0.9.22 the catalog has
-  no such row again, and the model needs the entry back. (The refusal is
-  pinned by a row for this id, and the missing reasoning member by the
-  request rows on a tree without the catalog row. Where the refusal comes
-  is taken from the 0.9.17 notes and the source, not run on a stored
-  realm.)
+  the request changes form. Through an entry of your own, which cannot
+  declare reasoning, a request carried no `reasoning` member and no
+  `include` member. Through the catalog row it states a reasoning effort
+  (`medium` when none is named), asks for a reasoning summary
+  (`summary: "auto"`) and asks for `reasoning.encrypted_content`. After
+  going back to 0.9.22 the catalog has no such row again, and the model
+  needs the entry back. (The refusal is pinned by a row for this id, and
+  the two forms of the request by the request rows, run on a tree without
+  the catalog row and on one with it. Where the refusal comes is taken from
+  the 0.9.17 notes and the source, not run on a stored realm. Not shown:
+  whether the provider answers the two forms differently.)
 
 ### Known issues
 

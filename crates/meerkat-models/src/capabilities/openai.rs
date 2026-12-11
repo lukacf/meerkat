@@ -20,6 +20,11 @@ use meerkat_core::model_profile::catalog::{ModelReleaseStage, ModelTier};
 /// (their model pages and https://developers.openai.com/api/docs/guides/reasoning);
 /// live calls to the Responses API on 17 Nov 2026 accepted `low`, `medium`,
 /// `high`, `xhigh` and `max` and refused `none` and `minimal` on both.
+///
+/// GPT-6.3 Astra uses the ladder too: its model page names `low`, `medium`,
+/// `high`, `xhigh` and `max` as the fixed reasoning efforts
+/// (https://developers.openai.com/api/docs/models/gpt-6.3-astra, as read on
+/// 11 Dec 2026).
 const GPT6_ASTRA_EFFORT: &[EffortLevel] = &[
     EffortLevel::Low,
     EffortLevel::Medium,

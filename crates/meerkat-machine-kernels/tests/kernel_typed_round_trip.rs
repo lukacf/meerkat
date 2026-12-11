@@ -4393,6 +4393,7 @@ mod placed_recovery_oracle_rows {
                     autonomous_members: true,
                     hard_cancel_member: true,
                     tracked_input_cancel: true,
+                    member_work_orders: false,
                     memory_store: true,
                     mcp: true,
                     resolvable_providers: std::collections::BTreeSet::from(["anthropic".into()]),
@@ -4468,6 +4469,7 @@ mod placed_recovery_oracle_rows {
                 external_addressable: false,
                 provision_operation_id: format!("operation-{name}"),
                 operation_owner_session_id: native::SessionId("owner-session".into()),
+                member_work_orders: false,
             },
             KernelSignal {
                 variant: signal("RecoverCommittedPlacedSpawn"),
@@ -4787,6 +4789,7 @@ mod placed_recovery_oracle_rows {
                 replacing: None,
                 placement: Some(native::HostId("placed-host".into())),
                 workgraph_required: false,
+                member_work_orders_required: false,
                 rust_bundles_present: false,
                 per_spawn_external_tools_present: false,
                 mob_default_external_tools_present: false,

@@ -1199,6 +1199,7 @@ test_suite(
         "//crates/meerkat-machine-schema:mob_machine_operation_owner_facts_test",
         "//crates/meerkat-machine-schema:mob_machine_operator_instruction_region_test",
         "//crates/meerkat-machine-schema:mob_machine_peer_wake_admission_test",
+        "//crates/meerkat-machine-schema:mob_machine_wake_retrying_facts_test",
         "//crates/meerkat-machine-schema:mob_store_restore_lifecycle_machine_test",
         "//crates/meerkat-machine-schema:model_routing_finite_admission_test",
         "//crates/meerkat-machine-schema:model_routing_handoff_domains_test",

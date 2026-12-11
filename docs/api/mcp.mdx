@@ -1637,6 +1637,23 @@ fields below; callback-pending control results use the distinct shape above.
   Schema compatibility warnings.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="array (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was built without them and the run went on, so the
+  tool call still succeeds. Present only when the build left a skill out, on
+  the answer of the first turn after that build that ends with a result (a
+  `meerkat_run`, or a `meerkat_resume` that built the session again), and
+  only for a call that did not take the turn's events. A call took them when
+  it asked for `stream` and its transport can deliver notifications: it reads
+  the same from the `skill_resolution_failed` event notification. Any other
+  call reads it here, a call that asked for `stream` where no notification
+  can be delivered included. A call that ends in an error does not use the
+  list up: the next call that ends with a result carries it. Unlike the
+  fields above it is absent, not `null`, when there is nothing to say. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 The main turn can successfully return committed text in `content` even if
 post-turn extraction fails. Inspect both `structured_output` and
 `extraction_error`; missing structured output does not prove extraction was

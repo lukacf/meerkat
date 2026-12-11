@@ -334,6 +334,54 @@ enum CliRuntimeTurnResult {
     CallbackPending(CliCallbackPending),
 }
 
+/// What a `run` or `resume` turn ended with and, beside it, the preloaded
+/// skills the session's build left out when the turn was the first one
+/// after that build. The run goes on without such a skill and exits 0; this
+/// is how the command says which one it was.
+#[derive(Debug, Clone)]
+struct CliTurnAnswer {
+    result: CliRuntimeTurnResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+/// The skills the session's build left out, for the turn that applied the
+/// input `outcome` names. Read while the session is live, before the
+/// command shuts its service down.
+#[cfg(feature = "session-store")]
+async fn cli_build_skill_resolution_failures(
+    service: &meerkat::PersistentSessionService<FactoryAgentBuilder>,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
+}
+
+/// One stderr line for each preloaded skill a session's build left out, for
+/// the text and HTML outputs of a run that did not stream. A streamed run
+/// showed each as the stream's own line, and the JSON output carries them
+/// in its answer.
+fn print_cli_skills_left_out(skill_resolution_failures: &[meerkat_core::SkillResolutionFailure]) {
+    for failure in skill_resolution_failures {
+        match &failure.skill_key {
+            Some(key) => eprintln!(
+                "Warning: preloaded skill {key} was left out, the run went on without it: {}",
+                failure.reason
+            ),
+            None => eprintln!(
+                "Warning: a preloaded skill was left out, the run went on without it: {}",
+                failure.reason
+            ),
+        }
+    }
+}
+
 fn completion_outcome_to_cli_runtime_turn_result(
     outcome: meerkat_runtime::completion::CompletionOutcome,
     session_id: &SessionId,
@@ -577,6 +625,7 @@ fn open_html_artifact_in_browser(
 
 async fn print_completed_run_result(
     result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
     output: &CliOutputSelection,
     stream: bool,
     scope: &RuntimeScope,
@@ -588,7 +637,16 @@ async fn print_completed_run_result(
             let session_id = result.session_id.clone();
             let mut wire: meerkat_contracts::WireRunResult = result.into();
             wire.session_ref = Some(format_session_ref(&scope.locator.realm, &session_id));
-            println!("{}", serde_json::to_string_pretty(&wire)?);
+            // The answer names the skills the build left out beside the run
+            // result. With none it is the run result's own JSON.
+            let answer = meerkat_contracts::WireRunAnswer::new(
+                wire,
+                skill_resolution_failures
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         CliOutputFormat::Html => {
             let path = write_html_output_artifact(scope, &result).await?;
@@ -600,6 +658,9 @@ async fn print_completed_run_result(
                     "Warning: failed to open HTML artifact in browser: {error}. Open {} manually.",
                     path.display()
                 );
+            }
+            if !stream {
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -625,6 +686,7 @@ async fn print_completed_run_result(
         CliOutputFormat::Text => {
             if !stream {
                 println!("{}", result.text);
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -17480,7 +17542,7 @@ async fn run_agent_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &runtime_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = runtime_adapter
+            let (outcome, handle) = runtime_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17509,7 +17571,7 @@ async fn run_agent_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17519,13 +17581,21 @@ async fn run_agent_with_llm_override(
                         &session_id,
                         &storage_scope.locator.realm,
                         true,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // The session is live here; the command shuts its service down
+            // before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
@@ -17533,7 +17603,15 @@ async fn run_agent_with_llm_override(
         // The runtime adapter, comms drain, and detached wake will inject new turns
         // automatically. Without this, the process exits after the first turn.
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: initial turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -17545,7 +17623,7 @@ async fn run_agent_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -17587,7 +17665,7 @@ async fn run_agent_with_llm_override(
             eprintln!("Warning: failed to persist ATIF trajectory: {error}");
         }
         // Output the result
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
@@ -17595,6 +17673,7 @@ async fn run_agent_with_llm_override(
                 let storage_fell_back = storage_scope.locator.realm != scope.locator.realm;
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     storage_scope,
@@ -17994,7 +18073,7 @@ async fn resume_session_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &resume_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = resume_adapter
+            let (outcome, handle) = resume_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -18023,7 +18102,7 @@ async fn resume_session_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -18033,18 +18112,35 @@ async fn resume_session_with_llm_override(
                         &session_id,
                         &scope.locator.realm,
                         false,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // A resume rebuilds the session, and its build leaves out a
+            // stored skill this surface can no longer load. The session is
+            // live here; the command shuts its service down before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: resume turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -18053,7 +18149,7 @@ async fn resume_session_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -18098,13 +18194,14 @@ async fn resume_session_with_llm_override(
         }
         // Output the result
         log_stage("print_result");
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
                 }
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     scope,

@@ -14536,6 +14536,45 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .map_err(|err| SessionError::Store(Box::new(err)))
     }
 
+    /// The skills the build of this live session's agent asked for and left
+    /// out, for the surface that answers for that build: the list until a
+    /// turn starts after the first turn that ended with a run result (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures`]).
+    /// Empty for a session that is not live.
+    pub async fn build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.build_skill_resolution_failures(id).await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for the request whose
+    /// runtime input is `input_id`: the list when the first turn after the
+    /// build that ended with a run result applied that input at its start,
+    /// and empty for every other input (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures_for_input`]).
+    pub async fn build_skill_resolution_failures_for_input(
+        &self,
+        id: &SessionId,
+        input_id: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner
+            .build_skill_resolution_failures_for_input(id, input_id)
+            .await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for an answer written for
+    /// the build itself and not for a turn, which settles what the build
+    /// owes: no turn's answer carries the list after an answer that named a
+    /// skill (see
+    /// [`EphemeralSessionService::settle_build_skill_resolution_failures`]).
+    pub async fn settle_build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.settle_build_skill_resolution_failures(id).await
+    }
+
     /// Bounded durable event replay used by bridge pagination. Projection
     /// halt checks match `event_log_read_from`; only the row materialization
     /// bound differs.
@@ -19503,6 +19542,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 reserved_create_admission,
                 actor_witness_slot,
                 actor_origin,
+                // Published below, once the durable projection reads the
+                // session's stream.
+                crate::ephemeral::BuildEventPublication::ByCaller,
             )
         })
         .await
@@ -19591,6 +19633,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             let _ = self.discard_live_session(&result.session_id).await;
             return Err(error);
         }
+        // What the build queued on the session's channel (a preloaded skill
+        // it left out) is published now that the durable projection reads
+        // the session's stream. Published when the build ended, it would be
+        // in the live replay window only and never in the event log, which
+        // is what a durable host answers a poll from.
+        self.inner.publish_build_events(&result.session_id).await;
 
         // A resumed actor continues an open run from its provisional tail: its
         // boundary is that run's eventual commit, and its checkpointer already
@@ -27656,6 +27704,206 @@ mod tests {
             assert!(event_store.projection_halt(session_id).await?.is_none());
         }
         Ok(())
+    }
+
+    /// Builds as `B` does and, as the factory does for each preloaded skill
+    /// it leaves out, first sends one `skill_resolution_failed` on the
+    /// channel the session hands the build.
+    struct LeavesSkillsOutBuilder<B> {
+        inner: B,
+        left_out: Vec<meerkat_core::skills::SkillKey>,
+    }
+
+    impl<B> LeavesSkillsOutBuilder<B> {
+        async fn report(&self, event_tx: &tokio::sync::mpsc::Sender<AgentEvent>) {
+            for key in &self.left_out {
+                let _ = event_tx
+                    .send(AgentEvent::SkillResolutionFailed {
+                        skill_key: Some(key.clone()),
+                        reason: meerkat_core::SkillResolutionFailureReason::NotFound {
+                            key: key.clone(),
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<B: SessionAgentBuilder> SessionAgentBuilder for LeavesSkillsOutBuilder<B> {
+        type Agent = B::Agent;
+
+        fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+            self.inner.session_comms_identity_root()
+        }
+
+        async fn build_agent(
+            &self,
+            req: &CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent(req, event_tx).await
+        }
+
+        async fn build_agent_taking_tools(
+            &self,
+            req: &mut CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent_taking_tools(req, event_tx).await
+        }
+    }
+
+    /// A session whose build left a preloaded skill out has the build's
+    /// report in its durable event log before any turn runs: the event is
+    /// published when the build ends, once the log's projection is in place,
+    /// so a reader of the log (a member host answering its supervisor's
+    /// event poll, a replay) has it for a session that never ran a turn. The
+    /// same list is read for the answer of the first turn.
+    #[tokio::test]
+    async fn a_skill_the_build_left_out_is_in_the_event_log_before_any_turn() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+        let reported = |events: &[StoredEvent]| {
+            events
+                .iter()
+                .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+                .collect::<Vec<_>>()
+        };
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+
+        // The projection appends on a task of its own.
+        let logged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let events = event_store
+                    .read_from(&session_id, 1)
+                    .await
+                    .expect("read the event log");
+                if !reported(&events).is_empty() {
+                    return events;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the build's report is in the event log with no turn run");
+        assert_eq!(reported(&logged), report);
+        assert_eq!(
+            service.build_skill_resolution_failures(&session_id).await,
+            report,
+            "the answer of the first turn reads the same list"
+        );
+    }
+
+    /// The durable event log holds the build's report once. The service
+    /// publishes it when the log's projection is in place; the first turn,
+    /// whose own sink receives the same envelope, does not publish it a
+    /// second time.
+    #[tokio::test]
+    async fn the_first_turn_does_not_publish_the_builds_report_a_second_time() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+        let (turn_tx, mut turn_rx) = mpsc::channel(64);
+        let mut first_turn = runtime_content_turn_request("go");
+        first_turn.event_tx = Some(turn_tx);
+        service
+            .apply_runtime_turn(
+                &session_id,
+                RunId::new(),
+                first_turn,
+                RunApplyBoundary::RunStart,
+                vec![InputId::new()],
+            )
+            .await
+            .expect("the first turn runs");
+        let mut sink = Vec::new();
+        while let Ok(envelope) = turn_rx.try_recv() {
+            sink.extend(meerkat_core::SkillResolutionFailure::of_event(
+                &envelope.payload,
+            ));
+        }
+        assert_eq!(sink, report, "the first turn's own sink received it once");
+
+        // Shutting the service down closes the projection's input, so the
+        // log is complete once the projection has drained.
+        service.shutdown().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.event_log_await_projection_drain(&session_id),
+        )
+        .await
+        .expect("the projection drains")
+        .expect("the projection did not fault");
+        let logged = event_store
+            .read_from(&session_id, 1)
+            .await
+            .expect("read the event log")
+            .iter()
+            .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged, report,
+            "the event log holds the build's report once"
+        );
     }
 
     /// The terminal route is closed at the door and not here. A terminal

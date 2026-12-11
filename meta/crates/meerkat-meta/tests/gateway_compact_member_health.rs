@@ -653,9 +653,12 @@ fn recorded_thresholds(state: &Path) -> Vec<(String, u64)> {
         .enable_all()
         .build()
         .expect("a runtime for the store read");
-    runtime
+    // The record type is named through the crate root, as a host with a
+    // store of its own names it.
+    let records: Vec<meerkat_meta::CompactionFloorRecord> = runtime
         .block_on(store.compaction_floor_records(MOB_ID))
-        .expect("the compaction floor records list")
+        .expect("the compaction floor records list");
+    records
         .into_iter()
         .map(|record| (record.identity, record.floor.get()))
         .collect()

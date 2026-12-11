@@ -2797,6 +2797,20 @@ pub enum RuntimeStoreError {
         caller: &'static std::panic::Location<'static>,
         message: String,
     },
+    /// The store refused a write before the write began: nothing of the
+    /// batch was written. `refusal` is the backend's own answer.
+    ///
+    /// A store answers this only where it knows it: the SQLite store, for an
+    /// atomic write of input states whose transaction could not begin
+    /// because the database stayed busy for the whole busy wait. A failure
+    /// after the transaction began, an I/O error and an outcome that is not
+    /// known are never answered this way. A caller that still holds the
+    /// exact batch may write it again.
+    #[error("Store write did not begin: {refusal}")]
+    WriteNotBegun {
+        /// What the backend answered.
+        refusal: Box<RuntimeStoreError>,
+    },
     /// The explicit session-store key does not match the serialized session.
     #[error("Session store key mismatch: expected {expected}, actual {actual}")]
     SessionKeyMismatch {

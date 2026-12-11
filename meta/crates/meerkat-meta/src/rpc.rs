@@ -3894,7 +3894,22 @@ async fn handle_unified_rpc_json_inner(
                     meerkat_id,
                 )
                 .await;
-                if let Err(message) = raw_target_validation.as_ref() {
+                // The member form's one typed option. It is read before
+                // anything is reserved or spawned: a value outside its two is
+                // refused, and nothing happens.
+                let kickoff_notices = spawn_member_kickoff_notices(&request.params);
+                if let Err(message) = kickoff_notices.as_ref() {
+                    JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: format!("Invalid params: {message}"),
+                            data: None,
+                        }),
+                    }
+                } else if let Err(message) = raw_target_validation.as_ref() {
                     JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
@@ -3939,7 +3954,7 @@ async fn handle_unified_rpc_json_inner(
                                 .or_else(|| raw_target_validation.as_ref().ok().cloned())
                                 .unwrap_or_else(|| meerkat_id.trim().to_string());
                             // Mob agent spawn: {"profile": "default", "meerkat_id": "agent-1"}
-                            let spec = meerkat_mob::SpawnMemberSpec::from_wire(
+                            let mut spec = meerkat_mob::SpawnMemberSpec::from_wire(
                                 profile.to_string(),
                                 member_id.clone(),
                                 request
@@ -3950,6 +3965,9 @@ async fn handle_unified_rpc_json_inner(
                                 None,
                                 None,
                             );
+                            if let Ok(Some(kickoff_notices)) = kickoff_notices {
+                                spec = spec.with_kickoff_notices(kickoff_notices);
+                            }
                             let spawn_result = Box::pin(mob.spawn(spec)).await;
                             drop(compatibility_reservation);
                             match spawn_result {
@@ -10158,6 +10176,25 @@ pub(crate) fn row_is_of_the_selection(
     mob.is_none_or(|mob| mob.incarnation.is_some())
         && row_mob == mob.map(|mob| &mob.mob_id)
         && row_incarnation == mob.and_then(|mob| mob.incarnation)
+}
+
+/// The one typed option of `meta/spawn_member`'s member form: whether the
+/// phases of the spawned member's kickoff are told to its wired peers
+/// (`kickoff_notices`: `"wired_peers"` or `"off"`). A request that does not
+/// state it, or states `null`, states nothing, and the member tells its
+/// peers as before. Any other value is refused. The form's other members
+/// are read by name as before, and a member of another name is still
+/// ignored.
+fn spawn_member_kickoff_notices(
+    params: &Value,
+) -> Result<Option<meerkat_mob::KickoffNotices>, String> {
+    match params.get("kickoff_notices") {
+        None => Ok(None),
+        Some(stated) => {
+            serde_json::from_value::<Option<meerkat_mob::KickoffNotices>>(stated.clone())
+                .map_err(|error| format!("kickoff_notices: {error}"))
+        }
+    }
 }
 
 fn serialize_response(response: &JsonRpcResponse) -> String {

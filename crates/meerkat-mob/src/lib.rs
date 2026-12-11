@@ -336,7 +336,7 @@ pub use profile::{
     Profile, ProfileBinding, ProfileSource, ResumeOverrideField, SpawnTooling, ToolConfig,
     ToolDiscoveryConfig, UnsupportedProfileKey,
 };
-pub use roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
+pub use roster::{KickoffNotices, MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use run::{
     CreateMobAdmission, FailureLedgerEntry, FlowContext, FlowRoleTargets, FlowRoleTargetsError,
     FlowRunConfig, FrameSnapshot, LoopContextHistory, LoopIterationLedgerEntry, LoopSnapshot,

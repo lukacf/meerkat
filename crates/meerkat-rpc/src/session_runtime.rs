@@ -22569,6 +22569,298 @@ mod tests {
         );
     }
 
+    /// The realm of the restart rows below.
+    const RESTART_REALM: &str = "awaited-across-a-restart";
+
+    /// The stores of [`RESTART_REALM`] under `root`.
+    async fn restart_realm_stores(root: &std::path::Path) -> meerkat::PersistenceBundle {
+        let (_manifest, bundle) = meerkat::open_realm_persistence_in(
+            root,
+            RESTART_REALM,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("open the realm's persistence");
+        bundle
+    }
+
+    /// A JSON-RPC host over `stores`, serving [`RESTART_REALM`].
+    fn restart_realm_host(
+        root: &std::path::Path,
+        sessions: &str,
+        stores: meerkat::PersistenceBundle,
+    ) -> Arc<SessionRuntime> {
+        let host = Arc::new(
+            SessionRuntime::new(
+                AgentFactory::new(root.join(sessions)),
+                Config::default(),
+                10,
+                stores,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        host.set_realm_context(
+            Some(meerkat_core::connection::RealmId::parse(RESTART_REALM).expect("realm id")),
+            None,
+            None,
+        );
+        host.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        host
+    }
+
+    /// A session of a JSON-RPC host that awaits a detached job, after the
+    /// host's process ended without unregistering it and the job ended with
+    /// no host running: what the stores under `root` hold then.
+    struct AwaitedAcrossARestart {
+        session_id: SessionId,
+        /// The wait on the job that ended.
+        wait: meerkat_core::OperationId,
+        /// The job's end.
+        terminal: meerkat::JobTerminalResult,
+    }
+
+    impl AwaitedAcrossARestart {
+        /// A job of `session_id` in `jobs`, claimed and running. Its end is
+        /// delivered to a watcher's `Record` subscription alone, so no
+        /// delivery of it is ever applied for the session that awaits it.
+        async fn running_job(
+            jobs: &meerkat::DetachedJobService,
+            key: &str,
+            session_id: &SessionId,
+        ) -> (meerkat::JobReference, meerkat::AttemptClaimReceipt) {
+            let receipt = jobs
+                .submit(meerkat::JobSpec::new(
+                    RESTART_REALM,
+                    session_id.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("scan", "v1").expect("tool"),
+                    meerkat::RunnerIdentity::new("runner.scan", "v1").expect("runner"),
+                    meerkat::RestartClass::Adoptable,
+                    meerkat::CanonicalArgumentsHash::new("sha256:scan").expect("hash"),
+                    meerkat::JobSubmissionKey::new(key).expect("key"),
+                ))
+                .await
+                .expect("submit");
+            jobs.subscribe(
+                &receipt.job_id,
+                meerkat::JobSubscription::new(
+                    meerkat::JobSubscriptionId::new("watcher-record").expect("subscription id"),
+                    SessionId::new(),
+                    meerkat::JobDeliveryKind::Record,
+                ),
+            )
+            .await
+            .expect("a watcher subscribes to the job");
+            let claim = jobs
+                .claim_attempt(
+                    &receipt.job_id,
+                    meerkat::AttemptClaim::new(
+                        meerkat::WorkerId::new(format!("worker-{key}")).expect("worker"),
+                        1,
+                        1_000,
+                        meerkat::RunnerHandleRef::new(format!("runner:{key}")).expect("handle"),
+                    ),
+                )
+                .await
+                .expect("claim");
+            let reference =
+                meerkat::JobReference::new(RESTART_REALM, receipt.job_id).expect("reference");
+            (reference, claim)
+        }
+
+        /// A first host creates the session, runs a turn in it and awaits a
+        /// job for it. The session's operations row is put back as it was
+        /// while the wait ran, which is what a process that ends without
+        /// unregistering the session leaves, and the job then succeeds with
+        /// no host running.
+        async fn under(root: &std::path::Path) -> Self {
+            use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
+            use meerkat_runtime::RuntimeStore as _;
+
+            let host =
+                restart_realm_host(root, "agent-sessions-a", restart_realm_stores(root).await);
+            let session_id = host
+                .create_session(mock_build_config(), None, None, Vec::new())
+                .await
+                .expect("create session");
+            let (event_tx, _event_rx) = mpsc::channel(100);
+            host.start_turn(
+                &session_id,
+                "materialize".into(),
+                event_tx,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session's first turn");
+            let jobs = host.detached_job_service();
+            let (reference, claim) =
+                Self::running_job(&jobs, "awaited-before-the-restart", &session_id).await;
+            let waiting = host
+                .await_job(&session_id, &reference)
+                .await
+                .expect("the host awaits the job for the session");
+            let registry = host
+                .runtime_adapter
+                .ops_lifecycle_registry(&session_id)
+                .await
+                .expect("the session's registration has an operations registry");
+            assert_eq!(
+                registry
+                    .snapshot(&waiting.operation_id)
+                    .expect("snapshot")
+                    .map(|wait| wait.status),
+                Some(OperationStatus::Running)
+            );
+            let while_the_wait_ran = registry
+                .capture_persistence_snapshot(
+                    meerkat_core::RuntimeEpochId::new(),
+                    &meerkat_core::EpochCursorState::new(),
+                )
+                .expect("the registry is captured");
+            host.shutdown().await;
+            drop(registry);
+            drop(jobs);
+            drop(host);
+
+            let stores = restart_realm_stores(root).await;
+            let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
+            stores
+                .runtime_store()
+                .persist_ops_lifecycle(&runtime_id, &while_the_wait_ran)
+                .await
+                .expect("the operations row is stored");
+            let terminal = meerkat::DetachedJobService::new(stores.job_store())
+                .complete_attempt(
+                    reference.job_id(),
+                    meerkat::AttemptWriteAuthority::from(&claim),
+                    2,
+                    None,
+                )
+                .await
+                .expect("the job succeeds")
+                .terminal_result
+                .expect("terminal result");
+            // The rows' premise: the job has ended, and a registration that
+            // starts from the stored row holds the wait as running.
+            let recovered = meerkat_runtime::RuntimeOpsLifecycleRegistry::from_recovered(
+                stores
+                    .runtime_store()
+                    .load_ops_lifecycle(&runtime_id)
+                    .await
+                    .expect("the operations row is read")
+                    .expect("the session has an operations row"),
+            )
+            .expect("the stored operations row recovers");
+            assert_eq!(
+                recovered
+                    .snapshot(&waiting.operation_id)
+                    .expect("snapshot")
+                    .map(|wait| wait.status),
+                Some(OperationStatus::Running),
+                "the stored operations row holds the wait as running after the job's end"
+            );
+            drop(recovered);
+            drop(stores);
+
+            Self {
+                session_id,
+                wait: waiting.operation_id,
+                terminal,
+            }
+        }
+
+        /// What `host`'s registration of the session holds for the wait.
+        async fn held_by(
+            &self,
+            host: &Arc<SessionRuntime>,
+        ) -> Option<(
+            meerkat_core::ops_lifecycle::OperationStatus,
+            Option<meerkat_core::ops_lifecycle::OperationTerminalOutcome>,
+        )> {
+            use meerkat_core::ops_lifecycle::OpsLifecycleRegistry;
+
+            host.runtime_adapter
+                .ops_lifecycle_registry(&self.session_id)
+                .await
+                .expect("the session's registration has an operations registry")
+                .snapshot(&self.wait)
+                .expect("snapshot")
+                .map(|wait| (wait.status, wait.terminal_outcome))
+        }
+
+        /// The wait as a delivery of the job's end leaves it.
+        fn ended(
+            &self,
+        ) -> Option<(
+            meerkat_core::ops_lifecycle::OperationStatus,
+            Option<meerkat_core::ops_lifecycle::OperationTerminalOutcome>,
+        )> {
+            let content = serde_json::to_string(&self.terminal).expect("the job's end encodes");
+            Some((
+                meerkat_core::ops_lifecycle::OperationStatus::Completed,
+                Some(
+                    meerkat_core::ops_lifecycle::OperationTerminalOutcome::Completed(
+                        meerkat_core::ops::OperationResult {
+                            id: self.wait.clone(),
+                            content,
+                            is_error: false,
+                            duration_ms: 0,
+                            tokens_used: 0,
+                        },
+                    ),
+                ),
+            ))
+        }
+    }
+
+    /// A host that starts over the stores of a process that ended while a
+    /// session awaited a job, after the job ended: the session's first turn
+    /// builds it on a registration that recovered the wait as running, and
+    /// the build asks the wait's job. The wait holds the job's end.
+    ///
+    /// The turn is the host's test entry, `start_turn`: it builds the session
+    /// from the recovered create request a turn through the runtime builds
+    /// it from, on a registration that has no runtime executor. No run of the
+    /// runtime follows that build, so the registration is still the session's
+    /// when the row reads its registry.
+    #[tokio::test]
+    async fn a_cold_sessions_first_turn_after_a_restart_ends_the_wait_on_a_job_that_ended_meanwhile()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let awaited = AwaitedAcrossARestart::under(temp.path()).await;
+        let host = restart_realm_host(
+            temp.path(),
+            "agent-sessions-b",
+            restart_realm_stores(temp.path()).await,
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(100);
+        host.start_turn(
+            &awaited.session_id,
+            "after the restart".into(),
+            event_tx,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the session's first turn after the restart");
+
+        assert_eq!(
+            awaited.held_by(&host).await,
+            awaited.ended(),
+            "the session's build after the restart asked the job of the recovered wait"
+        );
+        host.shutdown().await;
+    }
+
     /// In-memory realm documents for realm-inheritance tests.
     struct RealmDocs(BTreeMap<String, Config>);
 

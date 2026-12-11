@@ -441,7 +441,7 @@ fn an_estimate_takes_the_kept_sums_only_for_rows_of_their_shape() {
         "the same rows and bytes in one block more"
     );
 
-    let mut another_length = rows.clone();
+    let mut another_length = rows;
     another_length[3] = answer("aaa");
     assert_eq!(
         serialized_for(&another_length),

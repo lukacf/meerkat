@@ -295,9 +295,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   cleanup" from their own shutdown, after reaping the gateway. A completed
   mob has archived every member, so the shutdown now takes it as a mob that
   needs no stop: the terminal teardown runs, the actor has exited when the
-  shutdown returns, and the cleanup is attested. Two things stay as they
-  were: `stop_mob_for_teardown` hands the refusal of a completed mob back as
-  it is, and a later start over the storage of a completed mob is refused,
+  shutdown returns, and the cleanup is attested. With a drain window
+  (`shutdown_in_flight_drain_ms`) the drain before that shutdown reported
+  `stop_failed`, and now reports `drained` with no member: a completed mob
+  has no run in flight. Two things stay as they were:
+  `stop_mob_for_teardown` hands the refusal of a completed mob back as it
+  is, and a later start over the storage of a completed mob is refused,
   because that storage holds a mob in a terminal state.
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded

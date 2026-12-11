@@ -873,10 +873,7 @@ impl UnifiedRuntime {
             return Ok(());
         }
         match self.stop_mob_with(options).await {
-            Err(MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
-                from: meerkat_mob::MobState::Completed,
-                to: meerkat_mob::MobState::Stopped,
-            })) => Ok(()),
+            Err(error) if stop_refused_for_a_completed_mob(&error) => Ok(()),
             stopped => stopped,
         }
     }
@@ -903,6 +900,9 @@ impl UnifiedRuntime {
     /// it does without a drain: its terminal Shutdown keeps a durable
     /// member's run and eligible queued input for the member's next start,
     /// and ends every other member's run.
+    ///
+    /// A mob that has completed has archived every member, so no run is in
+    /// flight: its drain reports that it drained, with no member.
     ///
     /// In order it closes cross-mob control inbound, identity foreground
     /// operations (admission closed, bootstrap cancelled, operations
@@ -967,13 +967,24 @@ impl UnifiedRuntime {
                 meerkat_mob::MobRunDrainReport::default(),
             ));
         }
-        if let Err(error) = self
+        match self
             .stop_mob_with(meerkat_mob::StopOptions::default().leave_runs_running())
             .await
         {
-            return report(super::InFlightDrainOutcome::StopFailed {
-                error: error.to_string(),
-            });
+            Ok(()) => {}
+            // A mob that has completed archived every member before it
+            // entered Completed, so no run is in flight to drain: the drain
+            // reports no member, as for a candidate launch above.
+            Err(error) if stop_refused_for_a_completed_mob(&error) => {
+                return report(super::InFlightDrainOutcome::Drained(
+                    meerkat_mob::MobRunDrainReport::default(),
+                ));
+            }
+            Err(error) => {
+                return report(super::InFlightDrainOutcome::StopFailed {
+                    error: error.to_string(),
+                });
+            }
         }
         tracing::info!(
             remaining_ms = u64::try_from(
@@ -1221,6 +1232,26 @@ impl UnifiedRuntime {
     }
 }
 
+/// Whether `error` is the mob machine's refusal of a Stop for a mob that has
+/// completed: a transition refused from Completed to Stopped. Both typed
+/// fields are matched and nothing else, so a Stop refused between any other
+/// two phases, or for another reason, is not this refusal.
+///
+/// A shutdown takes this refusal for a mob that needs no stop
+/// (`stop_mob_unless_candidate`), and a drain for a mob that has no run in
+/// flight (`drain_in_flight_turns`). It is the machine's answer to the Stop
+/// that is judged, not a phase read before it: a mob that completes between
+/// such a read and the Stop is refused all the same.
+fn stop_refused_for_a_completed_mob(error: &MobRuntimeError) -> bool {
+    matches!(
+        error,
+        MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+            from: meerkat_mob::MobState::Completed,
+            to: meerkat_mob::MobState::Stopped,
+        })
+    )
+}
+
 /// What a drain finds before it takes its next event.
 enum NextEvent<'a> {
     /// Take it, into this room in the event log when one is configured.
@@ -1412,6 +1443,55 @@ comms = true
             waited,
             Duration::ZERO,
             "teardown re-sent or waited on the stop instead of returning the refusal"
+        );
+    }
+
+    /// Exactly one refusal of a Stop is the completed mob's: the mob
+    /// machine's refusal of the transition from Completed to Stopped. A Stop
+    /// refused between any other two phases is not, and neither is an error
+    /// of another kind. For each of those the shutdown's gates (the identity
+    /// authority, the mob's terminal teardown, the child mobs' stand-down)
+    /// stay shut and a drain reports a failed stop, as before.
+    #[test]
+    fn only_a_stop_refused_from_completed_to_stopped_is_the_completed_mobs() {
+        use meerkat_mob::MobState;
+
+        // A phase added to the machine does not compile here until it has a
+        // place in the list below.
+        fn place(phase: MobState) -> usize {
+            match phase {
+                MobState::Creating => 0,
+                MobState::Running => 1,
+                MobState::Stopped => 2,
+                MobState::Completed => 3,
+                MobState::Destroyed => 4,
+            }
+        }
+        let phases = [
+            MobState::Creating,
+            MobState::Running,
+            MobState::Stopped,
+            MobState::Completed,
+            MobState::Destroyed,
+        ];
+        for (index, phase) in phases.into_iter().enumerate() {
+            assert_eq!(place(phase), index, "every phase is in the list once");
+        }
+
+        for from in phases {
+            for to in phases {
+                let refusal =
+                    MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition { from, to });
+                assert_eq!(
+                    stop_refused_for_a_completed_mob(&refusal),
+                    from == MobState::Completed && to == MobState::Stopped,
+                    "a Stop refused from {from:?} to {to:?}"
+                );
+            }
+        }
+        assert!(
+            !stop_refused_for_a_completed_mob(&injected_refusal("actor task dropped")),
+            "an error of another kind is not the completed mob's refusal"
         );
     }
 

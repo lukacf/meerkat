@@ -9927,6 +9927,85 @@ async fn a_replace_across_kinds_ends_the_credential_and_never_refreshes_as_the_o
     assert!(state.registration_requests.lock().is_empty());
 }
 
+/// The pending-login twin of the row above. A loopback login started under
+/// one kind and completed after a replace by the other kind, with the same
+/// client id, issuer, redirect and resource, is refused typed before
+/// anything is sent, though the server would now accept the new kind, and
+/// the attempt is retired: the code is never exchanged by the other
+/// profile's method.
+#[tokio::test]
+async fn a_replace_across_kinds_ends_a_pending_login_and_never_exchanges_as_the_other_kind() {
+    let public = McpOAuthClientAuthMethod::None;
+    let post = McpOAuthClientAuthMethod::ClientSecretPost;
+    let (base, state) = spawn_fixed_client_fixture(public).await;
+    for (index, (from, to)) in [(public, post), (post, public)].into_iter().enumerate() {
+        let case = format!("{from:?} to {to:?}");
+        let store = Arc::new(EphemeralTokenStore::new());
+        let authority = split_authority(&state, store.clone());
+        let target = split_target(&base, &format!("fixed-pending-across-{index}"));
+        let redirect = free_loopback_redirect();
+        require_fixed_client(&state, from, FIXED_CLIENT_SECRET);
+        authority
+            .install_client_profile_entered(
+                &target,
+                fixed_client_of_kind(&base, &redirect, from),
+                Some(&registered_base()),
+                admit_all(),
+            )
+            .await
+            .unwrap();
+        let pending = started_loopback_login(&authority, &target).await;
+        assert_eq!(pending.start().redirect_uri, redirect, "{case}");
+
+        authority
+            .replace_client_profile_entered(
+                &target,
+                fixed_client_of_kind(&base, &redirect, to),
+                Some(&registered_base()),
+                admit_all(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            authority
+                .client_profile(&target)
+                .await
+                .unwrap()
+                .unwrap()
+                .auth_method,
+            to,
+            "{case}"
+        );
+        // A code exchange sent as the new kind would be accepted from now on.
+        require_fixed_client(&state, to, FIXED_CLIENT_SECRET);
+        let sent_before = state.token_requests.lock().len();
+        follow_authorize(&pending.start().authorize_url).await;
+        assert_eq!(
+            client_profile_refusal(pending.complete(MCP_INTERACTIVE_LOGIN_TIMEOUT).await),
+            McpOAuthClientProfileRefusal::Changed,
+            "{case}"
+        );
+        assert_eq!(
+            state.token_requests.lock().len(),
+            sent_before,
+            "{case}: the code was not exchanged"
+        );
+        assert!(
+            authority.pending_attempt(&target).unwrap().is_none(),
+            "{case}: the attempt is retired"
+        );
+        assert!(
+            store
+                .load(&target.token_key().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "{case}: no credential was stored"
+        );
+    }
+    assert!(state.registration_requests.lock().is_empty());
+}
+
 /// A replace of a public profile carries no secret, as its install does.
 /// With the same facts the credential keeps refreshing as the public client;
 /// with another redirect it is another profile, and the credential ends at

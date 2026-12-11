@@ -1455,4 +1455,46 @@ mod tests {
             ));
         }
     }
+
+    /// A confidential profile's row whose secret is gone or empty is not a
+    /// valid profile: the slot is refused, for either confidential method,
+    /// and the row is never read as a public client's.
+    #[test]
+    fn a_confidential_profile_row_without_a_usable_secret_is_refused_never_read_as_public() {
+        let target = target();
+        for method in [
+            McpOAuthClientAuthMethod::ClientSecretBasic,
+            McpOAuthClientAuthMethod::ClientSecretPost,
+        ] {
+            let mut confidential = profile("http://127.0.0.1:3118/callback");
+            confidential.auth_method = method;
+            let record = ClientProfileRecord::for_target(&target, &confidential).unwrap();
+            let row =
+                client_profile_row(&record, Some(&McpOAuthClientSecret::new(SECRET))).unwrap();
+            // The control: with its secret the row loads, by its own method.
+            let bound = bound_profile_from_row(&target, row.clone()).unwrap();
+            assert_eq!(bound.installed().auth_method, method);
+            assert!(
+                !matches!(
+                    bound.client_authentication(),
+                    OAuthClientAuthentication::Public
+                ),
+                "{method}"
+            );
+            for secret in [None, Some(String::new())] {
+                let mut damaged = row.clone();
+                damaged.primary_secret.clone_from(&secret);
+                assert!(
+                    matches!(
+                        bound_profile_from_row(&target, damaged),
+                        Err(McpOAuthError::ClientProfile {
+                            refusal: McpOAuthClientProfileRefusal::BindingMismatch,
+                            ..
+                        })
+                    ),
+                    "{method} with the secret {secret:?}"
+                );
+            }
+        }
+    }
 }

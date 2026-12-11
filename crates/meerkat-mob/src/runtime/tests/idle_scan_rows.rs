@@ -234,6 +234,54 @@ async fn idle_on_a_direct_ask(
     observed
 }
 
+/// A direct observation a row expects unknown for `cause` alone, read as
+/// the typed answer it is. The scan repeats an attempt only while what
+/// stands between its answer and idle is something a repeat can cure, and
+/// an attempt that carries `cause` is not one of those. So where evidence
+/// moved between the two passes of that attempt the answer names `unstable`
+/// beside `cause`, and where a member's read was not available it is the
+/// unknown of [`unknown_for_an_unavailable_read`] with `cause` in it. Both
+/// are correct answers: the row then asks again within the step bound, and
+/// every answer on the way must be one of those. Any other answer fails the
+/// row with the answer it got. When the scan repeats is the scan's own:
+/// nothing here changes it.
+async fn unknown_on_a_direct_ask(
+    handle: &MobHandle,
+    what: &str,
+    cause: MobUnknownCause,
+) -> MobIdleObservation {
+    let waited = tokio::time::timeout(STEP, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("observe");
+            let causes = causes_of(&observed);
+            if causes == [cause] {
+                break observed;
+            }
+            let named = causes.contains(&cause);
+            let moved_beside = causes
+                .iter()
+                .all(|other| *other == cause || *other == MobUnknownCause::Unstable);
+            assert!(
+                named && (moved_beside || unknown_for_an_unavailable_read(&observed, &[cause])),
+                "{what}: expected unknown for {cause:?} alone, or beside it evidence that moved \
+                 or a member read that was not available: {observed:?}"
+            );
+            eprintln!(
+                "ROW {what}: a conservative unknown on the way to {cause:?} alone: {observed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(observed) = waited else {
+        panic!(
+            "{what}: the mob did not stand unknown for {cause:?} alone: {:?}",
+            handle.observe_idle().await
+        );
+    };
+    observed
+}
+
 /// Observe `handle` until the observation satisfies `settled`, within the
 /// step bound.
 async fn observed_on(
@@ -1688,9 +1736,37 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
         }
     })
     .await;
-    let read = service
-        .runtime_adapter
-        .session_quiescence(&session_id, &comms);
+    // A runtime read that does not wait answers "unavailable" at once where
+    // a lock it needs is write-held: a correct answer, and never "quiet".
+    // The row asks again within the step bound and judges the first answer
+    // that is not one of those.
+    let answered = tokio::time::timeout(STEP, async {
+        loop {
+            let read = service
+                .runtime_adapter
+                .session_quiescence(&session_id, &comms);
+            if !matches!(
+                &read,
+                meerkat_runtime::SessionQuiescenceRead::Unavailable(
+                    meerkat_runtime::SessionQuiescenceUnavailable::SessionMapBusy
+                        | meerkat_runtime::SessionQuiescenceUnavailable::OperationsRegistryBusy
+                )
+            ) {
+                break read;
+            }
+            eprintln!("ROW an autonomous member at rest, a writer held the read: {read:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(read) = answered else {
+        panic!(
+            "the member's read stayed held by a writer: {:?}",
+            service
+                .runtime_adapter
+                .session_quiescence(&session_id, &comms)
+        );
+    };
     eprintln!("ROW an autonomous member at rest, quiescence read: {read:?}");
     eprintln!("ROW an autonomous member at rest, observation: {last:?}");
     assert!(
@@ -1848,7 +1924,16 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
     );
     marks.note_inbox_handover(&scene.first_session, &gone, None, HandoverSite::Row);
     drop(gone);
-    let unknown = scene.handle.observe_idle().await.expect("observe");
+    // The turn that took the item has ended, and its runtime may still count
+    // a step of its own after that. An observation such a step falls into
+    // names `unstable` beside the cause, a correct answer, and the row asks
+    // again within the step bound until the cause stands alone.
+    let unknown = unknown_on_a_direct_ask(
+        &scene.handle,
+        "a marked object is gone",
+        MobUnknownCause::PeerDeliveryUnconfirmed,
+    )
+    .await;
     eprintln!("ROW a marked object is gone, UNKNOWN: {unknown:?}");
     assert_eq!(
         causes_of(&unknown),
@@ -1857,7 +1942,12 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
     );
     assert_eq!(unknown.unread.peer_delivery_unconfirmed, 1, "{unknown:?}");
     assert!(unknown.accounted.is_none(), "{unknown:?}");
-    let still = scene.handle.observe_idle().await.expect("observe");
+    let still = unknown_on_a_direct_ask(
+        &scene.handle,
+        "the gone object, asked again",
+        MobUnknownCause::PeerDeliveryUnconfirmed,
+    )
+    .await;
     assert_eq!(
         causes_of(&still),
         [MobUnknownCause::PeerDeliveryUnconfirmed],

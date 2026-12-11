@@ -5176,6 +5176,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ObserveLiveProviderTurnStartedRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ObserveLiveAssistantTurnStartedIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -10682,6 +10691,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `CompletionNoticeOwedClassified`
   - anchors: `meerkat_untold_end_snapshot_retention`
+  - scenarios: (unclaimed)
+- `LiveHeldProviderTurnAbandoned`
+  - anchors: (unclaimed)
   - scenarios: (unclaimed)
 
 ### Invariants

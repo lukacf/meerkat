@@ -293,6 +293,54 @@ async fn crash_between_rotation_start_and_terminal_finishes_the_rotation_with_no
     );
 }
 
+/// A rotation's start row records the choice for the kickoff notices that
+/// the next incarnation keeps, and the restarted mob's own re-drive plans
+/// the next incarnation from that record alone: no host record, no
+/// re-issued call, no spec. A member seated with `kickoff_notices` off,
+/// whose rotation is cut after its retirement started, is recorded as
+/// telling its wired peers nothing in the incarnation the restarted mob
+/// seats.
+///
+/// RED: write the record's successor with the default
+/// (`MemberRotation::record`), or let `rotation_from_record` leave the
+/// spec's choice at its default: the next incarnation is recorded as
+/// telling its wired peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_the_restarted_mob_finishes_keeps_the_kickoff_notices_its_record_holds() {
+    let mut mob = RotationMob::new("rotation-recorded-notices").await;
+    mob.handle
+        .spawn_spec(worker_spec("quiet").with_kickoff_notices(crate::KickoffNotices::Off))
+        .await
+        .expect("spawn the member");
+    let seated_with = mob.handle.member_kickoff_notices(&id("quiet")).await;
+    let hold = crate::runtime::actor::retirement_stage_hold::install(
+        &id("quiet"),
+        "retire-runtime-quiesce",
+    );
+    let rotating = {
+        let handle = mob.handle.clone();
+        tokio::spawn(async move { handle.rotate_member(worker_spec("quiet")).await })
+    };
+    tokio::time::timeout(STEP, hold.entered())
+        .await
+        .expect("the rotation's retirement starts");
+
+    mob.crash_and_restart().await;
+    hold.release();
+    let _ = tokio::time::timeout(STEP, rotating).await;
+
+    mob.seated_at("quiet", Generation::new(1)).await;
+    assert_eq!(
+        (
+            seated_with,
+            mob.handle.member_kickoff_notices(&id("quiet")).await
+        ),
+        (crate::KickoffNotices::Off, crate::KickoffNotices::Off),
+        "the choice the member was seated with, and the choice the mob records for the \
+         incarnation its own re-drive seated"
+    );
+}
+
 /// `respawn` of an identity entry's member is a same-session successor: one
 /// machine step whose `MemberRetired` and `MemberSpawned` rows are one batch
 /// naming the member's own session, so the identity is never unseated. While

@@ -132,6 +132,7 @@ function spawnSpecPayload(spec: SpawnSpec): Record<string, unknown> {
     context: spec.context,
     additional_instructions: spec.additional_instructions,
     model_override: spec.model_override,
+    kickoff_notices: spec.kickoff_notices,
   };
 }
 

@@ -338,6 +338,52 @@ pub struct JobAwaitActivity {
     pub job_ids: Vec<meerkat_jobs::JobId>,
 }
 
+/// What [`JobAwaitCoordinator::reconcile_waits`] found for the running waits
+/// of one session.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct JobWaitReconciliation {
+    /// The jobs that had ended: the wait on each now holds its job's end.
+    pub ended: Vec<meerkat_jobs::JobId>,
+    /// The jobs that have not ended: the wait on each runs on.
+    pub running: Vec<meerkat_jobs::JobId>,
+    /// The waits the pass could not decide. Each is left running, and the
+    /// next pass asks its job again.
+    pub undecided: Vec<JobWaitLeftRunning>,
+}
+
+/// A running wait [`JobAwaitCoordinator::reconcile_waits`] could not decide,
+/// and why. The wait is left running.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct JobWaitLeftRunning {
+    /// The wait.
+    pub operation_id: OperationId,
+    /// Why the pass could not decide it: the job's record could not be read
+    /// ([`JobCompositionError::Job`]), the wait does not name a job as a
+    /// wait of its session does ([`JobCompositionError::Corrupt`]), or the
+    /// job's end could not be told to the wait.
+    pub error: JobCompositionError,
+}
+
+// The one caller is a session-owned build's pass, which no wasm32 build has.
+#[cfg(not(target_arch = "wasm32"))]
+impl JobWaitReconciliation {
+    /// One warning for each wait the pass left undecided, for a caller that
+    /// has nobody to hand this answer to.
+    pub(crate) fn warn_of_undecided(&self, session_id: &SessionId) {
+        for left in &self.undecided {
+            tracing::warn!(
+                session_id = %session_id,
+                operation_id = %left.operation_id,
+                error = %left.error,
+                "a running wait on a detached job could not be decided and is left running; the \
+                 session's next build asks its job again"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct JobAwaitCoordinator {
     realm_id: Arc<str>,
@@ -366,6 +412,12 @@ impl JobAwaitCoordinator {
         }
     }
 
+    /// Record that `session_id` waits for the job `reference` names, in this
+    /// coordinator's registry, and answer once the registry holds the wait.
+    ///
+    /// A job that has already ended ends the wait at once. No other wait of
+    /// the session is asked for its job here: [`Self::reconcile_waits`] is
+    /// the pass that asks them.
     pub async fn await_job(
         &self,
         session_id: &SessionId,
@@ -400,6 +452,116 @@ impl JobAwaitCoordinator {
             operation_id,
             already_terminal: latest.terminal_result.is_some(),
         })
+    }
+
+    /// Ask every running wait `session_id` holds on a detached job, in this
+    /// coordinator's registry, for its job.
+    ///
+    /// A job's end is told to the wait by the job's delivery, once. A
+    /// delivery applied while the session has no registration is told to no
+    /// registry, and the session's stored operations row keeps the wait as
+    /// running: the registration the session has next recovers a wait that
+    /// no delivery will end. This pass reads the job of each running wait
+    /// and decides it:
+    ///
+    /// - the job has ended: the wait is told the end exactly as a delivery
+    ///   tells it, and holds it afterwards;
+    /// - the job has not ended: the wait runs on;
+    /// - the pass cannot tell (the job's record cannot be read, or the end
+    ///   cannot be told): the wait is left running and listed in
+    ///   [`JobWaitReconciliation::undecided`] with the typed cause. Nothing
+    ///   is remembered about it, so the next pass asks its job again.
+    ///
+    /// Each wait is asked under the realm its own source names, whatever
+    /// this coordinator's realm: a wait is its session's own, the read is
+    /// authorized for that session in the wait's realm, and a build does not
+    /// know under which realm a host awaited (a mob member is built under
+    /// its mob's realm).
+    ///
+    /// Every session-owned build through
+    /// [`FactoryAgentBuilder`](crate::FactoryAgentBuilder) with a job store
+    /// and a realm makes this pass over the registry of the registration it
+    /// builds on. A host that builds session agents with a builder of its
+    /// own calls it when it builds an agent on a registration.
+    ///
+    /// # Errors
+    /// The registry could not list its operations. No wait was asked.
+    pub async fn reconcile_waits(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<JobWaitReconciliation, JobCompositionError> {
+        let mut found = JobWaitReconciliation::default();
+        for wait in self.operations.list_operations()? {
+            if wait.kind != OperationKind::DetachedJobWait
+                || wait.status != OperationStatus::Running
+                || &wait.owner_session_id != session_id
+            {
+                continue;
+            }
+            match self.ask_the_job_of(session_id, &wait).await {
+                Ok((job_id, true)) => found.ended.push(job_id),
+                Ok((job_id, false)) => found.running.push(job_id),
+                Err(error) => found.undecided.push(JobWaitLeftRunning {
+                    operation_id: wait.id,
+                    error,
+                }),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Read the job the running wait `wait` of `session_id` names. Answers
+    /// the job and whether it had ended; a job that had ended has been told
+    /// to the wait.
+    async fn ask_the_job_of(
+        &self,
+        session_id: &SessionId,
+        wait: &meerkat_core::ops_lifecycle::OperationLifecycleSnapshot,
+    ) -> Result<(meerkat_jobs::JobId, bool), JobCompositionError> {
+        let Some(OperationSource::DetachedJob { realm_id, job_id }) = &wait.operation_source else {
+            return Err(JobCompositionError::Corrupt(format!(
+                "running detached job wait {} has no typed job source",
+                wait.id
+            )));
+        };
+        let job_id = meerkat_jobs::JobId::new(job_id.clone())?;
+        let reference = JobReference::new(realm_id.clone(), job_id.clone())?;
+        // A wait is bound under the identity its session, realm and job
+        // give. One held under another identity was not bound by an await.
+        if wait.id
+            != OperationId::for_detached_job_wait(session_id, reference.realm_id(), job_id.as_str())
+        {
+            return Err(JobCompositionError::Corrupt(format!(
+                "operation {} conflicts with detached job wait identity",
+                wait.id
+            )));
+        }
+        let job = self
+            .jobs
+            .get_authorized_for_session(&reference, session_id)
+            .await?;
+        let Some(terminal) = &job.terminal_result else {
+            return Ok((job_id, false));
+        };
+        self.apply_terminal_to_operation(&wait.id, terminal)?;
+        Ok((job_id, true))
+    }
+
+    /// [`Self::reconcile_waits`] for a session's build, which has nobody to
+    /// hand the answer to: every wait the pass leaves undecided, and a
+    /// registry that cannot list its operations, is a warning. No wasm32
+    /// build makes that pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn ask_running_waits(&self, session_id: &SessionId) {
+        match self.reconcile_waits(session_id).await {
+            Ok(found) => found.warn_of_undecided(session_id),
+            Err(error) => tracing::warn!(
+                session_id = %session_id,
+                error = %error,
+                "the running waits of the session on detached jobs could not be listed; none \
+                 was asked, and the session's next build asks again"
+            ),
+        }
     }
 
     /// Tell the end of a job to the wait the session has on it in this

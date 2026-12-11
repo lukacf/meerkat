@@ -45,6 +45,7 @@ mod request_reasoning_effort_tests;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod round_commit_tests;
 mod runner;
+mod sign_in_reason;
 pub mod skills;
 mod state;
 #[cfg(all(test, feature = "workspace-tests"))]

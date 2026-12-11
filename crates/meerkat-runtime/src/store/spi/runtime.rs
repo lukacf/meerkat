@@ -1353,7 +1353,7 @@ impl SpiRuntimeStore {
         };
         #[cfg(any(test, feature = "test-support"))]
         self.record_call_for_test(holder, false);
-        let gate = self.shared_gate().await;
+        let gate = self.shared_gate(holder).await;
         // The share is with the scopes from here on: a call dropped while it
         // waits below lets it go as a call that ends does.
         let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
@@ -1408,8 +1408,9 @@ impl SpiRuntimeStore {
     /// cross-scope read holds it or waits for it, and otherwise counted in
     /// the realm's hand-over record while this call is in the gate's queue
     /// ([`super::handoff`]). A wait that lasts is reported, with the call
-    /// that has the gate whole or waits to have it.
-    async fn shared_gate(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    /// that has the gate whole or waits to have it, and with `name`, the
+    /// calling method's, as the call that waits.
+    async fn shared_gate(&self, name: &'static str) -> tokio::sync::OwnedRwLockReadGuard<()> {
         let taken = self.realm.handoff().try_or_queue(
             || Arc::clone(&self.gate).try_read_owned().ok(),
             || LockKey::gate(&self.gate),
@@ -1417,7 +1418,7 @@ impl SpiRuntimeStore {
         match taken {
             Ok(share) => share,
             Err(queued) => {
-                let wait = GateShareWait::new(self.realm.handoff(), &self.gate);
+                let wait = GateShareWait::new(self.realm.handoff(), &self.gate, name);
                 meerkat_core::slow_await::warn_if_slow(
                     &wait,
                     GATE_SHARE_WAIT_STEP,
@@ -1942,7 +1943,7 @@ impl SpiRuntimeStore {
                 }
             }
         };
-        let wait = GateWholeWait::new(self.realm.handoff(), &self.gate);
+        let wait = GateWholeWait::new(self.realm.handoff(), &self.gate, name);
         meerkat_core::slow_await::warn_if_slow(
             &wait,
             GATE_WHOLE_WAIT_STEP,
@@ -2202,7 +2203,7 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
-        let gate = self.shared_gate().await;
+        let gate = self.shared_gate(name).await;
         let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
         if mutate {
             self.realm.ensure_lease().await.map_err(refuse)?;

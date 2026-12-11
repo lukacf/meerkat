@@ -8417,6 +8417,30 @@ impl SpawnMemberSpec {
         self
     }
 
+    /// Set the labels a host's roster declaration names for this member's
+    /// identity over the spec's own labels: a key the spec lacks is added,
+    /// and a key it holds under another value takes the declared one. Every
+    /// other label of the spec stays, and naming no label changes nothing.
+    ///
+    /// This is the one statement of the rule that a label key a roster
+    /// declaration names is the declaration's at a seat. The declared apply
+    /// seats by it every member it builds from a declaration that states
+    /// its labels ([`crate::DeclaredEntry::with_declared_labels`]). A host
+    /// that seats a roster-owned identity's member itself (one hosted on
+    /// its first use, a successor it respawns or rotates in) calls it on
+    /// the spec it spawns, so that the seat reads the declared labels at
+    /// once; without it such a member carries its spawn's labels and takes
+    /// the declared keys at the next apply that keeps it.
+    pub fn seat_declared_labels(&mut self, named: &BTreeMap<String, String>) {
+        if named.is_empty() {
+            return;
+        }
+        let labels = self.labels.get_or_insert_with(BTreeMap::new);
+        for (key, value) in named {
+            labels.insert(key.clone(), value.clone());
+        }
+    }
+
     /// A host's spawn bound to an operation owner: like an agent's creation
     /// (`mark_agent_creation`) it claims no host root, but it keeps the entry
     /// custody the host requested.
@@ -10442,12 +10466,42 @@ impl MobHandle {
     /// [`MobBuilder::hold_restored_member_run_starts`](crate::MobBuilder::hold_restored_member_run_starts).
     /// The member starts runs again once nothing else holds it (a mob Stop
     /// keeps holding it until Resume). Releasing before the member's runtime
-    /// has registered cancels the hold its registration would apply. A member
+    /// has registered cancels the hold its registration would apply, with
+    /// the one exception below. A member
     /// that does not hold `reason` is an Ok no-op; a non-member is
     /// [`MobError::MemberNotFound`]. The mob's own hold of a role move
     /// ([`crate::HostRunStartHoldReason::HostPreparation`]) is never a
     /// host's to release: it is refused with [`MobError::WiringError`], and
     /// an apply that ends the role hold releases it.
+    ///
+    /// The release of a [`crate::HostRunStartHoldReason::ToolsNotPublished`]
+    /// hold first judges what the member's held build left to it: the tool
+    /// names of the build's own grant gate, against the member's live
+    /// session (`meerkat::judge_held_member_grant_gate`). Three answers
+    /// follow from that, each with the hold kept:
+    /// - [`MobError::MemberRestoreFailed`] when the gate is refused (a name
+    ///   that nothing provides, or one the build's tool policy refused): the
+    ///   member is recorded Broken, and every later release of it answers
+    ///   that failure again until a lifecycle step builds the member again;
+    /// - [`MobError::Internal`] when the read of the member's tools from its
+    ///   session failed: it did not answer within 10 s, or it answered an
+    ///   error;
+    /// - [`MobError::Internal`] when the member's held build is not live
+    ///   yet: the mob is still waking the member under the hold and that
+    ///   wake's build has left names or has not read its hold yet, or a
+    ///   build left names and the live member's session does not answer in
+    ///   this process. Here the staged hold is not cancelled: that build
+    ///   would then end under no hold with its names judged by nobody, or
+    ///   find no hold and judge its own gate before its host's tools exist.
+    ///   (A wake's build that has read its hold and left nothing, its own
+    ///   gate naming no tool, is released as before.)
+    ///
+    /// After either `Internal` the host releases again. A member the mob
+    /// holds Dormant has no wake open: a session an earlier wake left live
+    /// is judged, and with none the release goes on as before, and the
+    /// member's next build, under no hold, judges its own gate. (A step of
+    /// a wake that was closed while it still ran may still be building
+    /// then; what it builds is rolled back when it ends.)
     ///
     /// A kickoff a Shutdown kept in flight for the member waits for this
     /// release while the host holds the member: the release re-attaches it,

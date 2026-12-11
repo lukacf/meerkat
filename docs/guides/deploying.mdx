@@ -47,9 +47,9 @@ Toolchain and native requirements:
   gate rejects binaries that link one.
 - `cmake` is needed only by the optional `live-webrtc` feature of the
   `meerkat` facade and `meerkat-rpc` crates (meerkat-live `webrtc`, bundled
-  Opus through `audiopus_sys`). `rkat` has no such feature, and no shipped
-  binary enables it by default, so a `cargo install` of any of them never
-  compiles it.
+  Opus through `audiopus_sys`). `rkat` has no such feature, and no crate
+  enables it by default, so a `cargo install` of any of them never compiles
+  it. The published Linux and macOS `rkat-rpc` archives are built with it.
 
 ## Build Cost
 

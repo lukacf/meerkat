@@ -455,6 +455,10 @@ impl IdentityRuntime {
                     preparer.record_live_tools(self, identity, session_id).await;
                 }
             }
+            // The tools are published, and Core refused to release a member
+            // it holds Broken: the publication logged it, and the member
+            // waits for no later one.
+            Err(IdentityRuntimeError::AdmissionFailed { .. }) => {}
             Err(error) => tracing::warn!(
                 %identity,
                 %error,

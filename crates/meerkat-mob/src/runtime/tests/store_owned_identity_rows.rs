@@ -1629,6 +1629,241 @@ async fn a_failed_kickoff_spawn_leaves_no_run_start_hold_staged() {
     );
 }
 
+/// Row: a release that comes while a held build is in flight is refused and
+/// keeps the hold. A host holds each member build for tools it has not
+/// published (`HoldUntilReleased`), and the member's own grant gate names a
+/// tool, so its build leaves that name to the release of the hold. A release
+/// that arrives while the wake's build has not registered its session is
+/// answered `MobError::Internal` and the hold stays staged, so the build
+/// ends held. The release that follows, with the member live, goes through.
+///
+/// Pin: before, the early release cancelled the staged hold. The build then
+/// ended under no hold, and the name it had left was judged by nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_while_a_held_build_is_in_flight_is_refused_and_keeps_the_hold() {
+    const HOLD: crate::HostRunStartHoldReason = crate::HostRunStartHoldReason::ToolsNotPublished;
+    let mut definition = store_owned_definition("held-build-release");
+    for binding in definition.profiles.values_mut() {
+        if let Some(profile) = binding.as_inline_mut() {
+            profile.tools.grant_gated =
+                meerkat_core::tool_grant::GrantGatedTools::default().with_tool("notes_lookup");
+        }
+    }
+    let preparer = ScriptedPreparer::new();
+    preparer.answer(Ok(crate::runtime::MemberBuildPrepared::HoldUntilReleased));
+    let mob = StoreOwnedMob::build(definition, MobStorage::in_memory(), {
+        let preparer = preparer.clone();
+        move |builder| builder.with_member_build_preparer(preparer)
+    })
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    committed(
+        mob.create(host_create("create-quiet", &["quiet"]), ALLOW)
+            .await,
+    );
+    assert!(
+        mob.seated_dormant("quiet"),
+        "the identity is seated Dormant"
+    );
+    let session = mob.session("quiet").await;
+    let held = || {
+        mob.handle
+            .members_holding_run_starts(HOLD)
+            .expect("the held members read")
+    };
+
+    // The wake's build parks inside its session's creation: it is in
+    // flight, its hold staged and its session not registered.
+    let gate = mob.service.park_session_creation(session.clone()).await;
+    let waking = tokio::spawn({
+        let handle = mob.handle.clone();
+        async move { handle.ensure_member_live(&id("quiet")).await }
+    });
+    tokio::time::timeout(STEP, async {
+        while gate
+            .boundary_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wake's build reaches its session's creation");
+
+    let early = mob
+        .handle
+        .release_member_run_starts(&id("quiet"), HOLD)
+        .await;
+    assert!(
+        matches!(
+            &early,
+            Err(MobError::Internal(detail))
+                if detail.contains("the member's build is not live yet")
+        ),
+        "a release while the held build is in flight is refused: {early:?}"
+    );
+    assert_eq!(
+        held(),
+        vec![id("quiet")],
+        "the refused release keeps the hold"
+    );
+
+    gate.release_all();
+    tokio::time::timeout(STEP, waking)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends")
+        .expect("the wake builds the member");
+    assert_eq!(held(), vec![id("quiet")], "the member's build ended held");
+    mob.handle
+        .release_member_run_starts(&id("quiet"), HOLD)
+        .await
+        .expect("the release of the live member goes through");
+    assert!(held().is_empty(), "the release ended the hold");
+}
+
+/// Row: a held build reads its hold, and the release reads what the build
+/// kept, each in one step under one lock. Held at the provisioner, where
+/// both steps are: no host call lies between the staging of a hold and the
+/// build's read of it, so no mob row can stop a build there.
+///
+/// - A release while the mob is waking the member, with the hold staged and
+///   no build having read it, is answered that the build has not read, and
+///   the hold stays staged.
+/// - The build then finds the hold staged and leaves its gate's tool name:
+///   the release reads that name, and the hold is still staged.
+/// - A build whose own gate names no tool leaves nothing, and the release
+///   cancels the staged hold, as before.
+/// - A release with no wake open cancels the staged hold in its own step: a
+///   build that reads after it finds no hold, keeps its gate's names for
+///   itself to judge, and leaves nothing.
+///
+/// Pin: before, a release in the first case found nothing left and
+/// cancelled the staged hold, and the build then found no hold and judged
+/// its own gate before its host's tools existed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_builds_hold_is_read_in_one_step_by_the_build_and_by_the_release() {
+    use crate::runtime::member_grant_gate::{HeldBuildGate, HeldBuildGateAtRelease};
+    use crate::runtime::provisioner::MobProvisioner as _;
+    const HOLD: meerkat_runtime::RunStartHoldReason =
+        meerkat_runtime::RunStartHoldReason::ToolsNotPublished;
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let backend = crate::runtime::provisioner::SessionBackend::new(
+        service.clone(),
+        Some(adapter.clone()),
+        None,
+    );
+    // A member build's options whose own grant gate names `names`.
+    let gated = |names: &[&str]| {
+        let mut gate = meerkat_core::tool_grant::GrantGatedTools::default();
+        for name in names {
+            gate = gate.with_tool(*name);
+        }
+        meerkat_core::service::SessionBuildOptions {
+            grant_gated_tools: Some(gate),
+            ..Default::default()
+        }
+    };
+    // The tool names a build's own gate still holds.
+    let own_names = |build: &meerkat_core::service::SessionBuildOptions| -> Vec<String> {
+        build
+            .grant_gated_tools
+            .as_ref()
+            .map(|gate| gate.tools.iter().map(ToString::to_string).collect())
+            .unwrap_or_default()
+    };
+    let staged = |session: &SessionId| adapter.registration_run_start_hold_staged(session, HOLD);
+
+    // The mob is waking the member, its hold is staged, and the wake's build
+    // has not read it.
+    let session = SessionId::new();
+    let member = crate::event::MemberRef::from_bridge_session_id(session.clone());
+    adapter.stage_registration_run_start_hold_only(&session, HOLD);
+    assert_eq!(
+        backend.held_build_gate_at_release(&member, true),
+        HeldBuildGateAtRelease::BuildNotRead,
+        "a release before the waking build has read its hold is answered so"
+    );
+    assert!(staged(&session), "and it leaves the hold staged");
+
+    // The build reads: it finds the hold and leaves its gate's name.
+    let mut build = gated(&["notes_lookup"]);
+    backend.read_held_build_hold(&session, &mut build);
+    assert!(
+        own_names(&build).is_empty(),
+        "the held build's own gate keeps no tool name"
+    );
+    assert_eq!(
+        build
+            .grant_gated_tools_where_mounted
+            .as_ref()
+            .map(|gate| gate
+                .tools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()),
+        Some(vec!["notes_lookup".to_string()]),
+        "the name is gated where the build mounts its tool"
+    );
+    assert_eq!(
+        backend.held_build_gate_at_release(&member, true),
+        HeldBuildGateAtRelease::Left(HeldBuildGate {
+            names: [meerkat_core::types::ToolName::from("notes_lookup")]
+                .into_iter()
+                .collect(),
+            sources_may_follow: false,
+        }),
+        "the release reads the name the build left"
+    );
+    assert!(staged(&session), "and the hold is still staged");
+
+    // A build whose own gate names no tool leaves nothing: the release
+    // cancels the staged hold, as before.
+    let quiet = SessionId::new();
+    let quiet_member = crate::event::MemberRef::from_bridge_session_id(quiet.clone());
+    adapter.stage_registration_run_start_hold_only(&quiet, HOLD);
+    let mut build = gated(&[]);
+    backend.read_held_build_hold(&quiet, &mut build);
+    assert_eq!(
+        backend.held_build_gate_at_release(&quiet_member, true),
+        HeldBuildGateAtRelease::NothingLeft,
+        "a build that left no name leaves nothing to the release"
+    );
+    assert!(
+        !staged(&quiet),
+        "the release cancelled the hold staged for it"
+    );
+
+    // No wake is open: the release cancels the staged hold in its own step,
+    // and a build that reads after it finds no hold.
+    let late = SessionId::new();
+    let late_member = crate::event::MemberRef::from_bridge_session_id(late.clone());
+    adapter.stage_registration_run_start_hold_only(&late, HOLD);
+    assert_eq!(
+        backend.held_build_gate_at_release(&late_member, false),
+        HeldBuildGateAtRelease::NothingLeft,
+        "with no wake open and nothing kept, nothing is left to the release"
+    );
+    assert!(
+        !staged(&late),
+        "the release cancelled the staged hold in that step"
+    );
+    let mut build = gated(&["notes_lookup"]);
+    backend.read_held_build_hold(&late, &mut build);
+    assert_eq!(
+        own_names(&build),
+        vec!["notes_lookup".to_string()],
+        "a build under no hold keeps its gate's names to judge them itself"
+    );
+    assert_eq!(
+        backend.held_build_gate_at_release(&late_member, true),
+        HeldBuildGateAtRelease::NothingLeft,
+        "and it left nothing"
+    );
+}
+
 /// A host build preparer that keeps the trait's default seat composition.
 struct DefaultSeatPreparer;
 
@@ -5051,6 +5286,59 @@ async fn a_hosts_declaration_restamps_no_label_the_row_lacks() {
     assert_eq!(now.generation, seated.generation, "no restamp");
     assert_eq!(now.labels, row_labels);
     assert_eq!(mob.spawn_row("quiet").await.labels, row_labels);
+}
+
+/// Row: the labels a host states on its own declaration of a store-owned
+/// identity (`DeclaredEntry::with_declared_labels`) reach nothing. A
+/// declaration under created custody states no labels, whatever its host
+/// wrote: a store-owned identity's labels are its row's. A host declares
+/// `quiet` under created custody with the row's own spec and states a label
+/// the identity's row does not hold. The member is kept as it is: no seat
+/// row is written and the roster entry keeps the row's labels.
+///
+/// RED: keep the labels a declaration under created custody states (drop
+/// the created custody arm of `DeclaredEntry::seat_declared_labels`): the
+/// kept member's roster entry takes the stated label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_stated_labels_reach_no_store_owned_member() {
+    let mob = StoreOwnedMob::new("stated-label-not-followed").await;
+    committed(
+        mob.create(host_create("create-quiet", &["quiet"]), ALLOW)
+            .await,
+    );
+    let seated = seat(&mob, "quiet").await;
+    let row_labels = spec("quiet", "worker").labels;
+    let lowered = super::super::identity_change::lower_created_spec(&spec("quiet", "worker"))
+        .expect("lower the spec");
+    let stated = std::collections::BTreeMap::from([("group".to_string(), "Field".to_string())]);
+    let answer = mob
+        .handle
+        .apply_declared_roster(DeclaredRoster::partial([
+            DeclaredEntry::new(lowered).with_declared_labels(stated)
+        ]))
+        .await
+        .expect("the declaration answers");
+    assert_eq!(
+        answer_kind(
+            answer
+                .entries
+                .get(&id("quiet"))
+                .expect("the declaration's answer")
+        ),
+        "kept",
+        "{answer:?}"
+    );
+    let now = seat(&mob, "quiet").await;
+    assert_eq!(now.generation, seated.generation, "no restamp");
+    assert_eq!(
+        now.labels, row_labels,
+        "the roster entry keeps the row's labels"
+    );
+    assert_eq!(
+        mob.spawn_row("quiet").await.labels,
+        row_labels,
+        "no seat row was written"
+    );
 }
 
 /// Row: a host's own declaration of a store-owned identity restamps no seat

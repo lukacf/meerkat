@@ -391,6 +391,13 @@ async function fillHistory(page) {
     undelivered += FILL_CLICK_MS;
     if (undelivered >= FACT_BOUND_MS) throw new Error(`the history fill could not click ${control.name} for ${undelivered} ms, although the page kept offering it`);
   }
+  // Every page leaves the fill with its pointer at one place. A delivered
+  // click leaves the pointer on the control it clicked, at the top of the
+  // transcript. A page that loaded its history by itself before any click
+  // was delivered would leave it where it was, and the turn under a pointer
+  // shows its hover controls: two pages that are compared would differ by
+  // those controls alone.
+  await page.mouse.move(0, 0);
 }
 
 // Deterministic work counters: renders by component, transcript

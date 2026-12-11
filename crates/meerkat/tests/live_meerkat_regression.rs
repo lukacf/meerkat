@@ -657,6 +657,37 @@ mod image_generation_substrate {
         );
     }
 
+    /// Removes the member a dot-separated path names from a JSON object and
+    /// says whether it was there.
+    fn remove_member(body: &mut Value, path: &str) -> bool {
+        let mut keys: Vec<&str> = path.split('.').collect();
+        let Some(last) = keys.pop() else {
+            return false;
+        };
+        let mut node = body;
+        for key in keys {
+            match node.get_mut(key) {
+                Some(next) => node = next,
+                None => return false,
+            }
+        }
+        node.as_object_mut()
+            .is_some_and(|object| object.remove(last).is_some())
+    }
+
+    /// A member is removed where the path names one and nothing else moves.
+    #[test]
+    fn remove_member_takes_out_the_named_member_alone() {
+        let mut body = json!({"a": {"b": 1, "c": 2}, "d": 3});
+        assert!(remove_member(&mut body, "a.b"));
+        assert_eq!(body, json!({"a": {"c": 2}, "d": 3}));
+        assert!(!remove_member(&mut body, "a.b"), "it is gone");
+        assert!(!remove_member(&mut body, "x.y"), "no such parent");
+        assert!(!remove_member(&mut body, "d.e"), "the parent is no object");
+        assert!(remove_member(&mut body, "d"));
+        assert_eq!(body, json!({"a": {"c": 2}}));
+    }
+
     /// What Google answers a Gemini image request for one model, in the
     /// members of a refusal that are safe to print. The smoke above says only
     /// that a call failed and with which HTTP status; this sends the same
@@ -664,8 +695,11 @@ mod image_generation_substrate {
     /// words of its details, its field violations and its message.
     ///
     /// It runs only when `RKAT_GEMINI_IMAGE_DIAGNOSE_MODEL` names a model, and
-    /// it sends ONE request. A printed text is withheld whole when it holds
-    /// the key's value, and is cut at a fixed length; no header and no other
+    /// it sends ONE request. `RKAT_GEMINI_IMAGE_DIAGNOSE_DROP` may name members
+    /// of the body to leave out (dot-separated paths, separated by commas),
+    /// so that a request without a refused member can be tried before the
+    /// route is changed. A printed text is withheld whole when it holds the
+    /// key's value, and is cut at a fixed length; no header and no other
     /// member of the answer is printed.
     #[tokio::test]
     #[ignore = "lane:e2e-smoke"]
@@ -690,7 +724,24 @@ mod image_generation_substrate {
             }
         };
 
-        let (path, body) = captured_gemini_image_request(&model).await;
+        let (path, mut body) = captured_gemini_image_request(&model).await;
+        if let Ok(dropped) = std::env::var("RKAT_GEMINI_IMAGE_DIAGNOSE_DROP") {
+            for member in dropped.split(',').map(str::trim) {
+                if member.is_empty() {
+                    continue;
+                }
+                let was_there = remove_member(&mut body, member);
+                eprintln!(
+                    "[image-diagnostic] left out {}: {}",
+                    guarded(member, 200),
+                    if was_there {
+                        "it was in the body"
+                    } else {
+                        "it was not in the body"
+                    }
+                );
+            }
+        }
         // A transport failure is reported without its text: the error names
         // nothing this run may print.
         let Ok(response) = reqwest::Client::new()

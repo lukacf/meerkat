@@ -5848,6 +5848,51 @@ mod tests {
         );
     }
 
+    /// A bind on a mob that is not running is refused with the mob's typed
+    /// state refusal: an ordinary INVALID_PARAMS error whose message is the
+    /// refusal's own text, with no data, and with nothing of the machine's
+    /// rejection or of the request in it.
+    #[tokio::test]
+    async fn bind_host_on_a_stopped_mob_renders_the_typed_state_refusal() {
+        let (state, mob_id) =
+            grant_test_state_and_mob(meerkat_mob::MobControlPrincipal::Owner, "rpc-bind-stopped")
+                .await;
+        state.mob_stop(&mob_id).await.expect("stop the mob");
+
+        let address = "tcp://127.0.0.1:1";
+        let raw = raw_params(serde_json::json!({
+            "mob_id": mob_id.as_str(),
+            "descriptor": {
+                "kind": "host",
+                "address": address,
+                "identity": {
+                    "kind": "ed25519_public_key",
+                    // The public key of RFC 8032's first Ed25519 test vector.
+                    "public_key": "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+                },
+                "bootstrap_token": "token",
+            },
+        }));
+        let response = handle_bind_host(Some(RpcId::Num(3)), Some(&raw), &state).await;
+        assert!(response.result.is_none());
+        let error = response.error.expect("a stopped mob refuses the bind");
+        assert_eq!(
+            error.code,
+            crate::error::INVALID_PARAMS,
+            "the state refusal keeps the code the internal text was answered with"
+        );
+        assert_eq!(
+            error.message, "invalid state transition: Stopped -> Running",
+            "the message is the refusal's own text"
+        );
+        assert!(
+            !error.message.contains("DSL authority") && !error.message.contains(address),
+            "nothing of the machine's rejection or of the request is quoted: {}",
+            error.message
+        );
+        assert!(error.data.is_none(), "the refusal carries no data");
+    }
+
     // ─── Phase 7 (T-A4): scope matrix over the new methods ──────────────
 
     fn assert_scope_denied(

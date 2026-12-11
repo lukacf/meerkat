@@ -4561,8 +4561,9 @@ it there; a dispatch made again from the stored frame carries the notice.
 
 A person's message to an agent whose record places it on another host is
 refused with invalid params (`POST /console/send` answers 400
-`invalid_request`) before anything is recorded: "this agent runs on another
-host; a person's message is not delivered to an agent on another host". The
+`invalid_request`) before anything is recorded: "invalid request: this agent
+runs on another host; a person's message is not delivered to an agent on
+another host". The
 gateway's runtime does not serve such an agent's member, so the message
 would reach nobody. The refusal comes before the idempotency key is looked
 up: a replay of a key whose send an earlier release accepted for such an

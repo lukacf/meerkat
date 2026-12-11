@@ -1859,27 +1859,28 @@ them.
   call's budget. Every other send error ends the call at its first send, as
   before, and a controlling host whose route stays missing ends the call as
   the same error after those sends. This change has the forwarder wait the
-  gap out; the next entry removes the gap for a route that did not change.
-  No type, wire format, schema or SDK changes.
+  gap out; the entry on the route's republishing removes the gap for a
+  route that did not change. No type, wire format, schema or SDK changes.
 
 - A member's host no longer takes the route to the controlling host away
   while it republishes it. Every command of the controlling host a placed
-  member takes (deliver input, interrupt, hold and release run starts, wire,
-  unwire, stop run, read history, visible tools, poll events, the live
-  channel verbs, and a repeated bind or authorization) republishes that
-  route to the member's trust store, and the publish removed the row and
-  added it again in two steps, also when nothing had changed. A send from
-  the member to the controlling host between the two steps found no route:
-  the forwarded tool call of the entry above. The publish now adds first.
-  The trust store answers an add of the row it already holds, with the same
-  key, address and privacy, without touching it, so a route that did not
-  change is never removed. The row is removed and added again only when the
-  store refuses the add, which is a controlling host that came back at
+  member takes, the revoke and the observation of a supervisor rotation
+  alone excepted, publishes that route to the member's trust store (among
+  them deliver input, interrupt, hold and release run starts, wire, unwire,
+  stop run, read history, visible tools, poll events and the live channel
+  verbs), and the publish removed the row and added it again in two steps,
+  also when nothing had changed. A send from the member to the controlling
+  host between the two steps found no route: the forwarded tool call of the
+  entry on the forwarder's re-send. The publish now adds first. The trust
+  store answers an add of the row it already holds, with the same key,
+  address and privacy, without touching it, so a route that did not change
+  is never removed. The row is removed and added again only when the store
+  refuses the add, as it does for a controlling host that came back at
   another address. Such a real change of route still takes two steps, and
-  the forwarder's repeated send of the entry above covers a call that falls
-  between them. No type, wire format, schema or SDK changes, and no machine
-  change. By source the two steps are in 0.8.0 through 0.9.22 (read at the
-  tags, not run there).
+  the repeated send of the entry on the forwarder's re-send covers a call
+  that falls between them. No type, wire format, schema or SDK changes, and
+  no machine change. By source the two steps are in 0.8.0 through 0.9.22
+  (read at the tags, not run there).
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

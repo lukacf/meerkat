@@ -1030,7 +1030,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   each SDK's member host suite, against a real gateway and a real
   `rkat mob host`. A placed agent lacks more than these for now, and the
   RPC page lists it all under "An agent placed on a member host": a member
-  status read of it carries no preview and no token count, the gateway's
+  status read of it carries no preview and a token count of 0 (its session
+  is not read), the gateway's
   gating does not see its tool calls, the Console neither shows that it is
   placed nor delivers a person's message to it (the send is refused) nor
   loads its earlier conversation, a Console with sign-in gives its frames

@@ -1858,6 +1858,214 @@ comms = true
         let lines = log.lines_with(TEARDOWN_SKIPPED);
         assert!(lines.is_empty(), "{lines:?}");
     }
+
+    /// The words a gateway's closing line prints for the phases a shutdown
+    /// did not complete: one fixed word for each of the seven phases that
+    /// complete cleanup requires, in the order the shutdown runs them. A
+    /// phase short of its boundary, in every variant of its outcome, says
+    /// its word and no other; a phase at its boundary, in every variant,
+    /// says nothing; and the list is empty exactly when the report attests
+    /// complete cleanup.
+    #[tokio::test]
+    async fn each_phase_a_shutdown_did_not_complete_is_said_in_one_fixed_word() {
+        use crate::child_mob_storage::ChildMobStandDownOutcome;
+        use crate::{MemberMcpUnsettled, ModuleCleanupPhase};
+
+        type Set = fn(&mut UnifiedRuntimeShutdownReport);
+        // For each phase, in the order the shutdown runs them: its word, the
+        // forms in which it is short of its boundary, and the forms in which
+        // it reached it.
+        let phases: [(&str, &[Set], &[Set]); 7] = [
+            (
+                "event_drain",
+                &[|report| report.drain.timed_out = true],
+                &[|report| report.drain.timed_out = false],
+            ),
+            (
+                "mob_stop",
+                &[|report| {
+                    report.mob_stop = Err(MobRuntimeError::InvalidInput(
+                        "a stand-in for a stop that failed",
+                    ));
+                }],
+                &[|report| report.mob_stop = Ok(())],
+            ),
+            (
+                "identity_authority_release",
+                &[
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::Failed {
+                                error: "the provider's own words".to_string(),
+                            };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::SkippedResetCleanupFailed {
+                                error: "the cleanup's own words".to_string(),
+                            };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::SkippedMobStopFailed;
+                    },
+                ],
+                &[
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::Released { grant_count: 1 };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::NotConfigured;
+                    },
+                ],
+            ),
+            (
+                "module_shutdown",
+                &[
+                    |report| report.module_shutdown.orphan_processes = 1,
+                    |report| {
+                        report.module_shutdown.orphan_processes = 0;
+                        report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Pending;
+                    },
+                    |report| {
+                        report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Failed;
+                    },
+                ],
+                &[|report| {
+                    report.module_shutdown.orphan_processes = 0;
+                    report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Settled;
+                }],
+            ),
+            (
+                "retired_supervisor_cleanup",
+                &[
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Incomplete {
+                                joined: 0,
+                                join_failed: 0,
+                                pending: 1,
+                            };
+                    },
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Incomplete {
+                                joined: 1,
+                                join_failed: 1,
+                                pending: 0,
+                            };
+                    },
+                ],
+                &[
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Joined {
+                                lease_renewal: 1,
+                                continuity_repair: 0,
+                            };
+                    },
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::NothingPending;
+                    },
+                ],
+            ),
+            (
+                "member_mcp_settlement",
+                &[|report| {
+                    report.member_mcp_settlement =
+                        MemberMcpSettlement::Unsettled(MemberMcpUnsettled {
+                            routers: 1,
+                            deadline: 1,
+                            ..MemberMcpUnsettled::default()
+                        });
+                }],
+                &[
+                    |report| {
+                        report.member_mcp_settlement = MemberMcpSettlement::Settled {
+                            routers: 1,
+                            servers: 1,
+                        };
+                    },
+                    |report| report.member_mcp_settlement = MemberMcpSettlement::NothingOwned,
+                ],
+            ),
+            (
+                "child_mob_stand_down",
+                &[
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+                    },
+                    |report| {
+                        report.child_mob_stand_down = ChildMobStandDownOutcome::Retained {
+                            unsettled: Vec::new(),
+                        };
+                    },
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::SkippedMobStopFailed;
+                    },
+                    |report| report.child_mob_stand_down = ChildMobStandDownOutcome::InProgress,
+                    |report| {
+                        report.child_mob_stand_down = ChildMobStandDownOutcome::EnumerationFailed {
+                            detail: "the listing's own words".to_string(),
+                        };
+                    },
+                ],
+                &[
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::Released { child_mobs: 1 };
+                    },
+                    |report| report.child_mob_stand_down = ChildMobStandDownOutcome::NotConfigured,
+                ],
+            ),
+        ];
+
+        let runtime = empty_runtime("phases-not-completed-words").await;
+        let mut report = runtime.shutdown().await;
+        assert!(report.cleanup_completed(), "{report:?}");
+        assert!(report.phases_not_completed().is_empty(), "{report:?}");
+
+        // One phase at a time, in each of its forms.
+        for (word, short, reached) in phases {
+            for set in short {
+                set(&mut report);
+                assert_eq!(report.phases_not_completed(), [word], "{report:?}");
+                assert!(!report.cleanup_completed(), "{word}: {report:?}");
+            }
+            for set in reached {
+                set(&mut report);
+                assert!(
+                    report.phases_not_completed().is_empty(),
+                    "{word}: {report:?}"
+                );
+                assert!(report.cleanup_completed(), "{word}: {report:?}");
+            }
+        }
+
+        // Every phase short at once, set from the last to the first: the
+        // seven words, in the order the shutdown runs the phases.
+        for (_, short, _) in phases.iter().rev() {
+            short[0](&mut report);
+        }
+        assert_eq!(
+            report.phases_not_completed(),
+            [
+                "event_drain",
+                "mob_stop",
+                "identity_authority_release",
+                "module_shutdown",
+                "retired_supervisor_cleanup",
+                "member_mcp_settlement",
+                "child_mob_stand_down",
+            ]
+        );
+        assert!(!report.cleanup_completed());
+    }
 }
 
 #[cfg(test)]

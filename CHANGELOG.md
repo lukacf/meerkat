@@ -2169,9 +2169,11 @@ them.
   host is restarted. After the restart the mob answers again with the
   host still unbound, and every further bind of that host by a 0.9.22
   controller ends the same way, also after the member host is started
-  again without the option. The bind ends once the controlling host
-  runs this release: with the member host started without the option,
-  the host is then bound and declares nothing.
+  again without the option. Such a controller cannot drop the bind
+  either: its revoke of the host is refused while the bind is unfinished.
+  The bind ends once the controlling host runs this release: with the
+  member host started without the option, the host is then bound and
+  declares nothing.
   Before a controller or a member host that used the
   option goes back to 0.9.22: retire the members that were admitted with
   member work orders, start the member host without the option, and bind

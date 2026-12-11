@@ -56,6 +56,9 @@ struct RunStack {
     workgraph_tools: bool,
     /// The labels the run creates its session under (`rkat run --label`).
     labels: Option<std::collections::BTreeMap<String, String>>,
+    /// The mob member the run's session is built as, if any. No `rkat run`
+    /// builds one; a mob's host does.
+    built_as: Option<meerkat_core::MobMemberBinding>,
 }
 
 fn a_run_stack(scope: &RuntimeScope, persistence: PersistenceBundle) -> RunStack {
@@ -104,6 +107,7 @@ fn a_run_stack_with(
         sessions,
         workgraph_tools,
         labels: None,
+        built_as: None,
     }
 }
 
@@ -111,6 +115,12 @@ impl RunStack {
     /// The run creates its session under `labels`.
     fn under_labels(mut self, labels: std::collections::BTreeMap<String, String>) -> Self {
         self.labels = Some(labels);
+        self
+    }
+
+    /// The run's session is built as the mob member `binding`.
+    fn built_as(mut self, binding: meerkat_core::MobMemberBinding) -> Self {
+        self.built_as = Some(binding);
         self
     }
 
@@ -122,6 +132,7 @@ impl RunStack {
             sessions,
             workgraph_tools,
             labels,
+            built_as,
         } = self;
         one_turn_in(
             service,
@@ -130,6 +141,7 @@ impl RunStack {
             help_run,
             workgraph_tools,
             labels,
+            built_as,
         )
         .await
     }
@@ -142,6 +154,7 @@ async fn one_turn_in(
     help_run: bool,
     workgraph_tools: bool,
     labels: Option<std::collections::BTreeMap<String, String>>,
+    built_as: Option<meerkat_core::MobMemberBinding>,
 ) -> RunComposition {
     let session = Session::new();
     let session_id = session.id().clone();
@@ -165,6 +178,7 @@ async fn one_turn_in(
     if workgraph_tools {
         build.override_workgraph = meerkat_core::ToolCategoryOverride::Enable;
     }
+    build.mob_member_binding = built_as;
     service
         .create_session(CreateSessionRequest {
             injected_context: Vec::new(),
@@ -265,6 +279,26 @@ pub(super) async fn a_session_an_earlier_process_stored_under_labels(
         .expect("the realm's persistence opens");
     a_run_stack(scope, persistence)
         .under_labels(labels)
+        .one_turn(false)
+        .await
+        .end()
+        .await
+}
+
+/// A session an earlier process built as the mob member `built_as` under
+/// `labels`, ran and stored; that process has ended. Answers the stored
+/// session's id.
+pub(super) async fn a_members_session_an_earlier_process_stored(
+    scope: &RuntimeScope,
+    labels: std::collections::BTreeMap<String, String>,
+    built_as: meerkat_core::MobMemberBinding,
+) -> SessionId {
+    let (_, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    a_run_stack(scope, persistence)
+        .under_labels(labels)
+        .built_as(built_as)
         .one_turn(false)
         .await
         .end()

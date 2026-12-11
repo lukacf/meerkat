@@ -104,7 +104,10 @@ on `session/create`, `POST /sessions` and `meerkat_run`, `--label` on
   built that way answers them in its read. Of the stock surfaces,
   `rkat run --resume` with `--label` and every build of a mob member name
   labels at a later build; a session resumed over JSON-RPC, REST or MCP is
-  built without naming any.
+  built without naming any. A mob member's session cannot be resumed that
+  way: `rkat run --resume` refuses a session that was built as a mob member,
+  so the labels a resume names never take the place of a member's `mob_id`
+  and `agent_identity`.
 - A fork child starts without labels: `fork_session_at` and
   `fork_session_replace` copy the transcript of the session they fork, not
   its labels. A mob that seats a fork child builds it under the child's own

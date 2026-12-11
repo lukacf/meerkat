@@ -3,8 +3,8 @@
 //! with, and a resume that names labels gives the session those.
 
 use super::schedule_into_unbuilt_session_rows::{
-    a_scripted_model, a_session_an_earlier_process_stored,
-    a_session_an_earlier_process_stored_under_labels,
+    a_members_session_an_earlier_process_stored, a_scripted_model,
+    a_session_an_earlier_process_stored, a_session_an_earlier_process_stored_under_labels,
 };
 use super::*;
 
@@ -191,5 +191,104 @@ async fn a_resume_that_names_no_labels_keeps_the_sessions_labels() {
             .collect::<Vec<_>>(),
         [&session_id],
         "and a label filter still selects it"
+    );
+}
+
+/// `rkat run --resume <session_id>` with `labels` as its `--label` flags,
+/// run as the command runs it, on a scripted model. Answers what the command
+/// returns.
+async fn the_resume_command(
+    scope: &RuntimeScope,
+    session_id: &SessionId,
+    labels: Vec<(String, String)>,
+) -> anyhow::Result<()> {
+    Box::pin(resume_session_with_llm_override(
+        &session_id.to_string(),
+        "Go on.",
+        None,
+        None,
+        None,
+        None,
+        None,
+        HookRunOverrides::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        labels,
+        Vec::new(),
+        None,
+        None,
+        None,
+        CliOutputSelection {
+            format: CliOutputFormat::Text,
+            open_in_browser: false,
+            html_template: None,
+            html_template_file: None,
+        },
+        Vec::new(),
+        None,
+        false,
+        false,
+        false,
+        true,
+        StdinMode::Off,
+        LineFormat::Text,
+        None,
+        scope,
+        Some(a_scripted_model()),
+        false,
+        false,
+        CliMcpAuthMode::Stored,
+        None,
+        false,
+        false,
+        CommsOverrides::default(),
+        None,
+    ))
+    .await
+}
+
+/// The labels a resume names cannot take the place of a mob member's
+/// `mob_id` and `agent_identity`, because a resume does not reach a
+/// member's stored session: `rkat run --resume` with `--label` given refuses
+/// a session that was built as a mob member, before anything is composed,
+/// and the list answers the member's labels as before.
+#[tokio::test]
+async fn a_resume_with_labels_does_not_reach_a_members_stored_session() {
+    let state_root = tempfile::tempdir().expect("a state root");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-session-labels-member");
+    let members = labels(&[("mob_id", "alpha"), ("agent_identity", "planner")]);
+    let session_id = a_members_session_an_earlier_process_stored(
+        &scope,
+        members.clone(),
+        meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_string(),
+            role: "planners".to_string(),
+            member: "planner".to_string(),
+        },
+    )
+    .await;
+
+    let refusal = the_resume_command(
+        &scope,
+        &session_id,
+        vec![("env".to_string(), "prod".to_string())],
+    )
+    .await
+    .expect_err("a resume of a member's session is refused");
+    let refusal = format!("{refusal:#}");
+    assert!(
+        refusal.contains("belongs to member 'planner' of mob 'alpha'"),
+        "the refusal names the member and its mob: {refusal}"
+    );
+
+    assert_eq!(
+        listed_labels(&scope, &session_id).await,
+        Some(members),
+        "the member's stored labels are the ones its build wrote"
+    );
+    assert!(
+        listed(&scope, &[("env", "prod")]).await.is_empty(),
+        "and the label the refused resume named selects no session"
     );
 }

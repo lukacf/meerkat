@@ -1984,7 +1984,9 @@ mod tests {
     }
 
     /// A scheduled fire into a session whose first turn is being promoted:
-    /// the probe answers Busy while the promotion is held before its build.
+    /// the probe answers Busy while the promotion is held before it
+    /// dispatches the first turn, where the staged session is marked
+    /// promoting.
     /// A staged session that no turn has touched probes Ready, and so does
     /// the session once its first turn has ended.
     #[tokio::test]
@@ -2031,7 +2033,19 @@ mod tests {
             "a staged session that no turn has touched: {probe:?}"
         );
 
-        let pause = runtime.pause_first_turns_before_promotion();
+        // The promotion's own pause: after the staged session is marked
+        // promoting, before its first turn is dispatched. (The pause before
+        // the promotion holds the turn while the session is not yet
+        // promoting, and the probe answers Ready there.)
+        let hook = Arc::new(super::super::PendingPromotionPreTurnHook::default());
+        *runtime
+            .pending_promotion_pre_turn_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        let pause = super::super::PrePromotionPause {
+            slot: Arc::clone(&runtime.pending_promotion_pre_turn_hook),
+            hook,
+        };
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
         let first_turn = {
             let runtime = Arc::clone(&runtime);
@@ -2053,7 +2067,15 @@ mod tests {
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached())
             .await
-            .expect("the first turn reaches the pause before its promotion");
+            .expect("the first turn reaches the pause inside its promotion");
+        assert!(
+            runtime
+                .staged_sessions
+                .project_info(&staged)
+                .await
+                .is_some_and(|info| info.is_promoting),
+            "the staged session is marked promoting at the pause"
+        );
         let probe = host.probe_session_target(&binding).await;
         assert!(
             matches!(probe, Ok(TargetProbeOutcome::Busy { .. })),

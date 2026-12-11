@@ -388,6 +388,100 @@ pub struct IdentityRotationIntent {
     pub recorded_at_ms: u64,
 }
 
+/// A compaction floor that a maintenance rebuild (`meta/compact_member`) is
+/// about to put on an identity's seat, recorded before Core is asked for the
+/// step that seats the member with it, and removed once no seat of the
+/// identity carries the floor. A record that a restart finds names a floor
+/// that may still be on the seat: the identity runtime reads the records
+/// once per process, before its first delivery or compaction call, and owes
+/// the removal of each. Where Core's journal holds no seat of the member
+/// after `asked_after`, the step never reached Core and the record is
+/// dropped with nothing owed. The record is written by hand and reconciled
+/// against Core's journal, as a lifecycle effect intent is. Kept in the same
+/// placements as [`IdentityToolRecord`] (key `compaction_floor/<identity>`;
+/// host store document `floor/...`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct CompactionFloorRecord {
+    pub mob_id: String,
+    /// The incarnation of the mob the step runs in (see
+    /// [`LifecycleProjectionCursor::incarnation`]); `None` when the runtime
+    /// that wrote the record did not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    pub identity: String,
+    /// The generation of the incarnation the floor's step ends: the seat
+    /// with the floor is its successor's. `None` when Core held none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// The session the member is seated on, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<meerkat_core::types::SessionId>,
+    /// The floor, in tokens.
+    pub floor: std::num::NonZeroU64,
+    /// The compaction operation that asked for the floor.
+    pub operation_id: String,
+    /// The cursor of the head of Core's member lifecycle journal, read
+    /// before Core was asked for the step. `None` when it did not read: the
+    /// removal is then owed whatever the journal holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_after: Option<u64>,
+    /// When the record was written, in Unix milliseconds.
+    pub recorded_at_ms: u64,
+}
+
+impl CompactionFloorRecord {
+    /// The record of `floor`, which `operation_id` is about to put on
+    /// `identity`'s seat in `mob_id`.
+    pub fn new(
+        mob_id: impl Into<String>,
+        identity: impl Into<String>,
+        floor: std::num::NonZeroU64,
+        operation_id: impl Into<String>,
+        recorded_at_ms: u64,
+    ) -> Self {
+        Self {
+            mob_id: mob_id.into(),
+            incarnation: None,
+            identity: identity.into(),
+            generation: None,
+            session_id: None,
+            floor,
+            operation_id: operation_id.into(),
+            asked_after: None,
+            recorded_at_ms,
+        }
+    }
+
+    /// The record, with the incarnation of the mob its step runs in.
+    #[must_use]
+    pub fn with_incarnation(mut self, incarnation: Option<String>) -> Self {
+        self.incarnation = incarnation;
+        self
+    }
+
+    /// The record, with the member's seat before the step: the generation
+    /// of the incarnation the step ends and the session it is seated on.
+    #[must_use]
+    pub fn with_seat(
+        mut self,
+        generation: Option<u64>,
+        session_id: Option<meerkat_core::types::SessionId>,
+    ) -> Self {
+        self.generation = generation;
+        self.session_id = session_id;
+        self
+    }
+
+    /// The record, with the head of Core's journal its step read before
+    /// Core was asked (`asked_after`).
+    #[must_use]
+    pub fn with_asked_after(mut self, asked_after: Option<u64>) -> Self {
+        self.asked_after = asked_after;
+        self
+    }
+}
+
 /// Where an identity runtime's lifecycle projection stands in its mob's
 /// journal: every lifecycle side effect of the journal's events up to
 /// `cursor` ran (the host's retirement hook, the distillation of a retired
@@ -869,6 +963,10 @@ const IDENTITY_TOOLS_KEY_PREFIX: &str = "identity_tools/";
 /// Key prefix of the identity rotation intents in the `meta_metadata` table.
 const IDENTITY_ROTATION_KEY_PREFIX: &str = "identity_rotation/";
 
+/// Key prefix of an identity's compaction floor record
+/// ([`CompactionFloorRecord`]); the identity follows.
+const COMPACTION_FLOOR_KEY_PREFIX: &str = "compaction_floor/";
+
 /// Key of a mob's lifecycle projection cursor in the `meta_metadata` table.
 const LIFECYCLE_CURSOR_KEY: &str = "lifecycle_projection/cursor";
 
@@ -1044,6 +1142,46 @@ pub trait PersistentMetadataStore: Send + Sync {
         mob_id: &str,
         identity: &str,
     ) -> Result<(), MetadataStoreError>;
+
+    /// Record (or replace) the compaction floor that a maintenance rebuild
+    /// is about to put on `record.identity`'s seat
+    /// ([`CompactionFloorRecord`]), before Core is asked for that step, and
+    /// say how long the record is kept: across restarts
+    /// ([`RecordRetention::Durable`]) or for the life of the process
+    /// ([`RecordRetention::Process`]). An error refuses the step: nothing
+    /// is asked of Core.
+    ///
+    /// The default keeps none and says so (`None`): over a store without
+    /// the three compaction floor methods a restart forgets a removal that
+    /// is owed, as before.
+    async fn set_compaction_floor_record(
+        &self,
+        _record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    /// Remove `identity`'s compaction floor record in `mob_id`: no seat of
+    /// the identity carries the floor. Removing an absent one is not an
+    /// error. The default keeps none.
+    async fn clear_compaction_floor_record(
+        &self,
+        _mob_id: &str,
+        _identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        Ok(())
+    }
+
+    /// Every compaction floor record kept for `mob_id`, in no promised
+    /// order: what the identity runtime reads once per process, before its
+    /// first delivery or compaction call, to owe the removals a stopped
+    /// process left. The default keeps none.
+    async fn compaction_floor_records(
+        &self,
+        _mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        Ok(Vec::new())
+    }
 
     /// `mob_id`'s lifecycle projection cursor, if one was written.
     ///
@@ -2863,6 +3001,102 @@ mod tests {
                 .clear_identity_rotation_intent("mob-a", "personal:alice")
                 .await
                 .expect("clearing an absent intent is no error");
+        }
+    }
+
+    fn floor_record(
+        mob_id: &str,
+        identity: &str,
+        floor: u64,
+        operation: &str,
+    ) -> CompactionFloorRecord {
+        CompactionFloorRecord::new(
+            mob_id,
+            identity,
+            std::num::NonZeroU64::new(floor).expect("a floor above zero"),
+            operation,
+            1_700_000_000_000,
+        )
+        .with_incarnation(Some("incarnation-1".to_string()))
+        .with_seat(Some(4), Some(meerkat_core::types::SessionId::new()))
+        .with_asked_after(Some(17))
+    }
+
+    /// An identity's compaction floor record round trips per mob on the
+    /// SQLite and the in-memory store. Each store says how long it keeps
+    /// the record (the SQLite store across restarts, the in-memory store
+    /// for the life of the process), a later record replaces the earlier
+    /// one, and a store opened again on the SQLite file reads the record. A
+    /// cleared record is gone, clearing an absent one is no error, and a
+    /// mob's release removes its records.
+    ///
+    /// RED before the two stores kept the record: each answered that it
+    /// keeps none, and listed none.
+    #[tokio::test]
+    async fn compaction_floor_records_round_trip_per_mob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.sqlite");
+        let sqlite = SqliteMetadataStore::open(&path).unwrap();
+        let memory = InMemoryMetadataStore::new();
+        let stores: [(&dyn PersistentMetadataStore, RecordRetention); 2] = [
+            (&sqlite, RecordRetention::Durable),
+            (&memory, RecordRetention::Process),
+        ];
+        let earlier = floor_record("mob-a", "personal:alice", 256, "operation-1");
+        let later = floor_record("mob-a", "personal:alice", 512, "operation-2");
+        let other = floor_record("mob-b", "personal:bob", 256, "operation-3");
+        for (store, retention) in stores {
+            let kept = (
+                store.set_compaction_floor_record(&earlier).await.unwrap(),
+                store.set_compaction_floor_record(&later).await.unwrap(),
+                store.set_compaction_floor_record(&other).await.unwrap(),
+            );
+            assert_eq!(
+                (
+                    kept,
+                    store.compaction_floor_records("mob-a").await.unwrap(),
+                    store.compaction_floor_records("mob-b").await.unwrap(),
+                ),
+                (
+                    (Some(retention), Some(retention), Some(retention)),
+                    vec![later.clone()],
+                    vec![other.clone()],
+                ),
+                "(how long each of three writes says its record is kept, mob-a's records, \
+                 mob-b's records)"
+            );
+        }
+        let reopened = SqliteMetadataStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.compaction_floor_records("mob-a").await.unwrap(),
+            vec![later.clone()],
+            "mob-a's records as a store opened again on the file reads them"
+        );
+        let stores: [&dyn PersistentMetadataStore; 2] = [&reopened, &memory];
+        for store in stores {
+            store
+                .clear_compaction_floor_record("mob-a", "personal:alice")
+                .await
+                .unwrap();
+            store
+                .clear_compaction_floor_record("mob-a", "personal:alice")
+                .await
+                .expect("clearing an absent record is no error");
+            let released = store.release_mob_records("mob-b").await.unwrap();
+            assert_eq!(
+                (
+                    store.compaction_floor_records("mob-a").await.unwrap(),
+                    store.compaction_floor_records("mob-b").await.unwrap(),
+                    released,
+                ),
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    MobRecordsRelease::Released { records: 1 },
+                ),
+                "(mob-a's records after a clear, mob-b's records after the mob's release, what \
+                 the release says went)"
+            );
         }
     }
 

@@ -33,11 +33,22 @@
 //! its own gate before its host's tools exist, which is the refusal a held
 //! build is spared. (A wake's build that has read its hold and left nothing,
 //! its own gate naming no tool, is released as before.) A build reads its
-//! hold and keeps what it found in one
-//! step, and the release reads that and cancels a staged hold in one step
-//! under the same lock (`MobProvisioner::held_build_gate_at_release`), so a
-//! build either has what it left read by the release or finds no hold. A
-//! member the mob holds Dormant has no wake open: a session an earlier wake
+//! hold and keeps what it found in one step, and the release reads that and
+//! cancels a staged hold in one step under the same lock
+//! (`MobProvisioner::held_build_gate_at_release`), so a build either has
+//! what it left read by the release or finds no hold.
+//!
+//! Two stretches lie outside that step. A release that finds nothing left
+//! goes on and removes the staged hold once more where it releases (the
+//! runtime's `release_run_starts` unstages first): a hold staged between the
+//! two, for a wake that had none staged when the release was judged, is
+//! cancelled there, and that wake's build judges its own gate. And until a
+//! wake's build has read its hold, what an earlier build of the session kept
+//! still answers: names it left refuse the release, and where it left none
+//! the release cancels the hold staged for the wake, which matters only if
+//! the member's gate gained a tool name between the two builds.
+//!
+//! A member the mob holds Dormant has no wake open: a session an earlier wake
 //! left live is judged, and with none the release goes on as before, and the
 //! member's next build, under no hold, judges its own gate. A step of a wake
 //! that was closed while it still ran (a stop, the wake's bound) may still be

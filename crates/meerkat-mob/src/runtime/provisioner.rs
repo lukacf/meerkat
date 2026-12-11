@@ -1960,6 +1960,18 @@ pub trait MobProvisioner: Send + Sync {
     /// read it yet: the wake's build is about to, so this answers
     /// `BuildNotRead` and the release is refused.
     ///
+    /// Two stretches lie outside this step. The release that goes on after
+    /// `NothingLeft` removes the staged reason once more where it releases
+    /// the hold (the runtime's `release_run_starts` unstages first), after
+    /// this step and under no lock of it: a hold staged in between, for a
+    /// wake that had none staged when this answered, is cancelled there,
+    /// and that wake's build then judges its own gate. And what an earlier
+    /// build of the session kept answers until the next build of it reads:
+    /// names it left refuse a release that comes during the next wake, and
+    /// where it left none such a release cancels the hold staged for that
+    /// wake before its build has read it, which matters only if the
+    /// member's gate gained a tool name between the two builds.
+    ///
     /// The default holds nothing and cancels nothing: `NothingLeft`.
     #[cfg(feature = "runtime-adapter")]
     fn held_build_gate_at_release(

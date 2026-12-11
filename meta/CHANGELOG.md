@@ -374,12 +374,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
-- Console: a change of a chat transcript's height (a resized window, a staged
-  image, a notice row, and now a composer that gains or loses a line) no
-  longer makes the browser report `ResizeObserver loop completed with
-  undelivered notifications` as an error event on the window. The turn rail
-  observed its own height and resized itself in the same callback; its height
-  is now worked out where its position is set.
+- Console: a change of a chat transcript's height in a chat panel that keeps
+  its own size (the queued messages' note appearing above the composer or
+  going, and now a composer that gains or loses a line) no longer makes the
+  browser report `ResizeObserver loop completed with undelivered
+  notifications` as an error event on the window. The turn rail observed its
+  own height and resized itself in the same callback; its height is now
+  worked out where its position is set.
 
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded

@@ -171,8 +171,9 @@ describe("contextual transcript controls", () => {
       const body = view.container.querySelector<HTMLElement>(".conv__body")!;
       // The rail's observer watches the transcript and its pane. It does not
       // watch the rail: its callback resizes the rail, after the frame's
-      // layout, and an observation of the rail could not be delivered in the
-      // same frame (the browser reports a resize observer loop for it).
+      // layout, and where the transcript alone had changed height an
+      // observation of the rail could not be delivered in the same frame
+      // (the browser reports a resize observer loop for it).
       const observer = observations.find(item => item.nodes.has(body) && item.nodes.has(body.parentElement!));
       expect(observer).toBeDefined();
       expect(observations.some(item => item.nodes.has(rail))).toBe(false);

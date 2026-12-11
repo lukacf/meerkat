@@ -5969,8 +5969,9 @@ pub struct MobHostActorOptions {
 
 impl MobHostActorOptions {
     /// Declare that members placed on this host may act on work orders
-    /// offered to them. The host then states the capability in every bind,
-    /// rebind and status answer.
+    /// offered to them. The host then states the capability in its bind,
+    /// rebind and status answers. A bind or rebind the host has already
+    /// taken is answered again from the record it stored then.
     #[must_use]
     pub fn with_member_work_orders(mut self, declared: bool) -> Self {
         self.member_work_orders = declared;

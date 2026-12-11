@@ -2477,13 +2477,54 @@ async fn retire_until_settled(
     .expect("the retirement settles within the bound")
 }
 
+/// Whether `answer` says that `held`'s retirement of its member is stuck at
+/// its ingress detach on the refusal of a reload that asked before the
+/// member's released boundary commit, of `run_id`, had reported its outcome
+/// to the member's runtime.
+///
+/// Releasing the store lets the commit answer. The retirement's quiesce ends
+/// as the run's commit lands, but the commit's own task reports the store's
+/// answer to the runtime only when it runs next. A retirement whose ingress
+/// detach asks for its reload before then is refused, typed and retryable,
+/// and stays stuck on exactly that refusal: a plain retry only reports it,
+/// and a redrive of the retirement drives it.
+fn stuck_on_the_unreported_commit(
+    answer: &meerkat_mob::MobError,
+    held: &GatedChild,
+    run_id: &meerkat_core::lifecycle::RunId,
+) -> bool {
+    let meerkat_mob::MobError::MemberRetirementStuck { stage, cause, .. } = answer else {
+        return false;
+    };
+    stage == "retire-ingress-detach"
+        && matches!(
+            cause.as_ref(),
+            meerkat_mob::MobError::MemberReloadRepairBlocked {
+                session_id,
+                reason,
+                evidence_digest: None,
+            } if *session_id == held.child_session
+                && *reason
+                    == format!(
+                        "runtime commit of run {run_id} has not reported its durable outcome; retry the reload after it does"
+                    )
+        )
+}
+
 /// A retire that started before its member's session degraded behind a
 /// boundary commit the store has not answered waits at its quiesce stage for
-/// the commit. Once the commit reports, the retirement reaches its ingress
+/// the commit. Once the commit lands, the retirement reaches its ingress
 /// detach with the session still degraded. The stage reloads the member's
 /// registration first, as the quiesce does, and detaches the cold successor,
 /// so a plain retry completes the retirement with no manual reload. Before,
 /// the runtime refused the detach and the retirement stuck there.
+///
+/// A stage whose reload asks before the landed commit has reported is
+/// refused, and the retirement stays stuck on exactly that refusal
+/// ([`stuck_on_the_unreported_commit`]). The row takes that one answer as
+/// "not yet": it redrives the retirement once the commit reports, and the
+/// redriven retirement reloads the member and completes, with no manual
+/// reload either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commit_reports() {
     let held = fork_child_whose_boundary_commit_hangs_measured_in(
@@ -2498,11 +2539,24 @@ async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commi
         .await
         .unwrap();
     retire_before_the_member_degrades(&held, &handle).await;
+    let run_id = held
+        .store
+        .held_run()
+        .expect("the held boundary commit carries its run's receipt");
     held.store.release();
 
-    retire_until_settled(&held, &handle)
-        .await
-        .expect("the retirement reloads the degraded member at its ingress detach and completes");
+    let settled = match retire_until_settled(&held, &handle).await {
+        Err(stuck) if stuck_on_the_unreported_commit(&stuck, &held, &run_id) => {
+            tokio::time::timeout(
+                DEGRADED_DESTROY_BOUND,
+                redrive_once_the_released_commit_reports(&held, &handle),
+            )
+            .await
+            .expect("the redriven retirement finishes")
+        }
+        settled => settled,
+    };
+    settled.expect("the retirement reloads the degraded member and completes");
     assert!(
         handle
             .get_member(&held.child)
@@ -2527,25 +2581,28 @@ async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commi
     );
 }
 
-/// A retire whose reload at its ingress detach has not settled when the
-/// caller's budget ends answers that the retirement is in progress at its
-/// ingress detach, retryable by a plain retry; it does not stick. Once the
-/// reload settles, a plain retry completes the retirement.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles() {
-    let held = fork_child_whose_boundary_commit_hangs_measured_in(
-        "retire-held-reload-child",
-        DEGRADING_RETIRE_BUSY_WINDOW,
-    )
-    .await;
-    let handle = held
-        .fixture
-        .state
-        .handle_for(&held.fixture.source_mob_id())
-        .await
-        .unwrap();
-    retire_before_the_member_degrades(&held, &handle).await;
-    let (reload_entered, release_reload) = held
+/// Retire `held`'s member before its session degrades, arm the runtime's hold
+/// of the member session's reload, release the member's boundary commit, and
+/// retire until the retirement is in progress at its ingress detach: the two
+/// ends of the hold, the reload's entry and its release.
+///
+/// `None` when the stage's reload asked before the released commit had
+/// reported ([`stuck_on_the_unreported_commit`]): the runtime refused that
+/// reload before the hold could take it, so this child's retirement shows no
+/// held reload at its ingress detach. Any other answer fails the row.
+async fn retire_to_a_held_ingress_reload(
+    held: &GatedChild,
+    handle: &meerkat_mob::MobHandle,
+) -> Option<(
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    retire_before_the_member_degrades(held, handle).await;
+    let run_id = held
+        .store
+        .held_run()
+        .expect("the held boundary commit carries its run's receipt");
+    let hold = held
         .runtime
         .arm_reload_required_discard_before_mutation_gate_test_hook(held.child_session.clone());
     held.store.release();
@@ -2556,17 +2613,71 @@ async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_sett
                 Err(meerkat_mob::MobError::MemberRetirementInProgress { stage, .. })
                     if stage == "retire-ingress-detach" =>
                 {
-                    return;
+                    return Some(hold);
                 }
                 Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }) => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(stuck) if stuck_on_the_unreported_commit(&stuck, held, &run_id) => {
+                    return None;
                 }
                 other => panic!("the retire waits on its held ingress reload: {other:?}"),
             }
         }
     })
     .await
-    .expect("the retirement reaches its ingress detach");
+    .expect("the retirement reaches its ingress detach")
+}
+
+/// A retire whose reload at its ingress detach has not settled when the
+/// caller's budget ends answers that the retirement is in progress at its
+/// ingress detach, retryable by a plain retry; it does not stick. Once the
+/// reload settles, a plain retry completes the retirement.
+///
+/// The reload the row holds is one the runtime admitted. A stage whose reload
+/// asks before the released commit has reported is refused instead, before
+/// the hold, and the retirement stays stuck on exactly that refusal
+/// ([`stuck_on_the_unreported_commit`]). Such a child cannot show a held
+/// reload at its ingress detach, so the row takes a fresh child, once: a
+/// second child that meets the same answer fails the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles() {
+    let first = fork_child_whose_boundary_commit_hangs_measured_in(
+        "retire-held-reload-child",
+        DEGRADING_RETIRE_BUSY_WINDOW,
+    )
+    .await;
+    let first_handle = first
+        .fixture
+        .state
+        .handle_for(&first.fixture.source_mob_id())
+        .await
+        .unwrap();
+    // The first child stays to the row's end, beside a second one.
+    let (second, second_handle);
+    let (held, handle, (reload_entered, release_reload)) =
+        match retire_to_a_held_ingress_reload(&first, &first_handle).await {
+            Some(hold) => (&first, &first_handle, hold),
+            None => {
+                second = fork_child_whose_boundary_commit_hangs_measured_in(
+                    "retire-held-reload-child-2",
+                    DEGRADING_RETIRE_BUSY_WINDOW,
+                )
+                .await;
+                second_handle = second
+                    .fixture
+                    .state
+                    .handle_for(&second.fixture.source_mob_id())
+                    .await
+                    .unwrap();
+                let hold = retire_to_a_held_ingress_reload(&second, &second_handle)
+                    .await
+                    .expect(
+                        "the second child's ingress reload asks after its released commit reported",
+                    );
+                (&second, &second_handle, hold)
+            }
+        };
     tokio::time::timeout(DEGRADED_DESTROY_BOUND, reload_entered)
         .await
         .expect("the ingress detach reloads the degraded member")
@@ -2590,7 +2701,7 @@ async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_sett
     release_reload
         .send(())
         .expect("the held reload waits for its release");
-    retire_until_settled(&held, &handle)
+    retire_until_settled(held, handle)
         .await
         .expect("a plain retry completes the retirement once the reload settles");
     assert!(

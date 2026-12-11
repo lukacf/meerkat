@@ -508,11 +508,14 @@ impl UnifiedRuntime {
         // next start and ending the others. Without a drain window this is
         // the drain's own Stop with a zero window; after a drain the mob is
         // already Stopped and this Stop is refused as such, which counts as
-        // stopped.
-        // A refusal stays Err: the gates below (detaching identity authority,
-        // terminal teardown) are conservative on a mob that did not quiesce.
-        // Phases 3 and 4 continue either way. A candidate launch stops
-        // nothing ([`Self::stop_mob_unless_candidate`]).
+        // stopped. A mob that has completed is refused a Stop as well (the
+        // machine stops a running mob alone) and counts as stopped: its
+        // members are archived, and the terminal Shutdown below is admitted
+        // from Completed.
+        // Any other refusal stays Err: the gates below (detaching identity
+        // authority, terminal teardown) are conservative on a mob that did
+        // not quiesce. Phases 3 and 4 continue either way. A candidate launch
+        // stops nothing ([`Self::stop_mob_unless_candidate`]).
         let stop_started = std::time::Instant::now();
         let mob_stop = self
             .stop_mob_unless_candidate(meerkat_mob::StopOptions::default().leave_runs_running())
@@ -892,6 +895,14 @@ impl UnifiedRuntime {
     /// spawns, cancels pending peer deliveries and closes kickoff origins.
     /// A candidate's teardown is its keep Shutdown alone, from Running
     /// ([`crate::MobRuntime::mob_shutdown_options`]); it counts as stopped.
+    ///
+    /// A mob that has completed counts as stopped too. It archived every
+    /// member when it completed, so a Stop has no member work left to
+    /// quiesce, and the mob machine has a Stop from Running alone; its
+    /// terminal Shutdown is admitted from Completed, so the teardown goes on
+    /// as for a mob this stopped. The machine's own refusal of the Stop says
+    /// so, not a phase read before the Stop: a mob that completes between
+    /// such a read and the Stop is refused all the same.
     async fn stop_mob_unless_candidate(
         &self,
         options: meerkat_mob::StopOptions,
@@ -903,7 +914,16 @@ impl UnifiedRuntime {
             );
             return super::mob_stop::StopAttempt::answered(Ok(()));
         }
-        self.stop_mob_with(options).await
+        let attempt = self.stop_mob_with(options).await;
+        if attempt
+            .result
+            .as_ref()
+            .is_err_and(stop_refused_for_a_completed_mob)
+        {
+            // The machine answered the Stop, so nothing was cut short.
+            return super::mob_stop::StopAttempt::answered(Ok(()));
+        }
+        attempt
     }
 
     /// [`Self::stop_mob`] with `options` for the mob's Stop: its result, and
@@ -993,6 +1013,9 @@ impl UnifiedRuntime {
     /// member's run and eligible queued input for the member's next start,
     /// and ends every other member's run.
     ///
+    /// A mob that has completed has archived every member, so no run is in
+    /// flight: its drain reports that it drained, with no member.
+    ///
     /// In order it closes cross-mob control inbound, identity foreground
     /// operations (admission closed, bootstrap cancelled, operations
     /// joined; a wait on a turn's outcome keeps waiting, so a drained turn's
@@ -1056,14 +1079,25 @@ impl UnifiedRuntime {
                 meerkat_mob::MobRunDrainReport::default(),
             ));
         }
-        if let Err(error) = self
+        match self
             .stop_mob_with(meerkat_mob::StopOptions::default().leave_runs_running())
             .await
             .result
         {
-            return report(super::InFlightDrainOutcome::StopFailed {
-                error: error.to_string(),
-            });
+            Ok(()) => {}
+            // A mob that has completed archived every member before it
+            // entered Completed, so no run is in flight to drain: the drain
+            // reports no member, as for a candidate launch above.
+            Err(error) if stop_refused_for_a_completed_mob(&error) => {
+                return report(super::InFlightDrainOutcome::Drained(
+                    meerkat_mob::MobRunDrainReport::default(),
+                ));
+            }
+            Err(error) => {
+                return report(super::InFlightDrainOutcome::StopFailed {
+                    error: error.to_string(),
+                });
+            }
         }
         tracing::info!(
             remaining_ms = u64::try_from(
@@ -1347,6 +1381,26 @@ impl UnifiedRuntime {
     }
 }
 
+/// Whether `error` is the mob machine's refusal of a Stop for a mob that has
+/// completed: a transition refused from Completed to Stopped. Both typed
+/// fields are matched and nothing else, so a Stop refused between any other
+/// two phases, or for another reason, is not this refusal.
+///
+/// A shutdown takes this refusal for a mob that needs no stop
+/// (`stop_mob_unless_candidate`), and a drain for a mob that has no run in
+/// flight (`drain_in_flight_turns`). It is the machine's answer to the Stop
+/// that is judged, not a phase read before it: a mob that completes between
+/// such a read and the Stop is refused all the same.
+fn stop_refused_for_a_completed_mob(error: &MobRuntimeError) -> bool {
+    matches!(
+        error,
+        MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+            from: meerkat_mob::MobState::Completed,
+            to: meerkat_mob::MobState::Stopped,
+        })
+    )
+}
+
 /// What a drain finds before it takes its next event.
 enum NextEvent<'a> {
     /// Take it, into this room in the event log when one is configured.
@@ -1538,6 +1592,55 @@ comms = true
             waited,
             Duration::ZERO,
             "teardown re-sent or waited on the stop instead of returning the refusal"
+        );
+    }
+
+    /// Exactly one refusal of a Stop is the completed mob's: the mob
+    /// machine's refusal of the transition from Completed to Stopped. A Stop
+    /// refused between any other two phases is not, and neither is an error
+    /// of another kind. For each of those the shutdown's gates (the identity
+    /// authority, the mob's terminal teardown, the child mobs' stand-down)
+    /// stay shut and a drain reports a failed stop, as before.
+    #[test]
+    fn only_a_stop_refused_from_completed_to_stopped_is_the_completed_mobs() {
+        use meerkat_mob::MobState;
+
+        // A phase added to the machine does not compile here until it has a
+        // place in the list below.
+        fn place(phase: MobState) -> usize {
+            match phase {
+                MobState::Creating => 0,
+                MobState::Running => 1,
+                MobState::Stopped => 2,
+                MobState::Completed => 3,
+                MobState::Destroyed => 4,
+            }
+        }
+        let phases = [
+            MobState::Creating,
+            MobState::Running,
+            MobState::Stopped,
+            MobState::Completed,
+            MobState::Destroyed,
+        ];
+        for (index, phase) in phases.into_iter().enumerate() {
+            assert_eq!(place(phase), index, "every phase is in the list once");
+        }
+
+        for from in phases {
+            for to in phases {
+                let refusal =
+                    MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition { from, to });
+                assert_eq!(
+                    stop_refused_for_a_completed_mob(&refusal),
+                    from == MobState::Completed && to == MobState::Stopped,
+                    "a Stop refused from {from:?} to {to:?}"
+                );
+            }
+        }
+        assert!(
+            !stop_refused_for_a_completed_mob(&injected_refusal("actor task dropped")),
+            "an error of another kind is not the completed mob's refusal"
         );
     }
 
@@ -1761,35 +1864,44 @@ comms = true
         }
     }
 
-    /// A Stop the mob refuses: the same skip and the same report as today,
-    /// one warning, and neither the warning nor the error's text describes
-    /// the Stop as unanswered. The warning names the error's kind and the
-    /// transition the mob refused, and holds nothing of the error's text.
+    /// A Stop that ends with an error: the same skip and the same report as
+    /// today, one warning, and neither the warning nor the error's text
+    /// describes the Stop as unanswered. The warning names the error's kind
+    /// and holds nothing of the error's text.
+    ///
+    /// The mob here was destroyed, so its actor has exited and the Stop
+    /// meets a closed channel. A mob that has completed does not come this
+    /// way: its shutdown takes it as a mob that needs no stop.
     #[tokio::test]
-    async fn a_refused_stop_is_logged_once_as_ended_with_an_error_and_never_as_unanswered() {
-        let runtime = empty_runtime("stop-refused").await;
+    async fn a_stop_that_ends_with_an_error_is_logged_once_and_never_as_unanswered() {
+        let runtime = empty_runtime("stop-ended-with-an-error").await;
+        let actor = runtime.mob_handle().actor_task_watch();
         runtime
             .mob_handle()
-            .complete()
+            .destroy()
             .await
-            .expect("the mob completes");
+            .expect("the mob is destroyed");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !actor.has_ended() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the destroyed mob's actor has exited");
         let log = CapturedLog::default();
         let logged = log.begin();
         let report = runtime.shutdown().await;
         drop(logged);
 
-        // What a shutdown gives today for a mob that is Completed, with or
-        // without this change: the mob refuses Stop, the refusal is returned
-        // as is, and the report is not complete. The row reads the warning
-        // on that report; it does not say the report should be so.
-        let refusal = match &report.mob_stop {
-            Err(
-                refusal @ MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
-                    from: meerkat_mob::MobState::Completed,
-                    to: meerkat_mob::MobState::Stopped,
-                }),
-            ) => refusal.to_string(),
-            other => panic!("a completed mob refuses Stop with InvalidTransition: {other:?}"),
+        // What a shutdown gives today for a mob that was destroyed: the Stop
+        // meets the closed channel of an actor that has exited, the error is
+        // returned as is, and the report is not complete. The row reads the
+        // warning on that report; it does not say the report should be so.
+        let stop_error = match &report.mob_stop {
+            Err(error @ MobRuntimeError::Mob(meerkat_mob::MobError::ActorCommandChannelClosed)) => {
+                error.to_string()
+            }
+            other => panic!("a destroyed mob's Stop meets a closed channel: {other:?}"),
         };
         assert_eq!(
             format!("{:?}", report.mob_terminal_shutdown),
@@ -1805,8 +1917,75 @@ comms = true
         );
         assert!(!report.cleanup_completed());
         for unanswered in ["did not answer", "did not complete within"] {
-            assert!(!refusal.contains(unanswered), "{unanswered}: {refusal}");
+            assert!(
+                !stop_error.contains(unanswered),
+                "{unanswered}: {stop_error}"
+            );
         }
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert!(line.contains(" WARN "), "{line}");
+        assert_eq!(
+            field(line, "mob_id"),
+            Some("stop-ended-with-an-error"),
+            "{line}"
+        );
+        assert_eq!(field(line, "stop"), Some("ended_with_an_error"), "{line}");
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("actor_channel_closed"),
+            "{line}"
+        );
+        assert_eq!(field(line, "invalid_transition"), Some("none"), "{line}");
+        assert_eq!(field(line, "unsettled_flow_runs"), Some("0"), "{line}");
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("not_cut_by_the_bound"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "mob_terminal_shutdown"),
+            Some("skipped_mob_stop_failed"),
+            "{line}"
+        );
+        // A kind and typed states: nothing of the error's own text.
+        assert_eq!(field(line, "stop_error"), None, "{line}");
+        assert!(!line.contains(&stop_error), "the error's own text: {line}");
+        for unanswered in ["did_not_answer", "did not answer"] {
+            assert!(!line.contains(unanswered), "{unanswered}: {line}");
+        }
+    }
+
+    /// The warning of a skipped teardown names the transition a mob
+    /// refused. No Stop that a shutdown sends ends so on a mob a row here
+    /// can make without a flow (a stopped mob and a completed mob both count
+    /// as stopped), so the row hands the warning a refusal of its own
+    /// making: the one a mob gives while its flow runs hold the Stop.
+    #[tokio::test]
+    async fn the_skipped_teardown_warning_names_the_transition_a_mob_refused() {
+        let runtime = empty_runtime("stop-refused").await;
+        let refusal = MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+            from: meerkat_mob::MobState::Running,
+            to: meerkat_mob::MobState::Stopped,
+        });
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        UnifiedRuntime::warn_mob_teardown_skipped(
+            &runtime.default_mob().mob_runtime,
+            &refusal,
+            None,
+            Duration::from_millis(3),
+            &MobTerminalShutdownOutcome::SkippedMobStopFailed,
+            &crate::child_mob_storage::ChildMobStandDownOutcome::NotConfigured,
+        );
+        drop(logged);
+        let report = runtime.shutdown().await;
+        assert!(
+            report.cleanup_completed(),
+            "the row's own runtime shuts down clean"
+        );
 
         let lines = log.lines_with(TEARDOWN_SKIPPED);
         assert_eq!(lines.len(), 1, "one warning: {lines:?}");
@@ -1821,7 +2000,7 @@ comms = true
         );
         assert_eq!(
             field(line, "invalid_transition"),
-            Some("Completed_to_Stopped"),
+            Some("Running_to_Stopped"),
             "{line}"
         );
         assert_eq!(field(line, "unsettled_flow_runs"), Some("0"), "{line}");
@@ -1842,10 +2021,10 @@ comms = true
         );
         // A kind and typed states: nothing of the refusal's own text.
         assert_eq!(field(line, "stop_error"), None, "{line}");
-        assert!(!line.contains(&refusal), "the refusal's own text: {line}");
-        for unanswered in ["did_not_answer", "did not answer"] {
-            assert!(!line.contains(unanswered), "{unanswered}: {line}");
-        }
+        assert!(
+            !line.contains(&refusal.to_string()),
+            "the refusal's own text: {line}"
+        );
     }
 
     /// A shutdown whose Stop is answered logs no skipped teardown, and its

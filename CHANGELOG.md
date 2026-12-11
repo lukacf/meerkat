@@ -54,6 +54,74 @@ them.
   handed the level in this field and is the one to send it as
   `thinkingLevel`; a client that reports no route is never handed it.
 
+- **Rust hosts that match the generated AuthMachine vocabulary
+  exhaustively:** the AuthMachine decides whether a session that already
+  runs on its model fallback target is admitted to its next request (see
+  Changed). In the `auth_machine::dsl` bridge copies (`meerkat-runtime`) and
+  the catalog types (`meerkat-machine-schema`,
+  `catalog::dsl::auth_machine`), `AuthMachineInput` and
+  `AuthMachineInputVariant` gain `ResolveFallbackResumeAdmission`,
+  `AuthMachineEffect` and `AuthMachineEffectVariant` gain
+  `FallbackResumeAdmissionResolved { disposition }`, each after every
+  variant already published, and the enum
+  `FallbackResumeAdmissionDisposition` (`HoldNoCredential`,
+  `HoldNewSignInRequired`, `Admit`) is new. In the kernel
+  (`meerkat-machine-kernels`, `generated::auth`),
+  `inputs::ResolveFallbackResumeAdmission`,
+  `effects::FallbackResumeAdmissionResolved` and
+  `FallbackResumeAdmissionDisposition` are new; `Input` and `InputKind` gain
+  `ResolveFallbackResumeAdmission`; `Effect` and `EffectKind` gain
+  `FallbackResumeAdmissionResolved`; and `TransitionId` gains, after every
+  variant already published, `ResolveFallbackResumeAdmissionAdmitValid`,
+  `ResolveFallbackResumeAdmissionAdmitExpiring`,
+  `ResolveFallbackResumeAdmissionAdmitExpired`,
+  `ResolveFallbackResumeAdmissionAdmitRefreshing`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialValid`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialExpiring`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialExpired`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing`,
+  `ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired` and
+  `ResolveFallbackResumeAdmissionHoldAbsentReleased`, so no existing
+  variant's discriminant moves. No state field is added, and no restore
+  transition is added or renamed. Exhaustive matches must add the new
+  variants. `meerkat_core::handles::AuthLeaseHandle` gains the provided
+  method `resolve_fallback_resume_admission`, whose default refuses, and
+  `meerkat_core::handles::FallbackResumeAdmission` is new: neither breaks an
+  existing implementation.
+
+- **Rust hosts that write the MobMachine state in full, or match it field by
+  field:** the mob machine records, per member, the kind of the retryable
+  end of its last wake (see Added). The catalog type `MobMachineState`
+  (`meerkat-machine-schema`, `catalog::dsl::mob_machine`) and the kernel's
+  `State` (`meerkat-machine-kernels`, `generated::mob`) gain the public
+  field `member_wake_retrying`, a map from a member's `AgentIdentity` to its
+  `MemberWakeRetryableKind`. A struct literal that names every field no
+  longer compiles until it names the new one (an empty map says that no
+  member's last wake ended retryable), and a pattern that names every field
+  needs the new one or `..`. No input, signal, effect or transition is
+  added. The field is kept in the process only: a mob built again starts
+  with an empty map.
+
+- **Rust hosts that match the generated MeerkatMachine vocabulary
+  exhaustively:** on a GPT Live voice channel the start of a user turn takes
+  the place of an earlier turn the channel still records as open (see
+  Fixed), and the machine reports the abandoned turn with a new effect. In
+  the `meerkat_machine::dsl` bridge copies (`meerkat-runtime`) and the
+  catalog types (`meerkat-machine-schema`, `catalog::dsl::meerkat_machine`),
+  `MeerkatMachineEffect` gains `LiveHeldProviderTurnAbandoned { channel_id,
+  superseding_interaction_id, superseding_provider_turn_ref }` and
+  `MeerkatMachineEffectVariant` gains `LiveHeldProviderTurnAbandoned`, each
+  after every variant already published. In the kernel
+  (`meerkat-machine-kernels`, `generated::meerkat`),
+  `effects::LiveHeldProviderTurnAbandoned` is new; `Effect` and `EffectKind`
+  gain `LiveHeldProviderTurnAbandoned`; and `TransitionId` gains, after
+  every variant already published,
+  `ObserveLiveProviderTurnStartedOverHeldTurnIdle`,
+  `ObserveLiveProviderTurnStartedOverHeldTurnAttached` and
+  `ObserveLiveProviderTurnStartedOverHeldTurnRunning`, so no existing
+  variant's discriminant moves. No input and no state field is added.
+  Exhaustive matches must add the new variants.
+
 - **Rust hosts that hold a session's operations registry or build a job
   delivery sink (behavior change):** a
   `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its
@@ -351,6 +419,33 @@ them.
   not wait for a save of the session. It is a method of the persistent
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
+
+- `meerkat-mob`: a host's declared roster can state the labels it names
+  for an identity (`DeclaredEntry::with_declared_labels`), and for those
+  keys the declaration is the authority wherever the declared apply seats
+  the identity's member or leaves it on its seat. A member the apply seats
+  from the spec carries them over the labels of the build the spec
+  carries. A member the apply keeps takes them on its roster entry: a key
+  the entry lacks is added and a key it holds under another value takes
+  the declared one, with no seat row, no successor and nothing built,
+  woken or released. A member the apply restamps (a runtime mode change, a
+  declared role migration on its session) takes them in the same apply,
+  and its successor's seat row carries them; a restamp or a rotation that
+  waits for its member's work, and a role move the apply holds because no
+  migration is declared for it, leave the roster entry reading them. Every
+  other label of the member stays as its seat has it, a label the
+  declaration stops naming included: a restamp carries it over, and it
+  goes when the member is seated again from a spec.
+  `SpawnMemberSpec::seat_declared_labels` is the seat rule as a call, for
+  a host that seats a roster-owned identity's member itself (one hosted on
+  its first use, a successor it respawns or rotates in): it sets the
+  declared keys over the labels of the spec the host spawns. Without it
+  such a member carries its spawn's labels and takes the declared keys at
+  the next apply that keeps it. A declaration that states no labels
+  changes nothing (`DeclaredEntry::new` states none), one under created
+  custody states none whatever its host wrote, a candidate composition
+  follows none, and a store-owned identity's labels stay its row's.
+  `DeclaredEntry` is `#[non_exhaustive]`.
 
 - `meerkat-auth-core` can say how far a failed refresh request got.
   `exchange_refresh_token_with_progress` sends the same request as
@@ -1072,6 +1167,21 @@ them.
   points, and the host store reference (Reads While A Save Is In Flight)
   says what Core keeps to answer this way.
 
+- Over a host store, the warning about a store call's wait that lasts says
+  which call waits. The line named the lock and what the call waits behind
+  (the call that holds a scope; for the runtime store's gate the call that
+  has it whole, the call that has waited longest to have it whole, or the
+  call inside it that has held a scope longest), and not the call whose wait
+  it reported: a log with several stalled calls named the holders alone.
+  While a wait for a scope, for a share of the gate or for the gate whole
+  still lasts, the line's `scope` field now ends with `, waited for by
+  <store method>`, and for a call that takes its scopes through the realm
+  without a name with `, waited for by a call that gave no name`. The line
+  that ends a reported wait is unchanged and names the lock alone. The
+  method is the runtime store's own (`load_input_states`, for example), not
+  the surface method that asked for it, and the wait for the end of a
+  controller custody of the in-memory image is reported as before.
+
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
   on the network before any answer, or GitHub's token endpoint answered
@@ -1082,9 +1192,42 @@ them.
   (network timeout, connection reset, rate limited or server error), which
   the agent loop retries. A refused renewal still requires a new sign-in
   and keeps no token serving, and a session build during the outage still
-  fails as `source_unavailable`. This is for a session whose own binding is
-  the sign-in: a session that runs on it as a model fallback target is
-  still held before a request while the renewal is pending.
+  fails as `source_unavailable`. This holds for a session whose own binding
+  is the sign-in and for a session that runs on it as a model fallback
+  target: a turn that starts on the target while the renewal is pending is
+  admitted and meets the renewal at its request.
+
+- A turn that starts on a model fallback target whose credential is not
+  usable as it stands is no longer held in every case. Until now such a turn
+  was held before any request with the reason `model_fallback_resume_held`
+  whenever the target's credential was not usable as it stood. Now the
+  credential's lifecycle decides. A target whose credential is due for a
+  refresh, has expired or is being refreshed is admitted, and the turn's
+  request uses or refreshes the credential as a session on its own binding
+  does. A target whose sign-in requires a new one ends the turn before any
+  request, as a request refused for that cause does. A caller of that one
+  case sees these differences: the turn error's kind is `llm_failure` (was
+  `fatal_failure`); its reason is `auth_reauth_required` with the target's
+  binding key (was `model_fallback_resume_held`); its detail is the refused
+  request's text; it names the target's `provider` and no `model` (the hold
+  named both); each surface answers it as it answers that turn error on a
+  session's own binding, where it answered the hold as a fatal turn
+  failure: JSON-RPC with the provider failure's code `-32010`, the CLI with
+  `PROVIDER_ERROR` and its sign-in line for the target's binding, REST with
+  `TURN_ABANDONED` and the turn error in its details, the MCP server with
+  the typed turn error as `data.error`; and the failed run's event names
+  the LLM failure's cause. Nothing is sent in either answer, and neither is
+  retryable. Every other hold is unchanged: a turn on a target the host
+  holds no credential for (a sign-out released it, or none was taken) is
+  held as before, with `reason: "auth_unavailable"` and the target's
+  `provider` and `model`. A target whose binding may not refresh is
+  admitted too, and its turn ends at its request with the resolver's error
+  (`llm_auth_error`, "credential refresh required"), as on a session's own
+  binding. Where a fallback target is chosen the rule is unchanged: only a
+  credential that is usable as it stands is taken. No model fallback event
+  is emitted for a turn that is refused or held at its start:
+  `model_fallback_target_failed` reports a failed model call on the fallback
+  target, and none was made.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
@@ -1105,6 +1248,24 @@ them.
   they differ (TypeScript also at compile time). The two new block types are
   checked for their required fields; a variant Core does not know inside them
   is accepted, as Core accepts it.
+
+- An agent writes no tool configuration notice before one of its model
+  requests has been answered. A session that is resumed, or whose agent is
+  built again, could find at its first boundary that its tool list had
+  changed (a tool that joined after the agent was built, for one) and wrote
+  `Tool configuration changed at turn boundary: ...` into the transcript
+  before its first request. That agent had offered the model no tool list
+  yet, and the request that followed carried the list as it stood: a
+  resumed session was told that a tool joined although the tool was in the
+  tool list of its first request. The boundary still takes the change in
+  and still reports it to the host (`tool_config_changed`); it writes the
+  notice only once a request of that agent has been answered, and a request
+  that fails without an answer does not count. What the model of such a
+  session is no longer told: that its tools changed between the build of
+  its agent and that agent's first answered request. It is sent the list as
+  it stands. The notice that a resumed session wrote after the answer of a
+  tool whose run had been cut goes with it. A change after an answered
+  request is told as before, once.
 
 - The Python and TypeScript SDKs read the history of a voice session that
   holds a snapshot of an assistant turn still speaking. Both history
@@ -1296,6 +1457,23 @@ them.
   `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
   and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
   this defect.
+
+- A respawn whose retirement fails before it starts no longer stops the mob.
+  A respawn (`MobHandle::respawn`, `mob/respawn`, the `mob_respawn` tool)
+  retires its member first. When that retirement failed before its start was
+  recorded, the mob's actor stopped for cold recovery: the respawn answered
+  `ActorReplyChannelClosed`, and the mob served again only after it was
+  resumed from its stores, although nothing of that retirement had been
+  recorded and there was nothing to recover. The respawn now answers the
+  retirement's own failure, the member keeps its incarnation, and the mob
+  serves on; a later respawn of the member runs as usual. A retirement that
+  fails after its start was recorded is handled as before. A respawn of a
+  member that is already retiring stopped the actor in the same way when the
+  mob was stopped or completed, and when a stop that was waiting for a
+  member's turn completed while that respawn ran. It is now refused, with an
+  invalid state transition, wherever the mob takes no member operations: when
+  it is not running, and while a stop, complete or reset of the mob is under
+  way.
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

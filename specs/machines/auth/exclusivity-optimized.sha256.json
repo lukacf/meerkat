@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "956fc16a610b0c1d0cc5585dd0a8d402d3dacb0778394be077570166d2c301dc",
-    "config_sha256": "8af1f01cf3d5336bad34e4d5ab0ce361ad97068b0bcca55ab36b4abf5da03e30",
-    "incoming_companion_sha256": "e920cfe8b005fc2dfa223d34b94bb70b5ebf41f99085475eb3c17b98b529eb3d",
-    "output_companion_sha256": "5183e60f31708db6b63f6801399544fa9fbac4ff73470b616234cb7d0a3b4b7c",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
+    "config_sha256": "6d02c3c3430240164b935a124b8131ebbce38a54732320b228b4d30dbc396229",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "9d3c549bd637c12f514febbeb0a8ef6a64ccbbedb758b63c4a61b5933ea69b1d",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",
@@ -1003,10 +1003,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "956fc16a610b0c1d0cc5585dd0a8d402d3dacb0778394be077570166d2c301dc",
-    "config_sha256": "5421effaef8259aee832815a17d58a0a6c85a1acde9182d9084ae69d99ae7382",
-    "incoming_companion_sha256": "e920cfe8b005fc2dfa223d34b94bb70b5ebf41f99085475eb3c17b98b529eb3d",
-    "output_companion_sha256": "c2fed14bd804e1d75ba01163c2e8c8d2e995812b3ddbbbd6de546ce45a6cfb6c",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
+    "config_sha256": "731c10780c6c55c0e5bf4acca5781b557d4dd5585dab6b72467581f85e5a6b76",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "4dec265cca5c9ba238f26b382901206ea2f41be95ea775c92e22d4a03cbf8288",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",

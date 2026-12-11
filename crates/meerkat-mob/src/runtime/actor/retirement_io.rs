@@ -203,6 +203,11 @@ pub(in crate::runtime) struct RetirementState {
     /// transition clears that record, so the stages after it read this.
     registration_refused: bool,
     retirement_started: bool,
+    /// Whether this retirement's start row may be durable although the
+    /// start failed: its append failed and the journal could not be read
+    /// back. Only a replay of the journal settles that, so a respawn's
+    /// failed retirement asks its abandonment as before.
+    start_row_unreconciled: bool,
     /// The members marked at this retirement's start because their
     /// dispatched work reports to the retiring member's session, each with
     /// the incarnation its mark was recorded at.
@@ -4120,6 +4125,21 @@ impl MobActor {
     /// fails ends the retirement not started, with that failure as its
     /// cause.
     async fn retirement_end_leftover_registration(&mut self, continuation: RetirementContinuation) {
+        // Test seam: end the retirement here, not started, as a failure of
+        // one of the member-live steps before this one does.
+        #[cfg(test)]
+        if retirement_stage_test_hooks::take_retirement_failure_before_admission(
+            &continuation.entry.agent_identity,
+        ) {
+            self.finish_retirement(
+                continuation,
+                Err(MobError::Internal(
+                    retirement_stage_test_hooks::INJECTED_RETIREMENT_START_FAILURE.to_string(),
+                )),
+            )
+            .await;
+            return;
+        }
         #[cfg(feature = "runtime-adapter")]
         {
             let dormant = matches!(
@@ -4254,7 +4274,8 @@ impl MobActor {
                     false,
                     rotation_record,
                 )
-                .await?;
+                .await
+                .map_err(MobError::from)?;
                 let phase_changed = transitions
                     .iter()
                     .any(|transition| transition.from_phase != transition.to_phase);
@@ -4323,15 +4344,34 @@ impl MobActor {
                         rotation,
                     )?);
                 }
-                if !continuation.retirement_started {
-                    self.append_retirement_started_event_for_entry(
-                        entry,
-                        journal,
-                        session,
-                        continuation.preserve_topology,
-                        rotation_record,
-                    )
-                    .await?;
+                if !continuation.retirement_started
+                    && let Err(error) = self
+                        .append_retirement_started_event_for_entry(
+                            entry,
+                            journal,
+                            session,
+                            continuation.preserve_topology,
+                            rotation_record,
+                        )
+                        .await
+                {
+                    // The one failure after which the start row may be
+                    // durable is remembered on the retirement, for the
+                    // respawn's answer to it.
+                    continuation.start_row_unreconciled =
+                        matches!(error, super::RetirementStartAppendError::Unreconciled(_));
+                    return Err(MobError::from(error));
+                }
+                // Test seam: fail the start here, where the machine commit
+                // below can fail: the start row is durable and MobMachine
+                // has not applied it.
+                #[cfg(test)]
+                if retirement_stage_test_hooks::take_retirement_failure_after_its_start_row(
+                    &entry.agent_identity,
+                ) {
+                    return Err(MobError::Internal(
+                        retirement_stage_test_hooks::INJECTED_RETIREMENT_START_FAILURE.to_string(),
+                    ));
                 }
                 continuation.detach =
                     crate::generated::protocol_mob_destroying_session_ingress::extract_obligations(
@@ -4383,9 +4423,11 @@ impl MobActor {
             Err(error) => {
                 // A retirement that failed before its durable start ended
                 // nobody's operation owner: the marks recorded for it are
-                // taken back. A start row that is durable is replayed as a
-                // started retirement, so its marks stand; so do they when
-                // the journal cannot be read.
+                // taken back. A start row this process appended or read is
+                // replayed as a started retirement, so its marks stand. The
+                // start-row index answers "no" for every other row, also for
+                // one whose append failed and that the journal would not
+                // give back: its marks are taken back like a failed start's.
                 let marked = std::mem::take(&mut continuation.operation_owner_marks);
                 if !marked.is_empty()
                     && matches!(
@@ -5280,6 +5322,7 @@ impl MobActor {
             routes: Vec::new(),
             registration_refused,
             retirement_started: false,
+            start_row_unreconciled: false,
             operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
@@ -6604,6 +6647,39 @@ impl MobActor {
         }
     }
 
+    /// Whether a respawn's retirement ended before it started: MobMachine
+    /// still binds the identity to the respawn's old runtime, that runtime
+    /// is not retiring, no respawn hold is pending for the identity, and the
+    /// start-row index holds no start row of this incarnation's retirement.
+    /// A start row that is durable while the live machine has not applied
+    /// it (its commit failed after the append) is in the index: it is a
+    /// started retirement that only a replay applies, and does not count
+    /// here. The index is what this process appended or read; a start row
+    /// whose append failed and that the journal would not give back is not
+    /// in it, and the retirement itself says so
+    /// (`start_row_unreconciled`), which the caller reads first.
+    async fn respawn_retirement_never_started(
+        &self,
+        entry: &RosterEntry,
+        origin: &RespawnOrigin,
+    ) -> bool {
+        let unmarked = {
+            let state = self.dsl_authority.state();
+            let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+            let runtime = mob_dsl::AgentRuntimeId::from_domain(&origin.old_runtime_id);
+            state.identity_to_runtime.get(&identity) == Some(&runtime)
+                && state.member_state_markers.get(&runtime)
+                    != Some(&mob_dsl::MobMemberState::Retiring)
+                && !state.pending_respawn_topology.contains(&identity)
+        };
+        unmarked
+            && matches!(
+                self.retirement_started_event_exists(&entry.agent_identity, entry.generation)
+                    .await,
+                Ok(false)
+            )
+    }
+
     fn finish_retirement(
         &mut self,
         mut continuation: RetirementContinuation,
@@ -6680,12 +6756,26 @@ impl MobActor {
                             old_runtime_id: snapshot.old_runtime_id,
                             old_fence_token: snapshot.old_fence_token,
                         };
-                        if let Err(abandon_error) = self
-                            .durably_abandon_respawn_topology_if_terminal_exact(
-                                &continuation.entry.agent_identity,
-                                &origin,
-                            )
-                            .await
+                        // A retirement that failed before it started
+                        // preserved nothing: the member stands as it was and
+                        // no respawn hold is pending. MobMachine has no
+                        // abandonment for a bound runtime that is not
+                        // retiring, so there is nothing to abandon and
+                        // nothing to ask it: the respawn answers the
+                        // retirement's own failure. A start row that may be
+                        // durable is not such a retirement: its abandonment
+                        // is asked as before.
+                        let nothing_to_abandon = !continuation.start_row_unreconciled
+                            && self
+                                .respawn_retirement_never_started(&continuation.entry, &origin)
+                                .await;
+                        if !nothing_to_abandon
+                            && let Err(abandon_error) = self
+                                .durably_abandon_respawn_topology_if_terminal_exact(
+                                    &continuation.entry.agent_identity,
+                                    &origin,
+                                )
+                                .await
                         {
                             self.durable_uncertainty_fail_stop
                                 .record_unreplied(abandon_error);
@@ -7047,6 +7137,7 @@ impl MobActor {
             // A spawn rollback retires a member it provisioned itself.
             registration_refused: false,
             retirement_started: false,
+            start_row_unreconciled: false,
             operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
@@ -8224,6 +8315,61 @@ pub(crate) mod retirement_stage_test_hooks {
             .iter()
             .filter(|drained| *drained == identity)
             .count()
+    }
+
+    static FAILING_BEFORE_ADMISSION: Mutex<Vec<crate::ids::AgentIdentity>> = Mutex::new(Vec::new());
+    static FAILING_AFTER_THE_START_ROW: Mutex<Vec<crate::ids::AgentIdentity>> =
+        Mutex::new(Vec::new());
+
+    /// The reason of the failures [`fail_next_retirement_before_admission`]
+    /// and [`fail_next_retirement_after_its_start_row`] arm.
+    pub(crate) const INJECTED_RETIREMENT_START_FAILURE: &str =
+        "injected failure of a retirement's start";
+
+    /// The next retirement of `identity` fails after its member-live steps
+    /// and before MobMachine admits it, once: nothing of it is journaled and
+    /// its member is never marked Retiring, as when one of those steps fails.
+    pub(crate) fn fail_next_retirement_before_admission(identity: &crate::ids::AgentIdentity) {
+        FAILING_BEFORE_ADMISSION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    pub(super) fn take_retirement_failure_before_admission(
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        take_armed_identity(&FAILING_BEFORE_ADMISSION, identity)
+    }
+
+    /// The next retirement of `identity` fails in its admission after its
+    /// start row was appended and before MobMachine commits the start, once:
+    /// the journal holds the start, the live machine has not applied it.
+    pub(crate) fn fail_next_retirement_after_its_start_row(identity: &crate::ids::AgentIdentity) {
+        FAILING_AFTER_THE_START_ROW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    pub(super) fn take_retirement_failure_after_its_start_row(
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        take_armed_identity(&FAILING_AFTER_THE_START_ROW, identity)
+    }
+
+    fn take_armed_identity(
+        armed: &Mutex<Vec<crate::ids::AgentIdentity>>,
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        let mut armed = armed.lock().unwrap_or_else(PoisonError::into_inner);
+        match armed.iter().position(|candidate| candidate == identity) {
+            Some(index) => {
+                armed.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     fn take_armed(armed: &Mutex<Vec<SessionId>>, session: &SessionId) -> bool {

@@ -1320,6 +1320,9 @@ impl RuntimeAuthLeaseHandle {
             auth_dsl::AuthMachineInput::ResolveStoredPublicationAdoption { .. } => {
                 "resolve_stored_publication_adoption"
             }
+            auth_dsl::AuthMachineInput::ResolveFallbackResumeAdmission => {
+                "resolve_fallback_resume_admission"
+            }
             auth_dsl::AuthMachineInput::MarkPublicationRefused { .. } => "mark_publication_refused",
         }
     }
@@ -1907,6 +1910,62 @@ impl AuthLeaseHandle for RuntimeAuthLeaseHandle {
         Ok(verdict)
     }
 
+    fn resolve_fallback_resume_admission(
+        &self,
+        lease_key: &LeaseKey,
+    ) -> Result<meerkat_core::handles::FallbackResumeAdmission, DslTransitionError> {
+        use meerkat_core::handles::FallbackResumeAdmission as Admission;
+
+        const CONTEXT: &str = "AuthLeaseHandle::resolve_fallback_resume_admission";
+        let guard = self
+            .machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A lease the registry never held holds no credential.
+        let Some(authority) = guard.authorities.get(lease_key) else {
+            return Ok(Admission::HoldNoCredential);
+        };
+        // Read-only classification: recover a transient authority over the live
+        // state so the registry is never mutated and no lifecycle audit fires.
+        let mut transient =
+            auth_dsl::AuthMachineAuthority::recover_from_state(authority.state().clone())
+                .map_err(|err| map_auth_machine_error(err, CONTEXT))?;
+        let transition = auth_dsl::AuthMachineMutator::apply(
+            &mut transient,
+            auth_dsl::AuthMachineInput::ResolveFallbackResumeAdmission,
+        )
+        .map_err(|err| map_auth_machine_error(err, CONTEXT))?;
+
+        let mut resolved = None;
+        for effect in transition.effects() {
+            if let auth_dsl::AuthMachineEffect::FallbackResumeAdmissionResolved { disposition } =
+                effect
+                && resolved.replace(*disposition).is_some()
+            {
+                return Err(DslTransitionError::no_matching(
+                    CONTEXT,
+                    format!(
+                        "AuthMachine emitted multiple fallback-resume verdicts for `{lease_key}`"
+                    ),
+                ));
+            }
+        }
+
+        match resolved {
+            Some(auth_dsl::FallbackResumeAdmissionDisposition::Admit) => Ok(Admission::Admit),
+            Some(auth_dsl::FallbackResumeAdmissionDisposition::HoldNewSignInRequired) => {
+                Ok(Admission::HoldNewSignInRequired)
+            }
+            Some(auth_dsl::FallbackResumeAdmissionDisposition::HoldNoCredential) => {
+                Ok(Admission::HoldNoCredential)
+            }
+            None => Err(DslTransitionError::no_matching(
+                CONTEXT,
+                format!("AuthMachine emitted no fallback-resume verdict for `{lease_key}`"),
+            )),
+        }
+    }
+
     fn resolve_oauth_login_credential_disposition(
         &self,
         lease_key: &LeaseKey,
@@ -2297,6 +2356,197 @@ mod tests {
 
         // Classification is read-only: the live phase is unchanged after probing.
         assert_eq!(h.snapshot(&k).phase, Some(AuthLeasePhase::Refreshing));
+    }
+
+    /// A session that already runs on its model fallback target asks before
+    /// each request whether the target's credential lets the request go on.
+    /// AuthMachine admits a lease that holds a credential and requires no new
+    /// sign-in in every phase a refresh can settle, holds a lease that
+    /// requires a new sign-in under that name, and holds a lease the
+    /// registry never held and a released one as absent. The verdict
+    /// changes nothing.
+    #[test]
+    fn fallback_resume_admission_is_decided_by_authmachine() {
+        use meerkat_core::handles::FallbackResumeAdmission as Admission;
+
+        let h = RuntimeAuthLeaseHandle::new();
+        let k = lease("dev", "resume_admission");
+
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&k).unwrap(),
+            Admission::HoldNoCredential,
+            "a lease the registry never held"
+        );
+
+        h.acquire_lease(&k, 1_800_000_000).unwrap();
+        assert_eq!(h.snapshot(&k).phase, Some(AuthLeasePhase::Valid));
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&k).unwrap(),
+            Admission::Admit,
+            "valid"
+        );
+
+        h.mark_expiring(&k).unwrap();
+        assert_eq!(h.snapshot(&k).phase, Some(AuthLeasePhase::Expiring));
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&k).unwrap(),
+            Admission::Admit,
+            "a refresh is due"
+        );
+
+        h.begin_refresh(&k).unwrap();
+        let refreshing = h.snapshot(&k);
+        assert_eq!(refreshing.phase, Some(AuthLeasePhase::Refreshing));
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&k).unwrap(),
+            Admission::Admit,
+            "a refresh is under way"
+        );
+        assert_eq!(h.snapshot(&k), refreshing, "the verdict changes nothing");
+
+        let expired = lease("dev", "resume_admission_expired");
+        h.acquire_lease(&expired, 1_800_000_000).unwrap();
+        h.observe_credential_freshness(&expired, 1_800_000_001, 60)
+            .unwrap();
+        assert_eq!(h.snapshot(&expired).phase, Some(AuthLeasePhase::Expired));
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&expired).unwrap(),
+            Admission::Admit,
+            "expired: a refresh can settle it"
+        );
+
+        let refused = lease("dev", "resume_admission_refused");
+        h.acquire_lease(&refused, 1_800_000_000).unwrap();
+        h.mark_reauth_required(&refused).unwrap();
+        let refused_before = h.snapshot(&refused);
+        assert_eq!(refused_before.phase, Some(AuthLeasePhase::ReauthRequired));
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&refused).unwrap(),
+            Admission::HoldNewSignInRequired,
+            "a new sign-in is required"
+        );
+        assert_eq!(
+            h.snapshot(&refused),
+            refused_before,
+            "the verdict changes nothing"
+        );
+
+        let released = lease("dev", "resume_admission_released");
+        h.acquire_lease(&released, 1_800_000_000).unwrap();
+        h.release_lease(&released).unwrap();
+        assert_eq!(
+            h.resolve_fallback_resume_admission(&released).unwrap(),
+            Admission::HoldNoCredential,
+            "released"
+        );
+    }
+
+    /// The fallback-resume admission in the states the handle's own acts do
+    /// not reach: a lease in a phase a refresh can settle that holds no
+    /// credential is held as absent, and a lease that requires a new sign-in
+    /// is held under that name whether or not it still holds a credential.
+    /// Each state is recovered from a live one with the credential removed,
+    /// so the arm is asked directly.
+    #[test]
+    fn fallback_resume_admission_holds_a_lease_without_a_credential() {
+        use auth_dsl::FallbackResumeAdmissionDisposition as Disposition;
+
+        fn verdicts(state: auth_dsl::AuthMachineState) -> Vec<Disposition> {
+            let mut authority = auth_dsl::AuthMachineAuthority::recover_from_state(state)
+                .expect("the state without a credential is a machine state");
+            let transition = auth_dsl::AuthMachineMutator::apply(
+                &mut authority,
+                auth_dsl::AuthMachineInput::ResolveFallbackResumeAdmission,
+            )
+            .expect("the machine answers");
+            transition
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    auth_dsl::AuthMachineEffect::FallbackResumeAdmissionResolved {
+                        disposition,
+                    } => Some(*disposition),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn live_state(h: &RuntimeAuthLeaseHandle, key: &LeaseKey) -> auth_dsl::AuthMachineState {
+            h.machines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .authorities
+                .get(key)
+                .expect("the lease is registered")
+                .state()
+                .clone()
+        }
+
+        let h = RuntimeAuthLeaseHandle::new();
+        let valid = lease("dev", "resume_no_credential_valid");
+        h.acquire_lease(&valid, 1_800_000_000).unwrap();
+        let expiring = lease("dev", "resume_no_credential_expiring");
+        h.acquire_lease(&expiring, 1_800_000_000).unwrap();
+        h.mark_expiring(&expiring).unwrap();
+        let expired = lease("dev", "resume_no_credential_expired");
+        h.acquire_lease(&expired, 1_800_000_000).unwrap();
+        h.observe_credential_freshness(&expired, 1_800_000_001, 60)
+            .unwrap();
+        let refreshing = lease("dev", "resume_no_credential_refreshing");
+        h.acquire_lease(&refreshing, 1_800_000_000).unwrap();
+        h.mark_expiring(&refreshing).unwrap();
+        h.begin_refresh(&refreshing).unwrap();
+        let refused = lease("dev", "resume_no_credential_refused");
+        h.acquire_lease(&refused, 1_800_000_000).unwrap();
+        h.mark_reauth_required(&refused).unwrap();
+
+        for (case, key, with, without) in [
+            (
+                "valid",
+                &valid,
+                Disposition::Admit,
+                Disposition::HoldNoCredential,
+            ),
+            (
+                "expiring",
+                &expiring,
+                Disposition::Admit,
+                Disposition::HoldNoCredential,
+            ),
+            (
+                "expired",
+                &expired,
+                Disposition::Admit,
+                Disposition::HoldNoCredential,
+            ),
+            (
+                "refreshing",
+                &refreshing,
+                Disposition::Admit,
+                Disposition::HoldNoCredential,
+            ),
+            (
+                "a new sign-in is required",
+                &refused,
+                Disposition::HoldNewSignInRequired,
+                Disposition::HoldNewSignInRequired,
+            ),
+        ] {
+            let state = live_state(&h, key);
+            assert!(state.credential_present, "{case}: control");
+            assert_eq!(
+                verdicts(state.clone()),
+                vec![with],
+                "{case}, with a credential"
+            );
+            let mut state = state;
+            state.credential_present = false;
+            assert_eq!(
+                verdicts(state),
+                vec![without],
+                "{case}, without a credential"
+            );
+        }
     }
 
     /// A credential value read from a source is published only when

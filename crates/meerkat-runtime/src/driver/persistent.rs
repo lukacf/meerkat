@@ -6216,7 +6216,7 @@ mod tests {
                 "the database stayed busy".into(),
             )),
         }]);
-        let asked_before = store.atomic_input_persist_attempts();
+        store.count_next_atomic_input_write();
         let written_again = host.input("caller-b");
         let written_again_id = written_again.id().clone();
         let admitted = driver
@@ -6228,7 +6228,7 @@ mod tests {
             "the admission is admitted: {admitted:?}"
         );
         assert_eq!(
-            store.atomic_input_persist_attempts() - asked_before,
+            store.counted_atomic_input_write_attempts(),
             2,
             "the store was asked twice for the one admission"
         );

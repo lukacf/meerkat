@@ -239,10 +239,11 @@ impl Rig {
 /// A host is started again over the realm that holds a session, and resumes
 /// it. It builds the session's agent while one of its tools has not joined,
 /// and the tool joins before the session's next turn. The request of that
-/// turn offers both tools, and the model is told once that its tools
-/// changed.
+/// turn offers both tools and carries no notice of a change: the agent that
+/// was built again has offered the model no tool list before this request,
+/// so the model meets its tools in the request itself.
 #[tokio::test]
-async fn rpc_resumed_session_is_told_once_that_a_tool_joined() {
+async fn rpc_resumed_session_is_not_told_that_a_tool_joined_before_its_first_request() {
     let root = tempfile::tempdir().unwrap();
     let first = Rig::on_realm_at(root.path(), Arc::new(AtomicBool::new(false))).await;
     let session = first.session(None).await;
@@ -273,8 +274,8 @@ async fn rpc_resumed_session_is_told_once_that_a_tool_joined() {
     );
     assert_eq!(
         second.client.requests(),
-        json!([{"tools":["kept","late"],"tool_scope_notices":[1]}]),
-        "the resumed session's request offers both tools and is told once"
+        json!([{"tools":["kept","late"],"tool_scope_notices":[]}]),
+        "the resumed session's request offers both tools and carries no notice"
     );
     second.runtime.shutdown().await;
 }

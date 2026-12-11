@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -211,4 +212,48 @@ def test_the_listed_skip_reasons_are_the_eleven_wire_names() -> None:
             "tool_choice_unsupported",
             "reasoning_effort_unsupported",
         }
+    )
+
+
+# The schema of the events the runtime emits, generated from the runtime's own
+# event type: ``make regen-schemas`` writes it at the repository root and
+# ``make verify-schema-freshness`` fails when it is stale.
+_EVENTS_SCHEMA = Path(__file__).resolve().parents[4] / "artifacts" / "schemas" / "events.json"
+
+
+def _wire_skip_reasons() -> list[str]:
+    """The skip reasons the wire allows.
+
+    They are the values the events schema gives the ``reason`` of the
+    ``target`` of a ``model_fallback_skipped`` event. A schema of a shape this
+    reader does not know is an error, never a shorter list.
+    """
+    schema = json.loads(_EVENTS_SCHEMA.read_text(encoding="utf-8"))["AgentEvent"]
+
+    def resolved(node: dict[str, Any]) -> dict[str, Any]:
+        while "$ref" in node:
+            node = schema["$defs"][node["$ref"].removeprefix("#/$defs/")]
+        return node
+
+    (skipped,) = [
+        variant
+        for variant in schema["oneOf"]
+        if variant.get("properties", {}).get("type", {}).get("const") == "model_fallback_skipped"
+    ]
+    reason = resolved(resolved(skipped["properties"]["target"])["properties"]["reason"])
+    names: list[str] = []
+    for branch in reason.get("oneOf", [reason]):
+        names.extend(branch["enum"] if "enum" in branch else [branch["const"]])
+    assert all(isinstance(name, str) for name in names), names
+    assert len(names) == len(set(names)), names
+    return names
+
+
+def test_the_listed_skip_reasons_are_the_ones_the_wire_schema_names() -> None:
+    wire = set(_wire_skip_reasons())
+    assert wire - MODEL_FALLBACK_SKIP_REASONS == set(), (
+        "the wire names a skip reason that MODEL_FALLBACK_SKIP_REASONS does not list"
+    )
+    assert MODEL_FALLBACK_SKIP_REASONS - wire == set(), (
+        "MODEL_FALLBACK_SKIP_REASONS lists a skip reason that the wire does not name"
     )

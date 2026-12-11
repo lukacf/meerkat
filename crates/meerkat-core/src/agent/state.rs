@@ -281,6 +281,63 @@ enum LlmFailureStep {
     Fail(AgentError),
 }
 
+/// Why a session on its model fallback target was not admitted to its next
+/// request: the error that ends the attempt and, when the target's
+/// credential requires a new sign-in, the reason that names the binding to
+/// sign in to.
+struct FallbackResumeRefusal {
+    error: AgentError,
+    sign_in: Option<Box<crate::event::AgentErrorReason>>,
+}
+
+impl From<AgentError> for FallbackResumeRefusal {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            sign_in: None,
+        }
+    }
+}
+
+/// A session held on its fallback target because the target's credential
+/// cannot serve: the hold a fallback target always had.
+fn fallback_target_held(target: &crate::SessionLlmIdentity) -> AgentError {
+    AgentError::ModelFallbackResumeHeld {
+        target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
+            target.clone(),
+            crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        )),
+    }
+}
+
+/// What a turn that starts on a fallback target answers when the target's
+/// credential requires a new sign-in: the failure a request refused for that
+/// cause returns, so the turn ends as it does on a session's own binding,
+/// and the reason for the binding the session records. Nothing was sent. A
+/// session that records no binding cannot be named and keeps the hold.
+fn fallback_target_sign_in_required(
+    metadata: &crate::session::SessionMetadata,
+    target: &crate::SessionLlmIdentity,
+) -> FallbackResumeRefusal {
+    let Some(binding) = metadata.auth_binding.as_ref() else {
+        return fallback_target_held(target).into();
+    };
+    FallbackResumeRefusal {
+        error: AgentError::llm(
+            metadata.provider.as_str(),
+            LlmFailureReason::AuthError,
+            format!(
+                "Authentication failed: {}",
+                crate::auth::error::AuthError::UserReauthRequired
+            ),
+        ),
+        sign_in: Some(Box::new(super::sign_in_reason::new_sign_in_reason(
+            binding,
+            metadata.provider,
+        ))),
+    }
+}
+
 /// The per-call inputs of the retry loop that the failure-recovery step
 /// reads.
 #[derive(Clone, Copy)]
@@ -3849,16 +3906,20 @@ where
         };
 
         loop {
-            if !*controller_feedback {
-                self.admit_fallback_origin_resume(&crate::model_fallback::ModelFallbackRequest {
-                    messages: &current_messages,
-                    tools: &current_tools,
-                    max_tokens: current_max_tokens,
-                    temperature,
-                    provider_params: current_provider_params.as_ref(),
-                    output_schema: extraction_output_schema.as_ref(),
-                    attempt: attempt + 1,
-                })?;
+            if !*controller_feedback
+                && let Err(refusal) = self.admit_fallback_origin_resume(
+                    &crate::model_fallback::ModelFallbackRequest {
+                        messages: &current_messages,
+                        tools: &current_tools,
+                        max_tokens: current_max_tokens,
+                        temperature,
+                        provider_params: current_provider_params.as_ref(),
+                        output_schema: extraction_output_schema.as_ref(),
+                        attempt: attempt + 1,
+                    },
+                )
+            {
+                return Err(self.record_fallback_resume_refusal(refusal));
             }
             // 1. Budget gate at loop entry
             if let Some(exceeded) = self.budget.observe().exceeded() {
@@ -4440,13 +4501,21 @@ where
     /// lowering, not the one the target's backend serves. The resumed build
     /// itself refuses, before its client is built, a session whose own entry
     /// rows that backend cannot carry (`AgentFactory::build_agent`).
+    ///
+    /// The target's credential is judged by the AuthMachine's fallback-resume
+    /// admission: a credential that is usable as it stands or that a refresh
+    /// can settle lets the request go on, and the request's own credential
+    /// resolution uses or refreshes it as on a session's own binding. A
+    /// credential that requires a new sign-in ends the turn as a request
+    /// refused for that cause does, with the reason for the session's
+    /// binding; no usable credential holds the turn.
     /// Synchronous and kept out of line: the session-metadata decode and its
     /// temporaries never sit in the retry loop's poll frame.
     #[inline(never)]
     fn admit_fallback_origin_resume(
         &self,
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), FallbackResumeRefusal> {
         let Some(metadata) = self
             .session
             .try_session_metadata()
@@ -4463,16 +4532,20 @@ where
         let profile = self.active_model_profile.as_ref().ok_or_else(|| {
             AgentError::ConfigError("fallback-origin resume lacks an active model profile".into())
         })?;
-        if !crate::model_fallback::fallback_credential_authorized(
+        match crate::model_fallback::fallback_resume_admission(
             self.auth_lease_handle.as_ref(),
             self.auth_credential_identity.as_ref(),
         )? {
-            return Err(AgentError::ModelFallbackResumeHeld {
-                target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
-                    provenance.target.clone(),
-                    crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
-                )),
-            });
+            crate::handles::FallbackResumeAdmission::Admit => {}
+            crate::handles::FallbackResumeAdmission::HoldNewSignInRequired => {
+                return Err(fallback_target_sign_in_required(
+                    &metadata,
+                    &provenance.target,
+                ));
+            }
+            crate::handles::FallbackResumeAdmission::HoldNoCredential => {
+                return Err(fallback_target_held(&provenance.target).into());
+            }
         }
         // The probe is handed the request as the client is: a copy whose
         // reasoning effort level is resolved for the route the client serves
@@ -4526,6 +4599,17 @@ where
         )
         .map_err(|target| AgentError::ModelFallbackResumeHeld { target })?;
         Ok(())
+    }
+
+    /// Keep what the fallback-resume admission answered for the attempt it
+    /// refused, and hand back the error that ends the attempt. The failed
+    /// request's own completion takes the answer
+    /// ([`Self::complete_calling_llm_request_failure`]). Out of line: the
+    /// refusal never sits in the retry loop's poll frame.
+    #[inline(never)]
+    fn record_fallback_resume_refusal(&mut self, refusal: FallbackResumeRefusal) -> AgentError {
+        self.fallback_resume_sign_in = refusal.sign_in;
+        refusal.error
     }
 
     /// [`Self::recover_llm_failure`], built and boxed in its own frame so
@@ -9508,7 +9592,12 @@ where
                         // did. A base tool that joined or left behind a
                         // filter or the turn's overlay changes nothing the
                         // model can call; the event above still reports it.
-                        if applied.visible_changed() {
+                        // Nor does a change before a request of this agent
+                        // has been answered: the transcript holds no answer
+                        // made under a list this agent offered, one that was
+                        // built again included, and the model meets its
+                        // tools in the request itself.
+                        if applied.visible_changed() && self.model_request_answered {
                             self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::ToolScope,
                                 format!("Tool configuration changed at turn boundary: {status}"),
@@ -10377,6 +10466,11 @@ where
         {
             Ok(LlmRetryOutcome::Completed(result, responding)) => {
                 *ctx.responding_operation_id = responding;
+                // A request of this agent has been answered: from now on the
+                // transcript holds an answer made under the tool list this
+                // agent offered. A request that failed, or whose empty answer
+                // was thrown away and asked again, does not get here.
+                self.model_request_answered = true;
                 result
             }
             Ok(LlmRetryOutcome::RepollAfterCompaction) => {
@@ -10399,6 +10493,10 @@ where
         in_extraction: bool,
         error: AgentError,
     ) -> Result<CallingLlmGate<LlmStreamResult>, AgentError> {
+        // What the fallback-resume admission answered for this attempt, when
+        // it refused it for a required sign-in. Taken here, whatever branch
+        // follows, so it never outlives the attempt it belongs to.
+        let admitted_sign_in = self.fallback_resume_sign_in.take();
         if error.requires_session_teardown() {
             return Err(error);
         }
@@ -10444,7 +10542,9 @@ where
             ));
         }
         if matches!(&error, AgentError::Llm { .. }) {
-            return self.complete_calling_llm_failure(ctx, &error).await;
+            return self
+                .complete_calling_llm_failure(ctx, &error, admitted_sign_in)
+                .await;
         }
         self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
             .await?;
@@ -10457,10 +10557,15 @@ where
     /// Pre-dispatch refusals and post-dispatch retry exhaustion share this
     /// path so a committed terminal can never escape as the raw LLM error that
     /// preceded it.
+    ///
+    /// `admitted_sign_in` is the reason the fallback-resume admission gave
+    /// when it refused the attempt for a required sign-in: that one answer
+    /// names the binding, and the machine is not asked a second time.
     async fn complete_calling_llm_failure<Gate>(
         &mut self,
         ctx: &CallingLlmTurnCtx<'_>,
         error: &AgentError,
+        admitted_sign_in: Option<Box<crate::event::AgentErrorReason>>,
     ) -> Result<CallingLlmGate<Gate>, AgentError> {
         self.record_context_refusal(error);
         // Recoverable LLM failures reaching this point have exhausted retry
@@ -10490,7 +10595,11 @@ where
         // the bare refusal. Read before the terminal is committed, so the
         // witness and every surface's answer carry the one reason; a read
         // that gives nothing leaves the reason of the LLM failure.
-        if let Some(reason) = self.required_sign_in_reason(error)
+        let sign_in_reason = match admitted_sign_in {
+            Some(reason) => Some(*reason),
+            None => self.required_sign_in_reason(error),
+        };
+        if let Some(reason) = sign_in_reason
             && let Some(metadata) = self.terminal_error_metadata.as_mut()
         {
             metadata.reason = Some(reason);
@@ -11204,7 +11313,7 @@ where
                 // A typed LLM failure: it terminalizes on the same generated
                 // path as the pre-dispatch context refusal, so the committed
                 // terminal never escapes as the raw error.
-                return self.complete_calling_llm_failure(ctx, &error).await;
+                return self.complete_calling_llm_failure(ctx, &error, None).await;
             }
             self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
                 .await?;
@@ -32520,6 +32629,22 @@ mod tests {
             .collect()
     }
 
+    /// The status text of each tool-scope change a run reported to its host.
+    #[cfg(feature = "workspace-tests")]
+    fn tool_scope_change_events(
+        events: &mut mpsc::Receiver<crate::event::AgentEvent>,
+    ) -> Vec<String> {
+        let mut changes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::event::AgentEvent::ToolConfigChanged { payload } = event
+                && payload.target == "tool_scope"
+            {
+                changes.push(payload.status_text());
+            }
+        }
+        changes
+    }
+
     /// A base tool joins the dispatcher's list during a run whose turn is
     /// not offered it. The boundary takes the new base in and says so in its
     /// event; the model is offered what it was offered before, so nothing
@@ -32596,7 +32721,11 @@ mod tests {
             )
             .await;
 
-        let result = agent.run("prompt".to_string().into()).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
         assert_eq!(result.text, "done");
         assert_eq!(
             client.seen_tools.lock().unwrap().as_slice(),
@@ -32605,6 +32734,12 @@ mod tests {
                 vec!["kept".to_string(), "late".to_string()],
             ],
             "the second request is offered the tool that joined"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
         );
 
         let notices = tool_scope_boundary_notices(agent.session().messages());
@@ -32626,6 +32761,261 @@ mod tests {
             [Vec::new(), vec![notices[0].clone()]],
             "the request after the boundary states the change once"
         );
+    }
+
+    /// What a run whose tool joined before its first request shows: the tools
+    /// each request offered, the changes its host was told, the notices its
+    /// session holds, and what each request was sent of them.
+    #[cfg(feature = "workspace-tests")]
+    async fn run_after_a_tool_joined_before_the_first_request(
+        agent: &mut crate::Agent<CallsKeptThenEndsClient, LateToolDispatcher, NoopStore>,
+        client: &CallsKeptThenEndsClient,
+    ) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
+        assert_eq!(result.text, "done");
+        let both = vec!["kept".to_string(), "late".to_string()];
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [both.clone(), both],
+            "every request is offered both tools"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
+        );
+        assert_eq!(
+            tool_scope_boundary_notices(agent.session().messages()),
+            Vec::<String>::new(),
+            "a model that was offered no other list is not told its tools changed"
+        );
+        assert_eq!(
+            client.seen_tool_scope_texts.lock().unwrap().as_slice(),
+            [Vec::<String>::new(), Vec::new()],
+            "no request is sent such a notice"
+        );
+    }
+
+    /// The tool joins after the agent was built and before its first
+    /// request, as the tools of a server that is still connecting do. The
+    /// model has been offered no list yet, so nothing tells it that its
+    /// tools changed: its first request offers both. The boundary's event
+    /// still tells the host.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_tool_that_joins_before_the_first_request_pushes_no_tool_scope_notice() {
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut agent, &client).await;
+    }
+
+    /// The same when the session is resumed. An agent that is built again
+    /// has sent no request, whatever the session's earlier agent was
+    /// offered, so a tool that joins late again is not announced again. What
+    /// went away or arrived while the session was not running is met in the
+    /// tool list of the next request.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_whose_tool_joins_late_again_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(CallsKeptThenEndsClient::default()),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect("the first agent's run ends");
+        let stored = first.session().clone();
+        drop(first);
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
+    }
+
+    /// A model whose call number `failing_call` fails as an overloaded
+    /// provider does, and that otherwise answers as [`CallsKeptThenEndsClient`]
+    /// does. The failed call is not shown to the inner model.
+    #[cfg(feature = "workspace-tests")]
+    struct FailsOneCallClient {
+        inner: CallsKeptThenEndsClient,
+        failing_call: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl FailsOneCallClient {
+        fn new(failing_call: usize) -> Self {
+            Self {
+                inner: CallsKeptThenEndsClient::default(),
+                failing_call,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentLlmClient for FailsOneCallClient {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call == self.failing_call {
+                return Err(AgentError::llm(
+                    "openai",
+                    crate::error::LlmFailureReason::ProviderError(
+                        crate::error::LlmProviderError::retryable(
+                            crate::error::LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "overloaded"}),
+                        ),
+                    ),
+                    "overloaded",
+                ));
+            }
+            self.inner
+                .stream_response(messages, tools, max_tokens, temperature, provider_params)
+                .await
+        }
+
+        fn provider(&self) -> crate::provider::Provider {
+            self.inner.provider()
+        }
+
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+    }
+
+    /// The agent's first request leaves and is never answered: the run ends
+    /// with the provider's failure, and the transcript holds no answer made
+    /// under any tool list. A tool that joins before the same agent's next
+    /// run is therefore not announced; the model meets it in the tool list
+    /// of the request that follows.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_first_request_that_is_never_answered_pushes_no_tool_scope_notice() {
+        let client = Arc::new(FailsOneCallClient::new(1));
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy {
+                max_retries: 0,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+
+        let failed = agent.run("prompt".to_string().into()).await;
+        assert!(failed.is_err(), "the first request is never answered");
+        assert_eq!(
+            client.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first request left once"
+        );
+        assert!(
+            client.inner.seen_tools.lock().unwrap().is_empty(),
+            "no request was answered"
+        );
+
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = agent.run("again".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.inner.seen_tools.lock().unwrap().as_slice(),
+            [
+                vec!["kept".to_string(), "late".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
+            ],
+            "the next run's requests are offered the tool that joined"
+        );
+        let notices = tool_scope_boundary_notices(agent.session().messages());
+        assert!(
+            notices.is_empty(),
+            "no request was answered before the tool joined: {notices:?}"
+        );
+    }
+
+    /// The resumed session ends with a tool's answer: its earlier agent's run
+    /// was cut after the tool round, before the model saw the result. The
+    /// agent that is built again finds its tool list changed at its first
+    /// boundary, tells the host, and sends its first request without a
+    /// notice after the tool's answer.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_after_a_tool_answer_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy::no_retry())
+            .build_standalone(
+                Arc::new(FailsOneCallClient::new(2)),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect_err("the first agent's run is cut at its second request");
+        let stored = first.session().clone();
+        drop(first);
+        assert!(
+            matches!(stored.messages().last(), Some(Message::ToolResults { .. })),
+            "the stored session ends with the tool's answer"
+        );
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
     }
 
     /// The deferred catalog notice never offers a gated name its closed grant
@@ -42124,6 +42514,162 @@ mod tests {
                 retry_after_ms: Some(1),
             })
         );
+    }
+
+    /// The agent of the row above, on the model `primary`, built with
+    /// `build_channel` as its default event channel: one retry, no delay,
+    /// and a coordinator that records a fallback's durable commit.
+    #[cfg(feature = "workspace-tests")]
+    async fn fallback_agent_built_with(
+        client: &Arc<FallbackActivatingClient>,
+        build_channel: mpsc::Sender<crate::AgentEvent>,
+    ) -> crate::agent::Agent<FallbackActivatingClient, NoTools, NoopStore> {
+        use crate::retry::RetryPolicy;
+
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_default_event_tx(build_channel)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+        .with_sticky_model_fallback_commit_coordinator(Arc::new(
+            RecordingStickyFallbackCoordinator::default(),
+        ))
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(Arc::clone(client), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent
+    }
+
+    /// The failed calls on a fallback target that `events` tell: the model
+    /// the session came from, the target, and the failure's report.
+    #[cfg(feature = "workspace-tests")]
+    fn fallback_target_failures(
+        events: &[crate::AgentEvent],
+    ) -> Vec<(String, String, crate::event::AgentErrorReport)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::AgentEvent::ModelFallbackTargetFailed {
+                    previous,
+                    target,
+                    error,
+                } => Some((previous.model.clone(), target.model.clone(), error.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A model call that fails on the fallback target the session runs on is
+    /// told once, on the channel the run was started with: the model the
+    /// session came from, the target, and the failure as its typed report.
+    /// Two calls fail in this run. The primary fails overloaded while the
+    /// session runs on no fallback target, and that failure is not told this
+    /// way; the session moves to the target, whose one call fails rate
+    /// limited, and that failure is. The channel the agent was built with is
+    /// told nothing of it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_failed_call_on_the_fallback_target_is_told_once_on_the_runs_channel() {
+        let client = Arc::new(FallbackActivatingClient::with_terminal_backup_rate_limit());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        agent
+            .run_with_events("both models fail".to_string().into(), run_tx)
+            .await
+            .expect_err("the call on the fallback target fails and the retries are spent");
+        let on_the_run = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(client.model(), "backup", "the session moved to the target");
+        assert_eq!(
+            client.seen_requests().len(),
+            2,
+            "one failed call on the primary and one on the fallback target"
+        );
+        let report = crate::event::AgentErrorReport::from_agent_error(&AgentError::llm(
+            "backup-mock",
+            crate::error::LlmFailureReason::RateLimited {
+                retry_after: Some(Duration::from_millis(1)),
+            },
+            "backup rate limited",
+        ));
+        assert_eq!(report.class, crate::event::AgentErrorClass::Llm);
+        assert_eq!(
+            report.reason,
+            Some(crate::event::AgentErrorReason::LlmRateLimited {
+                retry_after_ms: Some(1),
+            })
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_run),
+            vec![("primary".to_string(), "backup".to_string(), report)],
+            "the run's channel is told the target's failed call, once, with both models"
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_build),
+            Vec::new(),
+            "the channel the agent was built with is told nothing of this run's fallback"
+        );
+    }
+
+    /// A turn on the fallback target that is answered tells no failed call.
+    /// The first run moves the session to the target, which answers; the
+    /// second run starts on the target and is answered too. The channel that
+    /// reads both runs is told the switch and nothing else of the fallback.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_answered_turn_on_the_fallback_target_tells_no_failed_call() {
+        let client = Arc::new(FallbackActivatingClient::new());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        for prompt in ["the primary fails", "this turn starts on the target"] {
+            let result = agent
+                .run_with_events(prompt.to_string().into(), run_tx.clone())
+                .await
+                .expect("the fallback target answers");
+            assert_eq!(result.text, "ok after fallback", "{prompt}");
+            assert_eq!(client.model(), "backup", "{prompt}");
+        }
+        let on_the_runs = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(
+            client.seen_requests().len(),
+            3,
+            "the primary's failed call, then one answered call on the target for each turn"
+        );
+        assert_eq!(
+            fallback_events(&on_the_runs),
+            vec![
+                ("staged", "backup".to_string(), None),
+                ("committed", "backup".to_string(), None),
+            ],
+            "the runs' channel is told the switch"
+        );
+        assert_eq!(fallback_target_failures(&on_the_runs), Vec::new());
+        assert_eq!(fallback_target_failures(&on_the_build), Vec::new());
     }
 
     /// A non-teardown coordinator rejection skips the fallback; the turn then

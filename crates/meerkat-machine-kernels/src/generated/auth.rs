@@ -213,6 +213,62 @@ impl std::fmt::Display for CredentialUseIntent {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum FallbackResumeAdmissionDisposition {
+    #[default]
+    #[serde(rename = "HoldNoCredential")]
+    HoldNoCredential,
+    #[serde(rename = "HoldNewSignInRequired")]
+    HoldNewSignInRequired,
+    #[serde(rename = "Admit")]
+    Admit,
+}
+impl FallbackResumeAdmissionDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HoldNoCredential => "HoldNoCredential",
+            Self::HoldNewSignInRequired => "HoldNewSignInRequired",
+            Self::Admit => "Admit",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for FallbackResumeAdmissionDisposition {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "HoldNoCredential" => Ok(Self::HoldNoCredential),
+            "HoldNewSignInRequired" => Ok(Self::HoldNewSignInRequired),
+            "Admit" => Ok(Self::Admit),
+            other => Err(format!(
+                "invalid FallbackResumeAdmissionDisposition value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for FallbackResumeAdmissionDisposition {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for FallbackResumeAdmissionDisposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum RefreshFailureDisposition {
     #[default]
     #[serde(rename = "Transient")]
@@ -669,6 +725,8 @@ pub mod inputs {
     pub struct ResolveStoredPublicationAdoption {
         pub stored_published_at_millis: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveFallbackResumeAdmission {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -706,6 +764,7 @@ pub enum Input {
     ResolveSourceCredentialPublication(inputs::ResolveSourceCredentialPublication),
     MarkPublicationRefused(inputs::MarkPublicationRefused),
     ResolveStoredPublicationAdoption(inputs::ResolveStoredPublicationAdoption),
+    ResolveFallbackResumeAdmission(inputs::ResolveFallbackResumeAdmission),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -753,6 +812,7 @@ impl Input {
             Self::ResolveStoredPublicationAdoption(_) => {
                 InputKind::ResolveStoredPublicationAdoption
             }
+            Self::ResolveFallbackResumeAdmission(_) => InputKind::ResolveFallbackResumeAdmission,
         }
     }
 }
@@ -791,6 +851,7 @@ pub enum InputKind {
     ResolveSourceCredentialPublication,
     MarkPublicationRefused,
     ResolveStoredPublicationAdoption,
+    ResolveFallbackResumeAdmission,
 }
 
 pub mod effects {
@@ -826,6 +887,10 @@ pub mod effects {
     pub struct StoredPublicationAdoptionResolved {
         pub disposition: StoredPublicationAdoptionDisposition,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct FallbackResumeAdmissionResolved {
+        pub disposition: FallbackResumeAdmissionDisposition,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -837,6 +902,7 @@ pub enum Effect {
     CancelOAuthFlowsForRelease(effects::CancelOAuthFlowsForRelease),
     SourceCredentialPublicationResolved(effects::SourceCredentialPublicationResolved),
     StoredPublicationAdoptionResolved(effects::StoredPublicationAdoptionResolved),
+    FallbackResumeAdmissionResolved(effects::FallbackResumeAdmissionResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -847,6 +913,7 @@ pub enum EffectKind {
     CancelOAuthFlowsForRelease,
     SourceCredentialPublicationResolved,
     StoredPublicationAdoptionResolved,
+    FallbackResumeAdmissionResolved,
 }
 
 #[allow(non_camel_case_types)]
@@ -1056,6 +1123,16 @@ pub enum TransitionId {
     ResolveStoredPublicationAdoptionKeepExpired,
     ResolveStoredPublicationAdoptionKeepRefreshing,
     ResolveStoredPublicationAdoptionKeepReleased,
+    ResolveFallbackResumeAdmissionAdmitValid,
+    ResolveFallbackResumeAdmissionAdmitExpiring,
+    ResolveFallbackResumeAdmissionAdmitExpired,
+    ResolveFallbackResumeAdmissionAdmitRefreshing,
+    ResolveFallbackResumeAdmissionHoldNoCredentialValid,
+    ResolveFallbackResumeAdmissionHoldNoCredentialExpiring,
+    ResolveFallbackResumeAdmissionHoldNoCredentialExpired,
+    ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing,
+    ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired,
+    ResolveFallbackResumeAdmissionHoldAbsentReleased,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

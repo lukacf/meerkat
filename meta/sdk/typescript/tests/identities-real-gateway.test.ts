@@ -218,6 +218,137 @@ async function created(identities: IdentitiesHandle, name = "editor"): Promise<s
   return digest;
 }
 
+/**
+ * Run `run` on a gateway over `dir`'s state whose configuration declares
+ * `scout` with the labels `configuration` holds whenever the roster is
+ * read: a row changes them to stand for an edit of a running host's
+ * configuration. Its console takes this process's reads, so a row reads
+ * what a console is sent.
+ */
+async function declaring<T>(
+  dir: string,
+  configuration: { labels: Record<string, string> },
+  run: (runtime: MetaRuntime) => Promise<T>,
+): Promise<T> {
+  const mobToml = join(dir, "mob.toml");
+  writeFileSync(mobToml, MOB_TOML);
+  const provider = {
+    async roster() {
+      return [
+        {
+          identity: "scout",
+          profile: "researcher",
+          addressability: "addressable",
+          displayName: "Scout",
+          labels: { ...configuration.labels },
+          context: null,
+          additionalInstructions: [],
+          runtimeModeOverride: "turn_driven",
+        },
+      ];
+    },
+  };
+  const runtime = await Meta.builder()
+    .gateway(gatewayBin as string)
+    .mob(mobToml)
+    .persistentState(join(dir, "state"))
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    .rosterProvider(provider as any)
+    .identityCreation(HOST_MAY_CHANGE_AGENTS)
+    .consoleAuthRequired(false)
+    .build();
+  try {
+    return await run(runtime);
+  } finally {
+    await runtime.shutdown();
+  }
+}
+
+/** `labels` under `keys`; a key the labels do not hold reads `null`. */
+function labelsUnder(
+  labels: Readonly<Record<string, unknown>> | null | undefined,
+  keys: readonly string[],
+): Record<string, string | null> {
+  return Object.fromEntries(
+    keys.map((key) => {
+      const value = labels?.[key];
+      return [key, typeof value === "string" ? value : null];
+    }),
+  );
+}
+
+/**
+ * `name`'s labels under the keys of `declared` as each stock read answers
+ * them: its record, the mob's member and the row a console's sidebar is
+ * sent, and with them the group that row files the agent under. A member
+ * also carries labels the gateway sets itself (its profile's name, for
+ * one), so only the declared keys are read. A read that does not list the
+ * agent answers `null`.
+ */
+async function labelsByRead(
+  runtime: MetaRuntime,
+  name: string,
+  declared: Record<string, string>,
+): Promise<Record<string, Record<string, string | null> | null>> {
+  const keys = Object.keys(declared);
+  const record = await runtime.identities.get(name);
+  const member = (await runtime.mobHandle().listMembers()).find(
+    (entry) => entry.agentIdentity === name,
+  );
+  const response = await fetch(`${runtime.rustHttpBaseUrl}/console/experience`);
+  assert.equal(response.status, 200, "the console's first snapshot is served");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const experience = (await response.json()) as any;
+  const rows: Array<Record<string, unknown>> = experience.agent_sidebar.live_snapshot.agents;
+  const row = rows.find((entry) => entry.identity === name);
+  return {
+    record: labelsUnder(record.labels, keys),
+    member: member ? labelsUnder(member.labels, keys) : null,
+    "sidebar row": row
+      ? labelsUnder(row.labels as Record<string, unknown>, keys)
+      : null,
+    "sidebar group": row ? { group: typeof row.group === "string" ? row.group : null } : null,
+  };
+}
+
+/** What {@link labelsByRead} answers of an agent every read knows under
+ * the labels `declared`. */
+function everyRead(
+  declared: Record<string, string>,
+): Record<string, Record<string, string | null>> {
+  return {
+    record: { ...declared },
+    member: { ...declared },
+    "sidebar row": { ...declared },
+    "sidebar group": { group: declared.group },
+  };
+}
+
+/**
+ * What each read answers of `name` once all of them answer `declared`, or
+ * what they answer when `withinMs` have passed: a console's rows follow the
+ * mob's members a moment behind.
+ */
+async function settled(
+  runtime: MetaRuntime,
+  name: string,
+  declared: Record<string, string>,
+  withinMs = 20_000,
+): Promise<Record<string, Record<string, string | null> | null>> {
+  const deadline = Date.now() + withinMs;
+  for (;;) {
+    const reads = await labelsByRead(runtime, name, declared);
+    try {
+      assert.deepEqual(reads, everyRead(declared));
+      return reads;
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      if (Date.now() >= deadline) return reads;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
 describe("identity family on a real gateway", () => {
   it("list names every agent the same way", { skip }, async () => {
     await withGateway(async (identities) => {
@@ -1006,6 +1137,60 @@ describe("identity family on a real gateway", () => {
         assert.deepEqual(await read("editor"), [false, false, false]);
         assert.equal(await plannedRename("editor", digest), false);
       });
+    },
+  );
+
+  // The host's configuration declares `scout` under one group. The gateway
+  // stops, the configuration moves the agent to another group, and the
+  // gateway starts again over the same state. The agent's record, the mob's
+  // member and what a console is sent then name one group, the one the
+  // configuration declares now, and the member is still on the session and
+  // at the generation it had: nothing is seated again for a label. Every
+  // read names that group at the first read after the start. A roster
+  // refresh of the running gateway follows a further edit the same way; a
+  // console's snapshot carries it from its second load, so the reads after
+  // the refresh are repeated until they agree.
+  it(
+    "a declared agent's changed labels are read the same everywhere after a restart",
+    { skip },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "meta-identities-declared-"));
+      // The gateway takes this process's environment when the runtime is
+      // built: it gets homes under the row's directory.
+      const leaveOwnHomes = enterOwnHomes(dir);
+      try {
+        const before = { group: "Research", team: "Research" };
+        const after = { group: "Field", team: "Field" };
+        const later = { group: "Review", team: "Review" };
+        const seat = async (runtime: MetaRuntime) => {
+          const status = parseIdentityStatus(
+            await runtime._rpc("meta/status_identity", { identity: "scout" }),
+          );
+          return [status.sessionId, status.generation];
+        };
+        const seated = await declaring(dir, { labels: before }, async (runtime) => {
+          assert.deepEqual(await settled(runtime, "scout", before), everyRead(before));
+          return seat(runtime);
+        });
+        assert.ok(seated[0] !== null, "the declared agent is bound to a session");
+        const configuration = { labels: after };
+        await declaring(dir, configuration, async (runtime) => {
+          const first = await labelsByRead(runtime, "scout", after);
+          assert.deepEqual(
+            first,
+            everyRead(after),
+            "every read names the declared labels at the first read after the start",
+          );
+          assert.deepEqual(await seat(runtime), seated);
+          configuration.labels = later;
+          await runtime.reconcileIdentity();
+          assert.deepEqual(await settled(runtime, "scout", later), everyRead(later));
+          assert.deepEqual(await seat(runtime), seated);
+        });
+      } finally {
+        leaveOwnHomes();
+        rmSync(dir, { recursive: true, force: true });
+      }
     },
   );
 

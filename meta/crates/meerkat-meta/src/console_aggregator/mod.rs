@@ -2121,6 +2121,13 @@ impl MetaConsoleAggregator {
         // observe it.
         let mut live_rx = events_for_live.subscribe();
         tokio::spawn(async move {
+            // The position of the last event this task wrote, until the log
+            // has it. A task that has caught up with its channel hands it
+            // over with the event. One that is behind keeps it until it has
+            // caught up, or until its recovery after a lag is about to read
+            // it: that recovery is the stored position's only reader, so a
+            // write with every event of a backlog is a commit nothing reads.
+            let mut position_kept: Option<String> = None;
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -2131,18 +2138,30 @@ impl MetaConsoleAggregator {
                     }
                     received = live_rx.recv() => match received {
                         Ok(envelope) => {
-                            if let Err(error) = project_console_event(
+                            match project_console_event_keeping_its_position(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 envelope,
                             )
                             .await
                             {
-                                warn_event_not_written(
+                                Ok(Some(position)) => position_kept = Some(position),
+                                Ok(None) => {}
+                                Err(error) => warn_event_not_written(
                                     &runtime_key_for_live,
                                     "live projection",
                                     &error,
-                                );
+                                ),
+                            }
+                            if live_rx.is_empty()
+                                && let Err(error) = hand_over_console_event_position(
+                                    &inner,
+                                    &runtime_key_for_live,
+                                    &mut position_kept,
+                                )
+                                .await
+                            {
+                                warn_position_not_written(&runtime_key_for_live, &error);
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -2155,6 +2174,20 @@ impl MetaConsoleAggregator {
                             // recovery replays, in the new receiver or in
                             // both, never in neither.
                             let newest = live_rx.resubscribe();
+                            // The recovery replays from the position the
+                            // log holds, so the log is handed the one this
+                            // task still keeps first. Where that write
+                            // fails the recovery runs all the same, from
+                            // the position the log already holds.
+                            if let Err(error) = hand_over_console_event_position(
+                                &inner,
+                                &runtime_key_for_live,
+                                &mut position_kept,
+                            )
+                            .await
+                            {
+                                warn_position_not_written(&runtime_key_for_live, &error);
+                            }
                             match recover_lagged_source_events(
                                 inner.clone(),
                                 &runtime_key_for_live,
@@ -2162,9 +2195,15 @@ impl MetaConsoleAggregator {
                             )
                             .await
                             {
-                                // The recovery said what was lost and wrote
-                                // what the store still holds.
-                                Ok(()) => live_rx = newest,
+                                // The recovery said what was lost, wrote
+                                // what the store still holds and handed
+                                // over the position of the last event it
+                                // wrote: a later one than this task may
+                                // still keep.
+                                Ok(()) => {
+                                    live_rx = newest;
+                                    position_kept = None;
+                                }
                                 // The lagged receiver is kept: it still
                                 // holds the events after the one the
                                 // recovery could not write.
@@ -12381,7 +12420,8 @@ fn requested_member_match(
 /// watermark. Where the store no longer holds that position, or the
 /// registration has none (its log took none of its events), the loss is
 /// said in one gap marker and what the store still holds is written after
-/// it.
+/// it. The position of the last event the replay wrote is handed to the log
+/// once, when the replay ends.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
@@ -12428,10 +12468,26 @@ async fn recover_lagged_source_events(
             console_events.replay_all(None).await.unwrap_or_default()
         }
     };
+    // The replay keeps each event's position and hands the last one to the
+    // log once, when it ends: also where it ends at an event it could not
+    // write, so that the next recovery starts from the last event this one
+    // wrote.
+    let mut position_kept = None;
+    let mut replayed = Ok(());
     for envelope in held {
-        project_console_event(inner.clone(), runtime_key, envelope).await?;
+        match project_console_event_keeping_its_position(inner.clone(), runtime_key, envelope).await
+        {
+            Ok(Some(position)) => position_kept = Some(position),
+            Ok(None) => {}
+            Err(error) => {
+                replayed = Err(error);
+                break;
+            }
+        }
     }
-    Ok(())
+    let handed_over =
+        hand_over_console_event_position(&inner, runtime_key, &mut position_kept).await;
+    replayed.and(handed_over)
 }
 
 async fn append_source_gap(
@@ -12702,30 +12758,83 @@ async fn recover_lagged_mob_events(
 /// default mob are not projected by their key: each is projected for the
 /// registration its task was started under ([`project_mob_console_event`]),
 /// so a registration found under a mob's key here writes nothing.
+///
+/// The event's position is handed to the log with it
+/// ([`hand_over_console_event_position`]).
 async fn project_console_event(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
 ) -> ConsoleLogResult<()> {
+    let mut position =
+        project_console_event_keeping_its_position(inner.clone(), runtime_key, envelope).await?;
+    hand_over_console_event_position(&inner, runtime_key, &mut position).await
+}
+
+/// [`project_console_event`] without the write of the event's position: the
+/// position is handed back, for a task that writes many events to keep and
+/// to hand to the log when it is read
+/// ([`hand_over_console_event_position`]). `None` where the event leaves no
+/// position: no runtime is registered under the key, or the registration
+/// found there is a mob's.
+async fn project_console_event_keeping_its_position(
+    inner: Arc<AggregatorInner>,
+    runtime_key: &str,
+    envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
+) -> ConsoleLogResult<Option<String>> {
     let Some(entry) = registered_entry(&inner, runtime_key) else {
-        return Ok(());
+        return Ok(None);
     };
     if entry.mob.is_some() {
         tracing::debug!(
             runtime_key,
             "a mob's console event is projected for its registration, not by its key"
         );
-        return Ok(());
+        return Ok(None);
     }
     project_console_event_for(inner, entry, envelope).await
 }
 
-/// Project one console event for the registration `entry`.
+/// Hand the log the position a runtime registered for the default mob keeps
+/// of its console events: the cursor of the last event it wrote, stored as
+/// the log's watermark under `runtime_key`. A recovery after a lag replays
+/// from it, and nothing else reads it. The position leaves `kept` once the
+/// log has it; where the write fails it stays for the next time.
+async fn hand_over_console_event_position(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    kept: &mut Option<String>,
+) -> ConsoleLogResult<()> {
+    if let Some(position) = kept.as_deref() {
+        inner
+            .store
+            .record_source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent, position)
+            .await?;
+        *kept = None;
+    }
+    Ok(())
+}
+
+/// A position the live projection of a runtime registered for the default
+/// mob could not hand to the log. Its events are written; the task keeps
+/// the position and hands it over the next time.
+fn warn_position_not_written(runtime_key: &str, error: &ConsoleLogError) {
+    tracing::warn!(
+        runtime_key,
+        %error,
+        "the position of a runtime's console events was not written to the console log"
+    );
+}
+
+/// Project one console event for the registration `entry`. The position of
+/// a runtime registered for the default mob, the event's cursor, is handed
+/// back and not written; a mob's registration keeps its cursor in its own
+/// gate and is handed none.
 async fn project_console_event_for(
     inner: Arc<AggregatorInner>,
     entry: RuntimeEntry,
     envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
-) -> ConsoleLogResult<()> {
+) -> ConsoleLogResult<Option<String>> {
     // The store of a mob beside the default mob opens with a marker of its
     // own making (`runtime_bootstrapped`, under the system identity): it
     // says when the host first named the mob, which is no event of the mob.
@@ -12735,7 +12844,7 @@ async fn project_console_event_for(
         && envelope.identity == SYSTEM_EVENT_IDENTITY
         && envelope.event_type == "runtime_bootstrapped"
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut frame = frame_from_console_event(&entry, envelope);
     retain_legacy_reasoning_replay_key(inner.store.as_ref(), &mut frame).await?;
@@ -12811,21 +12920,18 @@ async fn project_console_event_for(
     } else {
         append_member_console_event(&inner, &entry, frame).await?;
     }
-    if entry.mob.is_some() {
+    let position = if entry.mob.is_some() {
         // A mob's registration keeps the cursor of the last event it wrote
         // in its own gate, and no store's watermark under the mob's key is
         // written or read: whatever mob held the id next would read it.
         mob_writers_of(&inner).wrote(&entry.runtime_key, entry.registration_id, &source_cursor);
+        None
     } else {
-        inner
-            .store
-            .record_source_watermark(
-                &entry.runtime_key,
-                ConsoleFrameSourceKind::ConsoleEvent,
-                &source_cursor,
-            )
-            .await?;
-    }
+        // A runtime registered for the default mob keeps it as the log's
+        // stored watermark, which its caller writes
+        // ([`hand_over_console_event_position`]).
+        Some(source_cursor)
+    };
     // The session-history passes and the tool application refresh below
     // find their member by its name among the members of the registration's
     // own mob: an event of another mob's member asks for that mob's member,
@@ -12848,7 +12954,7 @@ async fn project_console_event_for(
     if let Some(identity) = application_refresh_identity {
         tool_application_projection::spawn_for_identity(inner, entry.mob.clone(), identity);
     }
-    Ok(())
+    Ok(position)
 }
 
 /// Append a member's console event. A streamed block's delta rows go once

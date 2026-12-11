@@ -47,6 +47,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     one, read its occurrences for the member the detail names and write its
     `target` again without it.
 
+- **A person's Console message to an agent on another host is refused
+  (behavior change):** `POST /console/send` and `meta/console/send` on the
+  console RPC answered accepted for an agent whose record places it on
+  another host. The gateway's runtime does not serve such an agent's
+  member, so nothing reached the agent and the send ended as a failed
+  delivery in the timeline. The send is now refused before anything is
+  recorded for it: HTTP 400 `invalid_request` on `POST /console/send` and
+  `-32602` on the console RPC, with the text "invalid request: this agent
+  runs on another host; a person's message is not delivered to an agent on
+  another host". No send frame is written, and a repeat under the same
+  idempotency key is refused the same way. So is a repeat of a key whose
+  send an earlier release accepted for such an agent: the refusal comes
+  before the key is looked up, and the frames that send left are not
+  touched. A
+  console schedule defined for such an agent sends through the same path:
+  its fire is refused the same way, and the occurrence ends
+  `delivery_failed` with failure class `runtime_rejected`, where it ended
+  `completed` with nothing delivered; the schedule itself is not changed,
+  paused or deleted. Not changed: a send to an externally bound agent, a
+  governed send, and a send to a member that is no registered long-term
+  agent. Where such a member runs on another host, a send to it is still
+  answered accepted and fails at its dispatch. Messages between agents are
+  not affected.
+
 - **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
   records nothing (behavior change):** With Core's mob refusing a reconcile
   outside Running, a
@@ -1497,6 +1521,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the create spec rule of this release affects and says what its columns
   mean; a gateway's schedule store is `schedule.sqlite` in its state
   directory.
+
+- Hosts whose people or console schedules send to an agent placed on
+  another host. Such a send was answered accepted and never delivered; it
+  is now refused as an invalid request (see Breaking). A client that took
+  the accepted answer for a delivery must expect the refusal, and a console
+  schedule for such an agent now ends its occurrences `delivery_failed`
+  where they ended `completed`. No send that was delivered before is
+  refused now.
 
 - Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
   run. A stopped or completed mob, and a runtime whose mob still waits for

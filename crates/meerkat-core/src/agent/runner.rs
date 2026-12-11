@@ -4112,6 +4112,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             blob_store: self.blob_store.clone(),
             terminal_error_detail: None,
             terminal_error_metadata: None,
+            fallback_resume_sign_in: None,
             run_completed_hooks_applied: false,
             run_completed_event_emitted: false,
             run_lifecycle_publication: crate::agent::RunLifecyclePublication::default(),

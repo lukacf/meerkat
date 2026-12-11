@@ -1804,7 +1804,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "auth_lease_handle",
                     "AuthMachine",
                     "crates/meerkat-runtime/src/handles/auth_lease.rs",
-                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), lifecycle event, and wake loop DSL transitions through it",
+                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), fallback-resume admission, lifecycle event, and wake loop DSL transitions through it",
                     CoverageClaims::none()
                         .transitions(&[
                             "Acquire",
@@ -1842,11 +1842,22 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveStoredPublicationAdoptionKeepExpired",
                             "ResolveStoredPublicationAdoptionKeepRefreshing",
                             "ResolveStoredPublicationAdoptionKeepReleased",
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
                         ])
                         .effects(&[
                             "WakeRefreshLoop",
                             "SourceCredentialPublicationResolved",
                             "StoredPublicationAdoptionResolved",
+                            "FallbackResumeAdmissionResolved",
                         ]),
                 ),
                 machine_anchor(
@@ -2002,6 +2013,24 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "RestoreAuthoritySnapshotReauthRequired",
                         ])
                         .effects(&["StoredPublicationAdoptionResolved"]),
+                ),
+                scenario(
+                    "fallback_resume_admission",
+                    "a session that already runs on its model fallback target asks before each request whether the target's credential lets the request go on: a lease that holds a credential and requires no new sign-in is admitted while it is valid, expiring, expired or refreshing, so the request's own credential resolution uses or refreshes it; a lease that requires a new sign-in is held under that name; a lease that holds no credential and a released lease are held as absent; the verdict changes nothing",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
+                        ])
+                        .effects(&["FallbackResumeAdmissionResolved"]),
                 ),
             ],
         ),

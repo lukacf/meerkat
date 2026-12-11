@@ -271,6 +271,36 @@ pub fn fallback_credential_authorized(
         })
 }
 
+/// The AuthMachine's verdict on the next request of a session that already
+/// runs on its model fallback target, for the exact credential identity the
+/// factory resolved. Where a target is chosen
+/// ([`fallback_credential_authorized`]) only a credential that is usable as
+/// it stands is taken; a session already on the target is also admitted
+/// while a refresh can settle its credential.
+///
+/// A session without a credential identity has nothing to ask about and is
+/// admitted; one with an identity and no lease authority is held, as before.
+pub fn fallback_resume_admission(
+    authority: Option<&crate::handles::GeneratedAuthLeaseHandle>,
+    identity: Option<&crate::AuthCredentialIdentity>,
+) -> Result<crate::handles::FallbackResumeAdmission, AgentError> {
+    let Some(identity) = identity else {
+        return Ok(crate::handles::FallbackResumeAdmission::Admit);
+    };
+    let Some(authority) = authority else {
+        return Ok(crate::handles::FallbackResumeAdmission::HoldNoCredential);
+    };
+    let key = crate::handles::LeaseKey::from_credential_identity(identity);
+    authority
+        .as_handle()
+        .resolve_fallback_resume_admission(&key)
+        .map_err(|error| {
+            AgentError::ConfigError(format!(
+                "fallback resume credential authority rejected {key}: {error}"
+            ))
+        })
+}
+
 /// History of a newly committed fallback, not a second serving identity.
 /// Applies only while `target` exactly equals the canonical active identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

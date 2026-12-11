@@ -269,6 +269,63 @@ enum LlmFailureStep {
     Fail(AgentError),
 }
 
+/// Why a session on its model fallback target was not admitted to its next
+/// request: the error that ends the attempt and, when the target's
+/// credential requires a new sign-in, the reason that names the binding to
+/// sign in to.
+struct FallbackResumeRefusal {
+    error: AgentError,
+    sign_in: Option<Box<crate::event::AgentErrorReason>>,
+}
+
+impl From<AgentError> for FallbackResumeRefusal {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            sign_in: None,
+        }
+    }
+}
+
+/// A session held on its fallback target because the target's credential
+/// cannot serve: the hold a fallback target always had.
+fn fallback_target_held(target: &crate::SessionLlmIdentity) -> AgentError {
+    AgentError::ModelFallbackResumeHeld {
+        target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
+            target.clone(),
+            crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        )),
+    }
+}
+
+/// What a turn that starts on a fallback target answers when the target's
+/// credential requires a new sign-in: the failure a request refused for that
+/// cause returns, so the turn ends as it does on a session's own binding,
+/// and the reason for the binding the session records. Nothing was sent. A
+/// session that records no binding cannot be named and keeps the hold.
+fn fallback_target_sign_in_required(
+    metadata: &crate::session::SessionMetadata,
+    target: &crate::SessionLlmIdentity,
+) -> FallbackResumeRefusal {
+    let Some(binding) = metadata.auth_binding.as_ref() else {
+        return fallback_target_held(target).into();
+    };
+    FallbackResumeRefusal {
+        error: AgentError::llm(
+            metadata.provider.as_str(),
+            LlmFailureReason::AuthError,
+            format!(
+                "Authentication failed: {}",
+                crate::auth::error::AuthError::UserReauthRequired
+            ),
+        ),
+        sign_in: Some(Box::new(super::sign_in_reason::new_sign_in_reason(
+            binding,
+            metadata.provider,
+        ))),
+    }
+}
+
 /// The per-call inputs of the retry loop that the failure-recovery step
 /// reads.
 #[derive(Clone, Copy)]
@@ -3788,16 +3845,20 @@ where
         };
 
         loop {
-            if !*controller_feedback {
-                self.admit_fallback_origin_resume(&crate::model_fallback::ModelFallbackRequest {
-                    messages: &current_messages,
-                    tools: &current_tools,
-                    max_tokens: current_max_tokens,
-                    temperature,
-                    provider_params: current_provider_params.as_ref(),
-                    output_schema: extraction_output_schema.as_ref(),
-                    attempt: attempt + 1,
-                })?;
+            if !*controller_feedback
+                && let Err(refusal) = self.admit_fallback_origin_resume(
+                    &crate::model_fallback::ModelFallbackRequest {
+                        messages: &current_messages,
+                        tools: &current_tools,
+                        max_tokens: current_max_tokens,
+                        temperature,
+                        provider_params: current_provider_params.as_ref(),
+                        output_schema: extraction_output_schema.as_ref(),
+                        attempt: attempt + 1,
+                    },
+                )
+            {
+                return Err(self.record_fallback_resume_refusal(refusal));
             }
             // 1. Budget gate at loop entry
             if let Some(exceeded) = self.budget.observe().exceeded() {
@@ -4377,13 +4438,21 @@ where
     /// lowering, not the one the target's backend serves. The resumed build
     /// itself refuses, before its client is built, a session whose own entry
     /// rows that backend cannot carry (`AgentFactory::build_agent`).
+    ///
+    /// The target's credential is judged by the AuthMachine's fallback-resume
+    /// admission: a credential that is usable as it stands or that a refresh
+    /// can settle lets the request go on, and the request's own credential
+    /// resolution uses or refreshes it as on a session's own binding. A
+    /// credential that requires a new sign-in ends the turn as a request
+    /// refused for that cause does, with the reason for the session's
+    /// binding; no usable credential holds the turn.
     /// Synchronous and kept out of line: the session-metadata decode and its
     /// temporaries never sit in the retry loop's poll frame.
     #[inline(never)]
     fn admit_fallback_origin_resume(
         &self,
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), FallbackResumeRefusal> {
         let Some(metadata) = self
             .session
             .try_session_metadata()
@@ -4400,16 +4469,20 @@ where
         let profile = self.active_model_profile.as_ref().ok_or_else(|| {
             AgentError::ConfigError("fallback-origin resume lacks an active model profile".into())
         })?;
-        if !crate::model_fallback::fallback_credential_authorized(
+        match crate::model_fallback::fallback_resume_admission(
             self.auth_lease_handle.as_ref(),
             self.auth_credential_identity.as_ref(),
         )? {
-            return Err(AgentError::ModelFallbackResumeHeld {
-                target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
-                    provenance.target.clone(),
-                    crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
-                )),
-            });
+            crate::handles::FallbackResumeAdmission::Admit => {}
+            crate::handles::FallbackResumeAdmission::HoldNewSignInRequired => {
+                return Err(fallback_target_sign_in_required(
+                    &metadata,
+                    &provenance.target,
+                ));
+            }
+            crate::handles::FallbackResumeAdmission::HoldNoCredential => {
+                return Err(fallback_target_held(&provenance.target).into());
+            }
         }
         // The probe is handed the request as the client is: a copy whose
         // reasoning effort level is resolved for the route the client serves
@@ -4463,6 +4536,17 @@ where
         )
         .map_err(|target| AgentError::ModelFallbackResumeHeld { target })?;
         Ok(())
+    }
+
+    /// Keep what the fallback-resume admission answered for the attempt it
+    /// refused, and hand back the error that ends the attempt. The failed
+    /// request's own completion takes the answer
+    /// ([`Self::complete_calling_llm_request_failure`]). Out of line: the
+    /// refusal never sits in the retry loop's poll frame.
+    #[inline(never)]
+    fn record_fallback_resume_refusal(&mut self, refusal: FallbackResumeRefusal) -> AgentError {
+        self.fallback_resume_sign_in = refusal.sign_in;
+        refusal.error
     }
 
     /// [`Self::recover_llm_failure`], built and boxed in its own frame so
@@ -10266,6 +10350,10 @@ where
         in_extraction: bool,
         error: AgentError,
     ) -> Result<CallingLlmGate<LlmStreamResult>, AgentError> {
+        // What the fallback-resume admission answered for this attempt, when
+        // it refused it for a required sign-in. Taken here, whatever branch
+        // follows, so it never outlives the attempt it belongs to.
+        let admitted_sign_in = self.fallback_resume_sign_in.take();
         if error.requires_session_teardown() {
             return Err(error);
         }
@@ -10311,7 +10399,9 @@ where
             ));
         }
         if matches!(&error, AgentError::Llm { .. }) {
-            return self.complete_calling_llm_failure(ctx, &error).await;
+            return self
+                .complete_calling_llm_failure(ctx, &error, admitted_sign_in)
+                .await;
         }
         self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
             .await?;
@@ -10324,10 +10414,15 @@ where
     /// Pre-dispatch refusals and post-dispatch retry exhaustion share this
     /// path so a committed terminal can never escape as the raw LLM error that
     /// preceded it.
+    ///
+    /// `admitted_sign_in` is the reason the fallback-resume admission gave
+    /// when it refused the attempt for a required sign-in: that one answer
+    /// names the binding, and the machine is not asked a second time.
     async fn complete_calling_llm_failure<Gate>(
         &mut self,
         ctx: &CallingLlmTurnCtx<'_>,
         error: &AgentError,
+        admitted_sign_in: Option<Box<crate::event::AgentErrorReason>>,
     ) -> Result<CallingLlmGate<Gate>, AgentError> {
         self.record_context_refusal(error);
         // Recoverable LLM failures reaching this point have exhausted retry
@@ -10357,7 +10452,11 @@ where
         // the bare refusal. Read before the terminal is committed, so the
         // witness and every surface's answer carry the one reason; a read
         // that gives nothing leaves the reason of the LLM failure.
-        if let Some(reason) = self.required_sign_in_reason(error)
+        let sign_in_reason = match admitted_sign_in {
+            Some(reason) => Some(*reason),
+            None => self.required_sign_in_reason(error),
+        };
+        if let Some(reason) = sign_in_reason
             && let Some(metadata) = self.terminal_error_metadata.as_mut()
         {
             metadata.reason = Some(reason);
@@ -11038,7 +11137,7 @@ where
                 // A typed LLM failure: it terminalizes on the same generated
                 // path as the pre-dispatch context refusal, so the committed
                 // terminal never escapes as the raw error.
-                return self.complete_calling_llm_failure(ctx, &error).await;
+                return self.complete_calling_llm_failure(ctx, &error, None).await;
             }
             self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
                 .await?;

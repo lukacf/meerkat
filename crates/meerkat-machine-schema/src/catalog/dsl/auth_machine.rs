@@ -115,6 +115,25 @@ macro_rules! auth_catalog_machine_dsl {
             Keep,
         }
 
+        /// Machine-owned verdict on the next request of a session that
+        /// already runs on its model fallback target. The agent loop asks
+        /// before each such request and mirrors the verdict: `Admit` lets
+        /// the request go on to its own credential resolution, a hold ends
+        /// the turn before any request. The first variant is the one that
+        /// claims nothing.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum FallbackResumeAdmissionDisposition {
+            /// No usable lease, or a lease that holds no credential: hold.
+            HoldNoCredential,
+            /// The lease requires a new sign-in: hold, and name the binding
+            /// to sign in to.
+            HoldNewSignInRequired,
+            /// The lease holds a credential that is usable as it stands or
+            /// that a refresh can settle (Valid, Expiring, Expired,
+            /// Refreshing): admit the request.
+            Admit,
+        }
+
         meerkat_machine_dsl::machine! {
         machine AuthMachine {
             version: 1,
@@ -377,6 +396,19 @@ macro_rules! auth_catalog_machine_dsl {
                 // same record is no longer later. Each transition self-loops
                 // in its phase (classification never mutates state).
                 ResolveStoredPublicationAdoption { stored_published_at_millis: u64 },
+                // Fallback-resume admission classification. The agent loop
+                // asks before each model request of a session that already
+                // runs on its model fallback target, and supplies nothing.
+                // This machine owns the COMPLETE (lifecycle_phase,
+                // self.credential_present) -> verdict policy, emitting
+                // `FallbackResumeAdmissionResolved`: a credential that is
+                // usable as it stands or that a refresh can settle is
+                // admitted, and the request's own credential resolution uses
+                // or refreshes it as it does for a session on its own
+                // binding; a lease that requires a new sign-in and a lease
+                // without a credential are held. Each transition self-loops
+                // in its phase (classification never mutates state).
+                ResolveFallbackResumeAdmission,
             }
 
             effect AuthMachineEffect {
@@ -419,6 +451,12 @@ macro_rules! auth_catalog_machine_dsl {
                 // machine. The shell mirrors `disposition`: Take -> restore
                 // the lease from the stored record, Keep -> nothing.
                 StoredPublicationAdoptionResolved { disposition: Enum<StoredPublicationAdoptionDisposition> },
+                // Fallback-resume admission verdict decided by this machine.
+                // The agent loop mirrors `disposition`: Admit -> the request
+                // goes on, HoldNewSignInRequired -> the turn ends before any
+                // request and names the binding to sign in to,
+                // HoldNoCredential -> the turn is held before any request.
+                FallbackResumeAdmissionResolved { disposition: Enum<FallbackResumeAdmissionDisposition> },
             }
 
             disposition EmitLifecycleEvent => external handoff auth_lease_lifecycle_publication seam SurfaceResultAlignment,
@@ -428,6 +466,7 @@ macro_rules! auth_catalog_machine_dsl {
             disposition CancelOAuthFlowsForRelease => external handoff auth_release_oauth_flow_drain seam NoOwnerRealization,
             disposition SourceCredentialPublicationResolved => local seam SurfaceResultAlignment,
             disposition StoredPublicationAdoptionResolved => local seam SurfaceResultAlignment,
+            disposition FallbackResumeAdmissionResolved => local seam SurfaceResultAlignment,
 
             invariant oauth_flow_membership_consistent {
                 self.oauth_browser_flow_providers.keys() == self.oauth_browser_flow_ids
@@ -2750,6 +2789,52 @@ macro_rules! auth_catalog_machine_dsl {
                 update {}
                 to Valid
                 emit StoredPublicationAdoptionResolved { disposition: StoredPublicationAdoptionDisposition::Keep }
+            }
+
+            // --- Fallback-resume admission classification ---
+            //
+            // A session that already runs on its model fallback target asks
+            // before each request whether the target's credential lets the
+            // request go on. A lease that holds a credential and requires no
+            // new sign-in is admitted in every phase a refresh can settle
+            // (Valid, Expiring, Expired, Refreshing): the request's own
+            // credential resolution uses the credential or refreshes it. A
+            // lease that requires a new sign-in is held under that name,
+            // whether or not it still holds a credential. A lease without a
+            // credential and a released lease are held as absent. Each
+            // transition self-loops; the guards partition every phase.
+            transition ResolveFallbackResumeAdmissionAdmit {
+                per_phase [Valid, Expiring, Expired, Refreshing]
+                on input ResolveFallbackResumeAdmission
+                guard "credential_present" { self.credential_present }
+                update {}
+                to Valid
+                emit FallbackResumeAdmissionResolved { disposition: FallbackResumeAdmissionDisposition::Admit }
+            }
+
+            transition ResolveFallbackResumeAdmissionHoldNoCredential {
+                per_phase [Valid, Expiring, Expired, Refreshing]
+                on input ResolveFallbackResumeAdmission
+                guard "no_credential" { self.credential_present == false }
+                update {}
+                to Valid
+                emit FallbackResumeAdmissionResolved { disposition: FallbackResumeAdmissionDisposition::HoldNoCredential }
+            }
+
+            transition ResolveFallbackResumeAdmissionHoldNewSignIn {
+                per_phase [ReauthRequired]
+                on input ResolveFallbackResumeAdmission
+                update {}
+                to Valid
+                emit FallbackResumeAdmissionResolved { disposition: FallbackResumeAdmissionDisposition::HoldNewSignInRequired }
+            }
+
+            transition ResolveFallbackResumeAdmissionHoldAbsent {
+                per_phase [Released]
+                on input ResolveFallbackResumeAdmission
+                update {}
+                to Valid
+                emit FallbackResumeAdmissionResolved { disposition: FallbackResumeAdmissionDisposition::HoldNoCredential }
             }
         }
             }

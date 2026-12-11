@@ -387,6 +387,33 @@ them.
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
 
+- `meerkat-mob`: a host's declared roster can state the labels it names
+  for an identity (`DeclaredEntry::with_declared_labels`), and for those
+  keys the declaration is the authority wherever the declared apply seats
+  the identity's member or leaves it on its seat. A member the apply seats
+  from the spec carries them over the labels of the build the spec
+  carries. A member the apply keeps takes them on its roster entry: a key
+  the entry lacks is added and a key it holds under another value takes
+  the declared one, with no seat row, no successor and nothing built,
+  woken or released. A member the apply restamps (a runtime mode change, a
+  declared role migration on its session) takes them in the same apply,
+  and its successor's seat row carries them; a restamp or a rotation that
+  waits for its member's work, and a role move the apply holds because no
+  migration is declared for it, leave the roster entry reading them. Every
+  other label of the member stays as its seat has it, a label the
+  declaration stops naming included: a restamp carries it over, and it
+  goes when the member is seated again from a spec.
+  `SpawnMemberSpec::seat_declared_labels` is the seat rule as a call, for
+  a host that seats a roster-owned identity's member itself (one hosted on
+  its first use, a successor it respawns or rotates in): it sets the
+  declared keys over the labels of the spec the host spawns. Without it
+  such a member carries its spawn's labels and takes the declared keys at
+  the next apply that keeps it. A declaration that states no labels
+  changes nothing (`DeclaredEntry::new` states none), one under created
+  custody states none whatever its host wrote, a candidate composition
+  follows none, and a store-owned identity's labels stay its row's.
+  `DeclaredEntry` is `#[non_exhaustive]`.
+
 - `meerkat-auth-core` can say how far a failed refresh request got.
   `exchange_refresh_token_with_progress` sends the same request as
   `exchange_refresh_token` and returns the same error inside a

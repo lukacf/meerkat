@@ -143,6 +143,14 @@ fn registry_was_held(read: &SessionQuiescenceRead) -> bool {
     )
 }
 
+/// Whether a run of the session is in flight in `state`: a run is current,
+/// or the phase is `Running`. The one definition the quiescence read of a
+/// session and the idle pass over every session share; the caller holds the
+/// session authority's lock.
+pub(super) fn run_in_flight(state: &dsl::MeerkatMachineState) -> bool {
+    state.current_run_id.is_some() || state.lifecycle_phase == dsl::MeerkatPhase::Running
+}
+
 impl MeerkatMachine {
     /// The quiescence evidence of `session_id`, read at this instant without
     /// waiting on any lock that can be held across I/O. A held operations
@@ -227,8 +235,7 @@ impl MeerkatMachine {
                 let live_opens_admitted = entry.live_opens_admitted.load();
                 SampledAuthority {
                     generation: entry.quiescence.load(),
-                    run_in_flight: state.current_run_id.is_some()
-                        || state.lifecycle_phase == dsl::MeerkatPhase::Running,
+                    run_in_flight: run_in_flight(state),
                     live_channel_open: state
                         .live_active_channel_by_session
                         .contains_key(&session_key),

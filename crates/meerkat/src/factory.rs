@@ -278,6 +278,28 @@ enum AgentBuildPhase {
     Prepare,
 }
 
+/// The keys of the preloaded skills a build left out, for its log line.
+#[cfg(feature = "skills")]
+struct LeftOutSkillKeys<'a>(
+    &'a [(
+        meerkat_core::skills::SkillKey,
+        meerkat_core::SkillResolutionFailureReason,
+    )],
+);
+
+#[cfg(feature = "skills")]
+impl std::fmt::Display for LeftOutSkillKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (key, _reason)) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{key}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The native member and registry a governed construction binds its
 /// application tool policy with. Binding reads the provider's current
 /// snapshot and validates it, so it happens in exactly one place.
@@ -11330,6 +11352,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
                 None => Arc::new(
@@ -11339,6 +11362,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
             };
@@ -11719,16 +11743,22 @@ impl AgentFactory {
                     .take()
                     .filter(|ids| !ids.is_empty());
 
-                // Resumed sessions may carry persisted skill IDs from an older
-                // surface or older metadata semantics. Filter to the skills
-                // currently available on this surface instead of failing the
-                // rebuild outright on an incompatible preload.
+                // A build on a session carrier (`resume_session` is set) starts
+                // with the preloaded skills that resolve on this surface and
+                // leaves the others out, reporting each one: it does not
+                // refuse. What governs this is the carrier, not the build's
+                // intent. Every stock surface builds on a carrier, a new
+                // session as much as a resumed one: a new session is minted
+                // on a session assigned beforehand, and a resumed one may
+                // carry skill keys an older surface stored. A build on no
+                // session at all takes its preload list strictly and fails
+                // below on a key that does not resolve.
                 if build_config.resume_session.is_some()
                     && let Some(ids) = preload.as_mut()
                 {
                     // An inventory-listing fault is an infrastructure failure,
                     // not per-skill absence: collapsing it to an empty set
-                    // would mislabel every persisted skill as NotFound and
+                    // would mislabel every requested skill as NotFound and
                     // silently strip prompt activation. Fail the build closed.
                     let available: std::collections::HashSet<_> = engine
                         .list_skills(&meerkat_core::skills::SkillFilter::default())
@@ -11741,9 +11771,9 @@ impl AgentFactory {
                         })?;
                     let requested_ids = std::mem::take(ids);
                     let mut retained = std::collections::HashSet::new();
-                    // Track dropped persisted skills as typed (key, reason) pairs
-                    // so the caller receives a structured recovery signal rather
-                    // than a silently-stripped prompt activation.
+                    // Track the skills left out as typed (key, reason) pairs
+                    // so the caller receives a structured signal rather than
+                    // a silently-stripped prompt activation.
                     let mut dropped: Vec<(
                         meerkat_core::skills::SkillKey,
                         meerkat_core::SkillResolutionFailureReason,
@@ -11758,7 +11788,7 @@ impl AgentFactory {
                             Ok(canonical) => {
                                 // Resolved to a canonical key that this surface
                                 // does not expose: the requested skill is not
-                                // available on resume.
+                                // available to this build.
                                 dropped.push((
                                     requested,
                                     meerkat_core::SkillResolutionFailureReason::NotFound {
@@ -11777,9 +11807,11 @@ impl AgentFactory {
                         }
                     }
                     if !dropped.is_empty() {
-                        // Surface a typed recovery signal: the caller decides how
-                        // to react to persisted skills that no longer resolve on
-                        // this surface. We do not silently strip prompt activation.
+                        // Surface a typed signal: the caller decides how to
+                        // react to preloaded skills that do not resolve on
+                        // this surface. We do not silently strip prompt
+                        // activation. The session that hands the build this
+                        // channel publishes the events when the build ends.
                         if let Some(ref tx) = build_config.event_tx {
                             for (requested, reason) in &dropped {
                                 let _ = tx
@@ -11792,8 +11824,9 @@ impl AgentFactory {
                         }
                         tracing::warn!(
                             dropped_skill_count = dropped.len(),
-                            "persisted active skills are unavailable on the current surface; \
-                             emitted typed SkillResolutionFailed recovery signal"
+                            dropped_skills = %LeftOutSkillKeys(&dropped),
+                            "preloaded skills do not resolve on the current surface and were \
+                             left out; emitted a typed SkillResolutionFailed for each"
                         );
                     }
                     if ids.is_empty() {
@@ -21965,6 +21998,505 @@ mod tests {
                 .llm_identity(),
             identity_before,
             "the session's identity is unchanged"
+        );
+    }
+
+    // ---- a fallback target whose own build gives its requests defaults ----
+
+    /// One turn of a session that fails over: what [`fallback_turn`] is told.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurn<'a> {
+        /// The realm of the turn's two bindings. Every turn has a realm of
+        /// its own, as every row above has: a binding's lease is shared by
+        /// every test of the process that names it.
+        realm: &'a str,
+        primary_model: &'a str,
+        backup_model: &'a str,
+        /// Whether `backup_model` is a catalog model; else it is the custom
+        /// model [`sticky_fallback_test_config`] registers.
+        catalog_target: bool,
+        /// The params the session is built with.
+        session_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+        /// The turn's reasoning preference, if it carries one.
+        preference: Option<meerkat_core::model_profile::capabilities::EffortLevel>,
+    }
+
+    /// What one turn that fails over observed: the run's result, the events
+    /// of the agent's own channel in order, the provider tag of each request
+    /// each client was handed, and the identity the session holds after it.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurnObservation {
+        result: Result<meerkat_core::types::RunResult, meerkat_core::AgentError>,
+        events: Vec<meerkat_core::AgentEvent>,
+        primary_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        backup_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        identity: SessionLlmIdentity,
+    }
+
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    impl FallbackTurnObservation {
+        /// The text the run answered with, when it succeeded.
+        fn answer(&self) -> Option<&str> {
+            self.result.as_ref().ok().map(|result| result.text.as_str())
+        }
+
+        /// Every skipped fallback target, with its typed reason.
+        fn skipped(
+            &self,
+        ) -> Vec<(
+            String,
+            meerkat_core::model_fallback::ModelFallbackSkipReason,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackSkipped { target, .. } => {
+                        Some((target.identity.model.clone(), target.reason))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The model of every committed fallback.
+        fn committed(&self) -> Vec<String> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackCommitted { target, .. } => {
+                        Some(target.model.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The prompt-cache key the target's `index`-th request carries.
+        fn backup_cache_key(&self, index: usize) -> Option<&str> {
+            match self.backup_requests.get(index)?.as_ref()? {
+                meerkat_core::lifecycle::run_primitive::ProviderTag::OpenAi(tag) => {
+                    tag.prompt_cache_key.as_deref()
+                }
+                _ => None,
+            }
+        }
+
+        /// What each prepared attempt reported for the turn's reasoning
+        /// preference, in order: whether it is a fallback attempt, its model,
+        /// and the outcome judged for it.
+        fn preference_reports(
+            &self,
+        ) -> Vec<(
+            bool,
+            Option<String>,
+            Option<meerkat_core::lifecycle::run_primitive::ReasoningLoweringOutcome>,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt,
+                        model,
+                        outcome,
+                        ..
+                    } => Some((fallback_attempt.is_some(), model.clone(), *outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// One turn of a session on an Anthropic model whose every call fails
+    /// recoverably, with a chain of one OpenAI target. The factory builds
+    /// the agent with its own fallback client, as the rows above do, over
+    /// their route-reporting clients, which record the provider tag of every
+    /// request: the failing model on its provider's direct route, the target
+    /// on an account's route whose list states `low` and `high`. The events
+    /// are read from the agent's event tap, which carries the events of the
+    /// commit as well as those of the run's channel.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    async fn fallback_turn(turn: FallbackTurn<'_>) -> FallbackTurnObservation {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let primary_binding = configured_auth_binding(turn.realm, "default_anthropic");
+        let backup_binding = configured_auth_binding(turn.realm, "default_openai");
+        let mut config = sticky_fallback_test_config(turn.realm, turn.backup_model, backup_binding);
+        if turn.catalog_target {
+            config.models.custom.remove(turn.backup_model);
+        }
+        let primary_requests = RecordedProviderTags::default();
+        let backup_requests = RecordedProviderTags::default();
+        let temp = tempfile::tempdir().expect("fallback turn tempdir");
+        let factory = leveled_sticky_fallback_factory(
+            temp.path().join("sessions"),
+            &[EffortLevel::Low, EffortLevel::High],
+            Arc::clone(&primary_requests),
+            Arc::clone(&backup_requests),
+        );
+
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let session = Session::new();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("ephemeral machine should prepare real session-owned bindings");
+        let mut build = AgentBuildConfig::new(turn.primary_model);
+        build.max_tokens = Some(1024);
+        build.provider = Some(Provider::Anthropic);
+        build.realm_id = Some(RealmId::parse(turn.realm).expect("test realm"));
+        build.auth_binding = Some(primary_binding);
+        build.provider_params = turn.session_params;
+        build.resume_session = Some(session);
+        build.runtime_build_mode = RuntimeBuildMode::SessionOwned(bindings);
+        build.override_builtins = ToolCategoryOverride::Disable;
+        let mut agent = factory
+            .build_agent(build, &config)
+            .await
+            .expect("the session builds with its fallback chain");
+        agent.set_runtime_execution_kind(Some(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        ));
+        agent.set_active_turn_request_reasoning(
+            turn.preference
+                .map(meerkat_core::lifecycle::run_primitive::ReasoningBatchDisposition::Apply),
+        );
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        *agent.event_tap().lock() = Some(meerkat_core::event_tap::EventTapState {
+            tx: tap_tx,
+            truncated: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        let result = agent
+            .run_with_events(
+                meerkat_core::ContentInput::Text("exercise fallback".to_string()),
+                tx,
+            )
+            .await;
+        let mut events = Vec::new();
+        while let Ok(event) = tap_rx.try_recv() {
+            events.push(event);
+        }
+        let recorded = |requests: &RecordedProviderTags| {
+            requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        FallbackTurnObservation {
+            result,
+            events,
+            primary_requests: recorded(&primary_requests),
+            backup_requests: recorded(&backup_requests),
+            identity: agent
+                .session()
+                .session_metadata()
+                .expect("canonical session metadata")
+                .llm_identity(),
+        }
+    }
+
+    /// A fallback target whose own build gives its requests defaults is
+    /// committed like any other target. The GPT-5.6 and GPT-6 catalog rows
+    /// give every request a prompt-cache key that names the model. Those
+    /// defaults are the target's own and no requirement of the caller that
+    /// the target fails to keep: the turn is answered by the target, the
+    /// target's request carries its defaults, and nothing is skipped.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_with_request_defaults_of_its_own_commits() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model) in [
+            ("fallback_defaults_explicit_mode", "gpt-5.6"),
+            ("fallback_defaults_implicit_mode", "gpt-6-sol"),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target: true,
+                session_params: None,
+                preference: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                Some(format!("meerkat:profile:openai:{target_model}").as_str()),
+                "{target_model}: the target's request carries the target's own defaults"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The twins: a target without request defaults of its own, a custom
+    /// model and a catalog model whose row names no prompt-cache default, is
+    /// committed as before.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_without_request_defaults_of_its_own_commits_as_before() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model, catalog_target) in [
+            (
+                "fallback_defaults_custom_target",
+                "custom-text-only-backup",
+                false,
+            ),
+            ("fallback_defaults_plain_catalog", "gpt-5.5", true),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target,
+                session_params: None,
+                preference: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                None,
+                "{target_model}: the target has no cache key of its own to send"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The control: a requirement of the caller that the target does not
+    /// keep still skips a target with request defaults of its own. The
+    /// session names the provider's own effort field, which no chain target
+    /// takes over: the target is skipped with the typed reason before
+    /// anything is switched, the retry runs on the session's own model, and
+    /// the original failure stands.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_requirement_of_the_caller_still_skips_a_target_with_request_defaults_of_its_own() {
+        use meerkat_core::lifecycle::run_primitive::{
+            AnthropicEffort, AnthropicProviderTag, ProviderParamsOverride, ProviderTag,
+        };
+        use meerkat_core::model_fallback::ModelFallbackSkipReason;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const TARGET_MODEL: &str = "gpt-5.6";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_defaults_caller_knob",
+            primary_model: PRIMARY_MODEL,
+            backup_model: TARGET_MODEL,
+            catalog_target: true,
+            session_params: Some(ProviderParamsOverride {
+                provider_tag: Some(ProviderTag::Anthropic(AnthropicProviderTag {
+                    effort: Some(AnthropicEffort::High),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            preference: None,
+        })
+        .await;
+
+        assert_eq!(
+            observed.skipped(),
+            [(
+                TARGET_MODEL.to_string(),
+                ModelFallbackSkipReason::RequestUnsupported
+            )],
+            "one skip of the target, with the typed reason"
+        );
+        assert!(observed.committed().is_empty(), "nothing was switched");
+        assert!(observed.result.is_err(), "the original failure stands");
+        assert!(
+            observed.backup_requests.is_empty(),
+            "the skipped target is never asked"
+        );
+        assert_eq!(
+            observed.primary_requests.len(),
+            2,
+            "the retry runs on the session's own model"
+        );
+        assert_eq!(observed.identity.model, PRIMARY_MODEL);
+    }
+
+    // ---- a turn's reasoning preference across a fallback ----
+
+    /// A turn's reasoning preference is no requirement of the caller. The
+    /// failing model applied it to its own request; the fallback target is
+    /// admitted all the same, and the fallback attempt is judged on the
+    /// route the target's client observes: the account's route states the
+    /// level, so the attempt reports it applied and the target's request
+    /// carries it. The session holds no level before or after.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_preference_the_failing_model_applied_does_not_stop_a_fallback() {
+        use meerkat_core::lifecycle::run_primitive::{ReasoningEffort, ReasoningLoweringOutcome};
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_applied",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: None,
+            preference: Some(EffortLevel::High),
+        })
+        .await;
+
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::High));
+        let reports = observed.preference_reports();
+        assert_eq!(
+            reports.first(),
+            Some(&(false, Some(PRIMARY_MODEL.to_string()), applied)),
+            "the failing model applied the preference to its own request"
+        );
+        let skipped = observed.skipped();
+        assert!(
+            skipped.is_empty(),
+            "the applied preference skips no target: {skipped:?}"
+        );
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        assert_eq!(
+            reports.get(1),
+            Some(&(true, Some(BACKUP_MODEL.to_string()), applied)),
+            "the fallback attempt is judged on the target's own route"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::High),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed
+                .identity
+                .provider_params
+                .as_ref()
+                .and_then(|params| params.reasoning_effort),
+            None,
+            "a preference is never stored as the session's level"
+        );
+    }
+
+    /// A session at a reasoning effort level whose turn prefers another
+    /// level falls back to a model that has no catalog row and is served on
+    /// an account's route. The fallback attempt is judged on that route, as
+    /// its client observes it: the account states the preferred level, so
+    /// the attempt reports it applied and the target's request carries it,
+    /// not the session's level. The identity the session commits to keeps
+    /// the session's own level.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_attempt_sends_the_preferred_level_the_targets_own_route_takes() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ProviderParamsOverride, ReasoningEffort, ReasoningLoweringOutcome,
+        };
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let level_only = ProviderParamsOverride {
+            reasoning_effort: Some(EffortLevel::High),
+            ..Default::default()
+        };
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_target",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: Some(level_only.clone()),
+            preference: Some(EffortLevel::Low),
+        })
+        .await;
+
+        let skipped = observed.skipped();
+        assert!(skipped.is_empty(), "no target is skipped: {skipped:?}");
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+        assert_eq!(
+            observed.preference_reports(),
+            [
+                (false, Some(PRIMARY_MODEL.to_string()), applied),
+                (true, Some(BACKUP_MODEL.to_string()), applied),
+            ],
+            "the failing model on its route, the fallback attempt on the target's own"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::Low),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed.identity.provider_params,
+            Some(level_only),
+            "the session keeps its own level"
         );
     }
 

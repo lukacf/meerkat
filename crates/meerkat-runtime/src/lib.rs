@@ -106,6 +106,8 @@ mod hook_observation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_stack;
 pub mod identifiers;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod idle_memory_return;
 pub mod ingress_types;
 pub mod input;
 pub mod input_acknowledgement;
@@ -699,17 +701,18 @@ pub use meerkat_machine::{
     AdmittedWork, ArchivedSessionActorMaterializationAuthorization,
     AuthorizedArchivedResumeCommitLease, CommittedRuntimeExecutorAttachmentPublicationLease,
     CommsDrainMode, CommsDrainPhase, ConsentOwnerLossInstallRefused, DrainExitReason,
-    EnsureRuntimeExecutorAttachment, LocalSessionMaterializationMode,
-    MachineServiceTurnCommitLease, MachineServiceTurnIdentity, MachineSessionArchiveLease,
-    MachineSessionArchivePostCommitHook, MachineSessionControlAuthority,
-    MaterializationClaimObservation, MeerkatConsumerSurface, MeerkatMachine,
-    PeerIngressBinderInstallRefused, PeerIngressOwner, PendingExecutorAttachmentAbortCompletion,
-    PendingRuntimeExecutorAttachment, PreparedArchivedResumeCommitLease,
-    PreparedAttachedSessionActorRecovery, PreparedRuntimeExecutorAttachmentRetirement,
-    PreparedSessionMaterialization, ReloadRequiredRegistrationDisposition,
-    ReloadRequiredRegistrationSettlement, ReloadRequiredRegistrationUseSettlement,
-    RunStartHoldReason, RunStartsHold, RunlessInputTerminalHint, RuntimeBindingsError,
-    RuntimeBootObligations, RuntimeCleanupTaskSpawner, RuntimeDetachedUnregister,
+    EnsureRuntimeExecutorAttachment, LocalBindingsOrStoppedResidue,
+    LocalSessionMaterializationMode, MachineServiceTurnCommitLease, MachineServiceTurnIdentity,
+    MachineSessionArchiveLease, MachineSessionArchivePostCommitHook,
+    MachineSessionControlAuthority, MaterializationClaimObservation, MeerkatConsumerSurface,
+    MeerkatMachine, PeerIngressBinderInstallRefused, PeerIngressOwner,
+    PendingExecutorAttachmentAbortCompletion, PendingRuntimeExecutorAttachment,
+    PreparedArchivedResumeCommitLease, PreparedAttachedSessionActorRecovery,
+    PreparedRuntimeExecutorAttachmentRetirement, PreparedSessionMaterialization,
+    ReloadRequiredRegistrationDisposition, ReloadRequiredRegistrationSettlement,
+    ReloadRequiredRegistrationUseSettlement, RunStartHoldReason, RunStartsHold,
+    RunlessInputTerminalHint, RuntimeBindingsError, RuntimeBootObligations,
+    RuntimeCleanupTaskSpawner, RuntimeDetachedUnregister,
     RuntimeExecutorAttachmentRetirementCompletion, RuntimeExecutorAttachmentWitness,
     RuntimeLifecycleFacts, RuntimeLoopQueueAdmissionPlan, RuntimeOwnerIdentity,
     RuntimeOwnerlessRegistrationAdmission, RuntimeOwnerlessRegistrationLease, RuntimeRecoveryWork,

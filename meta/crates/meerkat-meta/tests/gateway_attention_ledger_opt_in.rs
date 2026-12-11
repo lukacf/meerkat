@@ -79,8 +79,9 @@ const IDENTITY: &str = "clerk";
 const EARLIER: &str = "scout";
 const OPT_IN_KEY: &str = "workgraph_attention_ledger_enabled";
 /// The log filter of every gateway launch of this file: the gateway's own
-/// default with `RUST_LOG` unset (`warn,meerkat_meta=info,rpc_gateway=info`),
-/// and the facade's surface module at INFO. The pre-dispatch check of an
+/// default with `RUST_LOG` unset, less the idle memory return's target, which
+/// no launch here turns on (`warn,meerkat_meta=info,rpc_gateway=info`), and
+/// the facade's surface module at INFO. The pre-dispatch check of an
 /// attention turn lives there, and the line it writes when a started turn
 /// passes it is INFO, which the default keeps out as a dependency's. An
 /// ambient `RUST_LOG` does not reach the launches.

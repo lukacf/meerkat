@@ -1652,7 +1652,11 @@ while True:
             let released_runtime =
                 shutdown_runtime(&self.runtime, std::time::Duration::from_secs(30)).await;
             let directory = self._dir.take().expect("fixture owns its state directory");
-            let database = directory.path().join("state/event_log.sqlite3");
+            let database = crate::storage_layout::MetaStorageLayout::with_injected_roots(
+                directory.path().join("state"),
+                None,
+            )
+            .event_log_db();
             drop(self);
             released_runtime.wait().await;
             close_state_directory(directory, [database], std::time::Duration::from_secs(30))

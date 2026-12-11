@@ -481,7 +481,7 @@ import {
   type SessionInstructionWriteResult,
 } from "./instructions.js";
 import { EventStream, AsyncQueue } from "./streaming.js";
-import { parseUsage } from "./events.js";
+import { parseSkillResolutionFailure, parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
 import { parseMemberInbox } from "./member-inbox.js";
 import { parseNoActionRecord } from "./no-action.js";
@@ -1165,6 +1165,7 @@ function mobSpawnPayload(mobId: string, spec: SpawnSpec): RpcMobSpawnParams {
   setIfDefined(payload, "override_profile", spec.overrideProfile);
   setIfDefined(payload, "model_override", spec.modelOverride);
   setIfDefined(payload, "auth_binding", spec.authBinding);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -1182,6 +1183,7 @@ function mobSpawnManySpecPayload(spec: SpawnManySpec): MobSpawnSpecParams {
   setIfDefined(payload, "placement", spec.placement);
   setIfDefined(payload, "auth_binding", spec.authBinding);
   setIfDefined(payload, "model_override", spec.modelOverride);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -8465,6 +8467,14 @@ export class MeerkatClient {
             ),
           };
         })();
+    // The skills the session's build left out. The answer names them beside
+    // the run result on a call that did not take the turn's events; an
+    // answer with no such member reported nothing.
+    const skillResolutionFailures = data.skill_resolution_failures == null
+      ? []
+      : MeerkatClient.requireRecordArray(data.skill_resolution_failures, context).map((row) =>
+          parseSkillResolutionFailure(row),
+        );
 
     return {
       sessionId: MeerkatClient.requireStringField(data, "session_id", context),
@@ -8484,6 +8494,7 @@ export class MeerkatClient {
       extractionError,
       schemaWarnings,
       skillDiagnostics: MeerkatClient.parseSkillDiagnostics(data.skill_diagnostics),
+      ...(skillResolutionFailures.length > 0 ? { skillResolutionFailures } : {}),
     };
   }
 

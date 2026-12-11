@@ -1133,6 +1133,38 @@ impl From<&SkillError> for SkillResolutionFailureReason {
     }
 }
 
+/// A skill that was asked for and did not resolve: the two members of
+/// [`AgentEvent::SkillResolutionFailed`] as one value.
+///
+/// A session's build that leaves a preloaded skill out reports it with the
+/// event; this is the same fact for a caller that reads an answer and not
+/// the event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SkillResolutionFailure {
+    /// The skill that was asked for, when the resolution had one.
+    pub skill_key: Option<SkillKey>,
+    /// Why it did not resolve.
+    pub reason: SkillResolutionFailureReason,
+}
+
+impl SkillResolutionFailure {
+    /// The failure of `skill_key` for `reason`.
+    pub fn new(skill_key: Option<SkillKey>, reason: SkillResolutionFailureReason) -> Self {
+        Self { skill_key, reason }
+    }
+
+    /// The failure `event` reports, if it is a skill resolution failure.
+    pub fn of_event(event: &AgentEvent) -> Option<Self> {
+        match event {
+            AgentEvent::SkillResolutionFailed { skill_key, reason } => {
+                Some(Self::new(skill_key.clone(), reason.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl<T> EventEnvelope<T> {
     /// Create a new envelope with a UUIDv7 id and current wall-clock timestamp.
     pub fn new(source_id: impl Into<String>, seq: u64, mob_id: Option<String>, payload: T) -> Self {
@@ -3219,11 +3251,11 @@ pub enum AgentEvent {
     /// One provider attempt of a turn that carries a reasoning-effort
     /// preference: what the batch requested, what the attempt's baseline
     /// request already said, and the level judged for the attempt. Emitted
-    /// per prepared request (and again for a model-fallback attempt, also
-    /// one that is then skipped before any request is sent), so a turn
-    /// whose attempts differ reports each one; never a turn-level claim. For
-    /// a model-fallback attempt the preference is judged on the direct route
-    /// of the target's provider and the target model's catalog row;
+    /// per prepared request, so a turn whose attempts differ reports each
+    /// one; never a turn-level claim. A model-fallback attempt is reported
+    /// once its fallback is committed and is judged as every request on the
+    /// target is, on the route the target's client observes; an attempt
+    /// that is skipped before its request reports nothing.
     /// `RequestReasoningEffortResolved` is the authoritative record of what
     /// a request was sent with.
     RequestReasoningLowered {

@@ -27,6 +27,14 @@ const NAME: &str = "durable-documents-test";
 #[path = "support/extension_cross_mob.rs"]
 mod cross_mob;
 
+#[path = "support/directory_census.rs"]
+mod directory_census;
+use directory_census::{census_changes, copy_state, state_census};
+
+#[path = "support/reopen_in_process.rs"]
+mod reopen_in_process;
+use reopen_in_process::shut_down_for_reopen;
+
 struct Probe {
     context: ToolBundleContext,
     calls: Arc<tokio::sync::Mutex<Vec<(meerkat_core::SessionId, Principal)>>>,
@@ -315,33 +323,6 @@ async fn harness_launched_as(
 }
 fn worker(id: &str) -> SpawnMemberSpec {
     SpawnMemberSpec::host_root("worker", AgentIdentity::from(id))
-}
-
-/// Shuts `runtime` down before a reopen over the same state in this process.
-/// The shutdown stands the durable child root down within its terminal
-/// window; a loaded host can outrun that window, and the root then stays
-/// claimed until a later stand-down releases it, so a reopen here would be
-/// refused with `AlreadyClaimed`. Stand down again, bounded, until the root
-/// is released; a stand-down that never releases fails here with its outcome.
-async fn shut_down_for_reopen(runtime: &UnifiedRuntime) {
-    let mut outcome = runtime.shutdown().await.child_mob_stand_down;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !child_root_released(&outcome) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        outcome = runtime.mob_runtime().stand_down_child_mobs(deadline).await;
-    }
-    assert!(
-        child_root_released(&outcome),
-        "the durable child root is released before the reopen: {outcome:?}"
-    );
-}
-
-fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool {
-    matches!(
-        outcome,
-        meerkat_meta::ChildMobStandDownOutcome::Released { .. }
-            | meerkat_meta::ChildMobStandDownOutcome::NotConfigured
-    )
 }
 
 async fn member_session(
@@ -2985,22 +2966,6 @@ async fn extension_restored_mob_under_a_reused_id_is_quarantined() {
     cleared.shutdown().await;
 }
 
-/// Copy a stopped installation's whole state directory, as a host that
-/// keeps generations of it does.
-fn copy_state(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        let target = to.join(entry.file_name());
-        if kind.is_dir() {
-            copy_state(&entry.path(), &target);
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 /// Put a copied generation back in place of the installation's state.
 fn restore_state(generation: &std::path::Path, state: &std::path::Path) {
     std::fs::remove_dir_all(state).unwrap();
@@ -3272,133 +3237,6 @@ async fn harness_as(
     )
     .await;
     (runtime, context)
-}
-
-/// What a stopped installation's state directory holds, for a comparison
-/// before and after a launch. Every file is read under its path from the
-/// directory: a SQLite database as its `user_version`, its schema objects
-/// and the rows of each table, any other file as its bytes, a directory as
-/// itself. A database's `-wal` and `-shm` files are no entries of their
-/// own: what they hold is read through their database. The reading is of a
-/// copy, so it opens nothing in the directory itself.
-fn state_census(state: &std::path::Path) -> BTreeMap<String, String> {
-    let copy = tempfile::tempdir().unwrap();
-    copy_state(state, copy.path());
-    let mut census = BTreeMap::new();
-    census_directory(copy.path(), copy.path(), &mut census);
-    census
-}
-
-fn census_directory(
-    root: &std::path::Path,
-    directory: &std::path::Path,
-    census: &mut BTreeMap<String, String>,
-) {
-    for entry in std::fs::read_dir(directory).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let name = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        if entry.file_type().unwrap().is_dir() {
-            census.insert(format!("{name}/"), "a directory".into());
-            census_directory(root, &path, census);
-        } else if !(name.ends_with("-wal") || name.ends_with("-shm")) {
-            let bytes = std::fs::read(&path).unwrap();
-            if bytes.starts_with(b"SQLite format 3\0") {
-                census_database(&name, &path, census);
-            } else {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::hash::DefaultHasher::new();
-                bytes.hash(&mut hasher);
-                census.insert(
-                    name,
-                    format!("{} bytes, hash {:016x}", bytes.len(), hasher.finish()),
-                );
-            }
-        }
-    }
-}
-
-fn census_database(name: &str, path: &std::path::Path, census: &mut BTreeMap<String, String>) {
-    let connection = rusqlite::Connection::open(path).unwrap();
-    let user_version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    census.insert(format!("{name}: user_version"), user_version.to_string());
-    let objects: Vec<(String, String, String)> = connection
-        .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .map(|object| object.unwrap())
-        .collect();
-    for (kind, object, sql) in objects {
-        census.insert(format!("{name}: {kind} {object}"), sql);
-        if kind != "table" {
-            continue;
-        }
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT * FROM \"{}\"",
-                object.replace('"', "\"\"")
-            ))
-            .unwrap();
-        let columns = statement.column_count();
-        let mut rows: Vec<String> = statement
-            .query_map([], |row| {
-                (0..columns)
-                    .map(|column| {
-                        row.get::<_, rusqlite::types::Value>(column)
-                            .map(|value| format!("{value:?}"))
-                    })
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map(|values| values.join(" | "))
-            })
-            .unwrap()
-            .map(|row| row.unwrap())
-            .collect();
-        rows.sort();
-        census.insert(format!("{name}: rows of {object}"), rows.join("\n"));
-    }
-}
-
-/// What differs between two readings of a state directory
-/// ([`state_census`]): each entry made, removed or changed, a changed one
-/// with the first lines that only one of its two readings holds.
-fn census_changes(
-    before: &BTreeMap<String, String>,
-    after: &BTreeMap<String, String>,
-) -> Vec<String> {
-    fn only_in(one: &str, other: &str) -> Vec<String> {
-        let other: std::collections::BTreeSet<&str> = other.lines().collect();
-        one.lines()
-            .filter(|line| !other.contains(line))
-            .take(3)
-            .map(|line| line.chars().take(300).collect())
-            .collect()
-    }
-    let mut changes = Vec::new();
-    for (entry, was) in before {
-        match after.get(entry) {
-            None => changes.push(format!("removed: {entry}")),
-            Some(is) if is != was => changes.push(format!(
-                "changed: {entry}; only before: {:?}; only after: {:?}",
-                only_in(was, is),
-                only_in(is, was)
-            )),
-            Some(_) => {}
-        }
-    }
-    changes.extend(
-        after
-            .keys()
-            .filter(|entry| !before.contains_key(*entry))
-            .map(|entry| format!("made: {entry}")),
-    );
-    changes
 }
 
 /// The holder a store records for a mob the host created with no owner
@@ -3760,12 +3598,12 @@ async fn extension_a_candidate_launch_replaces_no_holder() {
     );
 }
 
-/// A candidate launch makes no mob through the extension's create check. A
-/// create through the agent mob-tool state, which a launch that speaks for
-/// the composition admits once the document store says that no document
-/// names the id, is refused under a candidate: the check has no document
-/// store to ask. No mob store is made, no holder is recorded, and the
-/// directory holds what it held.
+/// A candidate launch creates no mob, whoever asks. Each create through the
+/// agent mob-tool state (the host's own, one for a session as an agent's
+/// `mob_create` runs it, and the implicit mob of a session's delegation) is
+/// refused before the extension's own check is asked, with the mob tools'
+/// typed create refusal in the candidate launch's words. No mob store is
+/// made, no holder is recorded, and the directory holds what it held.
 #[tokio::test(flavor = "multi_thread")]
 async fn extension_a_candidate_launch_refuses_a_mob_create() {
     let dir = tempfile::tempdir().unwrap();
@@ -3780,25 +3618,52 @@ async fn extension_a_candidate_launch_refuses_a_mob_create() {
         .mob_runtime()
         .agent_mob_mcp_state()
         .expect("the runtime composes the agent mob-tool state");
-    let child = meerkat_mob::MobId::from("candidate-child");
-    let created = create_for_session(&state, &child, meerkat_core::SessionId::new()).await;
+    let by_the_host = state
+        .mob_create_definition(child_definition(&meerkat_mob::MobId::from(
+            "candidate-host-child",
+        )))
+        .await
+        .map(|created| created.to_string());
+    let for_a_session = create_for_session(
+        &state,
+        &meerkat_mob::MobId::from("candidate-session-child"),
+        meerkat_core::SessionId::new(),
+    )
+    .await
+    .map(|created| created.to_string());
+    let implicit = state
+        .get_or_create_implicit_mob_for_bridge_session(
+            &meerkat_core::SessionId::new().to_string(),
+            "gpt-5.5",
+        )
+        .await
+        .map(|created| created.to_string());
     drop(state);
     drop(context);
     shut_down_for_reopen(&candidate).await;
     drop(candidate);
     let changes = census_changes(&before, &state_census(dir.path()));
 
-    let refused = created.expect_err("a candidate launch made a mob");
-    assert!(
-        meerkat_mob_mcp::MobMcpState::is_create_refusal(&refused),
-        "{refused}"
-    );
-    assert!(
-        refused
-            .to_string()
-            .contains("not opened for tool bundles in a candidate launch"),
-        "{refused}"
-    );
+    for (create, outcome) in [
+        ("the host's create", by_the_host),
+        ("a create for a session", for_a_session),
+        ("the implicit mob of a delegation", implicit),
+    ] {
+        let refused = match outcome {
+            Ok(created) => panic!("{create}: a candidate launch made the mob {created}"),
+            Err(refused) => refused,
+        };
+        assert!(
+            meerkat_mob_mcp::MobMcpState::is_create_refusal(&refused),
+            "{create}: {refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("a candidate launch creates no mob"),
+            "{create}: {refused}"
+        );
+    }
     assert!(
         changes.is_empty(),
         "a candidate launch changed the state directory: {changes:#?}"

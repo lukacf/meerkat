@@ -5411,6 +5411,13 @@ macro_rules! delegate_mob_session_service {
                 self.inner.read_no_action_record(id).await
             }
 
+            async fn read_mob_member_binding(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+                self.inner.read_mob_member_binding(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -7104,6 +7111,13 @@ impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -10003,16 +10017,24 @@ impl MobBootstrapSpec {
         // record keeps the creator's private owner, which the members
         // seated in the mob take
         // ([`crate::private_owners::PrivateOwners::before_create_hook`]).
+        //
+        // A candidate launch certifies a composition without acting for it,
+        // and a create is acting whoever asks: its mob tools refuse every
+        // create before the host's own admission, any release and the
+        // record ([`candidate_launch_create_admission`]).
         if let Some(state) = &self.agent_mob_mcp_state {
-            #[cfg(feature = "extension-state")]
-            let host_hook = self.before_create.clone();
-            #[cfg(not(feature = "extension-state"))]
-            let host_hook = None;
+            let admission = if self.composition_authority.speaks_for_composition() {
+                #[cfg(feature = "extension-state")]
+                let host_hook = self.before_create.clone();
+                #[cfg(not(feature = "extension-state"))]
+                let host_hook = None;
+                self.private_owners
+                    .before_create_hook(Arc::downgrade(state), host_hook)
+            } else {
+                candidate_launch_create_admission()
+            };
             state
-                .set_before_create(
-                    self.private_owners
-                        .before_create_hook(Arc::downgrade(state), host_hook),
-                )
+                .set_before_create(admission)
                 .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
             self.private_owners.bind_child_mobs(state);
             // Before a mob is created under an id, the admission asks for
@@ -12424,6 +12446,81 @@ impl std::fmt::Display for MobRuntimeError {
     }
 }
 
+/// The `kind` in the structured data of a candidate launch's refusal below
+/// the RPC surface: the word the RPC surface answers with too.
+pub(crate) const CANDIDATE_LAUNCH_REFUSED_KIND: &str = "candidate_launch";
+
+/// The reason a candidate launch refuses every mob create with, whoever
+/// asks: the host, a member's `mob_create`, the implicit mob of a delegation
+/// or a temporary council's create of its mob. The refusal is the mob tools'
+/// typed create refusal, not [`MobRuntimeError::is_candidate_launch_refusal`]'s.
+pub(crate) const CANDIDATE_LAUNCH_CREATES_NO_MOB: &str = "a candidate launch creates no mob: it \
+    certifies a composition without acting for it, and the authoritative launch creates the mobs \
+    of this installation";
+
+/// The reason a candidate launch refuses a member spawn with.
+pub(crate) const CANDIDATE_LAUNCH_SPAWNS_NO_MEMBER: &str = "a candidate launch spawns no member: \
+    it certifies a composition without acting for it, and the authoritative launch spawns the \
+    members of this installation";
+
+/// The reason a candidate launch refuses a rediscover with.
+pub(crate) const CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB: &str = "a candidate launch resets and \
+    rediscovers no mob: it certifies a composition without acting for it, and the authoritative \
+    launch resets the mob and spawns what its discovery names";
+
+/// The reason a candidate launch refuses a whole-mob reconcile with.
+pub(crate) const CANDIDATE_LAUNCH_RECONCILES_NO_MOB: &str = "a candidate launch reconciles no \
+    mob: it certifies a composition without acting for it, and the authoritative launch spawns \
+    and retires the members of this installation";
+
+/// The reason a candidate launch refuses a member fork with.
+pub(crate) const CANDIDATE_LAUNCH_FORKS_NO_MEMBER: &str = "a candidate launch forks no member: \
+    it certifies a composition without acting for it, and the authoritative launch forks the \
+    members of this installation";
+
+/// The mob error a candidate launch's refusal carries: a session failure
+/// whose structured data names the kind `"candidate_launch"`, the carrier of
+/// a refused create with another kind.
+pub(crate) fn candidate_launch_refusal_error(reason: &str) -> MobError {
+    MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+        message: reason.to_string(),
+        data: serde_json::json!({ "kind": CANDIDATE_LAUNCH_REFUSED_KIND }),
+    })
+}
+
+/// Whether `error` is the mob error of a candidate launch's refusal
+/// ([`candidate_launch_refusal_error`]).
+pub(crate) fn is_candidate_launch_refusal_error(error: &MobError) -> bool {
+    matches!(
+        error,
+        MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+            data,
+            ..
+        }) if data.get("kind").and_then(serde_json::Value::as_str)
+            == Some(CANDIDATE_LAUNCH_REFUSED_KIND)
+    )
+}
+
+impl MobRuntimeError {
+    /// A candidate launch's refusal of an act it leaves to the authoritative
+    /// launch, in `reason`. The carrier is the one the mob tools use for a
+    /// refused create, a session failure with structured data, here with
+    /// `kind` `"candidate_launch"`, so no error type gains a variant.
+    /// [`Self::is_candidate_launch_refusal`] recognizes it.
+    pub(crate) fn candidate_launch_refusal(reason: &str) -> Self {
+        Self::Mob(candidate_launch_refusal_error(reason))
+    }
+
+    /// Whether this error is a candidate launch's refusal: the launch does
+    /// not speak for the composition of its mob storage, and refused the act
+    /// before anything of it existed. The refusal is a session failure whose
+    /// structured data carries `kind` `"candidate_launch"`.
+    #[must_use]
+    pub fn is_candidate_launch_refusal(&self) -> bool {
+        matches!(self, Self::Mob(error) if is_candidate_launch_refusal_error(error))
+    }
+}
+
 impl std::error::Error for MobRuntimeError {}
 
 impl From<MobError> for MobRuntimeError {
@@ -13266,6 +13363,17 @@ impl PendingMobActivation {
     pub(crate) fn inject_resume_outcomes_for_test(&mut self, outcomes: Vec<MobError>) {
         self.injected_resume_outcomes.extend(outcomes);
     }
+}
+
+/// The create admission of a candidate launch's mob tools: every create is
+/// refused before anything of the mob exists (its storage, its actor, its
+/// managed entry), with [`CANDIDATE_LAUNCH_CREATES_NO_MOB`]. The refusal is
+/// the mob tools' own typed create refusal
+/// ([`meerkat_mob_mcp::MobMcpState::is_create_refusal`]).
+fn candidate_launch_create_admission() -> meerkat_mob_mcp::MobBeforeCreate {
+    Arc::new(|_request: meerkat_mob_mcp::MobCreateRequest| {
+        Box::pin(async { Err::<(), String>(CANDIDATE_LAUNCH_CREATES_NO_MOB.to_string()) })
+    })
 }
 
 /// Stage a `ToolsNotPublished` run-start hold for the next registration of
@@ -24190,6 +24298,18 @@ comms = true
             Ok(None)
         }
 
+        async fn read_mob_member_binding(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+            self.record("read_mob_member_binding");
+            Ok(Some(meerkat_core::MobMemberBinding {
+                mob_id: "probe-mob".to_string(),
+                role: "probe-role".to_string(),
+                member: "probe-member".to_string(),
+            }))
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -25688,6 +25808,37 @@ comms = true
             assert_eq!(
                 probe.calls(),
                 vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
+            );
+        }
+    }
+
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward the read of the mob member a session was built as to
+    /// the service they wrap. Without the forward the trait default answers
+    /// that the read is unavailable, and the preparation of a member's turn
+    /// under a WorkGraph attention binding would fail on a Meta-hosted
+    /// session service.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_member_binding_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_mob_member_binding(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert_eq!(
+                read.map(|binding| binding.member),
+                Some("probe-member".to_string()),
+                "{shape}: the inner service's answer comes back"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_mob_member_binding"],
                 "{shape}: the inner service is asked once"
             );
         }

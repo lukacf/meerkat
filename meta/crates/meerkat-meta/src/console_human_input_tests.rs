@@ -4961,7 +4961,9 @@ async fn persistent_test_state_refuses_an_external_store_owner() {
     let state = new_state_directory().unwrap();
     let path = state.path().to_owned();
     let runtime = self_hosted_vision_workers(&path).await;
-    let database = path.join("event_log.sqlite3");
+    let database =
+        crate::storage_layout::MetaStorageLayout::with_injected_roots(path.clone(), None)
+            .event_log_db();
     let retained = meerkat_mob::SqliteMobStores::open(&database).unwrap();
     let retained_console = runtime.console_log_store();
     let released_runtime = shutdown_runtime(&runtime, WAIT).await;

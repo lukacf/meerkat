@@ -1918,7 +1918,9 @@ impl MeerkatMcpState {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| realm_store_path(&realms_root, &realm_id, manifest.backend));
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         // Whether this host's agents may write a schedule that creates a
         // session, from the host's own configuration.
         schedule_service
@@ -3137,6 +3139,12 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// - A level refused inside the turn (at the run's start, or between two
 ///   of its requests): the typed refusal, as a build answers it
 ///   ([`reasoning_effort_refused_tool_error`]).
+/// - A provider request that failed on a credential whose sign-in has to be
+///   made again (the reason `auth_reauth_required`, which names the
+///   session's binding): the code (-32603) and the message this failure
+///   always had here, and the turn error as data, `{"error": <turn error>}`,
+///   as JSON-RPC carries it. A host reads the binding from the data and
+///   never from the text.
 ///
 /// `None` for a turn error with any other reason, or none: the turn is
 /// answered from `error` alone, as before. That includes a turn whose build
@@ -3145,13 +3153,19 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// did (the builds this server answers before a turn stay typed, see
 /// [`provider_auth_tool_error`]).
 fn failed_live_turn_tool_error(
-    _error: &SessionError,
+    error: &SessionError,
     turn_error: &meerkat_core::TurnErrorMetadata,
 ) -> Option<ToolCallError> {
     match turn_error.reason.as_ref()? {
         meerkat_core::event::AgentErrorReason::ReasoningEffortRefused { refusal } => {
             reasoning_effort_refused_tool_error(&SessionError::Agent(
                 meerkat::AgentError::ReasoningEffortRefused(refusal.clone()),
+            ))
+        }
+        meerkat_core::event::AgentErrorReason::AuthReauthRequired { .. } => {
+            Some(ToolCallError::internal_with_data(
+                format!("Agent error: {error}"),
+                json!({ "error": turn_error }),
             ))
         }
         _ => None,
@@ -17231,6 +17245,43 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         .expect("a patch that keeps the edge commits");
         let committed = std::fs::read_to_string(&team_doc).expect("team");
         assert!(committed.contains("parent = \"org\""), "{committed}");
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state serves: the schedule
+    /// service states it, and it is the realm this host's schedule session
+    /// host builds a session in when a create spec names none. The service
+    /// is the one the host's persistence gives. It commissions its
+    /// schedules for no agent: this host starts on no governed realm
+    /// (`mcp_server_startup_refuses_a_governed_realm`), and every other
+    /// realm's service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_serves() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "schedule-home".into(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+        let state = MeerkatMcpState::new_with_bootstrap_options_and_llm(
+            bootstrap,
+            false,
+            Some(Arc::new(TestClient::for_provider(Provider::Anthropic))),
+            None,
+        )
+        .await
+        .expect("the realm serves");
+        assert_eq!(state.realm_id.as_str(), "schedule-home");
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm_id.clone()),
+            "the schedule service states the realm the state serves"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
     }
 
     /// A `meerkat_config` write cannot cut the served realm from the parent

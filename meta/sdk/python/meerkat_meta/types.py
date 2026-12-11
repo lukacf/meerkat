@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from .errors import ContractMismatchError
 from .identity_first_models import WakeRefusal
@@ -251,6 +251,32 @@ class SpawnResult:
 
 # Alias for backward compat within SDK — both spawn paths return SpawnResult
 SpawnMemberResult = SpawnResult
+
+
+#: Whether the phases of a spawned member's kickoff are told to its wired
+#: peers: ``"wired_peers"``, which is what a spawn that states nothing does,
+#: or ``"off"``.
+KickoffNotices = Literal["wired_peers", "off"]
+
+#: The values of :data:`KickoffNotices`.
+KICKOFF_NOTICES: tuple[str, ...] = ("wired_peers", "off")
+
+
+@dataclass(frozen=True)
+class ProfileMemberSpawnResult:
+    """Result of spawning a member from one of the mob's profiles.
+
+    ``meerkat_id`` is the member the gateway seated.
+    """
+    accepted: bool
+    meerkat_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProfileMemberSpawnResult:
+        return cls(
+            accepted=data["accepted"],
+            meerkat_id=data["meerkat_id"],
+        )
 
 
 @dataclass(frozen=True)
@@ -3033,7 +3059,15 @@ class MemberProgressSnapshot:
 
 @dataclass(frozen=True)
 class RichMemberSnapshot:
-    """Rich execution snapshot from meta/member_status."""
+    """Rich execution snapshot from meta/member_status.
+
+    ``kickoff`` is the member's kickoff state as the gateway answered it,
+    when the member has one: ``phase`` (``pending``, ``starting``,
+    ``callback_pending``, ``started``, ``failed`` or ``cancelled``), ``error``
+    when the kickoff failed, and ``updated_at``. It is the place a host reads
+    a kickoff's outcome for a member spawned with ``kickoff_notices="off"``,
+    whose peers are told nothing of it.
+    """
     status: str
     output_preview: str | None
     error: str | None
@@ -3042,11 +3076,13 @@ class RichMemberSnapshot:
     current_session_id: str | None
     peer_connectivity: PeerConnectivitySnapshot | None = None
     progress: MemberProgressSnapshot | None = None
+    kickoff: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RichMemberSnapshot:
         pc_raw = data.get("peer_connectivity")
         progress_raw = data.get("progress")
+        kickoff_raw = data.get("kickoff")
         return cls(
             status=data.get("status", "unknown"),
             output_preview=data.get("output_preview"),
@@ -3056,6 +3092,7 @@ class RichMemberSnapshot:
             current_session_id=data.get("current_session_id"),
             peer_connectivity=PeerConnectivitySnapshot.from_dict(pc_raw) if pc_raw else None,
             progress=MemberProgressSnapshot.from_dict(progress_raw) if progress_raw else None,
+            kickoff=dict(kickoff_raw) if isinstance(kickoff_raw, dict) else None,
         )
 
 

@@ -785,8 +785,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override)` | outcome |
-| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
 | `withdraw(*, request_id=None, operation_id=None)` | exactly one of the two | `IdentityWithdrawn` |
@@ -856,6 +856,31 @@ would answer.
 `internal_only`) and `runtime_mode_override` (`autonomous_host`,
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `None` when it is the default.
+
+`AgentSpec(display_group=...)` names the agent's display group, the section
+the Console lists it in, and `AgentRecord.display_group` reads it back
+(`None` where the agent has none). On an update,
+`AgentSet(display_group=...)` sets it and
+`AgentSet(clear_display_group=True)` takes it off. `display_group` writes
+the label `group`: a host whose access rules select agents by that label
+reads a display group as an access attribute too. Apart from that it is
+display only. It is a label change: the change class `descriptive` of your
+policy, unless the policy reserves `group`. A policy that only reserves the
+key refuses the write `reserved_key`; one that names `group` an authority
+field takes the write as an `authority` change, which sets a value the
+policy lists and only under a human decision. A `console_group` that the
+host's declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and raises `ValueError`, before anything is
+sent, for a value that is not a text, that is empty then, or that holds a
+control character. It raises the same for the member beside a
+`labels["group"]` that names another group (the same group twice is fine),
+for a set together with a clear, and for a set or a clear that `labels` or
+`labels_remove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.display_group` does.
 
 A create of an agent of a profile whose preparation the policy names
 `required` returns `IdentityPendingPreparation`: prepare what the agent
@@ -3169,6 +3194,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 |--------|-------------|-------------|
 | `spawn(spec: DiscoverySpec)` | `SpawnResult` | Spawn a member from a discovery spec |
 | `spawn_member(module_id)` | `SpawnResult` | Spawn a member by module ID |
+| `spawn_profile_member(profile, meerkat_id, *, initial_message=None, kickoff_notices=None)` | `ProfileMemberSpawnResult` | Spawn a member from a profile of the mob's definition: the member form of [`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). `kickoff_notices="off"` tells the member's wired peers nothing of its kickoff, and its own status (`member_status(...).kickoff`) still holds the phase; see below |
 | `capabilities()` | `CapabilitiesResult` | List available RPC methods |
 | `schedule_tools()` | `ScheduleToolsResult` | Meerkat's durable schedule tool definitions ([`meta/schedule/tools`](/api/rpc#meta%2Fschedule%2Ftools)) |
 | `subscribe_events(scope, ...)` | `SubscribeResult` | Low-level event subscription |
@@ -3201,6 +3227,32 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | In 0.9.22. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
+
+`spawn_profile_member()` spawns a member that no roster row declares, with
+its first message when one is given:
+
+```python
+spawned = await handle.spawn_profile_member(
+    "worker",
+    "worker-7",
+    initial_message="Index the changed files and report.",
+    kickoff_notices="off",
+)
+status = await handle.member_status(spawned.meerkat_id)
+phase = (status.kickoff or {}).get("phase")
+```
+
+`kickoff_notices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`member_status(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two raises `ValueError` before anything is sent.
+The option is per spawn and exists on this method only: a long-term agent's
+kickoff notices are sent as before, and so are those of a member
+`ensure_member()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
 
 `gating_decide()` preserves the owner's recorded `approver_id`, `outcome`,
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
@@ -3524,6 +3576,7 @@ from meerkat_meta import (
     StatusResult, CapabilitiesResult, ReconcileResult,
     StorageSummary, StorageSlotSummary,
     SpawnResult, SpawnMemberResult,
+    ProfileMemberSpawnResult, KickoffNotices, KICKOFF_NOTICES,
     SendMessageResult, SubscribeResult,
     KeepAliveConfig, EventEnvelope,
     RoutingResolution, DeliveryResult,

@@ -30,6 +30,17 @@ mod guard_prefix_admission;
 #[deny(dead_code)]
 mod guard_prefix_domains;
 
+pub(crate) use guard_prefix_admission::{CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission};
+
+#[cfg(test)]
 pub(crate) use guard_prefix_admission::{
-    CanonicalGuardPrefixInputs, MachineGuardPrefixAdmission, render_machine_guard_prefix_admission,
+    render_machine_guard_prefix_admission, render_typed_machine_guard_prefix_admission,
 };
+
+#[cfg(test)]
+pub(crate) fn render_typed_machine_verification_artifacts(
+    schema: &meerkat_machine_schema::TypedMachineSchema,
+) -> Result<MachineVerificationArtifacts, CompositionTlaError> {
+    let context = MachineRenderContext::from_typed(schema)?;
+    render_typed_verification_with_context(&context)
+}

@@ -5884,9 +5884,15 @@ pub trait SessionBridge: Send + Sync {
 
     /// Whether the runtime of this process holds work for `session_id` now:
     /// an accepted input that is queued, held or running
-    /// (`MeerkatMachine::session_has_active_inputs`), or a run it records as
-    /// current (`MeerkatMachine::current_run`). `None` when this bridge
-    /// cannot observe it.
+    /// (`MeerkatMachine::session_has_active_inputs`), a run it records as
+    /// current (`MeerkatMachine::current_run`), or an open operation of the
+    /// session (a wait the session bound for a job, a background operation;
+    /// `MeerkatMachine::ops_lifecycle_registry`). Open is not terminal and
+    /// not the standing operation of a seated member, as the runtime's own
+    /// read of a registry counts it. A member whose run has ended and that
+    /// waits holds work: its wait ends with the session's registration.
+    /// `None` when this bridge cannot observe it, or when the session's
+    /// operations cannot be listed.
     ///
     /// The answer is the runtime's own record at the moment of the read, and
     /// work can arrive right after it. A session this process's runtime does
@@ -10376,10 +10382,32 @@ impl SessionBridge for MobSessionBridge {
         )?;
         // The inputs first: an input accepted after this read and started
         // before the next one is the run the next one reads.
-        Some(
-            machine.session_has_active_inputs(session_id).await
-                || machine.current_run(session_id).await.is_some(),
-        )
+        if machine.session_has_active_inputs(session_id).await
+            || machine.current_run(session_id).await.is_some()
+        {
+            return Some(true);
+        }
+        // A member whose run has ended can still wait. An operation of its
+        // session that is open (a wait it bound for a job, a background
+        // operation) ends with the session's registration, so a member that
+        // waits holds work. Open is what the runtime's own read of a
+        // registry counts as open: not terminal, and not the standing
+        // operation of a seated member (kind `MobMemberChild` in `Running`),
+        // which every seated member's session holds. A session the runtime
+        // keeps no operations for has none; operations that cannot be
+        // listed are not taken for none.
+        let Some(operations) = machine.ops_lifecycle_registry(session_id).await else {
+            return Some(false);
+        };
+        let operations =
+            meerkat_core::ops_lifecycle::OpsLifecycleRegistry::list_operations(&*operations)
+                .ok()?;
+        Some(operations.iter().any(|operation| {
+            let standing_member = operation.kind
+                == meerkat_core::ops_lifecycle::OperationKind::MobMemberChild
+                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running;
+            !operation.terminal && !standing_member
+        }))
     }
 
     async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {

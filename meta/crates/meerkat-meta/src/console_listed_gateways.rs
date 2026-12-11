@@ -33,7 +33,7 @@ use std::path::Path;
 
 use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -705,7 +705,7 @@ async fn answer_listed_origin(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(origin) = listed_origin(&door.allowed, request.headers()) else {
+    let Some(origin) = listed_origin(&door.allowed, &request) else {
         return next.run(request).await;
     };
     // A preflight carries no credential and no route runs for it: it is
@@ -738,17 +738,33 @@ async fn answer_listed_origin(
 /// carries it. A request with no `Origin`, with more than one, with the
 /// origin of the gateway's own page, or with an origin that is not listed
 /// (`null` included) has none.
-fn listed_origin(allowed: &ConsoleAllowedOrigins, headers: &HeaderMap) -> Option<HeaderValue> {
+fn listed_origin(allowed: &ConsoleAllowedOrigins, request: &Request) -> Option<HeaderValue> {
+    let headers = request.headers();
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let origin = origins.next()?;
     if origins.next().is_some() {
         return None;
     }
     let text = origin.to_str().ok()?;
-    if is_own_origin(text, headers.get(header::HOST)) {
+    if is_own_origin(text, headers.get(header::HOST)) || is_own_public_origin(text, request) {
         return None;
     }
     allowed.lists(text).then(|| origin.clone())
+}
+
+/// Whether `origin` is the origin of the public base URL the launch
+/// declares for this gateway's listener: the origin of the gateway's own
+/// page as a browser names it when a front serves the page under that URL
+/// and hands the request on with another `Host`. The listener records the
+/// URL on every request it serves
+/// ([`crate::gateway_composition::ServedHosts`]); a request served without
+/// that record has no such origin.
+fn is_own_public_origin(origin: &str, request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<crate::gateway_composition::ServedHosts>()
+        .and_then(crate::gateway_composition::ServedHosts::public_origin)
+        == Some(origin)
 }
 
 /// Whether `origin` is the origin of the page this request's `Host` serves:
@@ -1319,6 +1335,56 @@ mod tests {
             answer(&door, request("GET", "/read", Some(&another_port), false)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(runs.load(Ordering::SeqCst), 1, "no route ran for it");
+    }
+
+    /// The origin of the public base URL a launch declares is the gateway's
+    /// own page too: a front serves the page under that URL and hands its
+    /// requests on with the listener's own `Host`. Listed or not, such a
+    /// request is answered as before, also while access control is off. A
+    /// launch that declares no public base URL, or another one, cannot tell
+    /// the page from another gateway's.
+    #[tokio::test]
+    async fn the_origin_of_the_public_base_url_is_the_gateways_own_page() {
+        const PUBLIC: &str = "https://ops.example.com";
+        let runs = Arc::new(AtomicUsize::new(0));
+        let door = answering_listed_origins(
+            routes(&runs),
+            &ConsoleAllowedOrigins::parse([PUBLIC, LISTED]).expect("two listed origins"),
+            None,
+        );
+        // A request as a listener hands it on: the hosts the listener
+        // serves ride on it.
+        let served = |origin: &str, public_base_url: Option<&str>| {
+            let mut asked = request("GET", "/read", Some(origin), false);
+            asked
+                .extensions_mut()
+                .insert(crate::gateway_composition::ServedHosts::new(
+                    "127.0.0.1:8080".parse().expect("a listen address"),
+                    public_base_url,
+                ));
+            asked
+        };
+
+        let declared = Some("https://ops.example.com/meta/");
+        let (status, headers, body) = answer(&door, served(PUBLIC, declared)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "read"));
+        assert!(
+            headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("access-control-")),
+            "{headers:?}"
+        );
+        let (status, _, _) = answer(&door, served(LISTED, declared)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "another listed origin is another gateway's page"
+        );
+        for public_base_url in [None, Some("https://elsewhere.example.com")] {
+            let (status, _, _) = answer(&door, served(PUBLIC, public_base_url)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{public_base_url:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     /// Switching access control off takes effect at the next request, and

@@ -481,18 +481,33 @@ pub const DEFAULT_GATEWAY_HTTP_LISTEN: SocketAddr =
 pub(crate) struct ServedHosts {
     listen: IpAddr,
     public_host: Option<String>,
+    /// The origin of the public base URL declared for the listener, in its
+    /// serialized form: what a browser sends as the `Origin` of the
+    /// gateway's own Console page when a front serves it under that URL.
+    public_origin: Option<String>,
 }
 
 impl ServedHosts {
     /// The hosts a listener bound to `listen` serves, with the host of the
     /// public base URL declared for it.
     pub(crate) fn new(listen: SocketAddr, public_base_url: Option<&str>) -> Self {
+        let public = public_base_url.and_then(|url| reqwest::Url::parse(url).ok());
         Self {
             listen: listen.ip(),
-            public_host: public_base_url
-                .and_then(|url| reqwest::Url::parse(url).ok())
+            public_host: public
+                .as_ref()
                 .and_then(|url| url.host_str().map(normalized_host_name)),
+            public_origin: public
+                .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+                .map(|url| url.origin().ascii_serialization()),
         }
+    }
+
+    /// The origin of the public base URL declared for the listener, as a
+    /// browser names it in a request's `Origin`; none when the launch
+    /// declares no public base URL.
+    pub(crate) fn public_origin(&self) -> Option<&str> {
+        self.public_origin.as_deref()
     }
 
     /// Whether a request whose `Host` header is `host` is addressed to this

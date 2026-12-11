@@ -4159,6 +4159,48 @@ fn a_launch_serves_the_gateways_its_console_file_lists() {
     assert_eq!(plain.get("gateways"), None, "a file that lists none");
 }
 
+/// A launch that declares a public base URL and lists that URL's origin. A
+/// front serves the gateway's own page under the URL and hands the page's
+/// requests on with the listener's own `Host`: they are the own page's,
+/// answered as before, also while the gateway has no access control. The
+/// page of another listed origin is refused.
+#[test]
+fn a_launch_that_lists_its_public_origin_still_serves_its_own_page() {
+    const PUBLIC: &str = "https://ops.example.com";
+    const LISTED: &str = "https://console.example.com";
+    const EXPERIENCE: &str = "/console/experience";
+    let mut gateway = Gateway::spawn();
+    gateway.init(json!({
+        "runtime_options": {
+            "http_public_base_url": PUBLIC,
+            "console_allowed_origins": [PUBLIC, LISTED],
+            "console_require_app_auth": false,
+        },
+    }));
+    let response = gateway.next("the legacy init response");
+    let base_url = response["result"]["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the init result names the listener: {response}"))
+        .to_string();
+
+    let (code, headers, body) =
+        listener_answer(&base_url, "GET", EXPERIENCE, &[("Origin", PUBLIC)]);
+    assert_eq!(code, 200, "the own page behind its front: {body}");
+    assert!(
+        headers
+            .iter()
+            .all(|line| !line.starts_with("access-control-")),
+        "{headers:?}"
+    );
+    let experience: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("a JSON experience ({error}): {body}"));
+    assert!(experience.is_object(), "{body}");
+
+    let (code, _, body) = listener_answer(&base_url, "GET", EXPERIENCE, &[("Origin", LISTED)]);
+    assert_eq!(code, 403, "another gateway's page: {body}");
+    shut_down(&mut gateway);
+}
+
 /// Init binds its listener, then claims the state directory, then opens
 /// its first store: a taken port refuses a launch on a held directory as a
 /// bind failure, and a held directory refuses a launch before it creates

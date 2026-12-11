@@ -42,6 +42,10 @@ use crate::runtime::RuntimeDecisionState;
 use crate::schedule_wiring::ScheduleFiringHostBinding;
 use meerkat_mob::MobId;
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The schedule
+/// host's runnables below name it where they write such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// The host runnable every console schedule targets. Reserved: Meta
 /// registers it with the schedule host, and no SDK or host runnable may
 /// take the name.
@@ -743,7 +747,6 @@ struct WithConsoleScheduleRunnable {
     inner: Option<Arc<dyn ScheduleRunnableHost>>,
 }
 
-#[async_trait]
 impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
     fn probe_runnable(&self, runnable: &HostRunnableName) -> RunnableProbe {
         if runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
@@ -754,19 +757,43 @@ impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
         })
     }
 
-    async fn run_occurrence(
+    fn run_occurrence<'life0, 'async_trait>(
+        &'life0 self,
+        invocation: HostRunnableInvocation,
+    ) -> BoxedSend<'async_trait, Result<HostRunnableOutcome, HostRunnableError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.run_occurrence_boxed(invocation)
+    }
+}
+
+/// The body of [`WithConsoleScheduleRunnable`]'s schedule runnable host method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl WithConsoleScheduleRunnable {
+    fn run_occurrence_boxed(
         &self,
         invocation: HostRunnableInvocation,
-    ) -> Result<HostRunnableOutcome, HostRunnableError> {
-        if invocation.runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
-            return self.console.run(invocation).await;
-        }
-        match &self.inner {
-            Some(inner) => inner.run_occurrence(invocation).await,
-            None => Err(HostRunnableError::Unregistered {
-                name: invocation.runnable,
-            }),
-        }
+    ) -> BoxedSend<'_, Result<HostRunnableOutcome, HostRunnableError>> {
+        Box::pin(async move {
+            if invocation.runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
+                return self.console.run(invocation).await;
+            }
+            match &self.inner {
+                Some(inner) => inner.run_occurrence(invocation).await,
+                None => Err(HostRunnableError::Unregistered {
+                    name: invocation.runnable,
+                }),
+            }
+        })
     }
 }
 

@@ -665,7 +665,7 @@ mod tests {
             &TypeRef::String,
             sample_cardinality,
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &NamedBindings::default(),
             false,
         ))
     }

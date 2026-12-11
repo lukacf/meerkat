@@ -53,6 +53,10 @@ use meerkat::{
     UpdateScheduleRequest,
 };
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The Console's
+/// send path below names it where it writes such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// The read of the family.
 pub(super) const SCHEDULE_LIST_METHOD: &str = "meta/schedule/list";
 
@@ -1217,7 +1221,6 @@ pub(crate) struct ConsoleSendDoor {
     pub(crate) session_fences: crate::auth::session_fence::ConsoleSessionFences,
 }
 
-#[async_trait::async_trait]
 impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
     /// As the Console's own configuration says.
     fn takes_a_persons_decision(&self) -> bool {
@@ -1247,87 +1250,115 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
     /// ([`crate::schedule_wiring::ConsoleFire`]), over the journal of this
     /// send path's mob. A fire that read does not let through is not sent,
     /// and the answer carries what the read said.
-    async fn send(
-        &self,
-        send: &ConsoleScheduledSend,
-        delivery_key: &str,
+    fn send<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        send: &'life1 ConsoleScheduledSend,
+        delivery_key: &'life2 str,
         fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String> {
-        // This send path reaches the agents of its runtime's mob. A send to
-        // an agent of another mob is never delivered to the agent of the
-        // same name here. The door's runtime is the launch mob's wrapper
-        // (the runtime installs the door from its default mob's entry), so
-        // its mob is the host's default mob.
-        let served = self.runtime.handle().mob_id().clone();
-        let default_mob = crate::member_key::DefaultMob::new(served.clone());
-        if send.mob(&default_mob) != served {
-            return Err(format!(
-                "the Console refused the scheduled send: its agent is a member of mob {}, \
-                 which this Console send path does not reach",
-                send.mob(&default_mob)
-            ));
-        }
-        let sender = &send.sender;
-        sender
-            .admitted_now(&self.decisions, &self.session_fences, send.defined_at)
-            .map_err(|refusal| format!("the Console refused the scheduled send: {refusal}"))?;
-        // The sender's agent audience, as its live request would hold it:
-        // a person owns the agents private to them.
-        let private_owner_key = super::private_owner_key_of_send_scope(&sender.scope());
-        let access_view = super::console_audience_view(
-            self.access.as_ref(),
-            sender.principal(),
-            private_owner_key.as_deref(),
-        );
-        // The fire's read, over the journal of the mob this send path
-        // serves: the lane that makes the send asks it about the member it
-        // found.
-        let fire = fire.map(|fire| Arc::new(fire.over(self.runtime.handle().observer())));
-        let governance = ConsoleSendGovernance {
-            ingress: self.governed_ingress.current(),
-            human: None,
-            scope: sender.scope(),
-            runtime_governed: self.runtime.native_work_governed(),
-            access: self.access.clone(),
-            verification: None,
-            side_chat_owner: None,
-            sender: Some(scheduled_sender(sender, &self.decisions)),
-            served_mob: ServedMob::default(),
-            // A scheduled send is ordinary work: it carries no urgent notice.
-            operator_notice: super::ConsoleSendNotice::Unmarked,
-            fire: fire.clone(),
-        };
-        let request = ConsoleSendRequest {
-            identity: send.identity.clone(),
-            content: Value::String(send.content.clone()),
-            origin: CONSOLE_SCHEDULE_SEND_ORIGIN.to_string(),
-            idempotency_key: delivery_key.to_string(),
-            handling_mode: None,
-            origin_kind: Some(crate::console_aggregator::ConsoleTurnOrigin::Scheduler),
-            skill_refs: Vec::new(),
-        };
-        let path = ConsoleSendPath {
-            decisions: &self.decisions,
-            runtime: Some(&self.runtime),
-            aggregator: Some(&self.aggregator),
-            access: self.access.as_ref(),
-            identity_runtime: self.identity_runtime.as_ref(),
-            console_events: Some(&self.console_events),
-        };
-        let sent = Box::pin(send_as_admitted_console_caller(
-            &path,
-            Some(&access_view),
-            &governance,
-            request,
-        ))
-        .await;
-        // A fire its lane's read did not let through was not sent: the
-        // answer is what that read said, whatever the lane answered with.
-        if let Some(why) = fire.as_ref().and_then(|fire| fire.not_sent()) {
-            return Err(why);
-        }
-        sent.map(|_accepted| ())
-            .map_err(|error| scheduled_send_failure(&error))
+    ) -> BoxedSend<'async_trait, Result<(), String>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.send_boxed(send, delivery_key, fire)
+    }
+}
+
+/// The body of [`ConsoleSendDoor`]'s console schedule door method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl ConsoleSendDoor {
+    fn send_boxed<'a>(
+        &'a self,
+        send: &'a ConsoleScheduledSend,
+        delivery_key: &'a str,
+        fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> BoxedSend<'a, Result<(), String>> {
+        Box::pin(async move {
+            // This send path reaches the agents of its runtime's mob. A send to
+            // an agent of another mob is never delivered to the agent of the
+            // same name here. The door's runtime is the launch mob's wrapper
+            // (the runtime installs the door from its default mob's entry), so
+            // its mob is the host's default mob.
+            let served = self.runtime.handle().mob_id().clone();
+            let default_mob = crate::member_key::DefaultMob::new(served.clone());
+            if send.mob(&default_mob) != served {
+                return Err(format!(
+                    "the Console refused the scheduled send: its agent is a member of mob {}, \
+                     which this Console send path does not reach",
+                    send.mob(&default_mob)
+                ));
+            }
+            let sender = &send.sender;
+            sender
+                .admitted_now(&self.decisions, &self.session_fences, send.defined_at)
+                .map_err(|refusal| format!("the Console refused the scheduled send: {refusal}"))?;
+            // The sender's agent audience, as its live request would hold it:
+            // a person owns the agents private to them.
+            let private_owner_key = super::private_owner_key_of_send_scope(&sender.scope());
+            let access_view = super::console_audience_view(
+                self.access.as_ref(),
+                sender.principal(),
+                private_owner_key.as_deref(),
+            );
+            // The fire's read, over the journal of the mob this send path
+            // serves: the lane that makes the send asks it about the member it
+            // found.
+            let fire = fire.map(|fire| Arc::new(fire.over(self.runtime.handle().observer())));
+            let governance = ConsoleSendGovernance {
+                ingress: self.governed_ingress.current(),
+                human: None,
+                scope: sender.scope(),
+                runtime_governed: self.runtime.native_work_governed(),
+                access: self.access.clone(),
+                verification: None,
+                side_chat_owner: None,
+                sender: Some(scheduled_sender(sender, &self.decisions)),
+                served_mob: ServedMob::default(),
+                // A scheduled send is ordinary work: it carries no urgent notice.
+                operator_notice: super::ConsoleSendNotice::Unmarked,
+                fire: fire.clone(),
+            };
+            let request = ConsoleSendRequest {
+                identity: send.identity.clone(),
+                content: Value::String(send.content.clone()),
+                origin: CONSOLE_SCHEDULE_SEND_ORIGIN.to_string(),
+                idempotency_key: delivery_key.to_string(),
+                handling_mode: None,
+                origin_kind: Some(crate::console_aggregator::ConsoleTurnOrigin::Scheduler),
+                skill_refs: Vec::new(),
+            };
+            let path = ConsoleSendPath {
+                decisions: &self.decisions,
+                runtime: Some(&self.runtime),
+                aggregator: Some(&self.aggregator),
+                access: self.access.as_ref(),
+                identity_runtime: self.identity_runtime.as_ref(),
+                console_events: Some(&self.console_events),
+            };
+            let sent = Box::pin(send_as_admitted_console_caller(
+                &path,
+                Some(&access_view),
+                &governance,
+                request,
+            ))
+            .await;
+            // A fire its lane's read did not let through was not sent: the
+            // answer is what that read said, whatever the lane answered with.
+            if let Some(why) = fire.as_ref().and_then(|fire| fire.not_sent()) {
+                return Err(why);
+            }
+            sent.map(|_accepted| ())
+                .map_err(|error| scheduled_send_failure(&error))
+        })
     }
 }
 

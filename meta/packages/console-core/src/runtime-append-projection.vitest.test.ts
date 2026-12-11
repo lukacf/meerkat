@@ -182,30 +182,36 @@ describe("the projection's vocabularies equal the Core wire schema's", () => {
 });
 
 /** The tag values of a tagged union: the const of `tag` under each oneOf
- * member's properties. */
+ * member's properties. Every member must carry one, so a member whose tag is
+ * written another way (an enum, a bare $ref) fails here instead of being
+ * left out. */
 function tags(members: unknown, tag: string): Set<string> {
+  expect(Array.isArray(members), `oneOf members tagged by ${tag}`).toBe(true);
   const found = new Set<string>();
-  for (const member of Array.isArray(members) ? members : []) {
+  for (const member of members as unknown[]) {
     const value = (member as { properties?: Record<string, { const?: unknown }> }).properties?.[tag]?.const;
-    if (typeof value === "string") found.add(value);
+    expect(typeof value, `${tag} const of ${JSON.stringify(member).slice(0, 120)}`).toBe("string");
+    found.add(value as string);
   }
   return found;
 }
 
-/** The definition named `name` (the first place the schema defines it). */
+/** The definition named `name`, which must be the same wherever the schema
+ * defines it. */
 function definition(name: string): Record<string, unknown> {
-  let found: Record<string, unknown> | undefined;
+  const found: Record<string, unknown>[] = [];
   const walk = (node: unknown) => {
-    if (found || !node || typeof node !== "object") return;
+    if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
     const object = node as Record<string, unknown>;
     const defs = object.$defs as Record<string, Record<string, unknown>> | undefined;
-    if (defs && defs[name]) { found = defs[name]; return; }
+    if (defs && defs[name]) found.push(defs[name]);
     for (const value of Object.values(object)) walk(value);
   };
   walk(WIRE_TYPES);
-  expect(found, `schema definition ${name}`).toBeDefined();
-  return found!;
+  expect(found.length, `schema definition ${name}`).toBeGreaterThan(0);
+  for (const each of found) expect(each, `every place ${name} is defined`).toEqual(found[0]);
+  return found[0];
 }
 
 /** The nested source tags of one ContentBlock member (image or video). */
@@ -229,6 +235,134 @@ describe("the projection's tagged unions accept exactly the Core wire schema's t
       const expected = schema();
       expect(expected.size, `${name} in the schema`).toBeGreaterThan(0);
       expect([...list].sort()).toEqual([...expected].sort());
+    });
+  }
+});
+
+// The guards above hold each list to the schema; the rows below hold each use
+// site to its list, so a decision that stops consulting its list (a literal, or
+// a filter in front of a table) fails here.
+const SKILL_SOURCE = "01900000-0000-7000-8000-0000000000aa";
+const CONTENT_SAMPLES: Record<string, Array<Record<string, unknown>>> = {
+  text: [{ type: "text", text: "t" }],
+  image: IMAGE_SOURCES.map(source => ({ type: "image", media_type: "image/png", source,
+    ...(source === "inline" ? { data: "AA==" } : source === "blob" ? { blob_id: "blob-1" } : {}) })),
+  video: VIDEO_SOURCES.map(source => ({ type: "video", media_type: "video/mp4", duration_ms: 1, source,
+    ...(source === "inline" ? { data: "AA==" } : source === "uri" ? { uri: "https://example.invalid/v" } : {}) })),
+  structured: [{ type: "structured", data: { any: true } }],
+  skill_context: [{ type: "skill_context", text: "t",
+    skill_key: { source_uuid: SKILL_SOURCE, skill_name: "a-skill" } }],
+};
+const STATUS_SAMPLES: Record<string, Record<string, unknown>> = {
+  boundary_applied: { kind: "boundary_applied", base_changed: true, visible_changed: false, revision: 1 },
+  deferred_catalog_delta: { kind: "deferred_catalog_delta", added_hidden_count: 0,
+    removed_hidden_count: 0, pending_source_count: 0 },
+  warning_failed_closed: { kind: "warning_failed_closed", error: "e" },
+  external_tool_delta: { kind: "external_tool_delta", phase: "applied" },
+};
+
+const comms = (extra: Record<string, unknown> = {}) =>
+  ({ type: "comms", kind: "message", direction: "incoming", ...extra });
+const externalEvent = (extra: Record<string, unknown> = {}) =>
+  ({ type: "external_event", source: "s", event_type: "e", ...extra });
+const toolConfig = (payload: Record<string, unknown> = {}) => ({
+  type: "tool_config",
+  payload: { operation: "add", target: "tool", settled: true, status_info: STATUS_SAMPLES.warning_failed_closed,
+    ...payload },
+});
+
+/** Whether a snapshot holding one notice of `kind` with `blocks` is projected. */
+function projected(blocks: Array<Record<string, unknown>>, kind = "generic"): boolean {
+  const notice = { ...genericNotice(INPUT_A, "sample"), kind, blocks };
+  return noticeKinds(reconcileRuntimeAppendFrames([snapshot([notice])])).length === 1;
+}
+
+describe("every value of every list is accepted where the projection decides by it", () => {
+  test("the samples cover exactly the tables' tags", () => {
+    expect(Object.keys(CONTENT_SAMPLES).sort()).toEqual([...CONTENT_BLOCK_TYPES].sort());
+    expect(Object.keys(STATUS_SAMPLES).sort()).toEqual([...TOOL_CONFIG_STATUS_KINDS].sort());
+  });
+
+  const cases: Array<[string, Array<Record<string, unknown>>, string?]> = [
+    ...SYSTEM_NOTICE_KINDS.map(kind => [`kind ${kind}`, [], kind] as [string, never[], string]),
+    ...SYSTEM_NOTICE_DIRECTIONS.map(direction =>
+      [`comms direction ${direction}`, [comms({ direction })]] as [string, Array<Record<string, unknown>>]),
+    ...SENDER_CONTENT_TAINTS.map(sender_taint =>
+      [`comms sender_taint ${sender_taint}`, [comms({ sender_taint })]] as [string, Array<Record<string, unknown>>]),
+    ...BACKGROUND_JOB_TERMINAL_STATUSES.map(status =>
+      [`background_job status ${status}`, [{ type: "background_job", job_id: "job", status }]] as
+        [string, Array<Record<string, unknown>>]),
+    ...TOOL_CONFIG_CHANGE_OPERATIONS.flatMap(operation => [
+      [`tool_config operation ${operation}`, [toolConfig({ operation })]],
+      [`mcp operation ${operation}`, [{ type: "mcp", operation }]],
+    ] as Array<[string, Array<Record<string, unknown>>]>),
+    ...EXTERNAL_TOOL_DELTA_PHASES.flatMap(phase => [
+      [`mcp phase ${phase}`, [{ type: "mcp", phase }]],
+      [`external_tool_delta phase ${phase}`,
+        [toolConfig({ status_info: { kind: "external_tool_delta", phase } })]],
+    ] as Array<[string, Array<Record<string, unknown>>]>),
+    ...TOOL_CONFIG_CHANGE_DOMAINS.map(domain =>
+      [`tool_config domain ${domain}`, [toolConfig({ domain })]] as [string, Array<Record<string, unknown>>]),
+    ...TOOL_CONFIG_STATUS_KINDS.map(kind =>
+      [`tool_config status ${kind}`, [toolConfig({ status_info: STATUS_SAMPLES[kind] })]] as
+        [string, Array<Record<string, unknown>>]),
+    ...Object.values(CONTENT_SAMPLES).flat().map(block =>
+      [`comms content ${block.type}${block.source ? `[${block.source}]` : ""}`, [comms({ content: [block] })]] as
+        [string, Array<Record<string, unknown>>]),
+    ...Object.values(CONTENT_SAMPLES).flat().map(block =>
+      [`external_event content ${block.type}${block.source ? `[${block.source}]` : ""}`,
+        [externalEvent({ content: [block] })]] as [string, Array<Record<string, unknown>>]),
+  ];
+  for (const [name, blocks, kind] of cases) {
+    test(name, () => expect(projected(blocks, kind)).toBe(true));
+  }
+});
+
+describe("one refused element refuses its whole list", () => {
+  // Each list is tried with the refused element last and first, so a check of
+  // one end of the list alone cannot pass for a check of every element.
+  const refused = { type: "image", media_type: "image/png", source: "inline" };
+  const refusedBlock = { type: "background_job", job_id: "job", status: "not_a_status" };
+  test("a comms content list", () => {
+    expect(projected([comms({ content: [CONTENT_SAMPLES.text[0], refused] })]), "refused last").toBe(false);
+    expect(projected([comms({ content: [refused, CONTENT_SAMPLES.text[0]] })]), "refused first").toBe(false);
+  });
+  test("an external event's content list", () => {
+    expect(projected([externalEvent({ content: [CONTENT_SAMPLES.text[0], refused] })]), "refused last").toBe(false);
+    expect(projected([externalEvent({ content: [refused, CONTENT_SAMPLES.text[0]] })]), "refused first").toBe(false);
+  });
+  test("a notice's block list", () => {
+    expect(projected([comms(), refusedBlock]), "refused last").toBe(false);
+    expect(projected([refusedBlock, comms()]), "refused first").toBe(false);
+  });
+});
+
+describe("what the wire schema admits is projected", () => {
+  // The wire schema's content lists carry no minItems and an inline source's
+  // data no minLength: an empty list and empty inline data are valid values.
+  test("an empty content list", () => {
+    expect(projected([comms({ content: [] })]), "comms").toBe(true);
+    expect(projected([externalEvent({ content: [] })]), "external event").toBe(true);
+  });
+  test("inline media with empty data", () => {
+    const image = { ...CONTENT_SAMPLES.image.find(block => block.source === "inline")!, data: "" };
+    const video = { ...CONTENT_SAMPLES.video.find(block => block.source === "inline")!, data: "" };
+    expect(projected([comms({ content: [image] })]), "image").toBe(true);
+    expect(projected([comms({ content: [video] })]), "video").toBe(true);
+  });
+});
+
+describe("a tag is an own key of its table, never an inherited name", () => {
+  for (const inherited of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    test(inherited, () => {
+      expect(projected([comms({ content: [{ type: inherited, text: "t" }] })]), "content type").toBe(false);
+      expect(projected([comms({ content: [{ ...CONTENT_SAMPLES.image[0], source: inherited }] })]),
+        "image source").toBe(false);
+      expect(projected([comms({ content: [{ ...CONTENT_SAMPLES.video[0], source: inherited }] })]),
+        "video source").toBe(false);
+      expect(projected([toolConfig({ status_info: { kind: inherited, error: "e" } })]), "status kind").toBe(false);
+      expect(projected([externalEvent({ content: [{ type: inherited, text: "t" }] })]),
+        "external event content type").toBe(false);
     });
   }
 });

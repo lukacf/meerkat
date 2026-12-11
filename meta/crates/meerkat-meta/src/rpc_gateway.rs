@@ -135,6 +135,15 @@ struct GatewayRuntimeOptions {
     /// console log keeps the frames retention removes. Absent, or an object
     /// without `retention_ms`, the log keeps every frame.
     console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
+    /// `runtime_options.console_allowed_origins`: the origins of other
+    /// gateways' Console pages that may read this gateway's Console routes
+    /// ([`crate::console_listed_gateways`]). Absent, `null` or empty, the
+    /// gateway answers no origin but its own page's.
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    /// The `[[gateways]]` tables of the file `runtime_options.console_config_path`
+    /// names: the other gateways this gateway's Console page reads. A file
+    /// without one, and no file, list none.
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -549,6 +558,8 @@ impl Default for GatewayRuntimeOptions {
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
             console_log_retention: None,
+            console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins::none(),
+            console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways::none(),
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -790,19 +801,21 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first six are top-level init params on `meta_gateway`, and the member
+/// first seven are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
-/// with the default config (or its members to the default binding, or its
-/// console log to no retention) in silence: the same refuse-only rule
-/// `meta_gateway` applies to a `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 8] = [
+/// with the default config (or its members to the default binding, its
+/// console log to no retention, or its console to no listed origin) in
+/// silence: the same refuse-only rule `meta_gateway` applies to a
+/// `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 9] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
     "meerkat_config_path",
     "provider_credentials_root",
     "console_log",
+    "console_allowed_origins",
     "native_realm",
     "member_auth_binding",
 ];
@@ -12271,6 +12284,7 @@ fn parse_gateway_runtime_options(
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
         "console_log",
+        "console_allowed_origins",
         "demo_llm",
         "member_comms_address",
         "contacts_toml",
@@ -12470,6 +12484,12 @@ fn parse_gateway_runtime_options(
     {
         parsed.console_ui = load_console_ui_config_from_path_for_realm(path, None)
             .map_err(|err| format!("runtime_options.console_config_path is invalid: {err}"))?;
+        // The same file's `[[gateways]]` tables: the other gateways this
+        // gateway's Console page reads. A list outside its form refuses the
+        // launch, as an invalid console configuration does.
+        parsed.console_listed_gateways =
+            crate::console_listed_gateways::ConsoleListedGateways::from_console_config_path(path)
+                .map_err(|err| format!("runtime_options.console_config_path is invalid: {err}"))?;
         parsed.named_config_files.push(PathBuf::from(path));
     }
     // The decision ingresses a declared host channel attests people
@@ -12552,6 +12572,14 @@ fn parse_gateway_runtime_options(
                 value,
                 "runtime_options.console_log",
             )?;
+    }
+    // The origins of other gateways' Console pages that may read this
+    // gateway's Console routes; absent, null or empty lists none. A value
+    // outside the form of an origin refuses the launch.
+    if let Some(value) = runtime_options.get("console_allowed_origins") {
+        parsed.console_allowed_origins =
+            crate::console_listed_gateways::ConsoleAllowedOrigins::from_json(Some(value))
+                .map_err(|error| format!("runtime_options.console_allowed_origins: {error}"))?;
     }
     if let Some(value) = runtime_options.get("console_fetch_timeout_ms") {
         if !value.is_null() {
@@ -22253,6 +22281,20 @@ external_addressable = true
             .validate_mcp_apps_sandbox(Some(origin))
             .map_err(|error| fail_init(&request_id, -32602, error.to_string()))?;
     }
+    // The gateways the console file lists are the other gateways this
+    // gateway's Console page reads. A list that names this gateway itself
+    // (a loopback name with the listener's port, the address it is bound
+    // to, or its public base URL) refuses the launch.
+    gateway_options.console_listed_gateways =
+        std::mem::take(&mut gateway_options.console_listed_gateways)
+            .refusing_own_origin(http_binding.local_addr(), http_public_base_url.as_deref())
+            .map_err(|error| {
+                fail_init(
+                    &request_id,
+                    -32602,
+                    format!("runtime_options.console_config_path is invalid: {error}"),
+                )
+            })?;
     // Provider-annotated profiles pass meerkat's init rule whatever their
     // model string says; say so once per such profile, with the hint, so a
     // dated id does not first appear as a failed LLM call.
@@ -24045,7 +24087,12 @@ external_addressable = true
         timeout,
         gateway_options.runtime_options.clone(),
         persistent_metadata,
-    );
+    )
+    // The origins of other gateways' Console pages that this gateway
+    // answers, and the other gateways its own Console page reads: the
+    // runtime holds both from its bootstrap on.
+    .with_console_allowed_origins(std::mem::take(&mut gateway_options.console_allowed_origins))
+    .with_console_listed_gateways(std::mem::take(&mut gateway_options.console_listed_gateways));
     resources.bootstrapped = Some(
         match await_gateway_bootstrap_on_driver(crate::boxed_future::boxed(|| {
             crate::gateway_composition::GatewayComposition::prepare(
@@ -29823,6 +29870,10 @@ mod host_app_routes_tests {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_log_option_tests.rs"]
 mod gateway_console_log_option_tests;
+
+#[cfg(test)]
+#[path = "gateway_console_allowed_origins_option_tests.rs"]
+mod gateway_console_allowed_origins_option_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

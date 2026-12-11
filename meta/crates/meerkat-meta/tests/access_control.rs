@@ -9494,6 +9494,464 @@ mod streams_follow_the_committed_policy {
         let _ = runtime.mob_handle().stop().await;
     }
 
+    /// The Console page of another gateway reads this one. A launch that
+    /// lists that page's origin (`console_allowed_origins`) answers the
+    /// page's requests as it answers its own page's, each as the person the
+    /// request's credential names at this gateway, with the headers that
+    /// let the page read the answer. The origin decides whether the page
+    /// may read an answer; the person's grants decide what the answer
+    /// holds. While access control is off the page is refused before a
+    /// route runs, and a stream it opened ends.
+    mod from_a_listed_origin {
+        use super::*;
+        use meerkat_meta::gateway_composition::{
+            BootstrappedGateway, GatewayCompatibilityProfile, GatewayComposition,
+            GatewayRuntimeBootstrapPlan,
+        };
+        use meerkat_meta::{ConsoleAllowedOrigins, ConsoleListedGateways, ListedGateway};
+
+        /// The origin of the other gateway's Console page.
+        const LISTED: &str = "https://console.example.com";
+        const ALICE: &str = "alice@example.test";
+        const CAROL: &str = "carol@example.test";
+
+        /// Alice may view `router` and Carol `delivery`; neither may more.
+        fn two_readers() -> AccessController {
+            let readers_of = |agent: &str, person: &str| {
+                (
+                    format!("{agent}-readers"),
+                    AccessGroup {
+                        description: None,
+                        members: vec![person.to_string()],
+                    },
+                )
+            };
+            let view_of = |agent: &str| AccessRule {
+                id: format!("{agent}-readers-view-{agent}"),
+                groups: vec![format!("{agent}-readers")],
+                actions: vec!["agent.view".to_string()],
+                agents: vec![agent.to_string()],
+                ..AccessRule::default()
+            };
+            AccessController::new(AccessControlConfig {
+                enabled: true,
+                admins: vec![ROOT.to_string()],
+                groups: BTreeMap::from([
+                    readers_of("router", ALICE),
+                    readers_of("delivery", CAROL),
+                ]),
+                rules: vec![view_of("router"), view_of("delivery")],
+                ..AccessControlConfig::default()
+            })
+            .expect("controller")
+        }
+
+        /// The gateway the fixture's host lists for its own Console page.
+        fn listed_gateways() -> ConsoleListedGateways {
+            ConsoleListedGateways::new([ListedGateway::new(
+                "west",
+                "West region",
+                "https://west.example.com",
+            )
+            .expect("a listed gateway")])
+            .expect("a list of one gateway")
+        }
+
+        /// The reference app of a gateway whose launch lists `LISTED` and
+        /// one other gateway, bootstrapped as the stock gateways bootstrap
+        /// theirs, under `controller` or with no access controller at all,
+        /// on a Console that requires sign-in. Its members are `router` and
+        /// `delivery`.
+        async fn listing_gateway(
+            controller: Option<&AccessController>,
+        ) -> (
+            tempfile::TempDir,
+            GatewayComposition<BootstrappedGateway>,
+            axum::Router,
+        ) {
+            let temp_dir = tempfile::tempdir().expect("temp dir");
+            let session_path = temp_dir.path().join("sessions");
+            std::fs::create_dir_all(&session_path).expect("session path");
+            let factory = AgentFactory::new(&session_path).comms(true);
+            let session_service = Arc::new(build_ephemeral_service(factory, Config::default(), 16));
+            // A mob id of its own for each runtime: rows that run together
+            // must not share a supervisor route.
+            static NEXT_MOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let definition = MobDefinition::from_toml(&format!(
+                "[mob]\nid = \"listed-origin-mob-{}\"\n\n[profiles.lead]\nmodel = \"gpt-5.5\"\n\
+                 external_addressable = true\n\n[profiles.lead.tools]\ncomms = true\n",
+                NEXT_MOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))
+            .expect("definition");
+            let mob_spec =
+                MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
+                    .with_options(MobBootstrapOptions {
+                        allow_ephemeral_sessions: true,
+                        notify_orchestrator_on_resume: true,
+                        default_llm_client: Some(Arc::new(TestClient::default())),
+                    });
+            let module_config = MetaConfig {
+                modules: vec![],
+                discovery: DiscoverySpec {
+                    namespace: "listed-origin".to_string(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            };
+            let plan = GatewayRuntimeBootstrapPlan::console_http(
+                mob_spec,
+                module_config,
+                Duration::from_secs(2),
+            )
+            .with_console_allowed_origins(
+                ConsoleAllowedOrigins::parse([LISTED]).expect("a listed origin"),
+            )
+            .with_console_listed_gateways(listed_gateways());
+            let mut gateway =
+                GatewayComposition::prepare(GatewayCompatibilityProfile::ConsoleHttp, plan)
+                    .bootstrap()
+                    .await
+                    .expect("gateway bootstrap");
+            if let Some(controller) = controller {
+                gateway
+                    .runtime_mut()
+                    .set_access_controller(controller.clone());
+            }
+            for member in ["router", "delivery"] {
+                spawn_member(gateway.runtime(), member).await;
+            }
+            let app = gateway
+                .runtime()
+                .build_reference_app_router(decision_state(true));
+            (temp_dir, gateway, app)
+        }
+
+        /// A bearer token for `subject` signed with the fixture's key in
+        /// the name of `issuer`.
+        fn bearer_of_issuer(issuer: &str, subject: &str) -> String {
+            let mut jwt_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+            jwt_header.kid = Some("kid-current".to_string());
+            let token = jsonwebtoken::encode(
+                &jwt_header,
+                &json!({
+                    "iss": issuer,
+                    "aud": "meerkat-console",
+                    "sub": subject,
+                    "email": subject,
+                    "provider": "google_oauth",
+                    "exp": chrono::Utc::now().timestamp() + 300,
+                }),
+                &jsonwebtoken::EncodingKey::from_secret(b"phase7-trusted-current-secret"),
+            )
+            .expect("signed fixture token");
+            format!("Bearer {token}")
+        }
+
+        /// The answer to a request the listed page makes, with this
+        /// `Authorization` header value or with no credential, and with
+        /// `body` as its JSON body when one is given.
+        async fn from_the_listed_page(
+            app: &axum::Router,
+            method: &str,
+            uri: &str,
+            authorization: Option<&str>,
+            body: Option<Value>,
+        ) -> axum::response::Response {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::ORIGIN, LISTED);
+            if let Some(authorization) = authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let body = match body {
+                Some(body) => {
+                    request = request.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            app.clone()
+                .oneshot(request.body(body).expect("request"))
+                .await
+                .expect("response")
+        }
+
+        /// The headers that let the listed page read `response`: the origin
+        /// by name, credentials allowed, and `Vary` naming `Origin`.
+        fn assert_readable_by_the_listed_page(response: &axum::response::Response, what: &str) {
+            let text = |name: header::HeaderName| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+            };
+            assert_eq!(
+                (
+                    text(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                    text(header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+                ),
+                (Some(LISTED), Some("true")),
+                "{what}"
+            );
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .any(|value| value.as_bytes() == b"Origin"),
+                "{what}: {:?}",
+                response.headers()
+            );
+        }
+
+        async fn json_of(response: axum::response::Response) -> Value {
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            serde_json::from_slice(&body).expect("a JSON body")
+        }
+
+        /// The refusal the listed page is answered while access control is
+        /// off, which the page may read.
+        async fn assert_remote_reach_refused(response: axum::response::Response, what: &str) {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+            assert_readable_by_the_listed_page(&response, what);
+            let refusal = json_of(response).await;
+            assert_eq!(
+                (refusal["error"].as_str(), refusal["reason"].as_str()),
+                (Some("remote_reach_refused"), Some("access_control_off")),
+                "{what}: {refusal:#}"
+            );
+        }
+
+        /// `person`'s stream at `uri`, opened by the listed page.
+        async fn open_from_the_listed_page(
+            app: &axum::Router,
+            uri: &str,
+            person: &str,
+        ) -> SseReader {
+            let response = from_the_listed_page(app, "GET", uri, Some(&bearer(person)), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_readable_by_the_listed_page(&response, uri);
+            SseReader {
+                uri: uri.to_string(),
+                body: response.into_body().into_data_stream(),
+                buffered: String::new(),
+            }
+        }
+
+        /// Two people with different grants read the experience and the
+        /// timeline stream from the listed page, and each is served exactly
+        /// their own rows: the request is the request of the person signed
+        /// in at this gateway. Both read the same list of gateways, which
+        /// is the host's. A token of another issuer signs nobody in.
+        #[tokio::test]
+        async fn two_people_read_their_own_rows_from_a_listed_page() {
+            let controller = two_readers();
+            let (_temp_dir, gateway, app) = listing_gateway(Some(&controller)).await;
+
+            for (person, row) in [(ALICE, "router"), (CAROL, "delivery")] {
+                let response = from_the_listed_page(
+                    &app,
+                    "GET",
+                    "/console/experience",
+                    Some(&bearer(person)),
+                    None,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{person}");
+                assert_readable_by_the_listed_page(&response, person);
+                let experience = json_of(response).await;
+                assert_eq!(sidebar_identities(&experience), [row], "{person}");
+                assert_eq!(
+                    experience["gateways"],
+                    json!([{
+                        "id": "west",
+                        "name": "West region",
+                        "base_url": "https://west.example.com",
+                    }]),
+                    "{person}"
+                );
+            }
+
+            let mut alice =
+                open_from_the_listed_page(&app, "/console/timeline/stream", ALICE).await;
+            let mut carol =
+                open_from_the_listed_page(&app, "/console/timeline/stream", CAROL).await;
+            admin_send(&app, "router", "for-router").await;
+            admin_send(&app, "delivery", "for-delivery").await;
+            for (reader, person, own, other) in [
+                (&mut alice, ALICE, "router", "delivery"),
+                (&mut carol, CAROL, "delivery", "router"),
+            ] {
+                let mut read = reader
+                    .until(
+                        "the frame of the agent its person may view",
+                        frame_with(own, &format!("for-{own}")),
+                    )
+                    .await;
+                read.extend(reader.quiet_window().await);
+                let sent = sent_for(&read, other, SseEvent::frame_identity);
+                assert!(
+                    sent.is_empty(),
+                    "{person} was sent frames of {other}: {sent:#?}"
+                );
+            }
+
+            let stranger = bearer_of_issuer("https://other-issuer.example.test", ALICE);
+            for uri in ["/console/experience", "/console/timeline/stream"] {
+                let response = from_the_listed_page(&app, "GET", uri, Some(&stranger), None).await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+                assert_readable_by_the_listed_page(&response, uri);
+            }
+            let _ = gateway.runtime().mob_handle().stop().await;
+        }
+
+        /// A stream the listed page opened ends when access control is
+        /// switched off, without a frame decided after the switch, and the
+        /// page's next request is refused. The gateway's own page, which is
+        /// no listed origin, keeps its stream. Once access control is back
+        /// on the listed page is answered again.
+        #[tokio::test]
+        async fn a_listed_pages_stream_ends_when_access_control_is_switched_off() {
+            let controller = two_readers();
+            let (_temp_dir, gateway, app) = listing_gateway(Some(&controller)).await;
+            let alice = bearer(ALICE);
+            let mut listed =
+                open_from_the_listed_page(&app, "/console/timeline/stream", ALICE).await;
+            let mut own =
+                SseReader::open_with(&app, "/console/timeline/stream", Some(&alice)).await;
+
+            admin_send(&app, "router", "before-the-switch").await;
+            for reader in [&mut listed, &mut own] {
+                reader
+                    .until(
+                        "router's frame before the switch",
+                        frame_with("router", "before-the-switch"),
+                    )
+                    .await;
+            }
+
+            controller
+                .set_enabled(false)
+                .expect("access control is switched off");
+            admin_send(&app, "router", "after-the-switch").await;
+            let read = listed.until_end().await;
+            let sent: Vec<&str> = read
+                .iter()
+                .filter(|event| event.data.contains("after-the-switch"))
+                .map(|event| event.data.as_str())
+                .collect();
+            assert!(
+                sent.is_empty(),
+                "the listed page was sent frames after the switch: {sent:#?}"
+            );
+            own.until(
+                "router's frame after the switch",
+                frame_with("router", "after-the-switch"),
+            )
+            .await;
+
+            for uri in ["/console/experience", "/console/timeline/stream"] {
+                assert_remote_reach_refused(
+                    from_the_listed_page(&app, "GET", uri, Some(&alice), None).await,
+                    uri,
+                )
+                .await;
+            }
+
+            controller
+                .set_enabled(true)
+                .expect("access control is switched on");
+            let response =
+                from_the_listed_page(&app, "GET", "/console/experience", Some(&alice), None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_readable_by_the_listed_page(&response, "access control back on");
+            let _ = gateway.runtime().mob_handle().stop().await;
+        }
+
+        /// A gateway with no access controller refuses the listed page,
+        /// signed in or not, before a route runs: a send the page makes is
+        /// not taken up. The gateway's own page is served as before, and
+        /// the listed page's preflight is still answered.
+        #[tokio::test]
+        async fn a_gateway_without_access_control_refuses_the_listed_page() {
+            let (_temp_dir, gateway, app) = listing_gateway(None).await;
+            let root = bearer(ROOT);
+            let mut witness =
+                SseReader::open_with(&app, "/console/timeline/stream", Some(&root)).await;
+
+            let send = json!({
+                "jsonrpc": "2.0",
+                "id": "test",
+                "method": "meta/console/send",
+                "params": {
+                    "identity": "router",
+                    "content": "from-the-listed-page",
+                    "origin": "test",
+                    "idempotency_key": "from-the-listed-page",
+                },
+            });
+            for authorization in [None, Some(root.as_str())] {
+                assert_remote_reach_refused(
+                    from_the_listed_page(
+                        &app,
+                        "POST",
+                        "/console/rpc",
+                        authorization,
+                        Some(send.clone()),
+                    )
+                    .await,
+                    "a send from the listed page",
+                )
+                .await;
+            }
+
+            // The gateway's own page sends next. Had the refused send been
+            // taken up, its frame would stand before this one.
+            admin_send(&app, "router", "from-the-own-page").await;
+            let read = witness
+                .until(
+                    "the frame of the own page's send",
+                    frame_with("router", "from-the-own-page"),
+                )
+                .await;
+            let taken_up: Vec<&str> = read
+                .iter()
+                .filter(|event| event.data.contains("from-the-listed-page"))
+                .map(|event| event.data.as_str())
+                .collect();
+            assert!(
+                taken_up.is_empty(),
+                "the refused send was taken up: {taken_up:#?}"
+            );
+
+            let preflight = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/console/rpc")
+                        .header(header::ORIGIN, LISTED)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .body(Body::empty())
+                        .expect("preflight"),
+                )
+                .await
+                .expect("preflight answer");
+            assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|value| value.to_str().ok()),
+                Some(LISTED)
+            );
+            let _ = gateway.runtime().mob_handle().stop().await;
+        }
+    }
+
     /// Open streams end once the Console's verifier no longer accepts the
     /// token their caller opened them with: the moment a request with that
     /// token is refused. They end without a frame, with or without an access

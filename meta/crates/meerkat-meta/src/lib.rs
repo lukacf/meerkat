@@ -57,6 +57,7 @@ pub mod console_auth_config;
 pub mod console_config;
 pub mod console_contracts;
 pub mod console_governed_ingress;
+pub mod console_listed_gateways;
 pub(crate) mod console_member_ref;
 pub(crate) mod console_mob_listing;
 // Person-addressed delivery has no caller in this crate yet: outside tests
@@ -256,6 +257,10 @@ pub use console_config::{
 };
 pub use console_contracts::{
     ConsoleIdentityEventEnvelope, ConsoleInteractionRejectedError, ReplayUnavailableError,
+};
+pub use console_listed_gateways::{
+    ConsoleAllowedOrigins, ConsoleListedGateways, ConsoleListedGatewaysError, ConsoleOriginError,
+    ListedGateway,
 };
 pub use decisions::{
     AuthPolicy, AuthProvider, BigQueryNaming, ConsoleAccessRequest, ConsolePolicy,

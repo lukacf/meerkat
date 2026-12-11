@@ -197,6 +197,17 @@ pub struct ConsoleJsonState {
     /// dismisses, each caller its own. `None` on a router built without a
     /// runtime, or over a metadata store that keeps no realm documents.
     pub(crate) console_attention: Option<Arc<crate::console_replies::ConsoleAttention>>,
+    /// The origins of other gateways' Console pages that this console
+    /// answers cross-origin (`console_allowed_origins`,
+    /// [`crate::console_listed_gateways`]). Empty unless the launch lists
+    /// origins, and then every route answers as it did before the list
+    /// existed.
+    pub(crate) allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    /// The gateways the host lists for its Console page, which the
+    /// experience document carries as `gateways`. Empty unless the console
+    /// configuration file lists gateways, and then the document carries no
+    /// such key.
+    pub(crate) listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
 }
 
 #[derive(Debug, Clone)]
@@ -765,6 +776,8 @@ pub fn console_json_router(decisions: RuntimeDecisionState) -> Router {
         durable_decisions: Default::default(),
         console_audit: None,
         console_attention: None,
+        allowed_origins: Default::default(),
+        listed_gateways: Default::default(),
     })
 }
 
@@ -812,6 +825,8 @@ pub fn console_json_router_with_aggregator_and_access(
         durable_decisions: Default::default(),
         console_audit: None,
         console_attention: None,
+        allowed_origins: Default::default(),
+        listed_gateways: Default::default(),
     })
 }
 
@@ -879,6 +894,8 @@ pub(crate) fn console_json_router_with_runtime_and_events(
         Default::default(),
         None,
         None,
+        Default::default(),
+        Default::default(),
     )
 }
 
@@ -909,6 +926,8 @@ pub(crate) fn console_json_router_with_runtime_events_and_policy(
     durable_decisions: crate::durable_decisions::RuntimeDecisions,
     console_audit: Option<Arc<crate::console_audit::ConsoleAuditLog>>,
     console_attention: Option<Arc<crate::console_replies::ConsoleAttention>>,
+    allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
 ) -> Router {
     let console_aggregator = shared_aggregator.or_else(|| {
         console_events.clone().map(|events| {
@@ -973,6 +992,8 @@ pub(crate) fn console_json_router_with_runtime_events_and_policy(
         durable_decisions,
         console_audit,
         console_attention,
+        allowed_origins,
+        listed_gateways,
     })
 }
 
@@ -2379,6 +2400,16 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES)),
         )
         .route("/blobs/{blob_id}", get(blob_get_handler));
+    // Every route above is a surface of the Console contract: each answers
+    // the origins the launch lists (`console_allowed_origins`) as
+    // `crate::console_listed_gateways` says. With no listed origin nothing
+    // is layered, and every route answers as it did before the list
+    // existed.
+    let router = crate::console_listed_gateways::answering_listed_origins(
+        router,
+        &state.allowed_origins,
+        state.access.as_ref(),
+    );
     let open = crate::gateway_composition::ConsoleAuthPosture::of(&state.decisions)
         == crate::gateway_composition::ConsoleAuthPosture::Open;
     served_hosts_only(router.with_state(state), open)
@@ -2472,6 +2503,9 @@ async fn console_json_answer(
     // audience decides the experience's rows, and its principal names the
     // experience's storage scope.
     let caller = console_request_auth_context(&state, &headers, &uri);
+    // The host's list of gateways is the host's, whichever mob the document
+    // is of: it is taken here, before the state becomes a mob's.
+    let listed_gateways = state.listed_gateways.clone();
     // The experience is a read over the host's values: its request may
     // select every mob its caller may address, and is then answered the
     // launch mob's document with what the host serves beside it
@@ -2523,6 +2557,12 @@ async fn console_json_answer(
             caller.as_ref(),
         )
         .await;
+    }
+    // The other gateways the host lists for its Console page, at the top of
+    // the experience document: the host's declaration, the same for every
+    // caller the route answers, and absent when the host lists none.
+    if status == StatusCode::OK && uri.path() == CONSOLE_EXPERIENCE_PATH {
+        listed_gateways.attach_to(&mut document);
     }
     (status, Json(document))
 }
@@ -8138,6 +8178,10 @@ mod console_schedule_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_shared_object_tests.rs"]
 mod console_shared_object_tests;
+
+#[cfg(test)]
+#[path = "console_listed_origin_tests.rs"]
+mod console_listed_origin_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
@@ -33505,6 +33549,8 @@ message = "review"
             durable_decisions: Default::default(),
             console_audit: None,
             console_attention: None,
+            allowed_origins: Default::default(),
+            listed_gateways: Default::default(),
         };
         let authenticate = |subject: &str| {
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
@@ -43076,6 +43122,8 @@ mod console_viewer_resolver_tests {
             durable_decisions: Default::default(),
             console_audit: None,
             console_attention: None,
+            allowed_origins: Default::default(),
+            listed_gateways: Default::default(),
         }
     }
 
@@ -43782,6 +43830,8 @@ mod console_human_admission_tests {
             durable_decisions: Default::default(),
             console_audit: None,
             console_attention: None,
+            allowed_origins: Default::default(),
+            listed_gateways: Default::default(),
         }
     }
 

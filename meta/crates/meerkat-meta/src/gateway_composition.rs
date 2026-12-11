@@ -228,6 +228,8 @@ pub struct GatewayRuntimeBootstrapPlan {
     timeout: Duration,
     runtime_options: RuntimeOptions,
     persistent_metadata: Arc<dyn PersistentMetadataStore>,
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
 }
 
 impl GatewayRuntimeBootstrapPlan {
@@ -243,7 +245,38 @@ impl GatewayRuntimeBootstrapPlan {
             timeout,
             runtime_options: RuntimeOptions::default(),
             persistent_metadata: Arc::new(InMemoryMetadataStore::new()),
+            console_allowed_origins: Default::default(),
+            console_listed_gateways: Default::default(),
         }
+    }
+
+    /// The plan with the origins of other gateways' Console pages that may
+    /// read the launch's Console routes: the launch option
+    /// `console_allowed_origins`
+    /// ([`crate::console_listed_gateways::ConsoleAllowedOrigins`]). The
+    /// console routers the bootstrapped runtime builds answer exactly these
+    /// origins cross-origin. A plan that lists none, the default, answers
+    /// every request as before.
+    pub fn with_console_allowed_origins(
+        mut self,
+        origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    ) -> Self {
+        self.console_allowed_origins = origins;
+        self
+    }
+
+    /// The plan with the other gateways the launch's Console page reads:
+    /// the `[[gateways]]` tables of its console configuration file
+    /// ([`crate::console_listed_gateways::ConsoleListedGateways`]). The
+    /// console routers the bootstrapped runtime builds serve the list as the
+    /// `gateways` key of the experience document. A plan that lists none,
+    /// the default, serves no such key.
+    pub fn with_console_listed_gateways(
+        mut self,
+        gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    ) -> Self {
+        self.console_listed_gateways = gateways;
+        self
     }
 
     /// The plan with the runtime's metadata kept in `persistent_metadata`
@@ -287,6 +320,8 @@ impl GatewayRuntimeBootstrapPlan {
             timeout,
             runtime_options,
             persistent_metadata,
+            console_allowed_origins: Default::default(),
+            console_listed_gateways: Default::default(),
         }
     }
 }
@@ -347,7 +382,7 @@ impl GatewayComposition<PreparedGateway> {
         self,
     ) -> Result<GatewayComposition<BootstrappedGateway>, UnifiedRuntimeBootstrapError> {
         let plan = self.state.plan;
-        let runtime = crate::boxed_future::boxed(|| {
+        let mut runtime = crate::boxed_future::boxed(|| {
             UnifiedRuntime::bootstrap_with_options(
                 plan.mob_spec,
                 plan.module_config,
@@ -358,6 +393,11 @@ impl GatewayComposition<PreparedGateway> {
             )
         })
         .await?;
+        // What the launch lists for its console: the origins its routes
+        // answer cross-origin and the other gateways its page reads. The
+        // runtime holds both from here on, before any console router is
+        // built.
+        runtime.keep_console_listings(plan.console_allowed_origins, plan.console_listed_gateways);
         // The stock gateways keep the gating owner's state in the realm's
         // metadata store across restarts, restored here, before anything
         // can evaluate a gating action.

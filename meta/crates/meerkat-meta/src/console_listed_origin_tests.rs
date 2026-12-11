@@ -1,0 +1,533 @@
+//! The Console's routes and the origins a launch lists
+//! (`console_allowed_origins`): every route answers the preflight of a
+//! listed origin, refuses a listed origin while access control is off, and
+//! answers it, readable by its page, while access control is on. Every
+//! other request is answered as a router that lists no origin answers it.
+//! The experience document carries the gateways the host lists.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::json;
+use tower::ServiceExt;
+
+use super::console_human_admission_tests::{BOB, state};
+use super::console_token_lapse_tests::{human_claims, now_seconds, token};
+use super::*;
+use crate::console_listed_gateways::{ConsoleAllowedOrigins, ConsoleListedGateways, ListedGateway};
+
+/// The origin of another gateway's Console page, which the rows list.
+const LISTED: &str = "https://console.example.com";
+/// An origin no row lists.
+const UNLISTED: &str = "https://other.example.com";
+/// The host the rows' requests name.
+const GATEWAY: &str = "gateway.example.com";
+
+/// Every route of the Console's router, with the method it serves.
+const DOORS: [(&str, &str); 15] = [
+    ("GET", "/console/gating/stream"),
+    ("GET", "/console/experience"),
+    ("GET", "/console/modules"),
+    ("GET", "/console/identities"),
+    ("GET", "/console/timeline"),
+    ("POST", "/console/mcp-apps/resolve"),
+    ("POST", "/console/mcp-apps/read-resource"),
+    ("POST", "/console/mcp-apps/call-tool"),
+    ("GET", "/console/timeline/stream"),
+    ("GET", "/console/identity/agent-a/stream"),
+    ("POST", "/console/send"),
+    ("POST", "/console/send/recover"),
+    ("POST", "/console/rpc"),
+    ("POST", "/console/rpc/multipart"),
+    ("GET", "/blobs/blob-1"),
+];
+
+/// An answer's status, its header lines in order of name, and its body.
+type Answer = (StatusCode, Vec<(String, String)>, String);
+
+/// A token of the Console human BOB, issued a minute ago.
+fn bob() -> String {
+    let mut claims = human_claims();
+    claims["iat"] = json!(now_seconds() - 60);
+    token(claims, Some(now_seconds() + 3600))
+}
+
+/// An access controller with access control on or off, BOB its
+/// administrator.
+fn access_control(enabled: bool) -> AccessController {
+    AccessController::new(crate::access::AccessControlConfig {
+        enabled,
+        admins: vec![BOB.to_string()],
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("an access configuration that names an administrator")
+}
+
+/// The Console's router of a launch that lists `LISTED`, under `access`.
+fn listing_router(access: Option<&AccessController>) -> Router {
+    console_json_router_with_state(ConsoleJsonState {
+        access: access.cloned(),
+        allowed_origins: ConsoleAllowedOrigins::parse([LISTED]).expect("a listed origin"),
+        ..state()
+    })
+}
+
+/// The Console's router of a launch that lists no origin, under `access`.
+fn plain_router(access: Option<&AccessController>) -> Router {
+    console_json_router_with_state(ConsoleJsonState {
+        access: access.cloned(),
+        ..state()
+    })
+}
+
+/// A request to the gateway, from `origin` and with `bearer` as its bearer
+/// token when they are given.
+fn request(
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    bearer: Option<&str>,
+) -> axum::http::request::Builder {
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, GATEWAY);
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    if let Some(bearer) = bearer {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    request
+}
+
+/// `request` with no body.
+fn bare(request: axum::http::request::Builder) -> axum::http::Request<axum::body::Body> {
+    request.body(axum::body::Body::empty()).expect("a request")
+}
+
+/// `request` as a call of `method` on a JSON-RPC route.
+fn rpc_call(
+    request: axum::http::request::Builder,
+    method: &str,
+) -> axum::http::Request<axum::body::Body> {
+    request
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({ "jsonrpc": "2.0", "id": "test", "method": method, "params": {} }).to_string(),
+        ))
+        .expect("a request")
+}
+
+/// The preflight a browser sends before `method` on `path` from `origin`.
+fn preflight(method: &str, path: &str, origin: &str) -> axum::http::Request<axum::body::Body> {
+    bare(
+        request("OPTIONS", path, Some(origin), None)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, method),
+    )
+}
+
+/// `router`'s answer to `request`. The deadline only bounds a broken run:
+/// no row asks for a stream that stays open.
+async fn answer(router: &Router, request: axum::http::Request<axum::body::Body>) -> Answer {
+    let response = router.clone().oneshot(request).await.expect("an answer");
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().expect("a text header").to_string(),
+            )
+        })
+        .collect();
+    headers.sort();
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        axum::body::to_bytes(response.into_body(), 1 << 20),
+    )
+    .await
+    .expect("the answer's body ends")
+    .expect("a body");
+    (
+        status,
+        headers,
+        String::from_utf8(body.to_vec()).expect("a text body"),
+    )
+}
+
+/// `router`'s answer to a call of `meta/access/status` from `origin` with
+/// `bearer` as its bearer token: a call its route serves with no runtime.
+async fn status_call(router: &Router, origin: Option<&str>, bearer: &str) -> Answer {
+    answer(
+        router,
+        rpc_call(
+            request("POST", "/console/rpc", origin, Some(bearer)),
+            "meta/access/status",
+        ),
+    )
+    .await
+}
+
+/// The status and the JSON document `router` answers a read of `path` with
+/// no `Origin`.
+async fn document(router: &Router, path: &str, bearer: Option<&str>) -> (StatusCode, Value) {
+    let (status, _, body) = answer(router, bare(request("GET", path, None, bearer))).await;
+    let document = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("{path}: a JSON document ({error}): {body}"));
+    (status, document)
+}
+
+fn line(name: &str, value: &str) -> (String, String) {
+    (name.to_string(), value.to_string())
+}
+
+/// The headers that let the listed page read an answer: the origin by name,
+/// never the wildcard, credentials allowed, and `Vary` naming `Origin`.
+fn assert_readable_by_the_listed_page(headers: &[(String, String)], what: &str) {
+    for readable in [
+        line("access-control-allow-origin", LISTED),
+        line("access-control-allow-credentials", "true"),
+        line("vary", "Origin"),
+    ] {
+        assert!(
+            headers.contains(&readable),
+            "{what}: {readable:?}: {headers:?}"
+        );
+    }
+    assert!(
+        headers.iter().all(|(_, value)| value != "*"),
+        "{what}: the wildcard is never sent: {headers:?}"
+    );
+}
+
+/// The refusal a listed origin is answered while access control is off:
+/// its three members and nothing else, readable by the listed page.
+fn assert_remote_reach_refused(answer: &Answer, what: &str) {
+    let (status, headers, body) = answer;
+    let refusal: Value = serde_json::from_str(body)
+        .unwrap_or_else(|error| panic!("{what}: a JSON refusal ({error}): {body}"));
+    assert_eq!(
+        (
+            *status,
+            refusal["error"].as_str(),
+            refusal["reason"].as_str(),
+            refusal["message"].is_string(),
+            refusal.as_object().map(serde_json::Map::len),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            Some("remote_reach_refused"),
+            Some("access_control_off"),
+            true,
+            Some(3),
+        ),
+        "{what}: {body}"
+    );
+    assert_readable_by_the_listed_page(headers, what);
+}
+
+/// Every route of the Console answers the preflight of a listed origin:
+/// 204, no body and exactly the six headers of the contract beside what the
+/// route answers every `OPTIONS` request with, whether the gateway has an
+/// access controller or none. The preflight of an origin that is not listed
+/// is answered as a router that lists no origin answers a preflight: the
+/// route serves no `OPTIONS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_console_door_answers_a_listed_origins_preflight() {
+    let enforcing = access_control(true);
+    for (access, setting) in [(None, "absent"), (Some(&enforcing), "on")] {
+        let listing = listing_router(access);
+        let plain = plain_router(access);
+        for (method, path) in DOORS {
+            let what = format!("access control {setting}: {method} {path}");
+            let unlisted = answer(&listing, preflight(method, path, UNLISTED)).await;
+            assert_eq!(
+                unlisted,
+                answer(&plain, preflight(method, path, LISTED)).await,
+                "{what}"
+            );
+            let (status, of_the_route, _) = unlisted;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
+            assert!(
+                of_the_route
+                    .iter()
+                    .all(|(name, _)| !name.starts_with("access-control-") && name != "vary"),
+                "{what}: {of_the_route:?}"
+            );
+
+            let mut headers = vec![
+                line("access-control-allow-credentials", "true"),
+                line(
+                    "access-control-allow-headers",
+                    "content-type, last-event-id",
+                ),
+                line("access-control-allow-methods", "GET, POST"),
+                line("access-control-allow-origin", LISTED),
+                line("access-control-max-age", "600"),
+                line(
+                    "vary",
+                    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+                ),
+            ];
+            headers.extend(of_the_route);
+            headers.sort();
+            assert_eq!(
+                answer(&listing, preflight(method, path, LISTED)).await,
+                (StatusCode::NO_CONTENT, headers, String::new()),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// While access control is off (no controller, or a disabled one) every
+/// route of the Console refuses a request from a listed origin with one
+/// answer, before the route runs: 403 `remote_reach_refused`, reason
+/// `access_control_off`, readable by the listed page. A signed-in caller is
+/// refused as one with no credential is, and the RPC routes answer this
+/// form too, not a JSON-RPC error. The same request with no `Origin` gets
+/// the route's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_console_door_refuses_a_listed_origin_while_access_control_is_off() {
+    let disabled = access_control(false);
+    let bob = bob();
+    for (access, setting) in [(None, "absent"), (Some(&disabled), "disabled")] {
+        let listing = listing_router(access);
+        for (method, path) in DOORS {
+            let what = format!("access control {setting}: {method} {path}");
+            let (_, _, of_the_route) =
+                answer(&listing, bare(request(method, path, None, None))).await;
+            assert!(
+                !of_the_route.contains("remote_reach_refused"),
+                "{what}: the route's own answer: {of_the_route}"
+            );
+            for bearer in [None, Some(bob.as_str())] {
+                assert_remote_reach_refused(
+                    &answer(&listing, bare(request(method, path, Some(LISTED), bearer))).await,
+                    &what,
+                );
+            }
+        }
+        // A call the route would serve, and a send it would take up.
+        for call in ["meta/access/status", "meta/console/send"] {
+            let what = format!("access control {setting}: {call}");
+            let refused = answer(
+                &listing,
+                rpc_call(
+                    request("POST", "/console/rpc", Some(LISTED), Some(&bob)),
+                    call,
+                ),
+            )
+            .await;
+            assert_remote_reach_refused(&refused, &what);
+            assert!(
+                !refused.2.contains("jsonrpc"),
+                "{what}: the refusal is no JSON-RPC answer: {}",
+                refused.2
+            );
+        }
+    }
+}
+
+/// While access control is on, a request from a listed origin is answered
+/// by its route as the caller its credential names: a signed-in person's
+/// read and RPC call are served, and a request with no credential gets the
+/// route's own 401. Each answer names the listed origin, never the
+/// wildcard, allows credentials and varies by `Origin`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
+    let access = access_control(true);
+    let listing = listing_router(Some(&access));
+    let bob = bob();
+
+    let (status, headers, body) = answer(
+        &listing,
+        bare(request(
+            "GET",
+            "/console/experience",
+            Some(LISTED),
+            Some(&bob),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_readable_by_the_listed_page(&headers, "the experience");
+    let experience: Value = serde_json::from_str(&body).expect("an experience document");
+    assert!(experience.is_object(), "{body}");
+
+    let (status, headers, body) = status_call(&listing, Some(LISTED), &bob).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_readable_by_the_listed_page(&headers, "the RPC call");
+    let answered: Value = serde_json::from_str(&body).expect("a JSON-RPC answer");
+    assert_eq!(
+        (
+            answered["result"]["enabled"].clone(),
+            answered["result"]["can_administer"].clone()
+        ),
+        (json!(true), json!(true)),
+        "the call is served as BOB, an administrator: {answered:#}"
+    );
+
+    // No credential: each route's own refusal, with the headers that let
+    // the listed page read it. An origin that is not listed is answered the
+    // same refusal with none of them.
+    assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
+        &listing,
+        |origin| bare(request("GET", "/console/experience", Some(origin), None)),
+        "GET /console/experience",
+    )
+    .await;
+    assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
+        &listing,
+        |origin| {
+            rpc_call(
+                request("POST", "/console/rpc", Some(origin), None),
+                "meta/access/status",
+            )
+        },
+        "POST /console/rpc",
+    )
+    .await;
+}
+
+/// A route's own refusal of a request that names no caller, asked from the
+/// listed origin and from one that is not listed: the same 401 and the same
+/// body, and the listed origin's answer carries the route's headers and the
+/// three that let its page read it, the other's none of the three.
+async fn assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
+    router: &Router,
+    unsigned: impl Fn(&str) -> axum::http::Request<axum::body::Body>,
+    what: &str,
+) {
+    let (status, headers, body) = answer(router, unsigned(LISTED)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {body}");
+    assert_readable_by_the_listed_page(&headers, what);
+
+    let (unlisted_status, of_the_route, unlisted_body) = answer(router, unsigned(UNLISTED)).await;
+    assert_eq!(
+        (unlisted_status, unlisted_body),
+        (status, body),
+        "{what}: an origin that is not listed"
+    );
+    let mut readable = of_the_route;
+    readable.extend([
+        line("access-control-allow-origin", LISTED),
+        line("access-control-allow-credentials", "true"),
+        line("vary", "Origin"),
+    ]);
+    readable.sort();
+    assert_eq!(headers, readable, "{what}");
+}
+
+/// Access control is read at each request: a listed origin that is refused
+/// while it is off is answered once it is switched on, and refused again at
+/// the first request after it is switched off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_access_control_decides_a_listed_origins_next_request() {
+    let access = access_control(false);
+    let listing = listing_router(Some(&access));
+    let bob = bob();
+
+    assert_remote_reach_refused(
+        &status_call(&listing, Some(LISTED), &bob).await,
+        "before access control is on",
+    );
+
+    access
+        .set_enabled(true)
+        .expect("access control is switched on");
+    let (status, headers, body) = status_call(&listing, Some(LISTED), &bob).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_readable_by_the_listed_page(&headers, "while access control is on");
+
+    access
+        .set_enabled(false)
+        .expect("access control is switched off");
+    assert_remote_reach_refused(
+        &status_call(&listing, Some(LISTED), &bob).await,
+        "after access control is switched off",
+    );
+}
+
+/// A request with no `Origin`, with the origin of the gateway's own page,
+/// with an origin that is not listed or with `null` is answered by every
+/// route as a router that lists no origin answers it: the same status, the
+/// same headers and the same body, whether access control is on or absent,
+/// with a credential or without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_of_no_listed_origin_is_answered_as_without_the_list() {
+    let enforcing = access_control(true);
+    let bob = bob();
+    let own = format!("https://{GATEWAY}");
+    let origins = [None, Some(own.as_str()), Some(UNLISTED), Some("null")];
+    for (access, setting) in [(None, "absent"), (Some(&enforcing), "on")] {
+        let listing = listing_router(access);
+        let plain = plain_router(access);
+        for origin in origins {
+            for (method, path) in DOORS {
+                let what = format!("access control {setting}: {origin:?}: {method} {path}");
+                let answered = answer(&listing, bare(request(method, path, origin, None))).await;
+                assert_eq!(
+                    answered,
+                    answer(&plain, bare(request(method, path, origin, None))).await,
+                    "{what}"
+                );
+                assert!(
+                    answered
+                        .1
+                        .iter()
+                        .all(|(name, _)| !name.starts_with("access-control-")),
+                    "{what}: {:?}",
+                    answered.1
+                );
+            }
+            // A signed-in call, which its route serves.
+            let what = format!("access control {setting}: {origin:?}: a signed-in call");
+            let answered = status_call(&listing, origin, &bob).await;
+            assert_eq!(answered.0, StatusCode::OK, "{what}: {}", answered.2);
+            assert_eq!(answered, status_call(&plain, origin, &bob).await, "{what}");
+        }
+    }
+}
+
+/// The experience document carries the gateways the host lists as its
+/// `gateways` key, in the host's order and with each base URL in its
+/// serialized form; a host that lists none serves no such key. The modules
+/// read and a refused read carry none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_experience_carries_the_gateways_the_host_lists() {
+    let listed = ConsoleListedGateways::new([
+        ListedGateway::new("west", "West region", "https://west.example.com").expect("a gateway"),
+        ListedGateway::new("lab-2", "Lab", "HTTP://127.0.0.1:9100").expect("a gateway"),
+    ])
+    .expect("a list of two gateways");
+    let listing = console_json_router_with_state(ConsoleJsonState {
+        listed_gateways: listed,
+        ..state()
+    });
+    let plain = console_json_router_with_state(state());
+    let bob = bob();
+
+    let (status, experience) = document(&listing, "/console/experience", Some(&bob)).await;
+    assert_eq!(status, StatusCode::OK, "{experience:#}");
+    assert_eq!(
+        experience["gateways"],
+        json!([
+            { "id": "west", "name": "West region", "base_url": "https://west.example.com" },
+            { "id": "lab-2", "name": "Lab", "base_url": "http://127.0.0.1:9100" },
+        ])
+    );
+
+    let (status, experience) = document(&plain, "/console/experience", Some(&bob)).await;
+    assert_eq!(status, StatusCode::OK, "{experience:#}");
+    assert_eq!(experience.get("gateways"), None, "a host that lists none");
+
+    let (status, modules) = document(&listing, "/console/modules", Some(&bob)).await;
+    assert_eq!(status, StatusCode::OK, "{modules:#}");
+    assert_eq!(modules.get("gateways"), None, "the modules read");
+
+    let (status, refused) = document(&listing, "/console/experience", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused:#}");
+    assert_eq!(refused.get("gateways"), None, "a refused read");
+}

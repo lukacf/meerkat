@@ -3857,6 +3857,308 @@ fn init_refusals_keep_their_code_and_text_at_each_stage() {
     assert_eq!(left, ["event_log.sqlite3", "meta-runtime.lock"]);
 }
 
+/// The answer of the gateway's listener at `base_url` to one request with
+/// the given method, path and header lines: its status code, its header
+/// lines in their order, each name in lower case and each value as it was
+/// sent, and its body. The two lines of the connection itself (`date` and
+/// `connection`) are left out: they say nothing of the route's answer.
+fn listener_answer(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (u16, Vec<String>, String) {
+    let authority = base_url
+        .strip_prefix("http://")
+        .unwrap_or_else(|| panic!("a plain http base url: {base_url}"))
+        .trim_end_matches('/');
+    let mut stream =
+        std::net::TcpStream::connect(authority).expect("connect to the gateway's listener");
+    stream
+        .set_read_timeout(Some(BACKSTOP))
+        .expect("set a read timeout");
+    let lines: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{lines}Connection: close\r\n\r\n"
+    )
+    .expect("write the request");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut answer).expect("read the answer");
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("an http answer with a head and a body: {answer}"));
+    let mut head_lines = head.lines();
+    let code = head_lines
+        .next()
+        .and_then(|status| status.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("an http status line: {head}"));
+    let header_lines = head_lines
+        .map(|line| match line.split_once(':') {
+            Some((name, value)) => format!("{}:{value}", name.to_ascii_lowercase()),
+            None => line.to_string(),
+        })
+        .filter(|line| !line.starts_with("date:") && !line.starts_with("connection:"))
+        .collect();
+    (code, header_lines, body.to_string())
+}
+
+/// `runtime_options.console_allowed_origins` at the gateway's own listener.
+/// A value outside the form of an origin refuses the launch at the option
+/// parse, with its reason. A launch that lists an origin answers that
+/// origin's preflight with the headers of the Console contract, and, with
+/// no access control configured, refuses that origin's request before the
+/// route runs (the route's own answer here is 401). A request with no
+/// `Origin` and one from an origin that is not listed are answered as a
+/// launch without the option answers them.
+#[test]
+fn a_launch_lists_the_origins_its_console_answers() {
+    const LISTED: &str = "https://console.example.com";
+    const EXPERIENCE: &str = "/console/experience";
+
+    // The option parse.
+    let mut gateway = Gateway::spawn();
+    gateway.init(json!({
+        "init_protocol": "accepted_then_settled",
+        "init_id": "init-origins",
+        "runtime_options": { "console_allowed_origins": ["https://console.example.com/"] },
+    }));
+    assert_eq!(
+        init_refusal(&mut gateway),
+        (
+            -32602,
+            "runtime_options.console_allowed_origins: `https://console.example.com/` carries a \
+             path; an origin ends after its host and port, without a trailing slash"
+                .to_string()
+        )
+    );
+    assert_eq!(gateway.wait_exit().code(), Some(1));
+
+    // A launch without the option: what its listener answers the three
+    // requests below is what a launch with the option answers the ones no
+    // listed origin sent.
+    let mut plain = Gateway::spawn();
+    plain.init(json!({}));
+    let response = plain.next("the legacy init response");
+    let plain_url = response["result"]["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the init result names the listener: {response}"))
+        .to_string();
+    let plain_read = listener_answer(&plain_url, "GET", EXPERIENCE, &[]);
+    let plain_listed = listener_answer(&plain_url, "GET", EXPERIENCE, &[("Origin", LISTED)]);
+    let plain_preflight = listener_answer(
+        &plain_url,
+        "OPTIONS",
+        EXPERIENCE,
+        &[("Origin", LISTED), ("Access-Control-Request-Method", "GET")],
+    );
+    assert_eq!(
+        plain_listed, plain_read,
+        "a launch that lists no origin answers an origin as it answers none"
+    );
+    assert_ne!(
+        plain_preflight.0, 204,
+        "a launch that lists no origin answers no preflight: {plain_preflight:?}"
+    );
+    shut_down(&mut plain);
+
+    // A launch that lists the origin.
+    let mut gateway = Gateway::spawn();
+    gateway.init(json!({
+        "runtime_options": { "console_allowed_origins": [LISTED] },
+    }));
+    let response = gateway.next("the legacy init response");
+    let base_url = response["result"]["http_base_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the init result names the listener: {response}"))
+        .to_string();
+
+    // The preflight of an origin that is not listed is answered as on the
+    // plain launch: the route serves no OPTIONS, and says which methods it
+    // serves.
+    let unlisted_preflight = listener_answer(
+        &base_url,
+        "OPTIONS",
+        EXPERIENCE,
+        &[
+            ("Origin", "https://other.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+    );
+    assert_eq!(
+        unlisted_preflight, plain_preflight,
+        "the preflight of an origin that is not listed is answered as before"
+    );
+
+    // The preflight of the listed origin: 204, no body, and exactly the six
+    // headers of the contract beside what the route answers every OPTIONS
+    // request with. The length line of an empty body is not compared: a 204
+    // carries none.
+    let without_length = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|line| !line.starts_with("content-length:"))
+            .collect()
+    };
+    let (code, headers, body) = listener_answer(
+        &base_url,
+        "OPTIONS",
+        EXPERIENCE,
+        &[("Origin", LISTED), ("Access-Control-Request-Method", "GET")],
+    );
+    let mut headers = without_length(headers);
+    headers.sort_unstable();
+    let mut expected = vec![
+        "access-control-allow-credentials: true".to_string(),
+        "access-control-allow-headers: content-type, last-event-id".to_string(),
+        "access-control-allow-methods: GET, POST".to_string(),
+        format!("access-control-allow-origin: {LISTED}"),
+        "access-control-max-age: 600".to_string(),
+        "vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers".to_string(),
+    ];
+    expected.extend(without_length(unlisted_preflight.1));
+    expected.sort_unstable();
+    assert_eq!(
+        (code, headers, body.as_str()),
+        (204, expected, ""),
+        "the preflight of a listed origin"
+    );
+
+    // This launch configures no access control: the listed origin's request
+    // is refused before the route answers its own 401.
+    let (code, headers, body) =
+        listener_answer(&base_url, "GET", EXPERIENCE, &[("Origin", LISTED)]);
+    let refusal: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("a JSON refusal ({error}): {body}"));
+    assert_eq!(
+        (
+            code,
+            refusal["error"].as_str(),
+            refusal["reason"].as_str(),
+            refusal["message"].is_string()
+        ),
+        (
+            403,
+            Some("remote_reach_refused"),
+            Some("access_control_off"),
+            true
+        ),
+        "{body}"
+    );
+    for readable in [
+        format!("access-control-allow-origin: {LISTED}"),
+        "access-control-allow-credentials: true".to_string(),
+        "vary: Origin".to_string(),
+    ] {
+        assert!(headers.contains(&readable), "{readable}: {headers:?}");
+    }
+
+    // No origin, and an origin that is not listed: as on the plain launch.
+    assert_eq!(
+        listener_answer(&base_url, "GET", EXPERIENCE, &[]),
+        plain_read,
+        "a request with no Origin is answered as before"
+    );
+    assert_eq!(
+        listener_answer(
+            &base_url,
+            "GET",
+            EXPERIENCE,
+            &[("Origin", "https://other.example.com")],
+        ),
+        plain_read,
+        "an origin that is not listed is answered as a request with none"
+    );
+    shut_down(&mut gateway);
+}
+
+/// The `[[gateways]]` tables of the console configuration file
+/// (`runtime_options.console_config_path`) at the gateway's own listener.
+/// A list that names the gateway itself, here by the public base URL its
+/// launch declares, refuses the launch once the listener is bound. A launch
+/// whose file lists another gateway serves the list as the `gateways` key
+/// of the experience document, and a launch whose file lists none serves no
+/// such key.
+#[test]
+fn a_launch_serves_the_gateways_its_console_file_lists() {
+    let files = tempfile::tempdir().expect("a directory for the console files");
+    let console_file = |name: &str, text: &str| -> String {
+        let path = files.path().join(name);
+        std::fs::write(&path, text).expect("write a console file");
+        path.to_str().expect("a UTF-8 path").to_string()
+    };
+
+    // The gateway's own origin in its list.
+    let own = console_file(
+        "own.toml",
+        "[[gateways]]\nid = \"here\"\nname = \"This gateway\"\n\
+         base_url = \"https://ops.example.com\"\n",
+    );
+    let mut gateway = Gateway::spawn();
+    gateway.init(json!({
+        "init_protocol": "accepted_then_settled",
+        "init_id": "init-gateways",
+        "runtime_options": {
+            "console_config_path": own,
+            "http_public_base_url": "https://ops.example.com",
+        },
+    }));
+    assert_eq!(
+        init_refusal(&mut gateway),
+        (
+            -32602,
+            "runtime_options.console_config_path is invalid: gateway `here`: base_url \
+             `https://ops.example.com` is this gateway's own origin; the list names the other \
+             gateways its Console reads"
+                .to_string()
+        )
+    );
+    assert_eq!(gateway.wait_exit().code(), Some(1));
+
+    // The experience of an open local console, read with no credential.
+    let experience_of = |console_config_path: &str| -> Value {
+        let mut gateway = Gateway::spawn();
+        gateway.init(json!({
+            "runtime_options": {
+                "console_config_path": console_config_path,
+                "console_require_app_auth": false,
+            },
+        }));
+        let response = gateway.next("the legacy init response");
+        let base_url = response["result"]["http_base_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the init result names the listener: {response}"))
+            .to_string();
+        let (code, _, body) = listener_answer(&base_url, "GET", "/console/experience", &[]);
+        assert_eq!(code, 200, "{console_config_path}: {body}");
+        let experience = serde_json::from_str(&body)
+            .unwrap_or_else(|error| panic!("a JSON experience ({error}): {body}"));
+        shut_down(&mut gateway);
+        experience
+    };
+
+    let listing = experience_of(&console_file(
+        "listing.toml",
+        "title = \"Ops\"\n\n[[gateways]]\nid = \"west\"\nname = \"West region\"\n\
+         base_url = \"https://west.example.com\"\n",
+    ));
+    assert_eq!(
+        listing["gateways"],
+        json!([{
+            "id": "west",
+            "name": "West region",
+            "base_url": "https://west.example.com",
+        }])
+    );
+
+    let plain = experience_of(&console_file("plain.toml", "title = \"Ops\"\n"));
+    assert_eq!(plain.get("gateways"), None, "a file that lists none");
+}
+
 /// Init binds its listener, then claims the state directory, then opens
 /// its first store: a taken port refuses a launch on a held directory as a
 /// bind failure, and a held directory refuses a launch before it creates

@@ -938,13 +938,12 @@ mod tests {
         .expect("an access configuration that names an administrator")
     }
 
-    /// Two routes that count their runs, a read and a write, under the
-    /// layer with `LISTED` the one listed origin. The read's answer varies
-    /// by `Accept`.
-    fn door(access: Option<&AccessController>, runs: &Arc<AtomicUsize>) -> Router {
+    /// Two routes that count their runs, a read and a write. The read's
+    /// answer varies by `Accept`.
+    fn routes(runs: &Arc<AtomicUsize>) -> Router {
         let read_runs = Arc::clone(runs);
         let write_runs = Arc::clone(runs);
-        let router = Router::new()
+        Router::new()
             .route(
                 "/read",
                 get(move || {
@@ -964,9 +963,13 @@ mod tests {
                         (StatusCode::UNAUTHORIZED, "the route's own refusal")
                     }
                 }),
-            );
+            )
+    }
+
+    /// [`routes`] under the layer, with `LISTED` the one listed origin.
+    fn door(access: Option<&AccessController>, runs: &Arc<AtomicUsize>) -> Router {
         answering_listed_origins(
-            router,
+            routes(runs),
             &ConsoleAllowedOrigins::parse([LISTED]).expect("a listed origin"),
             access,
         )
@@ -1256,6 +1259,46 @@ mod tests {
         let (status, _, _) = answer(&door, request("GET", "/read", Some(LISTED), true)).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// The origin of the gateway's own page is answered as before even when
+    /// the launch lists it: its route runs while access control is off, and
+    /// the answer carries none of the layer's headers. The same host on
+    /// another port is another gateway's page: a listed origin, refused
+    /// while access control is off.
+    #[tokio::test]
+    async fn the_gateways_own_page_is_answered_as_before_when_its_origin_is_listed() {
+        let own = format!("https://{GATEWAY}");
+        let another_port = format!("https://{GATEWAY}:8443");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let door = answering_listed_origins(
+            routes(&runs),
+            &ConsoleAllowedOrigins::parse([own.as_str(), another_port.as_str()])
+                .expect("two listed origins"),
+            None,
+        );
+
+        let (status, headers, body) =
+            answer(&door, request("GET", "/read", Some(&own), false)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "read"));
+        assert!(
+            headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("access-control-")),
+            "{headers:?}"
+        );
+        let (status, _, _) = answer(&door, request("GET", "/read", Some(&own), true)).await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "the own page needs no preflight, and none is answered"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let (status, _, body) =
+            answer(&door, request("GET", "/read", Some(&another_port), false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "no route ran for it");
     }
 
     /// Switching access control off takes effect at the next request, and

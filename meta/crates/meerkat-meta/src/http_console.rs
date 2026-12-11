@@ -17932,10 +17932,11 @@ async fn session_stored_private_owner(
 }
 
 /// What the label map of a session Core serves says of the member the
-/// session was built for. That map can read empty while the session's
-/// labels are intact (the committed view, between a turn's commit and the
-/// live session's next publication, and a stored session no live actor
-/// holds), so it answers only when it names a private owner.
+/// session was built for. That map can name nobody while the session's
+/// stored document keeps the member's labels: a session stored before a
+/// session's labels were kept in its document is served without them until
+/// a build names labels for it again. So it answers only when it names a
+/// private owner.
 fn served_session_member_labels(
     labels: std::collections::BTreeMap<String, String>,
 ) -> Option<std::collections::BTreeMap<String, String>> {
@@ -17949,8 +17950,8 @@ fn served_session_member_labels(
 /// ([`served_session_member_labels`]), else its stored document's member
 /// labels, through the resume read [`session_stored_private_owner`] makes
 /// for a session Core does not serve. The document is asked for a served
-/// session too: a stored session no live actor holds is served with an
-/// empty label map while its document keeps the member's labels. A session
+/// session too: its label map can name nobody while its document keeps the
+/// member's labels ([`served_session_member_labels`]). A session
 /// Core neither serves nor holds a document of has no member labels; a
 /// served session whose document is not handed out cannot be decided.
 /// `None` when nothing could be read or decided.

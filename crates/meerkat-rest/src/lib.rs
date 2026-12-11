@@ -2877,16 +2877,91 @@ pub use meerkat_contracts::wire::RestContinueSessionRequest as ContinueSessionRe
 /// `text` string.
 pub use meerkat_contracts::wire::RestAppendSystemContextRequest as AppendSystemContextRequest;
 
-#[derive(Debug, Deserialize)]
+/// The query of `GET /sessions`: `limit`, `offset` and a repeatable label
+/// filter.
+#[derive(Debug)]
 pub struct ListSessionsQuery {
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub offset: Option<usize>,
     /// Repeatable label filter: `?label=env%3Dprod&label=team%3Dinfra`.
     /// Each value is parsed as `key=value` via `split_once('=')`.
-    #[serde(default)]
     pub label: Option<Vec<String>>,
+}
+
+/// Read by hand, because a query string names a repeated parameter once
+/// for each of its values: `label` may occur any number of times, and each
+/// occurrence is one value (or, where the form that is read has sequences,
+/// a sequence of them). The derived form took `label` for a single value
+/// that had to be a sequence, which no query string can spell, so a
+/// request that carried a `label` pair was refused before its filter was
+/// read. `limit` and `offset` are read as before: each at most once.
+impl<'de> Deserialize<'de> for ListSessionsQuery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// One occurrence of `label`: one value, or a sequence of them.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum LabelValues {
+            One(String),
+            Many(Vec<String>),
+        }
+
+        struct QueryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for QueryVisitor {
+            type Value = ListSessionsQuery;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("the query of a session list")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut query = ListSessionsQuery {
+                    limit: None,
+                    offset: None,
+                    label: None,
+                };
+                let mut limit_read = false;
+                let mut offset_read = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "limit" => {
+                            if std::mem::replace(&mut limit_read, true) {
+                                return Err(serde::de::Error::duplicate_field("limit"));
+                            }
+                            query.limit = map.next_value()?;
+                        }
+                        "offset" => {
+                            if std::mem::replace(&mut offset_read, true) {
+                                return Err(serde::de::Error::duplicate_field("offset"));
+                            }
+                            query.offset = map.next_value()?;
+                        }
+                        "label" => match map.next_value::<Option<LabelValues>>()? {
+                            Some(LabelValues::One(value)) => {
+                                query.label.get_or_insert_with(Vec::new).push(value);
+                            }
+                            Some(LabelValues::Many(values)) => {
+                                query.label.get_or_insert_with(Vec::new).extend(values);
+                            }
+                            None => {}
+                        },
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(query)
+            }
+        }
+
+        deserializer.deserialize_map(QueryVisitor)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -6932,7 +7007,10 @@ async fn create_session_inner(
 
 /// Parse repeatable `label` query params into a `BTreeMap`.
 ///
-/// Each param is expected as `key=value`. Returns an error for params without `=`.
+/// Each param is `key=value`, split at its first `=`: a value may hold `=`
+/// and may be empty. A param without `=` is refused. The filter returns the
+/// sessions that carry every pair, so a key named with two different values
+/// can match none and is refused too; the same pair named twice is one pair.
 fn parse_label_filters(
     raw: Option<Vec<String>>,
 ) -> Result<Option<BTreeMap<String, String>>, String> {
@@ -6940,12 +7018,22 @@ fn parse_label_filters(
         Some(l) if !l.is_empty() => l,
         _ => return Ok(None),
     };
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     for s in labels {
         let (k, v) = s
             .split_once('=')
             .ok_or_else(|| format!("malformed label filter, expected key=value: {s}"))?;
-        map.insert(k.to_string(), v.to_string());
+        match map.get(k) {
+            Some(first) if first.as_str() != v => {
+                return Err(format!(
+                    "malformed label filter, `{k}` is named with two values: {first} and {v}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
     }
     Ok(if map.is_empty() { None } else { Some(map) })
 }
@@ -20972,6 +21060,317 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(payload["session_id"].is_string());
         assert_eq!(payload["text"], "ok");
+    }
+
+    /// A session created with labels keeps them: the list answers them after
+    /// its first turn has run, a label filter returns it, a filter on another
+    /// value does not, and its details answer them. A host loaded again over
+    /// the same directory answers the same, and continuing the session there,
+    /// which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_returns_a_session_that_has_run() {
+        async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body)));
+            (status, payload)
+        }
+
+        /// The list, the label filters and the details of `session_id` all
+        /// answer `labels`, and a filter on another value does not return it.
+        async fn assert_answers(app: &Router, session_id: &str, labels: &Value, stage: &str) {
+            let (status, all) = get(app, "/sessions").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {all}");
+            let listed = |payload: &Value| {
+                payload["sessions"].as_array().and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|session| session["session_id"] == session_id)
+                        .map(|session| session["labels"].clone())
+                })
+            };
+            assert_eq!(
+                listed(&all).as_ref(),
+                Some(labels),
+                "{stage}: the list answers the session's labels: {all}"
+            );
+            for filter in ["label=env%3Dtest", "label=team%3Dinfra"] {
+                let (status, filtered) = get(app, &format!("/sessions?{filter}")).await;
+                assert_eq!(status, StatusCode::OK, "{stage}: {filter}: {filtered}");
+                assert_eq!(
+                    listed(&filtered).as_ref(),
+                    Some(labels),
+                    "{stage}: {filter} returns the session: {filtered}"
+                );
+            }
+            let (status, other) = get(app, "/sessions?label=env%3Dprod").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {other}");
+            assert_eq!(
+                listed(&other),
+                None,
+                "{stage}: a filter on another value does not return the session: {other}"
+            );
+            let (status, details) = get(app, &format!("/sessions/{session_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {details}");
+            assert_eq!(
+                &details["labels"], labels,
+                "{stage}: the session's details answer its labels: {details}"
+            );
+        }
+
+        let temp = TempDir::new().unwrap();
+        let labels = json!({"env": "test", "team": "infra"});
+        // Both hosts are loaded in one named realm, so the second reads what
+        // the first stored.
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "session-labels".to_string(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.context_root = Some(temp.path().to_path_buf());
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+
+        let mut first = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap.clone(),
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
+        first.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(first.clone());
+        let (status, created) = rest_post(
+            &app,
+            "/sessions",
+            json!({"prompt": "Reply briefly.", "labels": labels}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the create failed: {created}");
+        assert_eq!(created["text"], "ok", "the create ran its first turn");
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+        assert_answers(&app, &session_id, &labels, "after the first turn").await;
+
+        drop(app);
+        first.shutdown_schedule_host().await;
+        unregister_runtime_sessions_for_shutdown(&first).await;
+        drop(first);
+
+        let mut second = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
+        second.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(second.clone());
+        assert_answers(&app, &session_id, &labels, "a host loaded again").await;
+
+        // A continue names no labels: the session built again from its
+        // stored record keeps the labels it was created with.
+        let (status, continued) = rest_post(
+            &app,
+            &format!("/sessions/{session_id}/messages"),
+            json!({"session_id": session_id, "prompt": "And once more."}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the continue failed: {continued}");
+        assert_answers(&app, &session_id, &labels, "continued after the restart").await;
+    }
+
+    /// The list reads its `label` query as the repeatable filter it is
+    /// documented as: no pair, one pair, two pairs. A value without `=` is
+    /// the caller's mistake and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_reads_its_label_query() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions", StatusCode::OK),
+            ("/sessions?label=env%3Dprod", StatusCode::OK),
+            (
+                "/sessions?label=env%3Dprod&label=team%3Dinfra",
+                StatusCode::OK,
+            ),
+            (
+                "/sessions?limit=5&label=env%3Dprod&offset=0",
+                StatusCode::OK,
+            ),
+            ("/sessions?label=env", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            } else {
+                assert!(
+                    text.contains("malformed label filter"),
+                    "{uri}: the refusal names the malformed filter: {text}"
+                );
+            }
+        }
+    }
+
+    /// `limit` and `offset` are read at most once each, as before the query
+    /// was read by hand: a second `limit` or a second `offset` answers 400.
+    /// A query key the list does not know is ignored.
+    #[tokio::test]
+    async fn test_list_sessions_reads_limit_and_offset_once_and_ignores_other_keys() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions?limit=1&limit=2", StatusCode::BAD_REQUEST),
+            ("/sessions?offset=0&offset=1", StatusCode::BAD_REQUEST),
+            ("/sessions?limit=5&anything=x", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            }
+        }
+    }
+
+    /// The values a `label` pair may take. A pair is split at its first `=`,
+    /// so a value may hold `=`; a value may be empty; an empty key names a
+    /// label with an empty key. The same pair named twice is one pair. The
+    /// list returns the sessions that carry every pair, so a key named with
+    /// two different values can match none and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_edge_values() {
+        let temp = TempDir::new().unwrap();
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        state.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(state.clone());
+
+        let mut created = Vec::new();
+        for (name, labels) in [
+            ("expression", json!({"env": "test", "expr": "a=b"})),
+            ("blank", json!({"env": "test", "blank": ""})),
+            ("plain", json!({"env": "test"})),
+        ] {
+            let (status, answer) = rest_post(
+                &app,
+                "/sessions",
+                json!({"prompt": "Reply briefly.", "labels": labels}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the create of {name} failed: {answer}"
+            );
+            created.push((name, answer["session_id"].as_str().unwrap().to_string()));
+        }
+        // The names of the created sessions a list returns, in name order.
+        let returned = |payload: &Value| {
+            let mut names: Vec<&str> = created
+                .iter()
+                .filter(|(_, id)| {
+                    payload["sessions"].as_array().is_some_and(|sessions| {
+                        sessions
+                            .iter()
+                            .any(|session| session["session_id"] == id.as_str())
+                    })
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+
+        for (query, expected) in [
+            ("label=expr%3Da%3Db", vec!["expression"]),
+            ("label=blank%3D", vec!["blank"]),
+            ("label=%3Dv", vec![]),
+            (
+                "label=env%3Dtest&label=env%3Dtest",
+                vec!["blank", "expression", "plain"],
+            ),
+            ("label=env%3Dtest&label=expr%3Da%3Db", vec!["expression"]),
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {payload}");
+            assert_eq!(returned(&payload), expected, "{query}: {payload}");
+        }
+
+        for query in [
+            "label=env%3Dtest&label=env%3Dprod",
+            "label=env%3Dprod&label=expr%3Da%3Db&label=env%3Dtest",
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {payload}");
+            assert!(
+                payload
+                    .to_string()
+                    .contains("`env` is named with two values"),
+                "{query}: the refusal names the key: {payload}"
+            );
+        }
     }
 
     /// A `POST /sessions` whose reasoning effort level the route does not

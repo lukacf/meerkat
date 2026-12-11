@@ -86,6 +86,44 @@ Create has a commit boundary:
 
 Committed create failure must not be silently rewritten to “cancelled” or cleaned up as unpublished work.
 
+### Labels
+
+A create may name labels: a map of string keys to string values (`labels`
+on `session/create`, `POST /sessions` and `meerkat_run`, `--label` on
+`rkat run`). They are the session's own.
+
+- The session's document holds them from its build on, so every save
+  carries them. `list(query)` answers them, and a query's `labels` select by
+  them: a session is returned when it holds every pair the query names. That
+  holds before the session's first run, after its runs and after a restart,
+  on both store profiles and through the host store interface. `read(id)`
+  answers them for a live and for a stored session.
+- A later build of the session that names labels gives the session those in
+  place of the ones it had: the whole set is replaced, not merged. A build
+  that names none, or an empty set, leaves them as they are, and the session
+  built that way answers them in its read. Of the stock surfaces,
+  `rkat run --resume` with `--label` and every build of a mob member name
+  labels at a later build; a session resumed over JSON-RPC, REST or MCP is
+  built without naming any. A mob member's session cannot be resumed that
+  way: `rkat run --resume` refuses a session that was built as a mob member,
+  so the labels a resume names never take the place of a member's `mob_id`
+  and `agent_identity`.
+- A fork child starts without labels: `fork_session_at` and
+  `fork_session_replace` copy the transcript of the session they fork, not
+  its labels. A mob that seats a fork child builds it under the child's own
+  labels.
+- No call removes a session's labels, and nothing sets them apart from a
+  build that names them.
+
+A session created with labels by a release from 0.8.11 through 0.9.22 has
+none stored: those releases kept a session's labels on its live handle only,
+so the list answered none once the session had been saved and a label query
+did not return it. Such a session is given labels again only by a build that
+names them (a mob member's next build does; `rkat run --resume --label` does).
+A session resumed over JSON-RPC, REST or MCP stays without labels; a host
+that needs the label there creates the session again. A session created by
+0.8.10 or earlier kept its labels.
+
 ### start_turn
 
 `start_turn(id, req)` executes a new turn on an existing session.

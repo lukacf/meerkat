@@ -2629,6 +2629,15 @@ async fn retire_to_a_held_ingress_reload(
     .expect("the retirement reaches its ingress detach")
 }
 
+/// The children [`a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles`]
+/// may take, one after the other, until one shows a held reload at its
+/// ingress detach.
+const HELD_RELOAD_CHILDREN: [&str; 3] = [
+    "retire-held-reload-child",
+    "retire-held-reload-child-2",
+    "retire-held-reload-child-3",
+];
+
 /// A retire whose reload at its ingress detach has not settled when the
 /// caller's budget ends answers that the retirement is in progress at its
 /// ingress detach, retryable by a plain retry; it does not stick. Once the
@@ -2638,46 +2647,32 @@ async fn retire_to_a_held_ingress_reload(
 /// asks before the released commit has reported is refused instead, before
 /// the hold, and the retirement stays stuck on exactly that refusal
 /// ([`stuck_on_the_unreported_commit`]). Such a child cannot show a held
-/// reload at its ingress detach, so the row takes a fresh child, once: a
-/// second child that meets the same answer fails the row.
+/// reload at its ingress detach, so the row takes a fresh child, up to three
+/// in all: a third child that meets the same answer fails the row.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles() {
-    let first = fork_child_whose_boundary_commit_hangs_measured_in(
-        "retire-held-reload-child",
-        DEGRADING_RETIRE_BUSY_WINDOW,
-    )
-    .await;
-    let first_handle = first
-        .fixture
-        .state
-        .handle_for(&first.fixture.source_mob_id())
-        .await
-        .unwrap();
-    // The first child stays to the row's end, beside a second one.
-    let (second, second_handle);
-    let (held, handle, (reload_entered, release_reload)) =
-        match retire_to_a_held_ingress_reload(&first, &first_handle).await {
-            Some(hold) => (&first, &first_handle, hold),
-            None => {
-                second = fork_child_whose_boundary_commit_hangs_measured_in(
-                    "retire-held-reload-child-2",
-                    DEGRADING_RETIRE_BUSY_WINDOW,
-                )
+    // A child whose ingress reload asked before its commit reported stays to
+    // the row's end, beside the next one.
+    let mut refused = Vec::new();
+    let mut children = HELD_RELOAD_CHILDREN.into_iter();
+    let (held, handle, (reload_entered, release_reload)) = loop {
+        let child = children.next().expect(
+            "the ingress reload of one child in three asks after its released commit reported",
+        );
+        let held =
+            fork_child_whose_boundary_commit_hangs_measured_in(child, DEGRADING_RETIRE_BUSY_WINDOW)
                 .await;
-                second_handle = second
-                    .fixture
-                    .state
-                    .handle_for(&second.fixture.source_mob_id())
-                    .await
-                    .unwrap();
-                let hold = retire_to_a_held_ingress_reload(&second, &second_handle)
-                    .await
-                    .expect(
-                        "the second child's ingress reload asks after its released commit reported",
-                    );
-                (&second, &second_handle, hold)
-            }
-        };
+        let handle = held
+            .fixture
+            .state
+            .handle_for(&held.fixture.source_mob_id())
+            .await
+            .unwrap();
+        match retire_to_a_held_ingress_reload(&held, &handle).await {
+            Some(hold) => break (held, handle, hold),
+            None => refused.push((held, handle)),
+        }
+    };
     tokio::time::timeout(DEGRADED_DESTROY_BOUND, reload_entered)
         .await
         .expect("the ingress detach reloads the degraded member")
@@ -2701,7 +2696,7 @@ async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_sett
     release_reload
         .send(())
         .expect("the held reload waits for its release");
-    retire_until_settled(held, handle)
+    retire_until_settled(&held, &handle)
         .await
         .expect("a plain retry completes the retirement once the reload settles");
     assert!(

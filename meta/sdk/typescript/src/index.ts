@@ -1019,6 +1019,12 @@ export {
   isRunFailed,
   isTurnCompleted,
   isToolCallRequested,
+  MODEL_FALLBACK_SKIP_REASONS,
+  isModelFallbackEvent,
+  isModelFallbackStaged,
+  isModelFallbackSkipped,
+  isModelFallbackCommitted,
+  isModelFallbackTargetFailed,
   EventStream,
 } from "./events.js";
 
@@ -1040,6 +1046,14 @@ export type {
   ToolExecutionStartedEvent,
   ToolExecutionCompletedEvent,
   UnknownEvent,
+  ModelFallbackEvent,
+  ModelFallbackStagedEvent,
+  ModelFallbackSkippedEvent,
+  ModelFallbackCommittedEvent,
+  ModelFallbackTargetFailedEvent,
+  ModelFallbackModel,
+  ModelFallbackRetry,
+  ModelFallbackSkipReason,
   MobEventEnvelope,
   AgentEventEnvelope,
 } from "./events.js";

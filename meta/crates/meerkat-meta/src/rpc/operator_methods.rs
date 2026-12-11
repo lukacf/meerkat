@@ -4678,18 +4678,164 @@ comms = true
         harness.teardown().await;
     }
 
-    /// The answer of a call that ends with its removal owed says when a
-    /// gateway restart forgets that removal. The harness's identity runtime
-    /// keeps its identity records for the life of the process, so the
-    /// answer ends with that clause and then with the words every such
-    /// answer ends with. The row below shows the answer without the clause,
-    /// over a store that keeps the record across restarts.
-    ///
-    /// RED before the answer named the forgetting: it ended with the fixed
-    /// words alone.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_owed_thresholds_answer_says_when_a_restart_forgets_it() {
-        let harness = operator_verb_harness("worker:main", "operator-compact-owed-forgotten").await;
+    /// What a method of a record store answers.
+    type StoreResult<T> = Result<T, crate::runtime::MetadataStoreError>;
+
+    /// A record store without the three compaction floor methods, as a
+    /// store written before they existed: it leaves them at the trait's
+    /// provided forms, which keep nothing and say so. Every other method is
+    /// an in-memory store's.
+    #[derive(Default)]
+    struct WithoutFloorMethods {
+        inner: crate::runtime::InMemoryMetadataStore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::runtime::PersistentMetadataStore for WithoutFloorMethods {
+        async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
+            self.inner.get_subscription_cursor(mob_id).await
+        }
+
+        async fn set_subscription_cursor(&self, mob_id: &str, cursor: u64) -> StoreResult<()> {
+            self.inner.set_subscription_cursor(mob_id, cursor).await
+        }
+
+        async fn identity_tool_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<Option<crate::runtime::IdentityToolRecord>> {
+            self.inner.identity_tool_record(mob_id, identity).await
+        }
+
+        async fn set_identity_tool_record(
+            &self,
+            record: &crate::runtime::IdentityToolRecord,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_tool_record(record).await
+        }
+
+        async fn load_identity_rotation_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::IdentityRotationIntent>> {
+            self.inner.load_identity_rotation_intents(mob_id).await
+        }
+
+        async fn set_identity_rotation_intent(
+            &self,
+            intent: &crate::runtime::IdentityRotationIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_rotation_intent(intent).await
+        }
+
+        async fn clear_identity_rotation_intent(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_identity_rotation_intent(mob_id, identity)
+                .await
+        }
+
+        async fn lifecycle_projection_cursor(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Option<crate::runtime::LifecycleProjectionCursor>> {
+            self.inner.lifecycle_projection_cursor(mob_id).await
+        }
+
+        async fn set_lifecycle_projection_cursor(
+            &self,
+            cursor: &crate::runtime::LifecycleProjectionCursor,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_projection_cursor(cursor).await
+        }
+
+        async fn lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<Option<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn set_lifecycle_effect_intent(
+            &self,
+            intent: &crate::runtime::LifecycleEffectIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_effect_intent(intent).await
+        }
+
+        async fn clear_lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<()> {
+            self.inner.clear_lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn lifecycle_effect_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intents(mob_id).await
+        }
+
+        async fn record_lifecycle_effect_failure(
+            &self,
+            failure: &crate::runtime::LifecycleEffectFailure,
+        ) -> StoreResult<()> {
+            self.inner.record_lifecycle_effect_failure(failure).await
+        }
+
+        async fn lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            skip: usize,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectFailure>> {
+            self.inner
+                .lifecycle_effect_failures(mob_id, skip, limit)
+                .await
+        }
+
+        async fn prune_lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            keep: usize,
+        ) -> StoreResult<usize> {
+            self.inner
+                .prune_lifecycle_effect_failures(mob_id, keep)
+                .await
+        }
+
+        async fn release_mob_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<crate::runtime::MobRecordsRelease> {
+            self.inner.release_mob_records(mob_id).await
+        }
+    }
+
+    /// The answer of a `meta/compact_member` call that ends with its
+    /// removal owed: the host composes the build of the seat with the
+    /// threshold and refuses every build after it, and every session place
+    /// is taken, so the wake fails and the threshold cannot be taken off
+    /// again. The mob is `mob`, and the identity runtime keeps its identity
+    /// records in `records`, or in its own store for the life of the
+    /// process where `None`.
+    async fn answer_that_leaves_its_removal_owed(
+        mob: &str,
+        records: Option<Arc<dyn crate::runtime::PersistentMetadataStore>>,
+    ) -> Value {
+        let harness = operator_verb_harness("worker:main", mob).await;
+        if let Some(records) = records {
+            harness
+                .identity_runtime
+                .set_identity_records(records, mob.to_string());
+        }
         seed_a_long_conversation(&harness).await;
         let places = take_every_session_place(&harness).await;
         harness
@@ -4702,23 +4848,79 @@ comms = true
 
         let response = compact_with_a_low_floor(&harness).await;
 
+        drop(places);
+        harness.teardown().await;
+        response
+    }
+
+    /// (kind, whether the message ends with the clause on a restart and
+    /// then with the words every such answer ends with) of an answer.
+    fn kind_and_restart_clause(response: &Value) -> (Option<&str>, Option<bool>) {
+        (
+            response["error"]["data"]["kind"].as_str(),
+            response["error"]["message"].as_str().map(|message| {
+                message.ends_with(
+                    "a gateway restart forgets that its removal is owed; the temporary threshold \
+                     may still be on the member",
+                )
+            }),
+        )
+    }
+
+    /// The answer of a call that ends with its removal owed says when a
+    /// gateway restart forgets that removal. The harness's identity runtime
+    /// keeps its identity records for the life of the process, so the
+    /// answer ends with that clause and then with the words every such
+    /// answer ends with. The row for a stopped process below shows the
+    /// answer without the clause, over a store that keeps the record across
+    /// restarts.
+    ///
+    /// RED before the answer named the forgetting: it ended with the fixed
+    /// words alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_thresholds_answer_says_when_a_restart_forgets_it() {
+        let response =
+            answer_that_leaves_its_removal_owed("operator-compact-owed-forgotten", None).await;
+
         assert_eq!(
-            (
-                response["error"]["data"]["kind"].as_str(),
-                response["error"]["message"].as_str().map(|message| {
-                    message.ends_with(
-                        "a gateway restart forgets that its removal is owed; the temporary \
-                         threshold may still be on the member",
-                    )
-                }),
-            ),
+            kind_and_restart_clause(&response),
             (Some("compact_member_rebuild_failed"), Some(true)),
             "a call that leaves its removal owed, over records kept for the life of the \
              process: (kind, whether the answer ends with the clause on a restart and the \
              fixed words): {response:#}"
         );
-        drop(places);
-        harness.teardown().await;
+    }
+
+    /// The same over a record store without the three compaction floor
+    /// methods, as a store written before they existed: their provided
+    /// forms keep nothing and say so, the step goes on, and the answer of a
+    /// call that ends with its removal owed carries the clause. The store
+    /// lists no record.
+    ///
+    /// RED before the answer named the forgetting: it ended with the fixed
+    /// words alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_thresholds_answer_over_a_store_without_the_floor_methods_says_so_too() {
+        const MOB: &str = "operator-compact-owed-no-floor-methods";
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(WithoutFloorMethods::default());
+
+        let response = answer_that_leaves_its_removal_owed(MOB, Some(Arc::clone(&records))).await;
+
+        assert_eq!(
+            (
+                kind_and_restart_clause(&response),
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+            ),
+            ((Some("compact_member_rebuild_failed"), Some(true)), 0),
+            "a call that leaves its removal owed, over a store without the compaction floor \
+             methods: ((kind, whether the answer ends with the clause on a restart and the \
+             fixed words), how many records the store lists): {response:#}"
+        );
     }
 
     /// The removal a `meta/compact_member` call left owed (as in the rows

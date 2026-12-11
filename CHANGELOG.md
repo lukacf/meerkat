@@ -434,7 +434,10 @@ them.
   script ends at its line's end, as bash reads it: the check read the line
   after a comment that ends in a backslash as more of the comment, and now
   reads it as the command it is. The
-  release guide lists what a pass of the check does not say.
+  release guide lists what a pass of the check does not say; it now says
+  there that the semver baseline's attach job is held by less than a
+  publisher, that an action is held by its name and not by its commit, and
+  which of the release action's inputs the checks read.
 
 - An approval file store that holds no record is opened without a sync
   call once it exists. Up to 0.9.22 every open of `approvals.json` synced

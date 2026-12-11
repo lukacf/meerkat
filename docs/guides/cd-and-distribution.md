@@ -445,7 +445,17 @@ added, renamed or removed, not an edit inside one of them: a line that
 rewrites the check before the read, or one that uploads with a quoted or a
 computed `gh`, is shell, which no rule reads. The publisher's
 read is the one held whole: its step is
-the strict mode line and the read, and nothing else. What a reusable
+the strict mode line and the read, and nothing else. Of the semver
+baseline's attach job, the third job whose token writes to a release, the
+checks hold when it runs and what it waits for, that it takes the artifact
+the build job uploaded, and that its `gh release upload` names no `--clobber`
+(check `semver-baseline`); they do not hold its steps, its runner, its
+environment or the words of its upload. An action is held by its name, not
+by its commit: that each `uses` names a full commit is the action pins
+check's, and which commit it names is no check's. Of the release action's
+inputs the checks read `files`, `working_directory` and `overwrite_files`;
+no list holds the others, which say where an upload goes and under which
+token. What a reusable
 workflow of this repository does is not read by this check, and of where a
 publisher runs it reads the `runs-on` label, not the runners the repository
 has registered. The release action's

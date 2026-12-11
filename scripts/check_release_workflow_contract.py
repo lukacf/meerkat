@@ -6119,7 +6119,18 @@ def check_archive_shape(text: str) -> list[str]:
     steps, such as a line that rewrites the check before the read runs, or
     one that uploads with a quoted or a computed `gh` (shell, which no rule
     here reads). The publisher's read is the one held whole: its step is the
-    strict mode line and the read, and nothing else. What a reusable
+    strict mode line and the read, and nothing else. Of the semver
+    baseline's attach job, the third job whose token writes to a release,
+    the checks hold what `semver-baseline` names (when it runs and what it
+    waits for, that it takes the artifact the build job uploaded, and that
+    its `gh release upload` names no `--clobber`), not its steps, its
+    runner, its environment or the words of its upload. An action is held
+    by its name, not by its commit: that each `uses` names a full commit is
+    the action pins check's (scripts/ci-action-pins.mjs), and which commit
+    it names is no check's. Of the release action's inputs this check reads
+    `files` and `working_directory`, and `trailing-platforms` reads
+    `overwrite_files`; no list holds the others, which say where an upload
+    goes and under which token. What a reusable
     workflow of this repository does is not read here. And the release
     action's patterns match dot-named files where the shell's do not: a
     dot-named archive in a publisher's directory would be uploaded and not

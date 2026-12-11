@@ -375,6 +375,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a kind Core adds fails the Console's tests until the list has it.
   Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
   and are shown, as dividers.
+- A runtime follows its mob's events again after a read of the mob's event
+  journal fails. One task per mob of a runtime reads the mob's structural
+  events and does the runtime's part with each: it shows the event on the
+  runtime's own stream (`UnifiedRuntime::subscribe_mob_events`), releases
+  the idle-retire opt-in of a member that retired, asks for a pass of the
+  work orders between two mobs when a member's seat ends, does what follows
+  the end of a member private to a person, writes the record of a member's
+  kickoff into the Console events, and stores the cursor it has reached. It
+  reads through the mob's event subscription, which reads the journal by
+  cursor at its start and whenever an event's cursor is not the next one (a
+  host's record takes a cursor too), and which stops at its first failed
+  read (`mob structural event subscription stopped after catch-up
+  failure`). The task then ended without a line of its own. Where its first
+  subscribe was refused it ended with one warning (`mob_events
+  subscription: initial subscribe failed`, `... failed to resume from
+  persisted cursor` or `... failed to subscribe at latest after stale-cursor
+  recovery`). For the rest of the process none of the mob's later events
+  was shown or acted on and the stored cursor stood still, while the mob
+  went on and wrote its events to the journal; the next start read on from
+  the stored cursor. By the code this held from 0.9.9 to 0.9.22 (earlier
+  releases were not read). The task now subscribes again: after a pause of
+  250 ms, twice as long after each further attempt in a row up to 5
+  seconds, and 250 ms again once an event is shown. It reads on from the
+  last event it was shown, and before any from the cursor its subscription
+  began after, so every later event is shown once, in the journal's order,
+  and the stored cursor follows. An outage is logged once (`mob_events
+  subscription: the subscription ended under the reader; it subscribes
+  again and reads on from the last event it was shown`, or `... a subscribe
+  was refused; the reader tries again until the journal answers`), and so
+  is its end (`... the reader is shown the mob's events again`); the three
+  warnings named above are gone. The task ends, as before, when the mob's
+  entry closes or the runtime shuts down, and no longer by itself: while
+  the journal does not answer it asks again every 5 seconds. Two things are
+  as they were. A task that has no stored cursor and whose first subscribe
+  was refused is shown the events written after the first subscribe that
+  succeeds. And the stream of structural events over SSE has a
+  subscription of its own for each client and was never read through this
+  task: it still ends at a failed read of the journal, which its client
+  sees as the end of the stream.
 - The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
   the log still held at a clean stop was written only when the runtime was
   dropped, after `shutdown()` had returned. A host that closed its store's

@@ -4065,14 +4065,6 @@ mod tests {
         let peer_meta = meerkat_core::PeerMeta::default()
             .with_description("Reports.")
             .with_label("lang", "rust");
-        // The first build is handed its session's id by its host, as a
-        // schedule's fire or a mob's spawn hands it one.
-        let own_id = meerkat_core::types::SessionId::new();
-        let mut first_build = SessionBuildOptions {
-            peer_meta: Some(peer_meta.clone()),
-            ..Default::default()
-        };
-        first_build.mint_session_with_id(own_id.clone());
         let first = CreateSessionRequest {
             injected_context: Vec::new(),
             model: "gpt-5.5".to_string(),
@@ -4082,7 +4074,10 @@ mod tests {
             event_tx: None,
             initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
             deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
-            build: Some(first_build),
+            build: Some(SessionBuildOptions {
+                peer_meta: Some(peer_meta.clone()),
+                ..Default::default()
+            }),
             labels: Some(std::collections::BTreeMap::from([(
                 "team".to_string(),
                 "infra".to_string(),
@@ -4096,11 +4091,7 @@ mod tests {
         let stored = built
             .session_clone()
             .map_err(|err| format!("the built session: {err}"))?;
-        assert_eq!(
-            stored.id(),
-            &own_id,
-            "the session is built under its own id"
-        );
+        let stored_id = stored.id().clone();
 
         let recovered = meerkat_core::build_recovered_session(
             stored,
@@ -4126,6 +4117,19 @@ mod tests {
         assert_eq!(
             recovered_build.mob_member_binding, None,
             "a session that is no member's recovers as no member's"
+        );
+        assert_eq!(
+            recovered_build
+                .resume_session
+                .as_ref()
+                .map(|session| session.id()),
+            Some(&stored_id),
+            "a recovered build carries the stored session"
+        );
+        assert_eq!(
+            recovered_build.session_build_intent(),
+            meerkat_core::service::SessionBuildIntent::Resume,
+            "a recovered build resumes its session"
         );
 
         let (event_tx, _event_rx) = mpsc::channel(8);

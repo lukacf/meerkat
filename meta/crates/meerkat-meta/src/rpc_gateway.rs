@@ -8184,13 +8184,14 @@ comms = true
 
     /// WHAT THE BUILD CALLBACK IS SENT FOR A SESSION THAT IS NO MEMBER'S, AT
     /// ITS FIRST BUILD AND AT A LATER ONE. The first build carries the
-    /// session's own id, the labels its creator wrote on the request and
-    /// peer metadata with labels of the creator's; a later build of the
-    /// stored session carries the peer metadata the session was built with
-    /// and no labels of a request. At both, the callback is sent no profile
-    /// name, none of the five labels a mob states for its member, and the
-    /// session's own id; a label named `session_id` is sent among the
-    /// labels and sets no id.
+    /// labels its creator wrote on the request and peer metadata with labels
+    /// of the creator's; a later build of the stored session carries the
+    /// peer metadata the session was built with and no labels of a request.
+    /// At both, the callback is sent no profile name and none of the five
+    /// labels a mob states for its member, and a label named `session_id` is
+    /// sent among the labels and sets no id. The first build, which carries
+    /// no session, is sent no session id; the later build is sent the stored
+    /// session's own id.
     #[tokio::test]
     async fn a_session_that_is_no_members_is_sent_no_member_fact_at_any_build() {
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -8211,13 +8212,10 @@ comms = true
 
         let mut written = member_labels_written_by_a_caller();
         written.insert("session_id".to_string(), "named-by-a-label".to_string());
-        let own_id = meerkat_core::types::SessionId::new();
-        let mut first_build = meerkat_core::service::SessionBuildOptions {
+        let mut first = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
             peer_meta: Some(peer_meta_with(&written)),
             ..Default::default()
-        };
-        first_build.mint_session_with_id(own_id.clone());
-        let mut first = callback_test_request(Some(first_build));
+        }));
         first.model = "gpt-5.5".to_string();
         first.prompt = meerkat_core::ContentInput::Text(String::new());
         first.deferred_prompt_policy = meerkat_core::service::DeferredPromptPolicy::Discard;
@@ -8232,11 +8230,7 @@ comms = true
             };
         let stored =
             meerkat_session::SessionAgent::session_clone(&built).expect("the built session");
-        assert_eq!(
-            stored.id(),
-            &own_id,
-            "the session is built under its own id"
-        );
+        let stored_id = stored.id().to_string();
 
         let later = meerkat_core::build_recovered_session(
             stored,
@@ -8275,18 +8269,24 @@ comms = true
                 json!({"team": "reports", "session_id": "named-by-a-label"}),
                 "{when}: {options}"
             );
-            assert_eq!(
-                options["session_id"],
-                own_id.to_string(),
-                "{when}: the session's own id: {options}"
-            );
         }
         assert_eq!(sent[0]["session_build_intent"], "mint", "{}", sent[0]);
+        assert!(
+            sent[0]["session_id"].is_null(),
+            "a build that carries no session is sent no session id: {}",
+            sent[0]
+        );
         assert!(sent[0]["resume_session_id"].is_null(), "{}", sent[0]);
         assert_eq!(sent[1]["session_build_intent"], "resume", "{}", sent[1]);
         assert_eq!(
+            sent[1]["session_id"],
+            stored_id.as_str(),
+            "a later build is sent the stored session's own id: {}",
+            sent[1]
+        );
+        assert_eq!(
             sent[1]["resume_session_id"],
-            own_id.to_string(),
+            stored_id.as_str(),
             "{}",
             sent[1]
         );

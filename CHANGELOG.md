@@ -1849,7 +1849,8 @@ them.
   its controlling host is being republished. A member placed on another
   host reaches the controlling host through one route, and its host
   republishes that route for every command of the controlling host the
-  member takes, as a removal followed by an addition. A forwarded call (a
+  member takes but the revoke and the observation of a supervisor rotation;
+  the republishing was a removal followed by an addition. A forwarded call (a
   mob operator tool of a placed member, and from this release its four work
   order tools) whose send fell between the two found no route and ended at
   once as `upcall send failed: peer not found: <the controlling host's peer

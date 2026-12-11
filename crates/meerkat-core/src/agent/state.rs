@@ -4069,10 +4069,6 @@ where
             // measured on `DeadlineInstant`, the clock those timers run on, so
             // a timer that fires always finds its deadline reached (a paused
             // test clock cannot leave the loop re-arming forever).
-            // The request leaves here, on its first attempt and on every
-            // retry: from now on the model has been offered this agent's
-            // tool list.
-            self.model_request_sent = true;
             let model_call_started = crate::time_compat::Instant::now();
             let wait_outcome = 'wait: {
                 let call_fut = match self.run_model_request_counter.as_ref() {
@@ -9462,11 +9458,12 @@ where
                         // did. A base tool that joined or left behind a
                         // filter or the turn's overlay changes nothing the
                         // model can call; the event above still reports it.
-                        // Nor does a change before this agent's first
-                        // request: the model has been offered no list by
-                        // this agent, one that was built again included, and
-                        // meets its tools in the request itself.
-                        if applied.visible_changed() && self.model_request_sent {
+                        // Nor does a change before a request of this agent
+                        // has been answered: the transcript holds no answer
+                        // made under a list this agent offered, one that was
+                        // built again included, and the model meets its
+                        // tools in the request itself.
+                        if applied.visible_changed() && self.model_request_answered {
                             self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::ToolScope,
                                 format!("Tool configuration changed at turn boundary: {status}"),
@@ -10335,6 +10332,11 @@ where
         {
             Ok(LlmRetryOutcome::Completed(result, responding)) => {
                 *ctx.responding_operation_id = responding;
+                // A request of this agent has been answered: from now on the
+                // transcript holds an answer made under the tool list this
+                // agent offered. A request that failed, or whose empty answer
+                // was thrown away and asked again, does not get here.
+                self.model_request_answered = true;
                 result
             }
             Ok(LlmRetryOutcome::RepollAfterCompaction) => {
@@ -32768,48 +32770,59 @@ mod tests {
         }
     }
 
-    /// The agent's first request is sent, fails and is sent again. The agent
-    /// has sent a request from the moment the first attempt left, and
-    /// nothing more is needed for the attempt that follows: the tool that
-    /// joins later in the run is told at its boundary, once.
+    /// The agent's first request leaves and is never answered: the run ends
+    /// with the provider's failure, and the transcript holds no answer made
+    /// under any tool list. A tool that joins before the same agent's next
+    /// run is therefore not announced; the model meets it in the tool list
+    /// of the request that follows.
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
-    async fn a_retried_first_request_counts_as_sent_for_the_tool_scope_notice() {
+    async fn a_first_request_that_is_never_answered_pushes_no_tool_scope_notice() {
         let client = Arc::new(FailsOneCallClient::new(1));
+        let tools = Arc::new(LateToolDispatcher::new());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .retry_policy(crate::retry::RetryPolicy {
-                max_retries: 1,
+                max_retries: 0,
                 initial_delay: Duration::ZERO,
                 max_delay: Duration::ZERO,
                 multiplier: 1.0,
                 call_timeout: None,
                 stream_inactivity_timeout: None,
             })
-            .build_standalone(
-                client.clone(),
-                Arc::new(LateToolDispatcher::new()),
-                Arc::new(NoopStore),
-            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
             .await;
 
-        let result = agent.run("prompt".to_string().into()).await.unwrap();
-        assert_eq!(result.text, "done");
+        let failed = agent.run("prompt".to_string().into()).await;
+        assert!(failed.is_err(), "the first request is never answered");
         assert_eq!(
             client.calls.load(std::sync::atomic::Ordering::SeqCst),
-            3,
-            "the first request left twice, the second once"
+            1,
+            "the first request left once"
         );
+        assert!(
+            client.inner.seen_tools.lock().unwrap().is_empty(),
+            "no request was answered"
+        );
+
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = agent.run("again".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
         assert_eq!(
             client.inner.seen_tools.lock().unwrap().as_slice(),
             [
-                vec!["kept".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
                 vec!["kept".to_string(), "late".to_string()],
             ],
-            "the request after the tool round is offered the tool that joined"
+            "the next run's requests are offered the tool that joined"
         );
         let notices = tool_scope_boundary_notices(agent.session().messages());
-        assert_eq!(notices.len(), 1, "told once: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "no request was answered before the tool joined: {notices:?}"
+        );
     }
 
     /// The resumed session ends with a tool's answer: its earlier agent's run

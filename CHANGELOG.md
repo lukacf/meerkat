@@ -1045,22 +1045,23 @@ them.
   checked for their required fields; a variant Core does not know inside them
   is accepted, as Core accepts it.
 
-- An agent that has sent no model request writes no tool configuration
-  notice. A session that is resumed, or whose agent is built again, could
-  find at its first boundary that its tool list had changed (a tool that
-  joined after the agent was built, for one) and wrote
+- An agent writes no tool configuration notice before one of its model
+  requests has been answered. A session that is resumed, or whose agent is
+  built again, could find at its first boundary that its tool list had
+  changed (a tool that joined after the agent was built, for one) and wrote
   `Tool configuration changed at turn boundary: ...` into the transcript
   before its first request. That agent had offered the model no tool list
   yet, and the request that followed carried the list as it stood: a
   resumed session was told that a tool joined although the tool was in the
   tool list of its first request. The boundary still takes the change in
   and still reports it to the host (`tool_config_changed`); it writes the
-  notice only once the agent has sent a request, and a request that is
-  retried counts from its first attempt. What a model is no longer told:
-  that its tool list changed while its session was not running. It is sent
-  the list as it stands. The notice that such a session wrote after the
-  answer of a tool whose run had been cut goes with it. A change during a
-  run is told as before, once.
+  notice only once a request of that agent has been answered, and a request
+  that fails without an answer does not count. What the model of such a
+  session is no longer told: that its tools changed between the build of
+  its agent and that agent's first answered request. It is sent the list as
+  it stands. The notice that a resumed session wrote after the answer of a
+  tool whose run had been cut goes with it. A change after an answered
+  request is told as before, once.
 
 - The Python and TypeScript SDKs read the history of a voice session that
   holds a snapshot of an assistant turn still speaking. Both history

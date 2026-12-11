@@ -1523,18 +1523,18 @@ them.
   way.
 
 - A host bind on a mob that is not running is refused with an invalid state
-  transition. `mob/bind_host` (`rkat mob bind-host`; Meta serves the same call
-  as `meta/mob_hosts/bind`) for a host the mob had not bound answered an
-  internal error on a stopped mob, on a completed mob, and on a running mob
-  whose stop was waiting for a member's turn; the text quoted the mob's state
-  machine, the host's id and its address. It now answers `invalid state
-  transition: Stopped -> Running` (`Completed -> Running`, or `Running ->
-  Running` while a stop is under way), as a revoke of a completed mob's host
-  does. The JSON-RPC error code is unchanged (`-32602`), nothing of the bind
-  is recorded or sent, as before, and the repeat of a bind of a host that is
-  already bound is answered as it was. Every release from 0.8.0 through
-  0.9.23 has this defect on a stopped or completed mob, and every release
-  from 0.8.50 through 0.9.23 while a stop waits.
+  transition. `mob/bind_host` (`rkat mob bind-host`) for a host the mob had
+  not bound answered an internal error on a stopped mob, on a completed mob,
+  and on a running mob whose stop was waiting for a member's turn; the text
+  quoted the mob's state machine, the host's id and its address. It now
+  answers `invalid state transition: Stopped -> Running` (`Completed ->
+  Running`, or `Running -> Running` while a stop is under way), as a revoke
+  of a completed mob's host does. The JSON-RPC error code is unchanged
+  (`-32602`), nothing of the bind is recorded or sent, as before, and the
+  repeat of a bind of a host that is already bound is answered as it was.
+  Every release from 0.8.0 through 0.9.23 has this defect on a stopped or
+  completed mob, and every release from 0.8.50 through 0.9.23 while a stop
+  waits.
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

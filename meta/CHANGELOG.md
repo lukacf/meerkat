@@ -325,7 +325,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the member starts no run. Its status (`meta/status_identity`) then says
   `broken` and names no unpublished customizer tools
   (`customizer_tools_pending` is null), and a message to it is refused with
-  that reason. While the host's customizer gives no tools (it
+  that reason, without the host's customizer being asked for the member
+  again. While the host's customizer gives no tools (it
   answers the member's build with an error), nothing is published and the
   member stays held, as before: it starts no run, and it is not broken.
   One thing is judged by name only there: a tool the profile's tool policy
@@ -334,7 +335,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `access_denied`. Shown by rows over the real gateway with a scripted
   model (a kill and a normal stop in a run, a misspelt name at the first
   build and at the start after a kill, a host whose customizer gives no
-  tools, and the same tool given by the session builder as the control).
+  tools, and the same tool given by the session builder as the control);
+  that the customizer is not asked again for a broken member, by a unit
+  row.
   Needs Meerkat with the same change (its entry on a member build that its
   host holds).
 - The Console names the skill, and says why, when a preloaded skill does not

@@ -7013,6 +7013,13 @@ impl SessionBackend {
                 ));
             }
         };
+        // What a held build of the session left to the release of its hold
+        // goes with the session: nothing releases a disposed session.
+        #[cfg(feature = "runtime-adapter")]
+        self.held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         if !matches!(
             disposal,
             MemberSessionDisposalVerdict::ArchivedWithRecoveredOpsRetired

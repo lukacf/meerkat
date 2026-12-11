@@ -2289,10 +2289,14 @@ pub fn wire_member_tool_grant_gate(
 /// before the member starts a run:
 ///
 /// - a name the member's live session offers nowhere (`catalog`, its tool
-///   catalog as it stands) is refused as a build refuses it:
+///   catalog as it stands) is refused:
 ///   [`GrantGateBuildError::ToolNotMounted`] for a built-in tool's name,
-///   [`GrantGateBuildError::UnknownTool`] for any other. As at a build, no
-///   name is refused for that while a tool source may still provide one:
+///   [`GrantGateBuildError::UnknownTool`] for any other, as a build refuses
+///   them. One answer differs from a build's: a name that only the member's
+///   declared tool vocabulary knows is `UnknownTool` here and
+///   `ToolNotMounted` at a build, which is given that vocabulary where this
+///   judge is not. As at a build, no name is refused for that while a tool
+///   source may still provide one:
 ///   a source still connecting (`catalog`, or `sources_may_follow`, which
 ///   the caller answers from what the catalog does not report), and an MCP
 ///   server the gate gates that may be attached later (`running`, or
@@ -2310,7 +2314,8 @@ pub fn wire_member_tool_grant_gate(
 /// denies every call of it.
 ///
 /// # Errors
-/// The refusal, as the member's build would have given it.
+/// The refusal, as the member's build would have given it but for the one
+/// answer named above.
 pub fn judge_held_member_grant_gate(
     names: &BTreeSet<meerkat_core::types::ToolName>,
     sources_may_follow: bool,

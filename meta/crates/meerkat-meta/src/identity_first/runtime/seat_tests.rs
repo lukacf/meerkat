@@ -5652,6 +5652,69 @@ async fn a_broken_member_s_status_names_no_unpublished_customizer_tools() {
     assert_eq!(pending, vec![identities[1].clone()]);
 }
 
+/// A delivery to a member Core holds Broken and held for unpublished tools
+/// asks the customizer for nothing: the member waits for no publication,
+/// and what a delivery publishes before Core's dispatch answers Core's
+/// refusal, final and with Core's reason. A held member Core does not hold
+/// Broken is still asked for.
+///
+/// Pin: without the read of Core's entry before the customizer is asked,
+/// every delivery to the broken member asked the host's customizer and
+/// published its tools again before Core's release answered the recorded
+/// failure.
+#[tokio::test]
+async fn a_delivery_to_a_broken_held_member_asks_the_customizer_for_nothing() {
+    const CORES_REASON: &str =
+        "the grant gate of the member was refused where its host released its run starts";
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(CountsBuilds::default());
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    let identities = register_held_live(&runtime, &core, 2, 2).await;
+    core.core.mark_broken(
+        &identities[0],
+        crate::identity_first::bridge::CoreBrokenMember::new(CORES_REASON),
+    );
+    let asked = || customizer.0.load(Ordering::SeqCst);
+
+    // What a delivery does before Core's dispatch: it reads Core's live
+    // member, then publishes what is pending for it.
+    let mut answers = Vec::new();
+    for who in &identities {
+        let live = runtime
+            .core_live_member(who)
+            .await
+            .expect("Core's live member reads")
+            .expect("Core holds the member");
+        let before = asked();
+        let answer = runtime
+            .publish_pending_customizer_tools(who, live.session_id.as_ref(), "send")
+            .await;
+        answers.push((asked() - before, answer));
+    }
+
+    let (asked_for_broken, broken) = &answers[0];
+    assert_eq!(
+        *asked_for_broken, 0,
+        "the customizer is not asked for a member Core holds Broken: {broken:?}"
+    );
+    assert!(
+        matches!(
+            broken,
+            Err(IdentityRuntimeError::AdmissionFailed { detail, .. })
+                if detail.contains(CORES_REASON)
+        ),
+        "the delivery is refused final, with Core's reason: {broken:?}"
+    );
+    let (asked_for_held, held) = &answers[1];
+    assert_eq!(
+        *asked_for_held, 1,
+        "a held member Core does not hold Broken is asked for: {held:?}"
+    );
+}
+
 /// The status sweep at scale: 800 identities, 400 of them members Core
 /// holds for unpublished customizer tools, are answered from one read of
 /// Core's held members, by `statuses()` and by `roster_inspect()` alike.

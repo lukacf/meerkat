@@ -16,17 +16,29 @@
 //! has run yet: the member starts no run while it is held. So the release
 //! judges the names first, from the member's live session
 //! (`meerkat::judge_held_member_grant_gate`). A name nothing provides, or one
-//! the build's tool policy refused, breaks the member with the refusal its
-//! build would have given, the hold stays, and the release answers
+//! the build's tool policy refused, breaks the member with the gate's
+//! refusal, the hold stays, and the release answers
 //! [`MobError::MemberRestoreFailed`]: a gate that names a tool nothing
-//! provides never leaves the tool it was meant for open. A later release of
-//! that member is answered the same failure and judges nothing: the member
-//! stays Broken and held until a lifecycle step builds it again. A host that
-//! never releases keeps the member held: it starts no run, and nothing is
-//! judged.
+//! provides is refused before the member runs, as at a build. A later
+//! release of that member is answered the same failure and judges nothing:
+//! the member stays Broken and held until a lifecycle step builds it again.
+//! A host that never releases keeps the member held: it starts no run, and
+//! nothing is judged.
+//!
+//! Two limits. A missing name is judged from the tool catalog the member's
+//! session service answers (`MobSessionService::tool_catalog_view`), which
+//! both stock services answer. A host's own service that answers none has no
+//! missing name refused, at the held build or here: a misspelt name then
+//! gates nothing and is refused nowhere, and the release logs a warning that
+//! the names were not checked. And a missing name that only the member's
+//! declared tool vocabulary knows is refused as unknown here, where a build
+//! refuses it as not mounted: a host may add to that vocabulary after the
+//! mob has made the build's options, so the mob does not keep it.
 //!
 //! What the build left is kept by the member's provisioner in this process,
-//! as the hold is. A restart builds the member again and judges again.
+//! as the hold is, until the release judged it, a later build of the session
+//! under no hold forgot it, or the session was retired. A restart builds the
+//! member again and judges again.
 
 use super::*;
 
@@ -108,6 +120,18 @@ impl MobActor {
                 )));
             }
         };
+        if tools.catalog.is_none() {
+            // The limit the module states: this service answers no tool
+            // catalog, so no name is refused for being provided nowhere.
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %agent_identity,
+                names = left.names.len(),
+                "the session service of a held member answers no tool catalog: the tool names \
+                 of its grant gate were not checked against its tools at the release of its run \
+                 starts"
+            );
+        }
         let refusal = meerkat::judge_held_member_grant_gate(
             &left.names,
             left.sources_may_follow || tools.sources_in_motion,

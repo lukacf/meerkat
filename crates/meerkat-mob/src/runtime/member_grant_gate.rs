@@ -73,7 +73,7 @@ pub enum MemberToolGrantError {
 /// (`meerkat::judge_held_member_grant_gate`), when it says the tools are
 /// published and before the member starts a run: a name nothing provides
 /// then, or one the build's tool policy refused, breaks the member with the
-/// refusal its build would have given, and the hold stays.
+/// gate's refusal, and the hold stays.
 ///
 /// Only the tool names move. The families, the MCP servers and the
 /// unconfigured-servers mode of the own gate stay own entries and are

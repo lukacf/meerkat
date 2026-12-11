@@ -6165,7 +6165,7 @@ impl IdentityRuntime {
                 // the build it held came before these tools, so the gate's
                 // tool names were left to it. A name that nothing provides
                 // now, or one the member's tool policy refuses, breaks the
-                // member with the refusal its build would have given, and
+                // member with the gate's refusal, and
                 // its run starts stay held; a member Core already holds
                 // Broken is answered that failure again. The tools are
                 // published: no customizer failure stands for the identity,
@@ -6333,6 +6333,34 @@ impl IdentityRuntime {
         Ok(self.customizer_tools_pending_given(identity, core_holds))
     }
 
+    /// Core's refusal of `identity`'s member while Core holds it for
+    /// unpublished tools and holds it Broken, as the release of its run
+    /// starts answers it: Core refused the member's own grant gate at that
+    /// release and keeps the hold. Read from Core's entry of the identity,
+    /// which wakes nothing. `None` for a member Core does not hold Broken,
+    /// for one whose Broken verdict names a durable resume hold or a host's
+    /// refusal code (another refusal, which Core answers itself), for a
+    /// verdict that names no session while `held_session` names none
+    /// either, and when Core's entry did not read: the publication then
+    /// goes on, and Core's release answers.
+    async fn broken_held_member_refusal(
+        &self,
+        identity: &AgentIdentity,
+        held_session: Option<&SessionId>,
+    ) -> Option<BridgeError> {
+        let bridge = self.bridge.as_ref()?;
+        let broken = bridge.identity_entry(identity).await.ok()?.member?.broken?;
+        if broken.hold.is_some() || broken.code.is_some() {
+            return None;
+        }
+        let session_id = broken.session_id.or_else(|| held_session.cloned())?;
+        Some(BridgeError::ResumeRejected {
+            kind: ResumeRejectionKind::MemberRestoreFailed,
+            session_id,
+            detail: broken.reason,
+        })
+    }
+
     /// Publish the customizer tools of a member Core holds for unpublished
     /// tools ([`Self::core_holds_unpublished_tools`]): Core built it held
     /// before the runtime was composed, and no publication has released it
@@ -6351,7 +6379,10 @@ impl IdentityRuntime {
     /// (its own grant gate was refused where its run starts were released)
     /// is not retryable: the tools are published, and the wake or delivery
     /// is refused with Core's reason, as every wake of a member Core holds
-    /// Broken is. The host's build is bounded by the runtime's shutdown, like
+    /// Broken is. A later delivery to that member is answered the same
+    /// refusal before the customizer is asked
+    /// ([`Self::broken_held_member_refusal`]): nothing is published for it
+    /// again. The host's build is bounded by the runtime's shutdown, like
     /// the other wake builds. A member whose build preparation was refused is
     /// not built, so Core holds none of its run starts and nothing is
     /// published for it here: its next wake's preparation publishes.
@@ -6377,6 +6408,16 @@ impl IdentityRuntime {
             .map_err(unread)?
         {
             return Ok(());
+        }
+        // A member Core holds Broken waits for no publication: Core refused
+        // its own grant gate where its run starts were released, keeps them
+        // held, and answers every later release that failure. Core refuses
+        // its wake before the wake comes here; a delivery comes here, since
+        // Core's roster still holds the member. It is answered Core's
+        // refusal as that release answers it, final, and the customizer is
+        // not asked and nothing is published for it.
+        if let Some(refused) = self.broken_held_member_refusal(identity, session_id).await {
+            return Err(self.wake_error(identity, session_id, refused));
         }
         // A candidate launch releases no hold, so Core keeps holding a member
         // whose tools it published: once published in this process, they are

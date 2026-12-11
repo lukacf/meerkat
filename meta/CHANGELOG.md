@@ -303,7 +303,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     answers of the routing and of the guidance status read are unchanged.
     The three reads keep Core's admission of a member status read: a
     handle without the `list` scope, and a mob whose actor has ended, are
-    refused with the reason and the text they were refused with.
+    refused with the reason and the text they were refused with. One
+    answer differs: while a mob's shutdown drains, the three reads were
+    refused with the mob's shutting-down text, and they now answer from
+    the roster's last entry for the member, which may name a member that
+    is draining. That answer says which session the member holds, not
+    that the member is live.
   - `meta/console/inspect_identity`, the Console's `meta/status_identity`
     of a member that is no registered identity, and
     `meta/console/list_identities` each asked for a history pass of the

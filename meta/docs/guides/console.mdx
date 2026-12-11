@@ -1941,7 +1941,9 @@ The page reads each listed gateway when the console loads, once a minute
 while the tab is visible, and when you come back to the tab. It reads them
 for the person signed in at the page's own gateway: once that sign-in has
 ended, the page shows its sign-in state and reads no listed gateway until
-someone signs in again.
+someone signs in again. While a listed gateway is shown the page asks its
+own gateway nothing: it finds out that its own sign-in has ended, or that
+its host's list has changed, when you choose the first entry again.
 
 Choose an entry to show that gateway. The whole console is then that
 gateway's, as it shows itself to you: its roster and topology, its chats,

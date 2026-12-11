@@ -508,6 +508,73 @@ describe("the page's own gateway", () => {
     expect(readsOfEast()).toBeGreaterThan(whenItEnded);
   });
 
+  it("is asked nothing while a listed gateway is shown, and names its host's list anew when the person goes back: a gateway that left the list meanwhile is gone with the strip", async () => {
+    const sent = twoGateways(homeGateway(), eastGateway());
+    // The page's own gateway once its host lists no gateway any more.
+    const listsNone = homeGateway({});
+    let changed = false;
+    let askedSince = 0;
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input).startsWith(EAST) || !changed) return routed(input, init);
+      askedSince += 1;
+      return listsNone.fetch(input, init);
+    })(globalThis.fetch));
+    const readsOfEast = () => sent.filter((request) => request.gateway === "east").length;
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+
+    // The host takes EAST off its list while the page shows EAST. The page
+    // reads its own gateway for nothing meanwhile, a return to the tab included.
+    changed = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle(1_000);
+    expect(askedSince).toBe(0);
+    expect(screen.getByTestId("console-gateway-east").getAttribute("aria-current")).toBe("true");
+    expect(screen.getByTestId("sidebar-agent:east-only")).toBeTruthy();
+
+    // Back at the page's own gateway, the list is the one it names now.
+    await show("home");
+    await homeIsShown();
+    await waitFor(() => expect(screen.queryByTestId("console-gateway-strip")).toBeNull());
+    expect(askedSince).toBeGreaterThan(0);
+    await settle(500);
+    const whenItLeft = readsOfEast();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(readsOfEast()).toBe(whenItLeft);
+  });
+
+  it("shows its sign-in state when the person goes back to it after its sign-in ended while a listed gateway was shown, and the page then reads no listed gateway", async () => {
+    const sent = twoGateways(homeGateway(), eastGateway());
+    let signedIn = true;
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (!String(input).startsWith(EAST) && !signedIn ? json({ error: "unauthorized", message: "sign in" }, 401) : routed(input, init)))(globalThis.fetch));
+    const readsOfEast = () => sent.filter((request) => request.gateway === "east").length;
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+
+    // The sign-in at the page's own gateway ends. The listed gateway is its
+    // own: what it shows the person signed in there stays on the page.
+    signedIn = false;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle(500);
+    expect(screen.getByTestId("sidebar-agent:east-only")).toBeTruthy();
+    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+
+    await show("home");
+    await screen.findByTestId("console-sign-in");
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    await settle(500);
+    const whenItEnded = readsOfEast();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(readsOfEast()).toBe(whenItEnded);
+  });
+
   it("is never put into the refused state: its typed refusal is the request's own error, and the console goes on", async () => {
     // A host that lists its own console's origin, behind a front that rewrites
     // the Host header, has its own page's writes refused while its access

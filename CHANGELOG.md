@@ -156,6 +156,14 @@ them.
 
 ### Added
 
+- `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
+  `TypeRef`, adds `Serialize` and `Deserialize` to the catalog types
+  `Provider`, `AuthBindingRef`, `SessionLlmIdentity`,
+  `SessionToolVisibilityState`, `SessionLlmCapabilitySurface`, and
+  `SessionToolVisibilityDelta`, moves `serde_json` into normal dependencies
+  and adds `sha2`, and lets `MachineSchema::validate` accept a type-checked
+  set-valued CI sample for a set-typed input.
+
 - One controller restart is exercised with two recoveries at once: a turn
   pending on a member host that lost its outcome record, and an agent record
   of a later form in the controller's identity store. A new `meerkat-mob`
@@ -270,6 +278,36 @@ them.
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
+
+- `meerkat_machine_kernels::generated::meerkat_typed` adds an explicit typed
+  projection of MeerkatMachine behind the `typed-records` Cargo feature, off
+  by default. Its `SessionLlmIdentity`, `SessionLlmCapabilitySurface`,
+  `SessionToolVisibilityState` and `SessionToolVisibilityDelta` use complete
+  records and object-shaped serde. The existing `generated::meerkat` types
+  keep their String tuple constructors, `.0`, `From<String>`, `From<&str>`,
+  `Display` and string-shaped serde; their 33 affected carrier APIs remain
+  intact. Both projections use the same transition definitions. Opting in
+  requires constructing the record fields: no opaque-string conversion or
+  automatic stored-data migration is provided. The feature avoids compiling
+  the typed module when off; the module's source still ships in the crate.
+
+- `meerkat-machine-schema` adds opaque `TypedMachineSchema` and
+  `TypedMachineCatalog` APIs with validated recursive record metadata and
+  explicit typed factories. Their rich views retain record field types
+  without exposing a raw-schema extraction API. Typed generation records
+  the metadata digest. Existing `MachineSchema`, `NamedTypeBinding` and
+  `TypePathStructFieldAtom` layouts remain unchanged, including the latter's
+  three `String`, `Named` and `OptionalNamed` variants.
+
+- With `test-oracle`, the new opt-in
+  `GeneratedMachineKernel::new_typed` constructor retains typed record
+  metadata and compares a canonically bound `ToolName` string payload with
+  a plain `String` symmetrically in `Expr::Eq` and `Expr::Neq`, matching the
+  production `ToolName` comparison. This applies only to the exact
+  `meerkat_core::types::ToolName` binding. The existing
+  `GeneratedMachineKernel::new` comparison and string-binding behavior stay
+  unchanged; `KernelValue` equality/order and map/set key identity remain
+  nominal in both modes.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the

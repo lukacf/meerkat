@@ -4634,6 +4634,170 @@ comms = true
         harness.teardown().await;
     }
 
+    /// The removal a `meta/compact_member` call left owed (as in the rows
+    /// above) outlives the process that owed it, on the stock bridge and a
+    /// real Core. The harness's identity runtime keeps its identity records
+    /// in a store the row holds, as a gateway's composition hands it one:
+    ///
+    /// - the call seats the temporary threshold and cannot take it off
+    ///   again; a turn of the member then runs on that seat, while the host
+    ///   still refuses the seat's build, and ends;
+    /// - the store lists one record, for the identity and the threshold;
+    /// - the next process is a second identity runtime, composed as the
+    ///   harness composes its own over the same mob and session service,
+    ///   with the floor registry of a bridge of its own, which holds
+    ///   nothing, the same record store, and a host that composes every
+    ///   build. Its first delivery takes the threshold off before it is
+    ///   admitted: the seat carries no threshold, the host was asked for the
+    ///   seat's build, and the store lists no record.
+    ///
+    /// RED before the runtime recorded the floor: the store listed no
+    /// record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_a_stopped_process_left_is_taken_off_at_the_next_process_first_delivery()
+     {
+        const MOB: &str = "operator-compact-owed-across-a-restart";
+        const DELIVERY: &str = "the first delivery of the next process";
+        let harness = operator_verb_harness("worker:main", MOB).await;
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::InMemoryMetadataStore::new());
+        harness
+            .identity_runtime
+            .set_identity_records(Arc::clone(&records), MOB.to_string());
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        // (identity, floor) of each compaction floor record the store lists.
+        let recorded_floors = async |records: &Arc<dyn crate::runtime::PersistentMetadataStore>| {
+            records
+                .compaction_floor_records(MOB)
+                .await
+                .expect("the compaction floor records list")
+                .into_iter()
+                .map(|record| (record.identity, record.floor.get()))
+                .collect::<Vec<_>>()
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A turn while the host still refuses the seat's build: its delivery
+        // leaves the removal owed, the member takes it on the seat with the
+        // threshold, and the run ends on its own.
+        let outcome = harness
+            .exact_turn_outcome("a turn while the host still refuses the seat")
+            .await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the turn on the seat with the threshold completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the turn on the seat with the threshold")
+            .await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                recorded_floors(&records).await,
+            ),
+            (
+                (Some(256), Some(256)),
+                vec![(harness.identity.as_str().to_string(), 256)],
+            ),
+            "the process that is about to stop: ((its registry's floor, the seat's threshold), \
+             (identity, floor) of each record the store lists)"
+        );
+
+        // The next process: an identity runtime composed as the harness
+        // composes its own, over the same mob and session service. Its
+        // bridge is its own, so the floor registry it shares holds nothing.
+        let continuity_store =
+            Arc::new(LocalContinuityStore::in_memory().expect("continuity store"));
+        let lease_provider = Arc::new(LocalLeaseProvider::new());
+        let bridge = MobSessionBridge::with_session_service(
+            harness.runtime.mob_handle(),
+            harness.concrete.clone(),
+        );
+        let floors = bridge.compaction_floors();
+        let successor = Arc::new(
+            IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store,
+                lease_provider,
+                runtime_instance_id: "operator-verb-test-next-process".to_string(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(Arc::new(bridge)),
+                default_timeout: None,
+            })
+            .with_compaction_floors(floors),
+        );
+        successor.set_identity_records(Arc::clone(&records), MOB.to_string());
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        successor
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        successor
+            .register(worker_spec(&harness.identity))
+            .await
+            .expect("the identity registers");
+
+        // Its first delivery, and the turn the delivery starts.
+        successor
+            .send_admission_tracked(
+                &harness.identity,
+                None,
+                &meerkat_core::ContentInput::Text(DELIVERY.to_string()),
+                meerkat_core::types::HandlingMode::Queue,
+                None,
+            )
+            .await
+            .expect("the delivery is admitted");
+        harness.wait_for_durable_turn(DELIVERY).await;
+        harness
+            .wait_for_runtime_settled("after the next process's first delivery")
+            .await;
+
+        assert_eq!(
+            (
+                harness.seat_threshold().await,
+                host.asked.load(Ordering::SeqCst) > 0,
+                recorded_floors(&records).await.len(),
+            ),
+            (None, true, 0),
+            "the next process's first delivery: (the seat's threshold, whether the host was \
+             asked for the seat's build, how many records the store lists)"
+        );
+        harness.teardown().await;
+    }
+
     /// An admission of the maintenance turn that admits nothing and answers
     /// a refusal that is certain: the turn was not admitted and will not
     /// run.

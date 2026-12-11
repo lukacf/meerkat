@@ -13585,6 +13585,638 @@ async fn an_owed_floor_removal_is_not_tried_for_a_delivery_its_door_refuses() {
     );
 }
 
+/// The mob the rows below keep their compaction floor records under.
+const FLOOR_RECORDS_MOB: &str = "floor-records";
+
+/// What a row below reads of a process once it has delivered: the
+/// compaction floor change of each same-session successor Core was asked
+/// for, in order and whichever process asked for it; the removal the
+/// process's registry owes; the builds the process's host was asked for
+/// since the process started; how many records the store lists; and the
+/// deliveries Core admitted.
+type FloorFacts = (
+    Vec<FloorChange>,
+    Option<std::num::NonZeroU64>,
+    usize,
+    usize,
+    usize,
+);
+
+/// The Core of the rows below: it has the one-step same-session successor,
+/// admits deliveries, answers that a member's session holds no work, and
+/// keeps its member lifecycle journal.
+fn floor_record_core() -> Arc<SeatCore> {
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    core.core.keep_journal();
+    core
+}
+
+/// The compaction floor records `records` lists for [`FLOOR_RECORDS_MOB`].
+async fn listed_floor_records(
+    records: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+) -> Vec<crate::runtime::CompactionFloorRecord> {
+    records
+        .compaction_floor_records(FLOOR_RECORDS_MOB)
+        .await
+        .expect("the compaction floor records list")
+}
+
+/// Write the record a stopped process left for `identity` into `records`:
+/// the floor [`rebuild_floor`] that the call `operation-1` was about to put
+/// on the identity's seat, with `asked_after`, the head of Core's journal
+/// that process read before its step (`None` when it read none). The store
+/// keeps the record.
+async fn seed_floor_record(
+    records: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    identity: &AgentIdentity,
+    asked_after: Option<u64>,
+) {
+    let record = crate::runtime::CompactionFloorRecord::new(
+        FLOOR_RECORDS_MOB,
+        identity.as_str(),
+        rebuild_floor(),
+        "operation-1",
+        1_700_000_000_000,
+    )
+    .with_asked_after(asked_after);
+    records
+        .set_compaction_floor_record(&record)
+        .await
+        .expect("the record is written");
+    assert_eq!(
+        listed_floor_records(records).await,
+        vec![record],
+        "the store keeps the record a stopped process left"
+    );
+}
+
+/// One process over a Core and a record store that outlive it, for the rows
+/// about the compaction floor a stopped process left on a seat: the runtime,
+/// which holds a floor registry of its own as a gateway's composition hands
+/// it, that registry, the host's customizer, and what was counted when the
+/// process had started.
+struct FloorProcess {
+    runtime: Arc<IdentityRuntime>,
+    registry: Arc<crate::identity_first::CompactionFloorRegistry>,
+    customizer: Arc<ComposesUpTo>,
+    /// The builds the host was asked for while the process started.
+    asked_before: usize,
+}
+
+impl FloorProcess {
+    /// A process over `core` that keeps its identity records in `records`
+    /// under [`FLOOR_RECORDS_MOB`], with a floor registry that holds nothing
+    /// and a host that composes every build it is asked for. The process
+    /// that starts `identity` names the session Core seats its member on
+    /// (`seat`), and builds the member. A process that follows a stopped one
+    /// names none: it registers the identity, whose member Core already
+    /// holds, as a restart registers it, and builds nothing.
+    async fn start(
+        core: &Arc<SeatCore>,
+        records: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+        identity: &AgentIdentity,
+        seat: Option<&SessionId>,
+    ) -> Self {
+        let registry = Arc::new(crate::identity_first::CompactionFloorRegistry::default());
+        let runtime = runtime_with_floors(core, &registry);
+        runtime.set_identity_records(Arc::clone(records), FLOOR_RECORDS_MOB.to_string());
+        let customizer = Arc::new(ComposesUpTo {
+            asked: AtomicUsize::new(0),
+            refuses_from: AtomicUsize::new(usize::MAX),
+        });
+        runtime
+            .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+            .await;
+        match seat {
+            Some(session) => {
+                register_live(&runtime, &core.core, spec(identity), 0, session.clone())
+                    .await
+                    .expect("registered live");
+                runtime
+                    .materialize(identity)
+                    .await
+                    .expect("the member is built");
+            }
+            None => {
+                runtime
+                    .register(spec(identity))
+                    .await
+                    .expect("the identity registers");
+            }
+        }
+        Self {
+            asked_before: customizer.asked.load(Ordering::SeqCst),
+            runtime,
+            registry,
+            customizer,
+        }
+    }
+
+    /// The floor's step of a `meta/compact_member` call for `identity`: the
+    /// maintenance rebuild of the member as it stands that names
+    /// [`rebuild_floor`], for the call `operation-1`, over the process's
+    /// registry.
+    async fn floor_step(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(SessionId, CapturedIncarnation), CompactionRebuildError> {
+        let expected = self
+            .runtime
+            .capture_incarnation(identity)
+            .await
+            .expect("the member's incarnation reads");
+        self.runtime
+            .rebuild_compaction_owner(
+                identity,
+                &expected,
+                None,
+                crate::identity_first::bridge::CompactionFloorChange {
+                    registry: &self.registry,
+                    operation_id: "operation-1",
+                    floor: Some(rebuild_floor()),
+                },
+            )
+            .await
+    }
+
+    /// [`Self::floor_step`], carried out: the member's successor holds the
+    /// seat on `session` with the floor. Core journals that seat in the
+    /// step. The double's one-step successor records what it was asked for
+    /// and journals nothing, so the seat is journaled here, as Core's
+    /// rotation onto the member's own session journals it: a process that
+    /// follows this one reads the journal for it.
+    async fn seat_the_floor_and_journal_the_seat(
+        &self,
+        core: &SeatCore,
+        identity: &AgentIdentity,
+        session: &SessionId,
+    ) {
+        self.floor_step(identity)
+            .await
+            .expect("the floor's step seats the member's successor with the floor");
+        let generation = core
+            .next_generation(identity)
+            .expect("Core's history reads");
+        rotate_live(
+            &core.core,
+            identity,
+            &spec(identity).profile,
+            generation,
+            Some(session.clone()),
+        )
+        .expect("Core journals the successor's seat");
+    }
+
+    /// What a row reads once the process has delivered ([`FloorFacts`]).
+    async fn facts(
+        &self,
+        core: &SeatCore,
+        records: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+        identity: &AgentIdentity,
+    ) -> FloorFacts {
+        let listed = listed_floor_records(records).await.len();
+        (
+            lock(&core.successors)
+                .iter()
+                .map(|(_, _, floor)| *floor)
+                .collect(),
+            self.registry.owed_removal(identity),
+            self.customizer.asked.load(Ordering::SeqCst) - self.asked_before,
+            listed,
+            lock(&core.delivered).len(),
+        )
+    }
+}
+
+/// A compaction floor outlives the process that put it on a seat: Core
+/// journals the floor with the seat, and the registry that owes its removal
+/// is kept in memory. Here a process takes the floor's step of a
+/// `meta/compact_member` call, so that the member's successor holds the
+/// seat with the floor, and stops before the floor comes off. The step
+/// recorded the floor in the identity records' store before it asked Core:
+/// the store lists one record, for the identity, the floor and the call.
+/// The next process over the same Core and the same store owes nothing
+/// before it delivers. Its first delivery reads the record, owes the
+/// removal and makes it as an owed removal is made at a delivery: the host
+/// composes one build, Core is asked for a same-session successor with no
+/// floor, the registry owes nothing any more, the store lists no record,
+/// and the delivery is admitted.
+///
+/// RED before the runtime recorded the floor: the store listed no record
+/// after the step.
+#[tokio::test]
+async fn a_compaction_floor_a_stopped_process_left_is_taken_off_at_the_next_process_first_delivery()
+{
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(crate::runtime::InMemoryMetadataStore::new());
+
+    // A process seats the member's successor with the floor, and stops
+    // before the floor comes off.
+    let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    stopped
+        .seat_the_floor_and_journal_the_seat(&core, &alice, &session)
+        .await;
+    let recorded = listed_floor_records(&records)
+        .await
+        .into_iter()
+        .map(|record| (record.identity, record.floor, record.operation_id))
+        .collect::<Vec<_>>();
+    let floored = (
+        alice.as_str().to_string(),
+        rebuild_floor(),
+        "operation-1".to_string(),
+    );
+    assert_eq!(
+        recorded,
+        vec![floored],
+        "(identity, floor, operation) of each record the store lists after the floor's step"
+    );
+    drop(stopped);
+
+    // The next process over the same Core and the same record store.
+    let next = FloorProcess::start(&core, &records, &alice, None).await;
+    assert_eq!(
+        next.registry.owed_removal(&alice),
+        None,
+        "the next process's registry owes nothing before it delivers"
+    );
+    next.runtime
+        .send(&alice, &text("the first delivery after the restart"))
+        .await
+        .expect("the delivery is admitted");
+
+    let floor_then_removal = vec![Some(Some(rebuild_floor())), Some(None)];
+    assert_eq!(
+        next.facts(&core, &records, &alice).await,
+        (floor_then_removal, None, 1, 0, 1),
+        "(the floor change of each successor Core was asked for, in order: the stopped \
+         process's floor, then its removal; the removal the next process's registry owes; the \
+         builds the next process's host was asked for; the records the store lists; the \
+         deliveries Core admitted) after the next process's first delivery"
+    );
+}
+
+/// A record whose step never reached Core names a floor that no seat
+/// carries: a process recorded the floor and stopped before it asked Core
+/// for the step. The record keeps the head of Core's journal that process
+/// read before the step, and the journal holds no seat of the member after
+/// that head. The next process's first delivery reads the record and drops
+/// it: its registry owes nothing, the host is asked for no build, Core is
+/// asked for no successor, the store lists no record, and the delivery is
+/// admitted.
+///
+/// RED before the runtime read the records: the record was still listed.
+#[tokio::test]
+async fn a_compaction_floor_record_whose_step_never_reached_core_is_dropped_with_nothing_asked() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(crate::runtime::InMemoryMetadataStore::new());
+
+    // A process built the member, recorded a floor with the journal's head
+    // as it stands now, and stopped before it asked Core for the step.
+    let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    let head = core.core.journal_head().expect("the head reads").cursor;
+    seed_floor_record(&records, &alice, Some(head)).await;
+    drop(stopped);
+
+    let next = FloorProcess::start(&core, &records, &alice, None).await;
+    next.runtime
+        .send(&alice, &text("the first delivery after the restart"))
+        .await
+        .expect("the delivery is admitted");
+
+    assert_eq!(
+        next.facts(&core, &records, &alice).await,
+        (Vec::new(), None, 0, 0, 1),
+        "(the floor change of each successor Core was asked for, the removal the next \
+         process's registry owes, the builds its host was asked for, the records the store \
+         lists, the deliveries Core admitted) after the next process's first delivery"
+    );
+}
+
+/// What a process that follows a stopped one reads after its first delivery
+/// and after its second, over a record the stopped process left for a
+/// member whose seat carries no floor. The record keeps the head of Core's
+/// journal as it stood before Core seated the member (`keeps_a_head`), or
+/// no head.
+async fn two_deliveries_after_a_floor_record(keeps_a_head: bool) -> (FloorFacts, FloorFacts) {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(crate::runtime::InMemoryMetadataStore::new());
+    let before_the_seat = core.core.journal_head().expect("the head reads").cursor;
+    let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    seed_floor_record(&records, &alice, keeps_a_head.then_some(before_the_seat)).await;
+    drop(stopped);
+
+    let next = FloorProcess::start(&core, &records, &alice, None).await;
+    next.runtime
+        .send(&alice, &text("first"))
+        .await
+        .expect("the first delivery is admitted");
+    let after_the_first = next.facts(&core, &records, &alice).await;
+    next.runtime
+        .send(&alice, &text("second"))
+        .await
+        .expect("the second delivery is admitted");
+    (after_the_first, next.facts(&core, &records, &alice).await)
+}
+
+/// A record whose step may have reached Core costs one seat without a
+/// floor. Two records a stopped process left for a member whose seat
+/// carries no floor, each over a Core, a store and processes of its own:
+///
+/// - a record that keeps no head of Core's journal (the process stopped
+///   between the record and a step whose reach cannot be read);
+/// - a record that keeps a head after which Core's journal holds a seat of
+///   the member (here the head read before Core seated the member), as a
+///   process leaves it that stopped after the floor came off and before
+///   the record was removed.
+///
+/// For both the next process owes the removal. Its first delivery asks the
+/// host for one build and Core for one same-session successor with no
+/// floor, so the seat's threshold stays the role's, and the record goes.
+/// Its second delivery asks for nothing more. Both are admitted.
+///
+/// RED before the runtime read the records: Core was asked for no
+/// successor, and the record was still listed.
+#[tokio::test]
+async fn a_compaction_floor_record_whose_step_may_have_reached_core_costs_one_seat_without_a_floor()
+{
+    // One successor asked with no floor, nothing owed any more, one build,
+    // no record, and the deliveries admitted so far.
+    fn one_removal(deliveries: usize) -> FloorFacts {
+        (vec![Some(None)], None, 1, 0, deliveries)
+    }
+
+    let mut read = Vec::new();
+    for (record, keeps_a_head) in [("no head", false), ("a head before the seat", true)] {
+        let deliveries = two_deliveries_after_a_floor_record(keeps_a_head).await;
+        read.push((record, deliveries));
+    }
+
+    assert_eq!(
+        read,
+        [
+            ("no head", (one_removal(1), one_removal(2))),
+            ("a head before the seat", (one_removal(1), one_removal(2))),
+        ],
+        "(what the record keeps of Core's journal, ((the floor change of each successor Core \
+         was asked for, the removal the next process's registry owes, the builds its host was \
+         asked for, the records the store lists, the deliveries Core admitted) after the next \
+         process's first delivery, the same after its second))"
+    );
+}
+
+/// A record store that implements the required methods of its trait alone
+/// keeps no compaction floor record: it answers that it keeps none, and the
+/// floor's step goes on. A process that stops with its floor on the seat
+/// leaves no record in such a store, so the next process reads none: its
+/// first delivery asks the host for no build and Core for no successor, and
+/// the floor stays on the seat, as it did before the records, until a later
+/// seat is made without it.
+///
+/// Not red before this change: it pins what stays for a store without the
+/// compaction floor methods.
+#[tokio::test]
+async fn a_store_without_the_floor_methods_forgets_a_floor_at_a_restart() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    // A store that implements the required methods of its trait alone.
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(RotationReadsFail::default());
+
+    let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    stopped
+        .seat_the_floor_and_journal_the_seat(&core, &alice, &session)
+        .await;
+    assert!(
+        listed_floor_records(&records).await.is_empty(),
+        "the store lists no record after the floor's step"
+    );
+    drop(stopped);
+
+    let next = FloorProcess::start(&core, &records, &alice, None).await;
+    next.runtime
+        .send(&alice, &text("the first delivery after the restart"))
+        .await
+        .expect("the delivery is admitted");
+
+    assert_eq!(
+        next.facts(&core, &records, &alice).await,
+        (vec![Some(Some(rebuild_floor()))], None, 0, 0, 1),
+        "(the floor change of each successor Core was asked for: the stopped process's floor \
+         alone; the removal the next process's registry owes; the builds its host was asked \
+         for; the records the store lists; the deliveries Core admitted) after the next \
+         process's first delivery"
+    );
+}
+
+/// What a method of a record store answers.
+type StoreResult<T> = Result<T, crate::runtime::MetadataStoreError>;
+
+/// A record store whose compaction floor record cannot be written: the
+/// write fails. Its required methods are an in-memory store's.
+#[derive(Default)]
+struct FloorRecordWritesFail {
+    inner: crate::runtime::InMemoryMetadataStore,
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::PersistentMetadataStore for FloorRecordWritesFail {
+    async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
+        self.inner.get_subscription_cursor(mob_id).await
+    }
+
+    async fn set_subscription_cursor(&self, mob_id: &str, cursor: u64) -> StoreResult<()> {
+        self.inner.set_subscription_cursor(mob_id, cursor).await
+    }
+
+    async fn identity_tool_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> StoreResult<Option<crate::runtime::IdentityToolRecord>> {
+        self.inner.identity_tool_record(mob_id, identity).await
+    }
+
+    async fn set_identity_tool_record(
+        &self,
+        record: &crate::runtime::IdentityToolRecord,
+    ) -> StoreResult<()> {
+        self.inner.set_identity_tool_record(record).await
+    }
+
+    async fn load_identity_rotation_intents(
+        &self,
+        mob_id: &str,
+    ) -> StoreResult<Vec<crate::runtime::IdentityRotationIntent>> {
+        self.inner.load_identity_rotation_intents(mob_id).await
+    }
+
+    async fn set_identity_rotation_intent(
+        &self,
+        intent: &crate::runtime::IdentityRotationIntent,
+    ) -> StoreResult<()> {
+        self.inner.set_identity_rotation_intent(intent).await
+    }
+
+    async fn clear_identity_rotation_intent(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> StoreResult<()> {
+        self.inner
+            .clear_identity_rotation_intent(mob_id, identity)
+            .await
+    }
+
+    async fn set_compaction_floor_record(
+        &self,
+        _record: &crate::runtime::CompactionFloorRecord,
+    ) -> StoreResult<Option<crate::runtime::RecordRetention>> {
+        Err(crate::runtime::MetadataStoreError::Io(
+            "floor record writes fail".to_string(),
+        ))
+    }
+
+    async fn lifecycle_projection_cursor(
+        &self,
+        mob_id: &str,
+    ) -> StoreResult<Option<crate::runtime::LifecycleProjectionCursor>> {
+        self.inner.lifecycle_projection_cursor(mob_id).await
+    }
+
+    async fn set_lifecycle_projection_cursor(
+        &self,
+        cursor: &crate::runtime::LifecycleProjectionCursor,
+    ) -> StoreResult<()> {
+        self.inner.set_lifecycle_projection_cursor(cursor).await
+    }
+
+    async fn lifecycle_effect_intent(
+        &self,
+        mob_id: &str,
+        key: &crate::runtime::LifecycleIntentKey,
+    ) -> StoreResult<Option<crate::runtime::LifecycleEffectIntent>> {
+        self.inner.lifecycle_effect_intent(mob_id, key).await
+    }
+
+    async fn set_lifecycle_effect_intent(
+        &self,
+        intent: &crate::runtime::LifecycleEffectIntent,
+    ) -> StoreResult<()> {
+        self.inner.set_lifecycle_effect_intent(intent).await
+    }
+
+    async fn clear_lifecycle_effect_intent(
+        &self,
+        mob_id: &str,
+        key: &crate::runtime::LifecycleIntentKey,
+    ) -> StoreResult<()> {
+        self.inner.clear_lifecycle_effect_intent(mob_id, key).await
+    }
+
+    async fn lifecycle_effect_intents(
+        &self,
+        mob_id: &str,
+    ) -> StoreResult<Vec<crate::runtime::LifecycleEffectIntent>> {
+        self.inner.lifecycle_effect_intents(mob_id).await
+    }
+
+    async fn record_lifecycle_effect_failure(
+        &self,
+        failure: &crate::runtime::LifecycleEffectFailure,
+    ) -> StoreResult<()> {
+        self.inner.record_lifecycle_effect_failure(failure).await
+    }
+
+    async fn lifecycle_effect_failures(
+        &self,
+        mob_id: &str,
+        skip: usize,
+        limit: usize,
+    ) -> StoreResult<Vec<crate::runtime::LifecycleEffectFailure>> {
+        self.inner
+            .lifecycle_effect_failures(mob_id, skip, limit)
+            .await
+    }
+
+    async fn prune_lifecycle_effect_failures(
+        &self,
+        mob_id: &str,
+        keep: usize,
+    ) -> StoreResult<usize> {
+        self.inner
+            .prune_lifecycle_effect_failures(mob_id, keep)
+            .await
+    }
+
+    async fn release_mob_records(
+        &self,
+        mob_id: &str,
+    ) -> StoreResult<crate::runtime::MobRecordsRelease> {
+        self.inner.release_mob_records(mob_id).await
+    }
+}
+
+/// A floor that cannot be recorded is not seated. The record is written
+/// before Core is asked for the floor's step, and a store that fails the
+/// write refuses the step: the step answers an error that says nothing was
+/// asked of Core, Core was asked for no successor, and the call's registry
+/// holds no floor for the identity. The member kept its seat, and its next
+/// delivery is admitted.
+///
+/// RED before the runtime recorded the floor: the step went on, and Core
+/// seated the successor with the floor.
+#[tokio::test]
+async fn a_compaction_floor_that_cannot_be_recorded_refuses_its_step_with_nothing_asked_of_core() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(FloorRecordWritesFail::default());
+    let process = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+
+    let refused = process.floor_step(&alice).await;
+
+    let said = match &refused {
+        Ok(_) => String::new(),
+        Err(failure) => failure.error.to_string(),
+    };
+    assert_eq!(
+        (
+            said.contains("nothing was asked of Core"),
+            lock(&core.successors).len(),
+            process.registry.get(&alice),
+        ),
+        (true, 0, None),
+        "(whether the step's error says that nothing was asked of Core, the successors Core was \
+         asked for, the registry's floor for the identity); the step's error: {said:?}; the step \
+         answered {refused:?}"
+    );
+
+    // The member kept its seat: its next delivery is admitted.
+    process
+        .runtime
+        .send(&alice, &text("hello"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    assert_eq!(lock(&core.delivered).len(), 1, "one delivery");
+}
+
 /// A maintenance rebuild that names a compaction floor, for a member no
 /// one-step successor serves, whose wake answers on another session than
 /// the one the rebuild captured (scripted: the declaration's seat binds a

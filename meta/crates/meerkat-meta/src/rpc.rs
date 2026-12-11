@@ -9703,6 +9703,24 @@ pub(crate) fn identity_json_rpc_error(
     }
 }
 
+/// The status of `identity` where it is a registered identity, for a read
+/// that answers a member that is no registered identity from the member
+/// plane. `None` for an unknown identity: the read falls through to the
+/// member plane. Every other failure of the status read is that read's own
+/// error: the read is refused with it, and never answers from the member
+/// plane in the identity's place. The Console's and the stdio gateway's
+/// `meta/identity/resolved_tools` both decide here.
+pub(crate) async fn registered_identity_status(
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    identity: &crate::identity_first::AgentIdentity,
+) -> Result<Option<crate::identity_first::IdentityStatus>, JsonRpcError> {
+    match identity_runtime.status(identity).await {
+        Ok(status) => Ok(Some(status)),
+        Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => Ok(None),
+        Err(err) => Err(identity_json_rpc_error(&err)),
+    }
+}
+
 /// The JSON-RPC error a keyed `meta/send` answers a refusal of the identity
 /// runtime with. A notice for an identity whose session this host does not
 /// serve (externally bound, or placed on another host) is a notice the keyed

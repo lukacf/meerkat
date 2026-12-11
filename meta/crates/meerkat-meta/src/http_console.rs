@@ -24597,20 +24597,18 @@ async fn handle_console_runtime_rpc_with_visibility(
             // A registered identity answers from its live session, or, when
             // Core holds it Dormant, from its tool record: the read never
             // wakes it (`tools_source` says which). A status read Core could
-            // not serve refuses typed, never answering from the member plane.
+            // not serve refuses typed, never answering from the member plane
+            // (`registered_identity_status`, which the stdio gateway's read
+            // asks too).
             if let Some(identity_runtime) = identity_runtime.as_ref()
                 && let Ok(parsed) = crate::identity_first::AgentIdentity::parse(&identity)
-                && let Some(status) = match identity_runtime.status(&parsed).await {
-                    Ok(status) => Some(status),
-                    Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => None,
-                    Err(err) => {
-                        return response_value(
-                            response_id,
-                            None,
-                            Some(crate::rpc::identity_json_rpc_error(&err)),
-                        );
+                && let Some(status) =
+                    match crate::rpc::registered_identity_status(identity_runtime, &parsed).await {
+                        Ok(status) => status,
+                        Err(error) => {
+                            return response_value(response_id, None, Some(error));
+                        }
                     }
-                }
                 && let Some(session_id) = status.session_id
             {
                 match identity_runtime

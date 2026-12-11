@@ -343,6 +343,13 @@ export interface ToolConfig {
   mob?: boolean;
   /** MCP server names this profile connects to. */
   mcp?: string[];
+  /**
+   * Give the profile's members that a mob places on another host the four
+   * work order tools of a placed member. The browser runtime places no
+   * member on another host, so the key changes nothing here; it belongs to
+   * a definition written for a host that does.
+   */
+  placed_work_orders?: boolean;
 }
 
 /** Wiring rules controlling automatic peer connections. */

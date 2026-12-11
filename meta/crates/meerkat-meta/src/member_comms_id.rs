@@ -320,6 +320,44 @@ pub fn runtime_alias_str(member_id: &str) -> Cow<'_, str> {
     meerkat_mob::ids::name_for_member_id(member_id)
 }
 
+/// The roster member id that the acceptor of a work order is named by,
+/// where a caller names it by a member's name or by a member id.
+///
+/// A string in the reserved member id form (it begins with
+/// [`meerkat_mob::ids::ENCODED_MEMBER_ID_MARKER`]) is a member id and is
+/// read as written, whether or not the name rule would write it: the id a
+/// caller read from a key or from a comms name keeps naming the member
+/// seated under it, an encoded id is never encoded a second time, and a
+/// literal id in that form is not taken for the name it would spell. Every
+/// other string is a member's name and is read by the name rule
+/// ([`mob_member_id_str`]): itself where the name is a member id, and
+/// otherwise the id the rule seats the name under (`team:alice` names the
+/// member seated as `mk--team_calice`).
+///
+/// So each string names at most one roster row. A member is seated only
+/// under a member id: Core builds no member whose id is no comms name
+/// component (the member build of `meerkat_mob` refuses it as "not a valid
+/// comms name"), and an id in the reserved form is such a component. So the
+/// two kinds of string that could name a seated member before a name was
+/// read here, a plain member id and one in the reserved form, name the same
+/// row now; a string that is neither named no seated member, so reading it
+/// as a name takes no member from a caller. No member is named that its
+/// member id did not name already. A generated runtime alias
+/// (`rt:{identity}:{generation}`) is read as the name it is, which no
+/// member is seated under: it is never collapsed onto the identity's
+/// current incarnation (rule 4 above).
+///
+/// A pure function of the string. It reads no roster, so it is the same
+/// work for a name a member holds, a name no member holds and a member the
+/// caller may not see, and its result says nothing about any of them.
+pub(crate) fn work_order_acceptor_member_id(named: &str) -> Cow<'_, str> {
+    if named.starts_with(meerkat_mob::ids::ENCODED_MEMBER_ID_MARKER) {
+        Cow::Borrowed(named)
+    } else {
+        mob_member_id_str(named)
+    }
+}
+
 /// Whether an input names Meta's reserved generated-runtime namespace.
 ///
 /// Raw mob surfaces may receive either the public alias (`rt:...`) or the

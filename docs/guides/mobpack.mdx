@@ -187,6 +187,14 @@ must be canonical paths under `skills/`. `definition.json` remains the one
 `MobDefinition` authority; the manifest describes packaging and deployment
 requirements around it.
 
+A profile's tool table in `definition.json` may state `placed_work_orders`
+(`"tools": {"comms": true, "placed_work_orders": true}`), the key that gives
+the profile's members placed on another host the four work order tools:
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+`rkat mob run` and `rkat mob deploy` build their mob from the definition the
+verified pack holds, the key included, and the mob that `rkat mob run`
+creates in the realm's mob state keeps it with its definition.
+
 ### Deploy defaults are an allow-list
 
 `config/defaults.toml` is parsed into `MobpackDeployPolicy`, not merged into the

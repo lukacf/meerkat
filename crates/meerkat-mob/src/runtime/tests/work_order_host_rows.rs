@@ -144,6 +144,93 @@ async fn work_order_member_this_host_cannot_bind_has_no_seat_and_is_not_declared
     assert_eq!(facts.member_seat(&key).await.seat(), Some(seat));
 }
 
+/// A member placed on a member host stands in its seat exactly where
+/// MobMachine admitted its placed spawn with member work orders
+/// (`placed_members_with_work_orders`): it then acts through the member
+/// upcall lane, where the mob binds its WorkGraph service to the member the
+/// machine admitted. Without that admission it has no standing, as before.
+/// The admission alone seats nobody: the rest of the read (a live runtime
+/// at the recorded generation, no retirement under way) is asked of it as
+/// of every member. The standing is a pure read of the machine's state; the
+/// row takes the state of a real mob with one seated member and changes the
+/// facts each case is about.
+#[tokio::test]
+async fn work_order_member_placed_with_work_orders_stands_in_its_seat() {
+    use crate::machines::mob_machine as dsl;
+    use crate::work_order_host::{MemberStanding, member_standing};
+
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("reviewer");
+    spawn_worker(&handle, &member).await;
+    let seat = roster_seat(&handle, &member).await;
+    let incarnation = handle.incarnation();
+    let state = handle.machine_state_watch_rx.borrow().clone();
+    let dsl_member = dsl::AgentIdentity::from_domain(&member);
+    assert!(
+        state.placed_members_with_work_orders.is_empty(),
+        "a mob that placed no member with the work order tools holds none"
+    );
+
+    // Placed on a member host and admitted with member work orders. Its
+    // session is on that host: the standing asks for no binding here.
+    let mut placed = state.clone();
+    placed
+        .member_placement
+        .insert(dsl_member.clone(), dsl::HostId("another-host".to_string()));
+    placed.member_session_bindings.remove(&dsl_member);
+    placed
+        .placed_members_with_work_orders
+        .insert(dsl_member.clone());
+    assert_eq!(
+        member_standing(&placed, incarnation, &member),
+        MemberStanding::Placed { seat }
+    );
+    assert_eq!(
+        MemberStanding::Placed { seat }.apply(),
+        WorkOfferApplyFact::NotDeclared,
+        "work is offered to it as to any member the mob places"
+    );
+
+    // The same placed member without the admission has no standing,
+    // whether or not a session binding of its identity is on record.
+    let mut without = placed.clone();
+    without.placed_members_with_work_orders.remove(&dsl_member);
+    assert_eq!(
+        member_standing(&without, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+    let mut without_but_bound = state.clone();
+    without_but_bound
+        .member_placement
+        .insert(dsl_member.clone(), dsl::HostId("another-host".to_string()));
+    assert_eq!(
+        member_standing(&without_but_bound, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+
+    // The admission alone seats nobody: a member whose retirement is under
+    // way has no standing, and neither has one whose runtime is not live.
+    let runtime_id = placed
+        .identity_to_runtime
+        .get(&dsl_member)
+        .cloned()
+        .expect("the member's runtime binding");
+    let mut retiring = placed.clone();
+    retiring
+        .member_state_markers
+        .insert(runtime_id.clone(), dsl::MobMemberState::Retiring);
+    assert_eq!(
+        member_standing(&retiring, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+    let mut not_live = placed.clone();
+    not_live.live_runtime_ids.remove(&runtime_id);
+    assert_eq!(
+        member_standing(&not_live, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+}
+
 /// A key the mob does not know is "not applied": "not declared" is an
 /// answer a host gives knowing its table, and the mob does not know these.
 #[tokio::test]

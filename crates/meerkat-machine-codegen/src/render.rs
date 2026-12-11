@@ -1244,6 +1244,25 @@ const SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] =
         follows: "ResolveRunStartInstructionsNoChange",
     }];
 
+// Published MobMachine `TransitionId` variants whose transition no longer
+// exists, under the rules of the lists above. A reconcile is admitted only
+// while the mob runs: in Stopped, Completed and Destroyed no arm takes it.
+#[cfg(not(test))]
+const MOB_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] = &[
+    RetiredTransitionVariant {
+        name: "ReconcileStopped",
+        follows: "ReconcileRunning",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileCompleted",
+        follows: "ReconcileStopped",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileDestroyed",
+        follows: "ReconcileCompleted",
+    },
+];
+
 /// The published `TransitionId` variants of `machine` whose transition no
 /// longer exists.
 #[cfg(not(test))]
@@ -1251,6 +1270,7 @@ fn retired_transition_variants(machine: &str) -> &'static [RetiredTransitionVari
     match machine {
         "MeerkatMachine" => MEERKAT_TRANSITION_ENUM_RETIRED,
         "SessionDocumentMachine" => SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED,
+        "MobMachine" => MOB_TRANSITION_ENUM_RETIRED,
         _ => &[],
     }
 }
@@ -2022,6 +2042,11 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // name and place.
             "RevokeHostNotRunningStopped",
             "RevokeHostNotRunningCompleted",
+            // The refusal of a placed spawn that requires member work orders
+            // on a host that did not declare them: after every variant
+            // before it. In the catalog it sits in the opener's chain,
+            // behind the MCP refusal.
+            "BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10
@@ -2506,11 +2531,11 @@ fn render_kernel_module_inner(
             PublicTransitionVariant::Retired(name) => {
                 pushln!(
                     &mut out,
-                    "    /// Retired: never fired. No transition has this id any more; the"
+                    "    /// Retired: no transition has this id any more. The variant keeps"
                 );
                 pushln!(
                     &mut out,
-                    "    /// variant keeps its place so that no published discriminant moves."
+                    "    /// its place so that no published discriminant moves."
                 );
                 pushln!(&mut out, "    {name},");
             }

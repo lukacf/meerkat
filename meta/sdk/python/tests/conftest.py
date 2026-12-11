@@ -143,8 +143,8 @@ _GATEWAY_CASES = {
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",
     ),
-    # Three of this file's fifteen rows. The other twelve need an rkat built
-    # from the tree as well, which `make test-python` does not name.
+    # Three of this file's twenty-four rows. The other twenty-one need an rkat
+    # built from the tree as well, which `make test-python` does not name.
     "test_mob_hosts_real_gateway.py": (
         "test_a_mob_without_hosts_lists_none",
         "test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears",
@@ -184,6 +184,10 @@ _GATEWAY_CASES = {
         "test_an_order_between_two_mobs_of_one_gateway_and_the_refusals_that_tell_nothing",
         "test_the_same_declaration_applied_again_leaves_the_receiving_half_as_it_was",
         "test_the_offerer_reads_the_result_the_other_side_closed_with",
+        "test_a_member_whose_name_is_no_member_id_is_offered_work_by_its_name",
+        "test_a_colleague_offers_work_to_a_member_by_the_key_of_its_name",
+        "test_a_member_offered_work_by_its_member_id_is_the_member_its_name_names",
+        "test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing",
     ),
     "test_workgraph_finish_by_real_gateway.py": (
         "test_a_finish_by_is_created_read_set_and_cleared_through_a_real_gateway",

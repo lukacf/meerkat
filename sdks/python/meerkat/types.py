@@ -908,6 +908,9 @@ class MobProfileTools(TypedDict, total=False):
     mob: bool
     schedule: bool
     mcp: list[str]
+    # Gives the profile's members that a mob places on another host the four
+    # work order tools of a placed member. Left out, the profile gives none.
+    placed_work_orders: bool
 
 
 class MobProfile(TypedDict, total=False):

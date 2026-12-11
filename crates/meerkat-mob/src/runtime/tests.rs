@@ -63,6 +63,8 @@ mod operator_discovery_resume;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod owner_anchor_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod peer_input_ended_unrun;
@@ -9893,6 +9895,7 @@ fn sample_definition() -> MobDefinition {
                 rust_bundles: vec![],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "The lead".into(),
             external_addressable: true,
@@ -14061,6 +14064,7 @@ async fn seed_operator_execution_residency(handle: &MobHandle, member_session_id
             mcp: true,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -14116,6 +14120,7 @@ async fn seed_operator_execution_residency(handle: &MobHandle, member_session_id
             effective_model_override_present: false,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )
     .await;
@@ -14195,6 +14200,7 @@ async fn promote_operator_execution_residency_to_g2(handle: &MobHandle) {
             mcp: true,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -14555,6 +14561,206 @@ async fn member_operator_projection_is_revalidated_after_result_capture() {
             "a G1 projection captured before G2 promotion must not return its stale result: {outcome:?}"
         ),
     }
+}
+
+/// What the production seams serve a placed member's work order requests
+/// with, for `handle`'s mob: a WorkGraph service in the mob's scope, bound
+/// to nobody, and the mob's own answers.
+fn placed_member_work_orders_of(
+    handle: &MobHandle,
+) -> crate::runtime::upcall_responder::PlacedMemberWorkOrders {
+    let host_service = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "work-order-fence-realm",
+        meerkat::WorkNamespace::new("orders").expect("namespace"),
+    );
+    let service = super::mob_scoped_workgraph_service(&host_service, handle.mob_id())
+        .expect("the mob's WorkGraph scope")
+        .expect("the mob has a WorkGraph service");
+    crate::runtime::upcall_responder::PlacedMemberWorkOrders {
+        service,
+        facts: Arc::new(handle.work_order_host_facts()),
+    }
+}
+
+/// The request key of the seeded member `member-a` under one binding
+/// generation of its host.
+fn work_order_request_under(
+    host_binding_generation: u64,
+) -> crate::store::MobMemberOperatorRequestKey {
+    crate::store::MobMemberOperatorRequestKey::new(
+        "member-a",
+        0,
+        1,
+        "host-a",
+        host_binding_generation,
+        "member-session-a",
+        "work-order-fence-request",
+    )
+}
+
+/// The outcome is the typed stale fence a member reads when its residency
+/// moved, with the cause kept in the text.
+fn assert_work_order_stale_fence(
+    what: &str,
+    outcome: crate::runtime::member_upcall::UpcallToolOutcome,
+) {
+    use crate::runtime::member_upcall::{UpcallToolErrorClass, UpcallToolOutcome};
+
+    match outcome {
+        UpcallToolOutcome::ToolError(error) => {
+            assert_eq!(error.class, UpcallToolErrorClass::ExecutionFailed, "{what}");
+            assert_eq!(
+                error.data.as_ref(),
+                Some(&serde_json::json!({
+                    "code": "STALE_FENCE",
+                    "details": {},
+                })),
+                "{what}: the member reads the typed stale fence",
+            );
+            assert!(
+                error
+                    .message
+                    .contains("stale member-operator execution authority"),
+                "{what}: the typed stale cause is kept: {}",
+                error.message,
+            );
+        }
+        outcome => panic!("{what}: expected the typed stale fence, got {outcome:?}"),
+    }
+}
+
+/// A work order request is looked at under its own residency before the
+/// mob's WorkGraph service is bound to its member: the work order family's
+/// twin of the operator family's look at actor dispatch.
+///
+/// The request's key names the first binding generation of the member's
+/// host. The host was bound again since, so the member's residency is the
+/// second. The accept answers the typed stale fence and the order tool is
+/// not reached. The same accept under the current residency reaches the
+/// order tool, which answers for itself: the order does not exist.
+#[tokio::test]
+async fn a_work_order_request_under_a_superseded_residency_reaches_no_order_tool() {
+    use crate::runtime::bridge_protocol::MemberOperatorOp;
+    use crate::runtime::member_upcall::UpcallToolOutcome;
+    use crate::runtime::upcall_responder::{MobUpcallSeams, UpcallServeSeams};
+
+    let definition = with_unique_mob_id(sample_definition(), "work-order-execution-fence");
+    let (handle, _service) = create_test_mob(definition).await;
+    seed_operator_execution_residency(&handle, "member-session-a").await;
+    promote_operator_execution_residency_to_g2(&handle).await;
+
+    let metadata_store: Arc<dyn MobRuntimeMetadataStore> =
+        Arc::new(InMemoryMobRuntimeMetadataStore::new());
+    let seams = MobUpcallSeams::new(handle.clone(), metadata_store)
+        .with_placed_member_work_orders(Some(placed_member_work_orders_of(&handle)));
+    let accept: MemberOperatorOp = serde_json::from_value(serde_json::json!({
+        "op": "work_order_accept",
+        "order_id": "order_0001",
+        "expected_version": 1,
+        "input_key": "accept-1",
+    }))
+    .expect("a work order accept");
+
+    let superseded =
+        UpcallServeSeams::execute_work_order(&seams, &work_order_request_under(1), accept.clone())
+            .await;
+    assert_work_order_stale_fence("an accept under the first binding generation", superseded);
+
+    let current =
+        UpcallServeSeams::execute_work_order(&seams, &work_order_request_under(2), accept).await;
+    match current {
+        UpcallToolOutcome::ToolError(error) => {
+            assert_eq!(
+                error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["refusal"]["code"].as_str()),
+                Some("order_not_found"),
+                "under the current residency the order tool answers for itself: {error:?}",
+            );
+        }
+        outcome => panic!(
+            "an accept of an order that does not exist is the order tool's refusal: {outcome:?}"
+        ),
+    }
+}
+
+/// A read of the work order family is looked at once more after its answer
+/// was assembled: the work order family's twin of the operator family's
+/// projection row. A write is never judged again; the classifier row holds
+/// which request is which.
+///
+/// The member's pending list is assembled under the first binding
+/// generation. Left alone, the list is the answer. Where the member's host
+/// is bound again between the list and the second look, the member reads
+/// the typed stale fence and not the list.
+#[tokio::test]
+async fn a_work_order_read_is_revalidated_after_its_answer_was_assembled() {
+    use crate::runtime::bridge_protocol::MemberOperatorOp;
+    use crate::runtime::member_upcall::UpcallToolOutcome;
+    use crate::runtime::upcall_responder::{
+        MobUpcallSeams, ProjectionPostValidationGate, UpcallServeSeams,
+    };
+
+    let definition = with_unique_mob_id(sample_definition(), "work-order-read-fence-race");
+    let (handle, _service) = create_test_mob(definition).await;
+    seed_operator_execution_residency(&handle, "member-session-a").await;
+
+    let projection_captured = Arc::new(tokio::sync::Notify::new());
+    let release_validation = Arc::new(tokio::sync::Notify::new());
+    let metadata_store: Arc<dyn MobRuntimeMetadataStore> =
+        Arc::new(InMemoryMobRuntimeMetadataStore::new());
+    let seams = Arc::new(
+        MobUpcallSeams::new(handle.clone(), metadata_store)
+            .with_placed_member_work_orders(Some(placed_member_work_orders_of(&handle)))
+            .with_projection_post_validation_gate(ProjectionPostValidationGate {
+                projection_captured: Arc::clone(&projection_captured),
+                release_validation: Arc::clone(&release_validation),
+            }),
+    );
+    let pending: MemberOperatorOp =
+        serde_json::from_value(serde_json::json!({"op": "work_order_pending"}))
+            .expect("a work order pending read");
+    let read_pending = || {
+        tokio::spawn({
+            let seams = Arc::clone(&seams);
+            let pending = pending.clone();
+            async move {
+                UpcallServeSeams::execute_work_order(
+                    seams.as_ref(),
+                    &work_order_request_under(1),
+                    pending,
+                )
+                .await
+            }
+        })
+    };
+
+    // The control: nothing moves between the list and the second look.
+    let undisturbed = read_pending();
+    tokio::time::timeout(Duration::from_secs(5), projection_captured.notified())
+        .await
+        .expect("the pending list is assembled before the second look");
+    release_validation.notify_one();
+    match undisturbed.await.expect("join the undisturbed read") {
+        UpcallToolOutcome::Ok { is_error, .. } => {
+            assert!(!is_error, "the undisturbed read answers its list");
+        }
+        outcome => panic!("the undisturbed read answers its list: {outcome:?}"),
+    }
+
+    // The host is bound again between the list and the second look.
+    let raced = read_pending();
+    tokio::time::timeout(Duration::from_secs(5), projection_captured.notified())
+        .await
+        .expect("the pending list is assembled under the first binding generation");
+    promote_operator_execution_residency_to_g2(&handle).await;
+    release_validation.notify_one();
+    assert_work_order_stale_fence(
+        "a pending list assembled before the host was bound again",
+        raced.await.expect("join the raced read"),
+    );
 }
 
 async fn try_create_test_mob_without_adapter(
@@ -85340,6 +85546,7 @@ async fn test_stale_external_peer_trust_obligation_cannot_readd_trust_when_machi
             effective_model_override_present: false,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )
     .expect("begin spawn exec for stale local member");
@@ -100481,6 +100688,7 @@ fn mob_runtime_parity_field_value(
         // lands in phase 3) — evaluated at the initial empty values, the
         // kickoff/adaptive machine-only precedent above.
         "mob_hosts"
+        | "placed_members_with_work_orders"
         | "pending_remote_turn_outcomes"
         | "pending_route_installs"
         | "pending_external_route_installs" => {
@@ -100525,6 +100733,7 @@ fn mob_runtime_parity_field_value(
         | "host_mcp"
         | "host_resolvable_providers"
         | "host_approval_forwarding"
+        | "host_member_work_orders"
         | "host_live_endpoints"
         | "member_placement"
         | "member_materialization_failures"
@@ -100777,6 +100986,9 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MemberCustodyDeferred { .. } => "member_custody_deferred".to_string(),
         MobError::MobQuarantined { class, .. } => format!("mob_quarantined:{class}"),
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
+        MobError::MemberWorkOrdersNotDeclared { .. } => {
+            "member_work_orders_not_declared".to_string()
+        }
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
         MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
         MobError::HostCommandOutcomeUncertain { command, .. } => {
@@ -104804,6 +105016,7 @@ async fn test_ensure_member_retain_converges_before_roster_projection() {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .await
@@ -105094,6 +105307,322 @@ async fn test_reconcile_spawns_missing_and_retires_stale() {
             .all(|f| f.stage == ReconcileStage::Spawn || f.stage == ReconcileStage::Retire),
         "ReconcileStage tags cover only Spawn and Retire"
     );
+}
+
+/// A reconcile report in one line: what a caller is told.
+fn reconcile_report_line(report: &crate::runtime::reconcile::ReconcileReport) -> String {
+    format!(
+        "desired {:?}, spawned {:?}, retained {:?}, retired {:?}, failures {:?}",
+        report.desired,
+        report
+            .spawned
+            .iter()
+            .map(|receipt| receipt.agent_identity.clone())
+            .collect::<Vec<_>>(),
+        report.retained,
+        report.retired,
+        report
+            .failures
+            .iter()
+            .map(|failure| (failure.agent_identity.clone(), failure.error.to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// A reconcile on a Stopped mob is refused, as a spawn on it is: it must not
+/// answer Ok from the sets an earlier reconcile left behind (the earlier
+/// desired members as spawn failures, the newly named one nowhere).
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_reconcile() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+
+    let running = handle
+        .reconcile(
+            vec![spec("stopped-mob-a"), spec("stopped-mob-b")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "both members spawned while running"
+    );
+    assert!(running.failures.is_empty(), "{:?}", running.failures);
+
+    handle.stop().await.expect("stop");
+
+    // The control: a spawn on the stopped mob is refused.
+    assert!(
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("stopped-mob-spawned"),
+                None,
+            )
+            .await
+            .is_err(),
+        "a spawn on a stopped mob is refused"
+    );
+
+    match handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    for kept in ["stopped-mob-a", "stopped-mob-b"] {
+        assert!(
+            listed.contains(&AgentIdentity::from(kept)),
+            "{kept} stays on the roster of the stopped mob: {listed:?}"
+        );
+    }
+
+    // What a caller does instead: resume, and the reconcile the stopped mob
+    // refused is taken.
+    handle.resume().await.expect("resume");
+    let resumed = handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("the reconcile is taken once the mob runs again");
+    let mut retired = resumed.retired.clone();
+    retired.sort();
+    assert_eq!(
+        (
+            resumed
+                .spawned
+                .iter()
+                .map(|spawned| spawned.agent_identity.to_string())
+                .collect::<Vec<_>>(),
+            retired,
+            resumed.failures.is_empty(),
+        ),
+        (
+            vec!["stopped-mob-c".to_string()],
+            vec![
+                AgentIdentity::from("stopped-mob-a"),
+                AgentIdentity::from("stopped-mob-b"),
+            ],
+            true,
+        ),
+        "{}",
+        reconcile_report_line(&resumed)
+    );
+}
+
+/// A member a running reconcile retired is not reported retired again by a
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_report_an_earlier_retire_again() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+
+    let first = handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options.clone())
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+    let second = handle
+        .reconcile(vec![spec("again-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert_eq!(
+        second.retired,
+        vec![AgentIdentity::from("again-b")],
+        "{}",
+        reconcile_report_line(&second)
+    );
+
+    handle.stop().await.expect("stop");
+
+    match handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options)
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+}
+
+/// A member whose retire failed while the mob ran is not retired by a later
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_carry_out_an_earlier_failed_retire() {
+    use crate::runtime::reconcile::{ReconcileOptions, ReconcileStage};
+    let events = Arc::new(InMemoryMobEventStore::new());
+    let definition = with_unique_mob_id(sample_definition(), "reconcile-stopped-failed-retire");
+    let (handle, _service) =
+        create_test_mob_with_events(definition, events.clone() as Arc<dyn MobEventStore>).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let kept = AgentIdentity::from("failed-retire-b");
+
+    let first = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options.clone(),
+        )
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+
+    events.fail_next_retirement_started_append_of(&kept);
+    let second = handle
+        .reconcile(vec![spec("failed-retire-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert!(
+        second.failures.iter().any(
+            |failure| failure.agent_identity == kept && failure.stage == ReconcileStage::Retire
+        ),
+        "the retire of {kept} failed while running: {}",
+        reconcile_report_line(&second)
+    );
+    let before_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        before_stop.contains(&kept),
+        "{kept} is still a member after its failed retire: {before_stop:?}"
+    );
+
+    handle.stop().await.expect("stop");
+    let after_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        after_stop.contains(&kept),
+        "{kept} is still a member of the stopped mob: {after_stop:?}"
+    );
+
+    let stopped = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options,
+        )
+        .await;
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    let told = match &stopped {
+        Err(error) => format!("refused: {error}"),
+        Ok(report) => format!("Ok: {}", reconcile_report_line(report)),
+    };
+    assert!(
+        matches!(
+            stopped,
+            Err(MobError::InvalidTransition {
+                from: MobState::Stopped,
+                to: MobState::Running,
+            })
+        ) && listed.contains(&kept),
+        "a reconcile on a stopped mob that names {kept}: {told}; roster after it: {listed:?}"
+    );
+}
+
+/// A completed mob refuses a reconcile as a stopped one does, and a
+/// destroyed mob's handle answers an error, not a report.
+#[tokio::test]
+async fn test_reconcile_on_a_completed_or_destroyed_mob_is_refused() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let running = handle
+        .reconcile(vec![spec("ended-a"), spec("ended-b")], options.clone())
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "{}",
+        reconcile_report_line(&running)
+    );
+
+    handle.complete().await.expect("complete");
+    match handle
+        .reconcile(vec![spec("ended-c")], options.clone())
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Completed,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a completed mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a completed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    handle.destroy().await.expect("destroy");
+    if let Ok(report) = handle.reconcile(vec![spec("ended-c")], options).await {
+        panic!(
+            "a reconcile on a destroyed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        );
+    }
 }
 
 #[tokio::test]
@@ -105841,6 +106370,9 @@ struct HostDaemonStub {
     /// The release name the stub declares in its capability record from now
     /// on, in place of [`host_stub_capabilities`]' own.
     declared_engine_version: Arc<std::sync::Mutex<Option<String>>>,
+    /// Whether the stub declares member work orders in its capability
+    /// record from now on.
+    declared_member_work_orders: Arc<AtomicBool>,
 }
 
 impl HostDaemonStub {
@@ -105869,6 +106401,12 @@ impl HostDaemonStub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine_version.to_string());
     }
+
+    /// Declare, or stop declaring, member work orders from now on.
+    fn declare_member_work_orders(&self, declared: bool) {
+        self.declared_member_work_orders
+            .store(declared, Ordering::Relaxed);
+    }
 }
 
 impl Drop for HostDaemonStub {
@@ -105887,6 +106425,7 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
         mcp: true,
         engine_version: "host-stub-0.1".to_string(),
         approval_forwarding: false,
+        member_work_orders: false,
         resolvable_providers: vec![Provider::Anthropic],
         ..super::bridge_protocol::BridgeCapabilities::default()
     }
@@ -105896,8 +106435,10 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
 /// release name a test told it to declare if one did.
 fn declared_host_stub_capabilities(
     declared_engine_version: &std::sync::Mutex<Option<String>>,
+    declared_member_work_orders: &AtomicBool,
 ) -> super::bridge_protocol::BridgeCapabilities {
     let mut capabilities = host_stub_capabilities();
+    capabilities.member_work_orders = declared_member_work_orders.load(Ordering::Relaxed);
     if let Some(engine_version) = declared_engine_version
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -105929,6 +106470,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let bind_peer_id_override: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let declared_engine_version: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let declared_member_work_orders = Arc::new(AtomicBool::new(false));
 
     let responder_runtime = runtime.clone();
     let responder_address = address.clone();
@@ -105943,6 +106485,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let responder_reject_rebinds = reject_rebinds.clone();
     let responder_bind_peer_id_override = bind_peer_id_override.clone();
     let responder_declared_engine_version = declared_engine_version.clone();
+    let responder_declared_member_work_orders = declared_member_work_orders.clone();
     let task = tokio::spawn(async move {
         // Recorded (supervisor peer id, epoch) per mob: the host DSL binding
         // facts in miniature, driving the rebind ladder below.
@@ -106026,6 +106569,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                     binding_generation: payload.binding_generation,
                                     capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                     live_endpoint: responder_live_endpoint.clone(),
                                 },
@@ -106071,6 +106615,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                             binding_generation: payload.binding_generation,
                                             capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
@@ -106086,6 +106631,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                             binding_generation: payload.binding_generation,
                                             capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
@@ -106178,6 +106724,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                 members: Vec::new(),
                                 capabilities: declared_host_stub_capabilities(
                                     &responder_declared_engine_version,
+                                    &responder_declared_member_work_orders,
                                 ),
                             },
                         ))
@@ -106233,6 +106780,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
         reject_rebinds,
         bind_peer_id_override,
         declared_engine_version,
+        declared_member_work_orders,
     }
 }
 
@@ -110646,6 +111194,7 @@ mod fork_job_terminal;
 /// Producer bridge Part B: held spawns.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod held_spawn;
+mod host_member_work_orders;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod host_outage_recovery;
 /// SQLite-backed intent-managed identities converge while convergence-status

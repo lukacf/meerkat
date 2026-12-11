@@ -807,8 +807,6 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding",
                     CoverageClaims::none()
                         .transitions(&[
-                            "ReconcileStopped",
-                            "ReconcileCompleted",
                             "KickoffMarkPending",
                             "KickoffMarkPendingReplayRunning",
                             "KickoffMarkPendingReplayStopped",
@@ -1406,6 +1404,14 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveMemberCustodyRestoredUnrecordedDestroyed",
                         ])
                         .invariants(&["custody_unrestored_members_are_seated"]),
+                ),
+                scenario(
+                    "placed-spawn-member-work-orders",
+                    "a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)",
+                    CoverageClaims::none()
+                        .transitions(&["BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders"])
+                        .effects(&["SpawnMemberWorkOrdersNotDeclared"])
+                        .invariants(&["placed_members_with_work_orders_are_placed"]),
                 ),
                 scenario(
                     "wiring-and-session-binding",

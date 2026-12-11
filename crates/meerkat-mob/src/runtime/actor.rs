@@ -22,6 +22,7 @@ mod dormant_wiring;
 pub(super) mod explicit_resume;
 #[cfg(feature = "runtime-adapter")]
 mod held_build_gate;
+mod host_member_work_orders;
 #[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
@@ -6008,6 +6009,26 @@ pub(super) fn lifecycle_origin_fenced(state: &mob_dsl::MobMachineState) -> bool 
         || state.placed_completion_lifecycle_intent.is_some()
 }
 
+/// What a host is told when MobMachine refuses the owner binding of a running
+/// mob that has no owner. The one guard left then is the mob's lifecycle
+/// origin: while a lifecycle operation is closing it, the mob takes no owner,
+/// and the refusal says so, as the submit path says it. Any other refusal
+/// stands as it was made.
+pub(super) fn owner_binding_refusal(
+    state: &mob_dsl::MobMachineState,
+    refusal: MobError,
+) -> MobError {
+    if !lifecycle_origin_fenced(state) {
+        return refusal;
+    }
+    MobError::LifecycleOperationPending {
+        intent: state
+            .placed_completion_lifecycle_intent
+            .map(|intent| format!("{intent:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".to_string()),
+    }
+}
+
 /// What the host's keep answers when MobMachine took it WITHOUT clearing
 /// the owner-archive cleanup, decided from two facts read from the machine:
 /// whether the mob owes the cleanup, and whether its lifecycle quiesce is
@@ -7459,6 +7480,7 @@ mod deferred_host_facts_refreshes_tests {
                 mcp: false,
                 resolvable_providers: std::collections::BTreeSet::new(),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -19818,6 +19840,7 @@ impl MobActor {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
             "spawn_command_admission",
         )
@@ -20577,6 +20600,7 @@ impl MobActor {
             // A policy auto-spawn is a worker: it never acts for an entry.
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         };
         mob_dsl::MobMachineMutator::apply(&mut authority, begin_spawn)
             .map_err(|_| self.invalid_transition_to(MobState::Running))?;
@@ -32541,6 +32565,11 @@ impl MobActor {
                         .set_step("clear_owner_archive_cleanup");
                     let _ = reply_tx.send(self.handle_clear_owner_archive_cleanup().await);
                 }
+                MobCommand::EnsureOwnerBridgeSession { offered, reply_tx } => {
+                    self.inline_step_watchdog
+                        .set_step("ensure_owner_bridge_session");
+                    let _ = reply_tx.send(self.handle_ensure_owner_bridge_session(offered).await);
+                }
                 MobCommand::RepairOwedEdge { edge } => {
                     self.inline_step_watchdog.set_step("repair_owed_edge");
                     boxed_arm_future(|| self.repair_owed_edge(edge)).await;
@@ -33747,9 +33776,19 @@ impl MobActor {
                         let _ = reply_tx.send(Err(error));
                         return ActorLoopControl::SkipBoundary;
                     }
+                    // MobMachine admits a worker reconcile only while the mob
+                    // runs. Its refusal in any other phase is answered as a
+                    // spawn on a mob that does not run is answered.
+                    let reconcile = matches!(&*input, mob_dsl::MobMachineInput::Reconcile { .. });
                     let result = self
                         .apply_dsl_input(*input, "project_machine_input")
                         .map(|()| self.dsl_authority.state().clone());
+                    let result = match result {
+                        Err(_) if reconcile && self.state() != MobState::Running => {
+                            Err(self.invalid_transition_to(MobState::Running))
+                        }
+                        result => result,
+                    };
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::ApplyMachineInputEffects { input, reply_tx } => {
@@ -42734,6 +42773,39 @@ impl MobActor {
         if !self.definition.profiles.contains_key(&profile_name) {
             fail!(MobError::ProfileNotFound(profile_name.clone()));
         }
+        // The host's declaration, by profile name: nothing the spawn
+        // request or the member states gives the work order tools. Either
+        // the host's builder names the profile, or the role's own profile,
+        // as the definition holds it now, sets `placed_work_orders`: the
+        // spawn's override profile is not asked.
+        let placed_work_orders = if self
+            .member_residency
+            .placed_member_work_order_profiles
+            .contains(&profile_name)
+        {
+            true
+        } else {
+            match build::current_role_profile(
+                &self.definition,
+                &profile_name,
+                self.realm_profile_store.as_ref(),
+            )
+            .await
+            {
+                Ok(role_profile) => {
+                    role_profile.is_some_and(|profile| profile.tools.placed_work_orders)
+                }
+                Err(error) => fail!(error),
+            }
+        };
+        // A placed member does not differ from a local one where the mob
+        // holds no WorkGraph service. A local member whose build enables
+        // the WorkGraph tools is refused at that build; a placed member
+        // that would be given the work order tools is refused here in the
+        // same words, before anything is compiled, recorded or sent.
+        if placed_work_orders && !self.member_residency.workgraph_service_present {
+            fail!(crate::work_order_host::placed_work_orders_without_a_workgraph());
+        }
         // The digest-covered portable profile is the cold-recovery source of
         // truth. For a combined full-profile + model override, persist the
         // final composed profile (not the pre-model input) in MemberSpawned.
@@ -42988,6 +43060,9 @@ impl MobActor {
                 base_prompt: base_prompt.as_deref(),
                 non_portable_disabled: Vec::new(),
                 operator_authority_ceiling: operator_authority_ceiling.as_ref(),
+                // The host's declaration, read above before anything was
+                // compiled.
+                work_orders: placed_work_orders,
             },
         )
         .await
@@ -43105,6 +43180,13 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
+                // The choice for the member's profile, read above (the
+                // host's builder or the role's `placed_work_orders` key):
+                // the same fact that puts the work order tools into the
+                // member's spec. The machine refuses the spawn where the
+                // member's host did not declare member work orders, and
+                // records the member as one admitted with them otherwise.
+                member_work_orders_required: placed_work_orders,
             },
             "enqueue_spawn_remote_open",
         ) {
@@ -43150,15 +43232,10 @@ impl MobActor {
             Some(handoff) => handoff,
             None => {
                 // Denial arms accept the input, mutate nothing, and emit
-                // the typed admission verdict.
-                let admission = transition.effects().iter().find_map(|effect| match effect {
-                    mob_dsl::MobMachineEffect::SpawnMemberAdmissionResolved { admission } => {
-                        Some(*admission)
-                    }
-                    _ => None,
-                });
-                match admission {
-                        Some(admission) => fail!(MobError::SpawnMemberAdmissionDenied { admission }),
+                // their verdict: the typed admission kind, or the refusal
+                // for a host that did not declare member work orders.
+                match host_member_work_orders::remote_spawn_refusal(transition.effects()) {
+                        Some(refusal) => fail!(refusal),
                         None => fail!(MobError::Internal(
                             "BeginSpawnExec(remote) emitted neither materialization handoff nor admission verdict"
                                 .to_string(),
@@ -45216,6 +45293,7 @@ impl MobActor {
                 // when its spec carried entry custody.
                 entry_custody: ctx.entry_custody,
                 created_custody: ctx.created_custody,
+                member_work_orders_required: false,
             },
             "start_spawn_activation_begin_spawn_exec",
         );
@@ -59801,6 +59879,90 @@ impl MobActor {
         Ok(OwnerArchiveCleanupClear::Cleared)
     }
 
+    /// The host gives the mob the owner of its placed members' operations
+    /// ([`super::handle::MobHandle::ensure_owner_bridge_session`]).
+    ///
+    /// The owner the mob has stands, whoever bound it: the call answers it
+    /// and writes nothing. A mob without one takes `offered`: MobMachine
+    /// decides the binding (in a running mob whose lifecycle origin is
+    /// open), the recovery event is appended before the machine commits, as
+    /// for every journaled lifecycle fact, and a later start replays it at
+    /// its place in the mob's journal. The binding owes no cleanup at the
+    /// owner's archive and names no implicit delegation mob.
+    ///
+    /// An append that fails leaves the outcome unknown (the event may be in
+    /// the journal), so the actor fail-stops for cold recovery, as for
+    /// every other uncertain durable mutation.
+    async fn handle_ensure_owner_bridge_session(
+        &mut self,
+        offered: SessionId,
+    ) -> Result<SessionId, MobError> {
+        if let Some(bound) = self.dsl_authority.state().owner_bridge_session_id.as_ref() {
+            return SessionId::parse(&bound.0).map_err(|error| {
+                MobError::Internal(format!(
+                    "MobMachine holds an invalid owner bridge session '{}': {error}",
+                    bound.0
+                ))
+            });
+        }
+        // MobMachine takes an owner binding in a running mob only.
+        if self.state() != MobState::Running {
+            return Err(self.invalid_transition_to(MobState::Running));
+        }
+        let dsl_offered = mob_dsl::SessionId::from_domain(&offered);
+        // A running mob whose lifecycle is closing takes no owner: MobMachine
+        // refuses the binding, and the host is told the operation that is
+        // pending, not an internal error.
+        let prepared = self
+            .prepare_dsl_input_transition(
+                mob_dsl::MobMachineInput::BindOwnerBridgeSession {
+                    bridge_session_id: dsl_offered.clone(),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+                "ensure_owner_bridge_session",
+            )
+            .map_err(|refusal| owner_binding_refusal(self.dsl_authority.state(), refusal))?;
+        let bound = prepared.transition.effects().iter().any(|effect| {
+            matches!(
+                effect,
+                mob_dsl::MobMachineEffect::OwnerBridgeSessionBound {
+                    bridge_session_id,
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                } if *bridge_session_id == dsl_offered
+            )
+        });
+        if !bound {
+            return Err(MobError::Internal(
+                "MobMachine took an owner bridge-session binding without emitting it".to_string(),
+            ));
+        }
+        if let Err(error) = self
+            .events
+            .append(NewMobEvent {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MobOwnerBridgeSessionBound {
+                    bridge_session_id: offered.clone(),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+            })
+            .await
+        {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "the append of the mob's owner bridge-session binding was ambiguous; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "MobOwnerBridgeSessionBound is durable but the machine commit failed; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        Ok(offered)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn remote_destroy_cleanup_deadline(remote_member_count: usize) -> std::time::Duration {
         let batches = remote_member_count
@@ -62176,6 +62338,7 @@ impl MobActor {
                 .map(|provider| provider.as_str().to_string())
                 .collect(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         })
     }
@@ -62285,6 +62448,7 @@ impl MobActor {
                 mcp: capabilities.mcp,
                 resolvable_providers: capabilities.resolvable_providers.clone(),
                 approval_forwarding: capabilities.approval_forwarding,
+                member_work_orders: capabilities.member_work_orders,
             },
             live_endpoint: capabilities.live_endpoint.clone(),
         }
@@ -62327,6 +62491,8 @@ impl MobActor {
                 == Some(&record.capabilities.resolvable_providers)
             && state.host_approval_forwarding.get(host_id).copied()
                 == Some(record.capabilities.approval_forwarding)
+            && state.host_member_work_orders.get(host_id).copied()
+                == Some(record.capabilities.member_work_orders)
             && state
                 .host_live_endpoints
                 .get(host_id)
@@ -62494,6 +62660,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let input_debug = format!("{input:?}");
@@ -62789,6 +62956,14 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
+            // Nothing is written yet: a host that no longer declares the
+            // member work orders a placed member was admitted under is
+            // answered with the violation, and its recorded record stays.
+            host_member_work_orders::enforce_member_work_orders_contract(
+                self.dsl_authority.state(),
+                &host_id,
+                &capabilities,
+            )?;
             if let HostFactsRefresh::Deferred { phase } = self
                 .refresh_current_host_facts(
                     &host_id,
@@ -63090,6 +63265,18 @@ impl MobActor {
         {
             return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
         }
+        // A host bound anew while a member admitted under its member work
+        // orders declaration is still placed there must declare them again.
+        // MobMachine would refuse the commit; the violation names the
+        // capability, and the bind is quarantined as any refused commit
+        // after the host's acknowledgement is.
+        if let Err(capability_error) = host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            &host_id,
+            &capabilities,
+        ) {
+            return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
+        }
         let live_endpoint = match bind
             .live_endpoint
             .as_deref()
@@ -63145,6 +63332,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint: live_endpoint.clone(),
         };
         let prepared =
@@ -64011,6 +64199,18 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // Member work orders are judged apart, and a violation does not end
+        // the actor: the host answered, the member it can no longer serve
+        // work orders for stays placed, and the mob runs on so that the
+        // member can be retired, which ends the requirement. The recorded
+        // declaration stays (no refresh below), nothing else of this answer
+        // is absorbed, and the observation fails with the violation for as
+        // long as it lasts: it is the host's failure reason.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         // A refresh MobMachine deferred (the mob does not run) is no failure
         // of this observation: the host answered and authenticated, the
         // recorded record stays, and nothing below reads a capability fact.
@@ -65162,6 +65362,14 @@ impl MobActor {
             Self::required_host_capabilities(self.dsl_authority.state(), host_id),
             &capabilities,
         )?;
+        // The rebind re-declares the whole record, the member work orders
+        // declaration among it; a violation ends the actor here as every
+        // rebind acknowledgement that cannot be absorbed does.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         if recorded_epoch == Some(next.epoch) {
             // Replay-converged: an earlier accepted attempt already recorded
             // the attempted epoch in the machine and the durable record. This
@@ -65236,6 +65444,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let prepared = self.prepare_dsl_input_transition(input, "rotate_supervisor host rebind")?;
@@ -72288,7 +72497,7 @@ mod autonomous_stop_planning_tests {
         AutonomousStopPhase, MAX_CONCURRENT_AUTONOMOUS_STOP_INTERRUPTS, advance_rotating_cursor,
         autonomous_stop_phase, converge_autonomous_stop_drain_abort_result,
         converge_autonomous_stop_interrupt_result, disposal_uses_host_release_authority,
-        lifecycle_origin_fenced, mob_dsl,
+        lifecycle_origin_fenced, mob_dsl, owner_binding_refusal,
     };
     use crate::MobError;
     use meerkat_core::service::SessionError;
@@ -72411,6 +72620,28 @@ mod autonomous_stop_planning_tests {
         state.placed_completion_lifecycle_intent =
             Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
         assert!(lifecycle_origin_fenced(&state));
+    }
+
+    /// The owner binding MobMachine refuses: in a mob whose lifecycle origin
+    /// is open the refusal stands as it was made; while a lifecycle operation
+    /// is closing the mob, the host is told that operation.
+    #[test]
+    fn an_owner_binding_refused_while_a_lifecycle_closes_is_answered_as_pending() {
+        let refusal = || MobError::Internal("MobMachine refused the binding".to_string());
+        let mut state = mob_dsl::MobMachineState::default();
+        let open = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&open, MobError::Internal(message) if message == "MobMachine refused the binding"),
+            "a refusal in a mob whose lifecycle origin is open stands as made: {open}"
+        );
+        state.placed_completion_lifecycle_quiescing = true;
+        state.placed_completion_lifecycle_intent =
+            Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
+        let closing = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&closing, MobError::LifecycleOperationPending { intent } if intent == "stop"),
+            "a refusal while a stop closes the mob names the stop: {closing}"
+        );
     }
 }
 
@@ -74218,6 +74449,7 @@ mod runtime_observation_tests {
                 mcp: true,
                 resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -74455,6 +74687,7 @@ mod runtime_observation_tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("BeginSpawnExec should open the spawn-exec phase");

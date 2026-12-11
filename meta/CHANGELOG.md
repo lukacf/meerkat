@@ -47,7 +47,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     one, read its occurrences for the member the detail names and write its
     `target` again without it.
 
+- **A person's Console message to an agent on another host is refused
+  (behavior change):** `POST /console/send` and `meta/console/send` on the
+  console RPC answered accepted for an agent whose record places it on
+  another host. The gateway's runtime does not serve such an agent's
+  member, so nothing reached the agent and the send ended as a failed
+  delivery in the timeline. The send is now refused before anything is
+  recorded for it: HTTP 400 `invalid_request` on `POST /console/send` and
+  `-32602` on the console RPC, with the text "invalid request: this agent
+  runs on another host; a person's message is not delivered to an agent on
+  another host". No send frame is written, and a repeat under the same
+  idempotency key is refused the same way. So is a repeat of a key whose
+  send an earlier release accepted for such an agent: the refusal comes
+  before the key is looked up, and the frames that send left are not
+  touched. A
+  console schedule defined for such an agent sends through the same path:
+  its fire is refused the same way, and the occurrence ends
+  `delivery_failed` with failure class `runtime_rejected`, where it ended
+  `completed` with nothing delivered; the schedule itself is not changed,
+  paused or deleted. Not changed: a send to an externally bound agent, a
+  governed send, and a send to a member that is no registered long-term
+  agent. Where such a member runs on another host, a send to it is still
+  answered accepted and fails at its dispatch. Messages between agents are
+  not affected.
+
+- **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
+  records nothing (behavior change):** With Core's mob refusing a reconcile
+  outside Running, a
+  whole-mob reconcile of a stopped or completed mob fails with
+  `UnifiedRuntimeReconcileError::Mob` carrying the mob's refusal
+  (`invalid state transition: Stopped -> Running`, or `Completed`), where
+  it answered a report built from the last reconcile the mob ran. A runtime
+  whose mob still waits for its activation refuses the call too,
+  where it answered Ok and did nothing. A destroyed mob answers an error,
+  as before. The desired specs are now recorded as the runtime's baseline
+  only after the mob has taken the reconcile: a refused reconcile leaves
+  the last baseline as it was, where it was replaced before the mob was
+  asked. A reconcile the mob takes records its baseline also when some
+  members failed, and returns `PartialFailure` with the report, as before.
+  A host that reconciles a stopped mob resumes it first; a host that
+  activates its runtime itself activates it first
+  (`activate_without_identity_context()`, or the identity bootstrap); a
+  runtime from `UnifiedRuntime::builder().build()` is already activated.
+
 ### Added
+
+- A held identity request shows it when a profile gives its placed agents
+  the work order tools. A mob profile's optional `tools.placed_work_orders`
+  (see the Meerkat changelog) is shown in the rendering of a held identity
+  request as `Work orders on another host: yes`, after the grant gate, only
+  for a profile that sets it, and the profile's digest covers the key. A
+  profile without it is rendered and digested as it was.
 
 - Console: the New agent and Edit forms have a Group field for an agent's
   display group, the section the sidebar, the roster panel and the topology
@@ -256,6 +306,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- Member hosts: a work order for an agent placed on a member host. The
+  WorkGraph stays with the gateway, so an agent built on a member host has
+  none of its own. Four work order tools now reach it there
+  (`workgraph_order_pending`, `workgraph_order_get`, `workgraph_order_accept`,
+  `workgraph_order_decline`), so that the host can hand it work and it
+  answers the offer as itself; a call travels to the gateway's host and runs
+  there as that agent. Both sides choose it, and a deployment that chooses
+  nothing behaves as before: the mob's definition sets
+  `placed_work_orders = true` in the profile's tool table, and the member
+  host is started with `rkat mob host --member-work-orders`, which the bind's
+  answer and the hosts list report as `capabilities.member_work_orders`
+  (`member_work_orders`, `memberWorkOrders` in the SDKs). The gateway takes
+  the key with the definition it is given, so no SDK call and no gateway
+  option is added. The host's side is the calls it has:
+  `meta/workgraph/exchanges/apply` with the placed agent as an acceptor pins
+  its seat, `meta/workgraph/orders/offer` hands it an order, and after the
+  agent's own turn accepted it the order reads `accepted`. A placed agent of
+  a profile without the key is offered no order tool, the declaration reports
+  it not pinned (`no_live_seat`) and an offer to it is refused `-32061`
+  (`authority_not_live`); a placed agent of a profile with the key is refused
+  on a host that was started without the option, and by a gateway whose
+  WorkGraph is switched off, before anything is sent to the host. Held by
+  four rows in each SDK's member host suite, against a real gateway and a
+  real `rkat mob host`. The RPC page's section "A work order for a placed
+  agent" has the calls; Meerkat's mobs guide ("Work order tools for a placed
+  member") has the rules of the four tools.
+
 - The Console shows a member's kickoff from the member's own record. The
   gateway writes one Console frame for each phase a mob records of a
   member's kickoff (kind `member_kickoff_updated`, under the member's
@@ -389,6 +466,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nothing. Unset or `0` changes nothing; a value that is not a whole number
   of seconds is refused at startup; glibc only. See
   [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
+- For an embedder with a metadata store of its own: `PersistentMetadataStore`
+  has three new provided methods, `set_compaction_floor_record`,
+  `clear_compaction_floor_record` and `compaction_floor_records`, with the
+  record type `CompactionFloorRecord`. `meta/compact_member` writes the
+  record before its first rebuild asks Meerkat for the seat with the
+  temporary threshold, and the gateway removes it once the threshold is off
+  and no removal is owed, so that a restart of the gateway no longer
+  forgets the threshold where the store keeps the record (see Fixed). The
+  stock stores implement the three: the SQLite store and the host store
+  keep the record across restarts; the in-memory store, and a SQLite store
+  opened in memory, keep it for the life of the process. A store outside
+  Meta compiles as it is and keeps no record until it implements them.
+  `set_compaction_floor_record` answers how long the record is kept (a
+  `RecordRetention`, or `None` from a store that keeps none, which is what
+  the provided method answers); a write that fails refuses the rebuild
+  before Meerkat is asked. Over a store that keeps no record across a
+  restart, the verb's answer says that a restart forgets an owed removal.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -633,6 +727,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A work order can be offered to a member by its name where the name is no
+  member id. A member id starts with an ASCII letter or `_` and holds ASCII
+  letters, digits, `-` and `_`. A member whose name has another shape (a
+  colon, a dot or a non-ASCII letter in it, or a digit first) is seated
+  under the member id the mob's name rule gives the name (`team:alice`
+  under `mk--team_calice`). A host whose members are all named in the shape
+  of a member id was not affected. 0.9.21 and 0.9.22 answered an offer that
+  named such a member by its name `authority_not_live`, as for a name no
+  member holds: at the order door (`meta/workgraph/orders/offer` with
+  `acceptor: {kind: "member", member}`, the form the SDKs'
+  `work_order_member` and `workOrderMember` send) and at a member's own
+  `workgraph_order_offer` with the name in the acceptor's key. Only the
+  member id was admitted. The door and a member's offer tool now read the
+  acceptor's member before the offer is decided: a name by the name rule,
+  and a member id (a string that begins with `mk--`) as written, so an
+  offer by the member id is admitted as before. A name that itself begins
+  with `mk--` is read as a member id, as it was. The order is stored under
+  the member's own key, and the member finds it pending and can accept it.
+  The door reads a name inside Core's own designation
+  (`{kind: "local", key}`) the same way. A name no member holds is still
+  answered `authority_not_live`, with the same bytes. Elsewhere a key that
+  names a member is still read as written and takes the member id: the
+  `acceptor` and `offerer` filters of an order list, at a member's tool and
+  at `orders/list` (a key that holds a name selects no order and answers no
+  error), the designations of the register tools (`to`, `participant`,
+  `decider`), and the targets of `workgraph_attention_reassign` and
+  `workgraph_policy_escalate`.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's
@@ -850,6 +971,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Member hosts: an agent placed on a bound member host is built there and
+  takes a message. A gateway could bind a member host and could not place an
+  agent on it: an agent declared with a `placement` was refused when it was
+  built, and after that a message to it was refused. Four things stood in
+  the way.
+  - The mob had no owner of its placed agents' operations. A placed agent
+    keeps its provisioning and the outcome of each of its turns with one
+    session of the gateway, the mob's owner bridge session, and the mob
+    places an agent only while it has one. A mob the gateway created for
+    itself had none (`-32603`, "requires a generated owner-bridge ops
+    binding"). `meta/mob_hosts/bind` (`bind_host`, `bindHost`) now gives
+    such a mob its owner before the bind, as Meerkat's `mob/bind_host`
+    does: a session the gateway mints, which no agent holds and which makes
+    nobody the mob's owner. The first bind writes one event,
+    `mob_owner_bridge_session_bound`, into the mob's journal, before the
+    bind itself and whatever the bind then answers; a later bind, and a
+    gateway started again on the same state, find that owner and write
+    nothing. A mob that has an owner keeps it, and a bind refused before
+    the mob is asked (params that do not read, a descriptor whose identity
+    is no key, a candidate launch) gives it none.
+  - A placed agent whose profile has no skill and no prompt of its own is
+    built with the gateway's base system prompt, and no source for it was
+    wired ("needs the controlling host's base system prompt"). The gateway
+    now resolves it from the config its agents are built with.
+  - A host that composes an agent customizer, or agent memory, attached
+    each agent's tool dispatcher to its build, and a build on another host
+    cannot carry a dispatcher of the gateway host's process (`-32603`,
+    `NonPortablePerSpawnExternalTools`), also when the customizer
+    registered no tool. A placed agent's build now carries none, so the
+    agent is built: the build callback is still asked for a placed agent,
+    and is told its `placement`, and a tool it registers is offered to
+    local agents only for now. A placed agent does not get agent memory
+    yet either: no `memory` tool, none of its protocol text and no memory
+    section in its prompt.
+  - `meta/send` and `meta/status_identity` refused a placed agent as a
+    stale binding (`-32000`, `stale_identity_runtime_binding`): the guard
+    before an identity control call compared the session the identity is
+    registered under with the session of the mob roster's member entry,
+    and that entry holds none for an agent whose session lives on another
+    host. The guard now reads the session the mob binds such an agent to.
+  Limits of this release, none of them the design: an agent placed on a
+  member host is meant to differ from a local one as little as it can. It
+  does not get the tools a build callback registers, or agent memory, yet
+  (the third point above), and it is offered neither `ask_user` nor
+  `alert_user` yet, which are tools of the gateway's process too. An agent
+  whose profile sets `tools.mob` is not placed yet: built on a member host
+  it would hold the mob's operator tools with nothing of the gateway
+  bounding them, so the reconcile answers it `refused` (`-32603`, with
+  `placed_member_mob_tools_unsupported` and the profile's name in the
+  message) and nothing is sent to the member host; an agent of that profile
+  that is not placed is built as before. `meta/identity/warm` answers
+  `-32603` for a placed agent (it is built on its host when it is
+  declared), a profile with WorkGraph tools is refused at the build
+  (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
+  agent customizer set a compaction curator (Meerkat refuses one on a
+  placed spawn). Held by a row of the gateway's own suite and five rows in
+  each SDK's member host suite, against a real gateway and a real
+  `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1224,14 +1403,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and a session bridge of the host's own answers the new provided method
   `SessionBridge::member_session_holds_work` (its default is that it cannot
   say, so no delivery tries the removal).
-  Not changed: a gateway restart forgets that a removal is owed; a gateway
-  that stops while the threshold is on the seat leaves it there with no
-  record, and nothing at a start takes it off; no RPC method reads whether a
-  seat carries the threshold, or how an operation ended after an early
-  answer (the gateway's log has it); and a member that an earlier release
-  left with the threshold keeps it through the upgrade. The
-  `meta/compact_member` section of the RPC reference lists the answers and
-  what clears the threshold.
+  Across a gateway restart: the gateway writes a record of the threshold to
+  the realm's metadata store before the first rebuild asks for the seat
+  that carries it, and removes it once the threshold is off and no removal
+  is owed. Over a durable metadata store (`rpc_gateway` over a state
+  directory or a host store realm, `meta_gateway` with persistent sessions)
+  the record outlives the gateway: the next one reads it before its first
+  delivery or compaction call and owes the removal, which the member's next
+  delivery that finds it without work, or the next `meta/compact_member`
+  for the identity, makes. That holds for a removal that was owed when the
+  gateway stopped and for a gateway that stopped while the threshold was on
+  the seat. A record whose step never reached Meerkat is dropped with
+  nothing asked, and a gateway that stopped after a removal and before its
+  record was removed costs the member one more seat without the threshold.
+  A record that cannot be written refuses the first rebuild with nothing
+  asked of Meerkat (`compact_member_rebuild_failed` at stage
+  `floor_install`), and so do the records a stopped gateway left while they
+  cannot be read. Over a launch that keeps its metadata in memory, and
+  over an embedder's store without the three record methods (see Added), a
+  restart forgets as through 0.9.22: the threshold stays on the seat with
+  no record of it, nothing at a start takes it off, and an answer that
+  leaves the removal owed says so, with "a gateway restart forgets that its
+  removal is owed" before the words.
+  Not changed: no RPC method reads whether a seat carries the threshold, or
+  how an operation ended after an early answer (the gateway's log has it);
+  and a member that an earlier release left with the threshold keeps it
+  through the upgrade. The `meta/compact_member` section of the RPC
+  reference lists the answers and what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -1322,6 +1520,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+- Member hosts bound by a 0.9.22 gateway. Such a bind gave the mob
+  no owner of its placed agents' operations, and the mob's state holds the
+  host without one: an agent placed on it stays refused. Call `bind_host`
+  (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
+  host holds now: the mob is given its owner before the bind, whatever the
+  bind then answers. What an agent placed on the host does not get yet:
+  agent memory, the tools a build callback registers, the stock tools
+  `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
+  reconcile answers such an agent `refused`). Parity with a local agent is
+  the aim; plan a placed agent without the four for now.
+- Gateways that give a profile's placed agents the work order tools
+  (`placed_work_orders` in a mob's definition). Both the gateway and the
+  member host run this release: a member host of an earlier release never
+  states the option, so no agent of such a profile is placed on it. Give a
+  member host its option (`rkat mob host --member-work-orders`) only after
+  every gateway that binds it runs this release. What follows was run on a
+  gateway built without this change, which reads a host's answers with the
+  decoder 0.9.22 has (by source): its bind of a host that declares member
+  work orders does not end (`MobHostOutcomeUncertainError`, `actor_stopped`),
+  a message to an agent is refused until the gateway is started again, the
+  host stays `requested`, a revoke of it is refused, and every later bind of
+  it ends the same way, also after the host is started again without the
+  option. A gateway of this release started on the same state binds the
+  host. Such a gateway also takes a definition that has the key and places
+  the profile's agents without the tools; by source, a 0.9.22 gateway reports
+  the key as an unknown key of the tool table, as a warning, and resumes a
+  stored definition that has the key without it. Before a gateway or a
+  member host goes back to an earlier release, retire the placed agents that
+  were given the tools while their host can be reached: each host keeps such
+  an agent's spec in its stored record, and an earlier release refuses a
+  spec that states the tools. A member host's own declaration is recorded
+  apart from the agents, in its stored binding record: before such a host
+  goes back, start it once on this release without the option, then revoke
+  it and bind it again through the gateway (`meta/mob_hosts/revoke`,
+  `meta/mob_hosts/bind`), so that the record no longer names the
+  declaration. Run with a member host built without this change, which reads
+  that record as 0.9.22 does (by source): started on the record of a host
+  that declared, it ends with "host binding record serde failed: unknown
+  field `member_work_orders`", also after the host was started once without
+  the option and neither revoked nor bound again; after the revoke and the
+  new bind it starts, and the gateway lists it bound and can revoke it.
+  Meerkat's mobs guide ("Work order tools for a placed member") and its CLI
+  reference (`--member-work-orders`) have the steps for both hosts.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,
@@ -1347,6 +1588,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the create spec rule of this release affects and says what its columns
   mean; a gateway's schedule store is `schedule.sqlite` in its state
   directory.
+
+- Hosts whose people or console schedules send to an agent placed on
+  another host. Such a send was answered accepted and never delivered; it
+  is now refused as an invalid request (see Breaking). A client that took
+  the accepted answer for a delivery must expect the refusal, and a console
+  schedule for such an agent now ends its occurrences `delivery_failed`
+  where they ended `completed`. No send that was delivered before is
+  refused now.
+
+- Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
+  run. A stopped or completed mob, and a runtime whose mob still waits for
+  its activation, now answer `UnifiedRuntimeReconcileError::Mob` with the
+  mob's refusal where they answered Ok, and the baseline is kept. Resume a
+  stopped mob first (through `mob_handle()`); a host that activates its
+  runtime itself activates it first (`activate_without_identity_context()`,
+  or the identity bootstrap); then reconcile.
 
 ## [0.9.22] - 2026-12-10
 

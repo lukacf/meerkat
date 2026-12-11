@@ -8261,6 +8261,12 @@ async fn console_send_identity_first(
     .map_err(CheckedConsoleSendError::into_send_error)
 }
 
+/// What a person's Console send to an agent placed on another host is
+/// refused with, before anything is reserved for it
+/// ([`console_send_identity_first_governed`]).
+const PLACED_AGENT_SEND_REFUSAL: &str = "this agent runs on another host; a person's message is \
+     not delivered to an agent on another host";
+
 async fn console_send_identity_first_governed(
     aggregator: &MetaConsoleAggregator,
     identity_runtime: Arc<crate::identity_first::IdentityRuntime>,
@@ -8424,6 +8430,23 @@ async fn console_send_identity_first_governed(
             crate::operator_notice::LANE_REFUSAL.to_string(),
         )
         .into());
+    }
+    // Refuse a person's message to an agent placed on another host before
+    // anything is reserved. This gateway's runtime does not serve that
+    // agent's member: the host-human admission refuses the turn at its
+    // dispatch, which is after the send was answered accepted, so the
+    // caller would see an acceptance for a message that reaches nobody.
+    // Read from the registered spec, as the two refusals above are. An
+    // externally bound identity is not refused: its send is delivered on
+    // the external lane. A governed send goes to the host's binder, which
+    // this does not judge.
+    if governed.is_none()
+        && matches!(
+            identity_runtime.not_served_here(&identity).await,
+            Ok(Some(crate::identity_first::NotServedHere::PlacedOnHost))
+        )
+    {
+        return Err(ConsoleSendError::InvalidRequest(PLACED_AGENT_SEND_REFUSAL.to_string()).into());
     }
     let session_id = status
         .session_id

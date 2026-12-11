@@ -35,7 +35,9 @@
 // switch's rows (sdks/python/tests/test_compaction_near_notice_session.py
 // and sdks/typescript/tests/compaction_near_notice_session.test.js) are
 // rows of the same kind and take the binary by the same name, under the
-// same switch.
+// same switch. So do the placed work orders rows
+// (sdks/python/tests/test_placed_work_orders.py and
+// sdks/typescript/tests/placed_work_orders.test.js), which call no model.
 //
 // Every job of every workflow that runs an SDK suite is either one of those
 // or named below as a job that runs the suites without the rows, with its
@@ -65,7 +67,8 @@ const ROW_FILES = [
   "sdks/typescript/tests/workgraph_named_audiences_record_reader.test.js",
 ];
 // The skill resources rows: the same rkat-rpc under their own name, and
-// their own switch. The near-compaction switch's rows read both names too.
+// their own switch. The near-compaction switch's rows and the placed work
+// orders rows read both names too.
 const SKILL_RPC = "MEERKAT_SKILL_RESOURCES_RPC";
 const SKILL_REQUIRE = "MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS";
 const SKILL_ROW_FILES = [
@@ -73,6 +76,8 @@ const SKILL_ROW_FILES = [
   "sdks/typescript/tests/skill_resources_session.test.js",
   "sdks/python/tests/test_compaction_near_notice_session.py",
   "sdks/typescript/tests/compaction_near_notice_session.test.js",
+  "sdks/python/tests/test_placed_work_orders.py",
+  "sdks/typescript/tests/placed_work_orders.test.js",
 ];
 // Every switch that turns a skipped row into a failure.
 const SWITCHES = [REQUIRE, SKILL_REQUIRE];

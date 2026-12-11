@@ -6,13 +6,14 @@
 )]
 
 //! A mob's member hosts on the stdio gateway (`meta/mob_hosts/{list, bind,
-//! revoke}`): each method is one call of the mob's own handle, on a mob
+//! revoke}`): each method is the verb of the mob's own handle, on a mob
 //! that keeps running. The listing answers the hosts the mob tracks; a bind
-//! takes the binding descriptor a member host wrote; a revoke takes the
-//! host's id. A candidate launch refuses the bind and the revoke and still
-//! answers the listing. The descriptor's bootstrap token appears only in the
-//! bind request: never in a response, an error, a log line or a file of the
-//! state directory.
+//! takes the binding descriptor a member host wrote, and first gives a mob
+//! that has none the owner of its placed members' operations; a revoke
+//! takes the host's id. A candidate launch refuses the bind and the revoke
+//! and still answers the listing. The descriptor's bootstrap token appears
+//! only in the bind request: never in a response, an error, a log line or a
+//! file of the state directory.
 //!
 //! Each case is a `rpc_gateway` process on a pipe, with an identity roster
 //! the test answers as the SDK host. No case starts a member host: a bind
@@ -63,6 +64,13 @@ const HOST_PUBLIC_KEY: &str = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHU
 const LIST: &str = "meta/mob_hosts/list";
 const BIND: &str = "meta/mob_hosts/bind";
 const REVOKE: &str = "meta/mob_hosts/revoke";
+
+/// The gateway's read of the mob's journal.
+const JOURNAL: &str = "meta/mob_events/query";
+
+/// The kind of the journal event that records the owner of a mob's placed
+/// members' operations, bound after the mob was created.
+const OWNER_BOUND: &str = "mob_owner_bridge_session_bound";
 
 /// One `rpc_gateway` process on a pipe. Requests go to its stdin; a reader
 /// thread hands every stdout line to the test, which keeps them all, and the
@@ -285,6 +293,30 @@ fn hosts(gateway: &mut Gateway) -> Vec<Value> {
         .clone()
 }
 
+/// The journal cursors of the mob's owner bindings: the events of kind
+/// [`OWNER_BOUND`] in the whole of its journal, read from its start.
+fn owner_bindings(gateway: &mut Gateway) -> Vec<u64> {
+    let read = gateway.rpc(
+        JOURNAL,
+        json!({"event_types": [OWNER_BOUND], "after_seq": 0}),
+    );
+    assert!(
+        read["error"].is_null(),
+        "the journal read answers: {read:#}"
+    );
+    read["result"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("events: {read:#}"))
+        .iter()
+        .map(|event| {
+            assert_eq!(event["kind"], json!(OWNER_BOUND), "{event:#}");
+            event["cursor"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("the event's cursor: {event:#}"))
+        })
+        .collect()
+}
+
 /// Have the roster's identity seated and its member built, so that the mob
 /// holds a live member before a row acts on its hosts. The demo model
 /// builds it; no row asks it for a turn.
@@ -455,6 +487,95 @@ fn a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears() {
     );
     assert_eq!(hosts(&mut gateway), Vec::<Value>::new());
     assert_eq!(mob_and_member(&mut gateway), before);
+}
+
+/// A mob the gateway created for itself has no owner of its placed members'
+/// operations, and a member is placed only in a mob that has one. The first
+/// bind gives the mob that owner, before the bind itself and whatever the
+/// bind then answers (here the refusal of a host that cannot be reached),
+/// and the mob's journal records it once. A bind whose params do not read
+/// asks nothing of the mob. A second bind, and a bind by a gateway started
+/// again on the same state, find the owner the journal holds and write
+/// nothing.
+#[test]
+fn the_first_bind_gives_the_mob_its_owner_once_and_a_restart_keeps_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let mut gateway = Gateway::start(scratch.path(), "info");
+    gateway.init(&state, false);
+    assert_eq!(
+        owner_bindings(&mut gateway),
+        Vec::<u64>::new(),
+        "the launch binds no owner"
+    );
+
+    let malformed = gateway.rpc(BIND, json!({"descriptor": TOKEN}));
+    assert_eq!(malformed["error"]["code"], json!(-32602), "{malformed:#}");
+    let address = closed_loopback_address();
+    let no_key = gateway.rpc(
+        BIND,
+        json!({"descriptor": {
+            "kind": "host",
+            "address": address,
+            "identity": {"kind": "ed25519_public_key", "public_key": "ed25519:AAAA"},
+            "bootstrap_token": TOKEN,
+        }}),
+    );
+    assert!(no_key["error"]["code"].is_i64(), "{no_key:#}");
+    assert_eq!(
+        owner_bindings(&mut gateway),
+        Vec::<u64>::new(),
+        "a bind refused before the mob is asked binds no owner"
+    );
+
+    let refused = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert_eq!(refused["error"]["code"], json!(-32026), "{refused:#}");
+    let bound = owner_bindings(&mut gateway);
+    assert_eq!(
+        bound.len(),
+        1,
+        "the first bind recorded the mob's owner: {bound:?}"
+    );
+
+    let again = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert_eq!(again["error"]["code"], json!(-32026), "{again:#}");
+    assert_eq!(
+        owner_bindings(&mut gateway),
+        bound,
+        "a second bind finds the owner"
+    );
+
+    // The requested host is cleared, so that the bind after the restart is
+    // a first bind of the host again, to an address closed just before it.
+    let host_id = refused["error"]["data"]["host"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the host's id: {refused:#}"))
+        .to_string();
+    let revoked = gateway.rpc(REVOKE, json!({"host_id": host_id}));
+    assert!(revoked["error"].is_null(), "{revoked:#}");
+    gateway.shutdown_and_reap();
+
+    let mut restarted = Gateway::start(scratch.path(), "info");
+    restarted.init(&state, false);
+    assert_eq!(
+        owner_bindings(&mut restarted),
+        bound,
+        "the journal kept the owner"
+    );
+    let after_restart = restarted.rpc(
+        BIND,
+        json!({"descriptor": descriptor(&closed_loopback_address())}),
+    );
+    assert_eq!(
+        after_restart["error"]["code"],
+        json!(-32026),
+        "{after_restart:#}"
+    );
+    assert_eq!(
+        owner_bindings(&mut restarted),
+        bound,
+        "the mob started again has the owner its journal holds"
+    );
 }
 
 /// The descriptor's bootstrap token is in nothing the gateway answered,

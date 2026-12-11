@@ -19511,6 +19511,68 @@ comms = true
         Ok(())
     }
 
+    /// A reconcile the stopped mob refuses leaves the baseline of the last
+    /// reconcile the mob took: the refused list is not recorded. After a
+    /// resume the same list is taken and becomes the baseline.
+    #[tokio::test]
+    async fn reconcile_refused_by_a_stopped_mob_keeps_the_last_baseline()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temp_dir = tempfile::tempdir()?;
+        let runtime =
+            alias_rule_test_runtime(&temp_dir, "rpc-reconcile-stopped-baseline-test").await?;
+        let worker = |identity: &str| {
+            SpawnMemberSpec::from_wire("worker".to_string(), identity.to_string(), None, None, None)
+        };
+        let baseline = |specs: Vec<SpawnMemberSpec>| {
+            specs
+                .into_iter()
+                .map(|spec| spec.identity.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let taken = runtime
+            .reconcile(vec![worker("baseline-kept")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        runtime.mob_handle().stop().await?;
+        let refused = runtime
+            .reconcile(vec![worker("baseline-refused")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recorded = baseline(runtime.mob_runtime().baseline_member_specs().await);
+        assert_eq!(
+            (
+                taken,
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("Stopped -> Running")),
+                recorded
+            ),
+            (Ok(()), true, vec!["baseline-kept".to_string()]),
+            "(running reconcile, stopped reconcile refused, baseline); refusal: {refused:?}"
+        );
+
+        // What a host does instead: resume, and the refused list is taken
+        // and becomes the baseline.
+        runtime.mob_handle().resume().await?;
+        let resumed = runtime
+            .reconcile(vec![worker("baseline-refused")])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recorded = baseline(runtime.mob_runtime().baseline_member_specs().await);
+        assert_eq!(
+            (resumed, recorded),
+            (Ok(()), vec!["baseline-refused".to_string()]),
+            "(reconcile after the resume, baseline)"
+        );
+
+        runtime.shutdown().await;
+        Ok(())
+    }
+
     /// `UnifiedRuntime::fork_member_with_identity_runtime` follows the alias
     /// rule for its source: a CURRENT runtime alias the identity authority owns
     /// forks the durable roster row it names, and without an identity runtime

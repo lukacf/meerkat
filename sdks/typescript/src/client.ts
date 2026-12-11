@@ -6079,7 +6079,12 @@ export class MeerkatClient {
     });
   }
 
-  /** Declarative reconcile: converge roster to the desired spec list. */
+  /**
+   * Declarative reconcile: converge roster to the desired spec list. A mob
+   * that does not run (stopped, completed or destroyed) refuses it with an
+   * error, as it refuses a spawn, and spawns or retires nothing; resume a
+   * stopped mob first.
+   */
   async mobReconcile(
     mobId: string,
     desired: RpcMobMemberSpecWire[],
@@ -7636,6 +7641,11 @@ export class MeerkatClient {
     )
       ? MeerkatClient.requireBooleanField(capabilities, "tracked_input_cancel", context)
       : false;
+    // A host that declared nothing leaves the member out, and it stays out
+    // of the reading; a stated one must be a boolean.
+    if (Object.prototype.hasOwnProperty.call(capabilities, "member_work_orders")) {
+      MeerkatClient.requireBooleanField(capabilities, "member_work_orders", context);
+    }
     MeerkatClient.requireStringField(capabilities, "engine_version", context);
     const protocolMin = MeerkatClient.requireNonNegativeIntegerField(
       capabilities,

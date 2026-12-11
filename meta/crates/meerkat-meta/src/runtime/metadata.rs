@@ -1904,6 +1904,17 @@ impl SqliteMetadataStore {
         })
     }
 
+    /// How long this store keeps its rows: a store on a file across
+    /// restarts, a store opened in memory ([`Self::in_memory`]) for the
+    /// life of the process.
+    fn retention(&self) -> RecordRetention {
+        if self.db_path.as_os_str() == ":memory:" {
+            RecordRetention::Process
+        } else {
+            RecordRetention::Durable
+        }
+    }
+
     /// Per-operation maintenance-fence guard: the connection is held for
     /// the store's lifetime, so the fence cannot ride the open — every
     /// operation takes its own shared guard.
@@ -2218,7 +2229,8 @@ impl PersistentMetadataStore for SqliteMetadataStore {
     }
 
     /// A row of the mob under `compaction_floor/<identity>`: kept across
-    /// restarts.
+    /// restarts by a store on a file, and for the life of the process by a
+    /// store opened in memory ([`SqliteMetadataStore::in_memory`]).
     async fn set_compaction_floor_record(
         &self,
         record: &CompactionFloorRecord,
@@ -2233,7 +2245,7 @@ impl PersistentMetadataStore for SqliteMetadataStore {
             rusqlite::params![record.mob_id, key, value],
         )
         .map_err(|err| MetadataStoreError::Io(format!("upsert: {err}")))?;
-        Ok(Some(RecordRetention::Durable))
+        Ok(Some(self.retention()))
     }
 
     async fn clear_compaction_floor_record(
@@ -2443,11 +2455,7 @@ impl PersistentMetadataStore for SqliteMetadataStore {
     /// Kept in the store's file across restarts; a store opened in memory
     /// ([`SqliteMetadataStore::in_memory`]) keeps them for the process.
     fn realm_document_retention(&self) -> Option<RecordRetention> {
-        Some(if self.db_path.as_os_str() == ":memory:" {
-            RecordRetention::Process
-        } else {
-            RecordRetention::Durable
-        })
+        Some(self.retention())
     }
 
     async fn realm_document(&self, key: &str) -> Result<Option<String>, MetadataStoreError> {

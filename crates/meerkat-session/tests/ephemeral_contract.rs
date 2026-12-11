@@ -2386,3 +2386,276 @@ async fn test_session_labels_empty_default() {
     assert_eq!(sessions.len(), 1);
     assert!(sessions[0].labels.is_empty());
 }
+
+/// Records the initial metadata entries of each build it is asked for:
+/// `None` for a request that carries no build options.
+struct EntryRecordingBuilder {
+    inner: MockAgentBuilder,
+    builds: Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+}
+
+#[async_trait]
+impl SessionAgentBuilder for EntryRecordingBuilder {
+    type Agent = MockAgent;
+
+    fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+        self.inner.session_comms_identity_root()
+    }
+
+    async fn build_agent(
+        &self,
+        req: &CreateSessionRequest,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<MockAgent, SessionError> {
+        self.builds.lock().unwrap().push(
+            req.build
+                .as_ref()
+                .map(|build| json!(build.initial_metadata_entries)),
+        );
+        self.inner.build_agent(req, event_tx).await
+    }
+}
+
+/// The labels a create names are the session's own: the service hands them
+/// to the build as the session's metadata entry under the labels key, so the
+/// session's document holds them before its task starts. A create that names
+/// none, or an empty set, changes nothing of its build.
+#[tokio::test]
+async fn test_session_labels_are_handed_to_the_build_as_the_sessions_own_entry() {
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = Arc::new(EphemeralSessionService::new(
+        EntryRecordingBuilder {
+            inner: MockAgentBuilder::new(),
+            builds: Arc::clone(&builds),
+        },
+        10,
+    ));
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("env".to_string(), "staging".to_string());
+    labels.insert("team".to_string(), "infra".to_string());
+
+    service
+        .create_session(create_req_with_labels("Hello", labels))
+        .await
+        .unwrap();
+    service.create_session(create_req("Hello")).await.unwrap();
+    service
+        .create_session(create_req_with_labels(
+            "Hello",
+            std::collections::BTreeMap::new(),
+        ))
+        .await
+        .unwrap();
+
+    let builds = builds.lock().unwrap();
+    assert_eq!(
+        builds.as_slice(),
+        [
+            Some(json!({
+                (meerkat_session::SESSION_LABELS_KEY): {"env": "staging", "team": "infra"}
+            })),
+            None,
+            None,
+        ],
+        "a create that names labels hands them to its build under the session's labels key; \
+         one that names none, or an empty set, leaves its build as it was"
+    );
+}
+
+/// A session built from a stored document whose create names no labels
+/// answers the document's labels, in its read and in the list.
+#[tokio::test]
+async fn test_session_labels_of_a_stored_document_are_answered_when_the_create_names_none() {
+    let service = make_service(MockAgentBuilder::new());
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("env".to_string(), "staging".to_string());
+    labels.insert("team".to_string(), "infra".to_string());
+    let mut stored = Session::new();
+    stored.set_metadata(
+        meerkat_session::SESSION_LABELS_KEY,
+        json!({"env": "staging", "team": "infra"}),
+    );
+    let id = stored.id().clone();
+
+    let result = service
+        .create_session(CreateSessionRequest {
+            build: Some(SessionBuildOptions {
+                resume_session: Some(stored),
+                ..Default::default()
+            }),
+            ..create_req("Hello")
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.session_id, id);
+
+    let view = service.read(&id).await.unwrap();
+    assert_eq!(view.state.labels, labels);
+
+    let mut filter = std::collections::BTreeMap::new();
+    filter.insert("team".to_string(), "infra".to_string());
+    let sessions = service
+        .list(SessionQuery {
+            labels: Some(filter),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].labels, labels);
+}
+
+/// Labels a create names win over the labels of the stored document it
+/// builds from: they are the session's whole set, so a label the document
+/// held and the create does not name is gone, from the entry the build is
+/// handed and from the session's read.
+#[tokio::test]
+async fn test_session_labels_a_create_names_win_over_a_stored_documents() {
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = Arc::new(EphemeralSessionService::new(
+        EntryRecordingBuilder {
+            inner: MockAgentBuilder::new(),
+            builds: Arc::clone(&builds),
+        },
+        10,
+    ));
+    let mut stored = Session::new();
+    stored.set_metadata(
+        meerkat_session::SESSION_LABELS_KEY,
+        json!({"env": "staging", "team": "infra"}),
+    );
+    let id = stored.id().clone();
+    let mut named = std::collections::BTreeMap::new();
+    named.insert("env".to_string(), "prod".to_string());
+
+    service
+        .create_session(CreateSessionRequest {
+            build: Some(SessionBuildOptions {
+                resume_session: Some(stored),
+                ..Default::default()
+            }),
+            labels: Some(named.clone()),
+            ..create_req("Hello")
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        builds.lock().unwrap().as_slice(),
+        [Some(
+            json!({(meerkat_session::SESSION_LABELS_KEY): {"env": "prod"}})
+        )],
+        "the build is handed the labels the create names and no label of the stored document"
+    );
+    let view = service.read(&id).await.unwrap();
+    assert_eq!(
+        view.state.labels, named,
+        "the read answers the labels the create names and no label of the stored document"
+    );
+}
+
+/// A build may carry an entry of its own under the labels key. The labels a
+/// create names take its place in the build. Under a create that names none
+/// the build's entry stands, and the session's read and the list answer it,
+/// also over a stored document that holds other labels.
+#[tokio::test]
+async fn test_session_labels_and_an_entry_a_build_carries_under_the_labels_key() {
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = Arc::new(EphemeralSessionService::new(
+        EntryRecordingBuilder {
+            inner: MockAgentBuilder::new(),
+            builds: Arc::clone(&builds),
+        },
+        10,
+    ));
+    let build_with_an_entry = || SessionBuildOptions {
+        initial_metadata_entries: [(
+            meerkat_session::SESSION_LABELS_KEY.to_string(),
+            json!({"env": "staging", "team": "infra"}),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let mut of_the_entry = std::collections::BTreeMap::new();
+    of_the_entry.insert("env".to_string(), "staging".to_string());
+    of_the_entry.insert("team".to_string(), "infra".to_string());
+    let mut named = std::collections::BTreeMap::new();
+    named.insert("env".to_string(), "prod".to_string());
+
+    let under_named_labels = service
+        .create_session(CreateSessionRequest {
+            build: Some(build_with_an_entry()),
+            labels: Some(named.clone()),
+            ..create_req("Hello")
+        })
+        .await
+        .unwrap()
+        .session_id;
+    let under_the_entry = service
+        .create_session(CreateSessionRequest {
+            build: Some(build_with_an_entry()),
+            ..create_req("Hello")
+        })
+        .await
+        .unwrap()
+        .session_id;
+    let mut stored = Session::new();
+    stored.set_metadata(meerkat_session::SESSION_LABELS_KEY, json!({"env": "dev"}));
+    let over_a_stored_document = stored.id().clone();
+    service
+        .create_session(CreateSessionRequest {
+            build: Some(SessionBuildOptions {
+                resume_session: Some(stored),
+                ..build_with_an_entry()
+            }),
+            ..create_req("Hello")
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        builds.lock().unwrap().as_slice(),
+        [
+            Some(json!({(meerkat_session::SESSION_LABELS_KEY): {"env": "prod"}})),
+            Some(json!({
+                (meerkat_session::SESSION_LABELS_KEY): {"env": "staging", "team": "infra"}
+            })),
+            Some(json!({
+                (meerkat_session::SESSION_LABELS_KEY): {"env": "staging", "team": "infra"}
+            })),
+        ],
+        "the labels a create names take the place of the build's own entry, and a create that \
+         names none leaves the entry as the build carries it"
+    );
+    for (id, expected, what) in [
+        (&under_named_labels, &named, "the labels its create names"),
+        (&under_the_entry, &of_the_entry, "the build's own entry"),
+        (
+            &over_a_stored_document,
+            &of_the_entry,
+            "the build's own entry, over a stored document that holds other labels",
+        ),
+    ] {
+        let view = service.read(id).await.unwrap();
+        assert_eq!(&view.state.labels, expected, "the read answers {what}");
+    }
+
+    let mut filter = std::collections::BTreeMap::new();
+    filter.insert("team".to_string(), "infra".to_string());
+    let listed: Vec<_> = service
+        .list(SessionQuery {
+            labels: Some(filter),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.session_id)
+        .collect();
+    assert_eq!(listed.len(), 2, "a filter on the entry's label: {listed:?}");
+    assert!(
+        listed.contains(&under_the_entry) && listed.contains(&over_a_stored_document),
+        "a filter on the entry's label returns the two sessions that carry it: {listed:?}"
+    );
+}

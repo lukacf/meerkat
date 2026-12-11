@@ -767,6 +767,13 @@ for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
   [Replay and reconnect](/api/sse#replay-and-reconnect)), so a reader that
   connects late can see earlier runs before the live one. `subscribeMob`
   does not replay.
+- The same sum can be made from the event log:
+  `handle.queryEvents({ eventTypes: ["turn_completed"] }, ...)`. The log
+  keeps its newest rows only, so ask for a complete answer at the first read
+  (`{ requireComplete: true }` as the second argument) and page on from the
+  last row's `seq`. An `EventLogCursorRefusedError` means rows are or may be
+  missing: what was summed is then a lower bound (see
+  [`meta/query_events`](/api/rpc#meta%2Fquery_events)).
 
 **Missing is not zero.**
 
@@ -2716,8 +2723,9 @@ const runtime = await Meta.builder()
   .persistentState("state/meta")
   // Declare an in-memory runtime store (sessions do not survive restart).
   .runtimeStore(runtimeStore.memory())
-  // Declare a queryable in-process event log (it has no size limit) — or eventLog.nullStore().
-  .eventLog(eventLog.memory({ batchSize: 64 }))
+  // Declare a queryable in-process event log that keeps its newest events
+  // (here at most 20,000, within the default byte limit), or eventLog.nullStore().
+  .eventLog(eventLog.memory({ batchSize: 64, maxEvents: 20_000 }))
   .gateway("/path/to/rpc_gateway")
   .build();
 ```
@@ -2725,6 +2733,52 @@ const runtime = await Meta.builder()
 `handle.queryEvents(query)` reads the declared event log. A gateway with no
 event log configured reads as an empty list through the SDK: an empty result
 does not show that no event happened.
+
+**The event log is bounded.** From 0.9.23 `eventLog.memory()` declares a log
+that keeps its newest events within two limits, `maxEvents` and `maxBytes`
+(the gateway's defaults when not named; see
+[Configuration](/reference/configuration)); `unbounded: true` keeps every
+event until the gateway stops. Naming any of the three needs a gateway that
+lists the `event_log_retention` feature capability
+(`supportsEventLogRetention`): an earlier gateway would ignore the key and
+keep every event, so the launch rejects with `CapabilityUnavailableError`
+once `meta/init` has settled, and the gateway is stopped.
+
+A reader that pages with `afterSeq` can fall behind the rows kept. It is
+told, never answered short:
+
+```typescript
+import { isEventLogCursorRefusedError } from "@rkat/meta-sdk";
+
+let cursor: number | undefined;
+for (;;) {
+  let rows;
+  try {
+    rows = await handle.queryEvents({ afterSeq: cursor, limit: 500 });
+  } catch (err) {
+    if (!isEventLogCursorRefusedError(err)) throw err;
+    // EventLogHistoryTrimmedError: rows after the cursor were dropped.
+    // EventLogCursorAheadError: the cursor is not of this log (the gateway
+    // restarted). Either way rows are missing; read on where the gateway
+    // says (undefined: with no cursor).
+    cursor = err.resumeAfterSeq;
+    continue;
+  }
+  if (rows.length === 0) break;
+  cursor = rows[rows.length - 1].seq;
+}
+```
+
+Both errors carry `afterSeq`, `earliestRetainedSeq`, `latestSeq` and
+`resumeAfterSeq`, the cursor the gateway names to read on with; a query with
+it is answered unless further rows were dropped meanwhile. A
+reader of one member (`memberId`), of event types or of another mob is not
+refused while only other rows are dropped. A query with no `afterSeq` is
+answered the rows the log holds; pass `{ requireComplete: true }` as the
+second argument when the answer must hold the selection from its first row
+on, and it rejects with `EventLogHistoryTrimmedError` when the start is
+gone. The [RPC reference](/api/rpc#meta%2Fquery_events) has the rules, and
+what to read usage from.
 
 The resolved picture is the typed storage census: `StatusResult.storage` /
 `CapabilitiesResult.storage` parse the gateway's `storage` object into

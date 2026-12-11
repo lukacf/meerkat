@@ -7162,7 +7162,9 @@ class MeerkatClient:
     ) -> dict[str, Any]:
         """Declarative reconcile: converge roster to the desired spec list.
 
-        Wraps `mob/reconcile`.
+        Wraps `mob/reconcile`. A mob that does not run (stopped, completed
+        or destroyed) refuses it with an error, as it refuses a spawn, and
+        spawns or retires nothing; resume a stopped mob first.
         """
         params: dict[str, Any] = {"mob_id": mob_id, "desired": desired}
         if options is not None:

@@ -8049,6 +8049,11 @@ struct FaultInjectedMobEventStore {
     terminal_repair_attempted: tokio::sync::Notify,
     stall_replay: AtomicBool,
     replay_released: tokio::sync::Notify,
+    /// Armed by [`Self::fail_replays_after_a_failed_append`]: the next
+    /// append this store fails turns `fail_replays` on.
+    fail_replays_after_failed_append: AtomicBool,
+    /// While set, every `replay_all` fails.
+    fail_replays: AtomicBool,
 }
 
 /// SQLite-backed store that can faithfully model a committed append whose
@@ -8198,6 +8203,8 @@ impl FaultInjectedMobEventStore {
             terminal_repair_attempted: tokio::sync::Notify::new(),
             stall_replay: AtomicBool::new(false),
             replay_released: tokio::sync::Notify::new(),
+            fail_replays_after_failed_append: AtomicBool::new(false),
+            fail_replays: AtomicBool::new(false),
         }
     }
 
@@ -8252,6 +8259,27 @@ impl FaultInjectedMobEventStore {
     fn release_replay(&self) {
         self.stall_replay.store(false, Ordering::SeqCst);
         self.replay_released.notify_waiters();
+    }
+
+    /// From the next append this store fails (refused, or written with its
+    /// acknowledgement lost), fail every `replay_all` until
+    /// [`Self::allow_replays`]: the journal cannot be read back, so the
+    /// caller of the failed append cannot tell whether its row is durable.
+    fn fail_replays_after_a_failed_append(&self) {
+        self.fail_replays_after_failed_append
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn allow_replays(&self) {
+        self.fail_replays_after_failed_append
+            .store(false, Ordering::SeqCst);
+        self.fail_replays.store(false, Ordering::SeqCst);
+    }
+
+    fn note_failed_append(&self) {
+        if self.fail_replays_after_failed_append.load(Ordering::SeqCst) {
+            self.fail_replays.store(true, Ordering::SeqCst);
+        }
     }
 
     fn allow_clear(&self) {
@@ -8537,6 +8565,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
     async fn append(&self, event: NewMobEvent) -> Result<MobEvent, MobStoreError> {
         let kind_label = Self::kind_label(&event.kind);
         if self.append_refused(kind_label).await {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected append failure for {kind_label}"
             )));
@@ -8568,6 +8597,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
             .await
             .contains(kind_label)
         {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected lost append acknowledgement for {kind_label}"
             )));
@@ -8646,6 +8676,11 @@ impl MobEventStore for FaultInjectedMobEventStore {
                 break;
             }
             released.await;
+        }
+        if self.fail_replays.load(Ordering::SeqCst) {
+            return Err(MobStoreError::Internal(
+                "fault-injected journal read failure".to_string(),
+            ));
         }
         Ok(self.events.read().await.clone())
     }
@@ -105270,6 +105305,322 @@ async fn test_reconcile_spawns_missing_and_retires_stale() {
             .all(|f| f.stage == ReconcileStage::Spawn || f.stage == ReconcileStage::Retire),
         "ReconcileStage tags cover only Spawn and Retire"
     );
+}
+
+/// A reconcile report in one line: what a caller is told.
+fn reconcile_report_line(report: &crate::runtime::reconcile::ReconcileReport) -> String {
+    format!(
+        "desired {:?}, spawned {:?}, retained {:?}, retired {:?}, failures {:?}",
+        report.desired,
+        report
+            .spawned
+            .iter()
+            .map(|receipt| receipt.agent_identity.clone())
+            .collect::<Vec<_>>(),
+        report.retained,
+        report.retired,
+        report
+            .failures
+            .iter()
+            .map(|failure| (failure.agent_identity.clone(), failure.error.to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// A reconcile on a Stopped mob is refused, as a spawn on it is: it must not
+/// answer Ok from the sets an earlier reconcile left behind (the earlier
+/// desired members as spawn failures, the newly named one nowhere).
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_reconcile() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+
+    let running = handle
+        .reconcile(
+            vec![spec("stopped-mob-a"), spec("stopped-mob-b")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "both members spawned while running"
+    );
+    assert!(running.failures.is_empty(), "{:?}", running.failures);
+
+    handle.stop().await.expect("stop");
+
+    // The control: a spawn on the stopped mob is refused.
+    assert!(
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("stopped-mob-spawned"),
+                None,
+            )
+            .await
+            .is_err(),
+        "a spawn on a stopped mob is refused"
+    );
+
+    match handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    for kept in ["stopped-mob-a", "stopped-mob-b"] {
+        assert!(
+            listed.contains(&AgentIdentity::from(kept)),
+            "{kept} stays on the roster of the stopped mob: {listed:?}"
+        );
+    }
+
+    // What a caller does instead: resume, and the reconcile the stopped mob
+    // refused is taken.
+    handle.resume().await.expect("resume");
+    let resumed = handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("the reconcile is taken once the mob runs again");
+    let mut retired = resumed.retired.clone();
+    retired.sort();
+    assert_eq!(
+        (
+            resumed
+                .spawned
+                .iter()
+                .map(|spawned| spawned.agent_identity.to_string())
+                .collect::<Vec<_>>(),
+            retired,
+            resumed.failures.is_empty(),
+        ),
+        (
+            vec!["stopped-mob-c".to_string()],
+            vec![
+                AgentIdentity::from("stopped-mob-a"),
+                AgentIdentity::from("stopped-mob-b"),
+            ],
+            true,
+        ),
+        "{}",
+        reconcile_report_line(&resumed)
+    );
+}
+
+/// A member a running reconcile retired is not reported retired again by a
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_report_an_earlier_retire_again() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+
+    let first = handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options.clone())
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+    let second = handle
+        .reconcile(vec![spec("again-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert_eq!(
+        second.retired,
+        vec![AgentIdentity::from("again-b")],
+        "{}",
+        reconcile_report_line(&second)
+    );
+
+    handle.stop().await.expect("stop");
+
+    match handle
+        .reconcile(vec![spec("again-a"), spec("again-b")], options)
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+}
+
+/// A member whose retire failed while the mob ran is not retired by a later
+/// reconcile on the stopped mob, least of all when the new list names it.
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_does_not_carry_out_an_earlier_failed_retire() {
+    use crate::runtime::reconcile::{ReconcileOptions, ReconcileStage};
+    let events = Arc::new(InMemoryMobEventStore::new());
+    let definition = with_unique_mob_id(sample_definition(), "reconcile-stopped-failed-retire");
+    let (handle, _service) =
+        create_test_mob_with_events(definition, events.clone() as Arc<dyn MobEventStore>).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let kept = AgentIdentity::from("failed-retire-b");
+
+    let first = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options.clone(),
+        )
+        .await
+        .expect("first reconcile");
+    assert_eq!(first.spawned.len(), 2, "{}", reconcile_report_line(&first));
+
+    events.fail_next_retirement_started_append_of(&kept);
+    let second = handle
+        .reconcile(vec![spec("failed-retire-a")], options.clone())
+        .await
+        .expect("second reconcile");
+    assert!(
+        second.failures.iter().any(
+            |failure| failure.agent_identity == kept && failure.stage == ReconcileStage::Retire
+        ),
+        "the retire of {kept} failed while running: {}",
+        reconcile_report_line(&second)
+    );
+    let before_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        before_stop.contains(&kept),
+        "{kept} is still a member after its failed retire: {before_stop:?}"
+    );
+
+    handle.stop().await.expect("stop");
+    let after_stop: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    assert!(
+        after_stop.contains(&kept),
+        "{kept} is still a member of the stopped mob: {after_stop:?}"
+    );
+
+    let stopped = handle
+        .reconcile(
+            vec![spec("failed-retire-a"), spec("failed-retire-b")],
+            options,
+        )
+        .await;
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    let told = match &stopped {
+        Err(error) => format!("refused: {error}"),
+        Ok(report) => format!("Ok: {}", reconcile_report_line(report)),
+    };
+    assert!(
+        matches!(
+            stopped,
+            Err(MobError::InvalidTransition {
+                from: MobState::Stopped,
+                to: MobState::Running,
+            })
+        ) && listed.contains(&kept),
+        "a reconcile on a stopped mob that names {kept}: {told}; roster after it: {listed:?}"
+    );
+}
+
+/// A completed mob refuses a reconcile as a stopped one does, and a
+/// destroyed mob's handle answers an error, not a report.
+#[tokio::test]
+async fn test_reconcile_on_a_completed_or_destroyed_mob_is_refused() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let running = handle
+        .reconcile(vec![spec("ended-a"), spec("ended-b")], options.clone())
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "{}",
+        reconcile_report_line(&running)
+    );
+
+    handle.complete().await.expect("complete");
+    match handle
+        .reconcile(vec![spec("ended-c")], options.clone())
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Completed,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a completed mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a completed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    handle.destroy().await.expect("destroy");
+    if let Ok(report) = handle.reconcile(vec![spec("ended-c")], options).await {
+        panic!(
+            "a reconcile on a destroyed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        );
+    }
 }
 
 #[tokio::test]

@@ -1303,6 +1303,99 @@ mod tests {
         assert_eq!(sign_in_hint(&anyhow::anyhow!("no typed owner")), None);
     }
 
+    /// A required sign-in reads alike wherever it is met. The turn error of
+    /// a session's own binding and the one of its model fallback target get
+    /// the same document, exit status and stderr line: they differ in the
+    /// binding they name and its provider, nowhere else. A turn held on a
+    /// fallback target that has no usable credential keeps the document a
+    /// held turn has, the internal error, and gets no sign-in line.
+    #[test]
+    fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let sign_in_required = |provider: &str, binding: &str| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                format!("LLM error ({provider}): Authentication failed: user reauth required"),
+            );
+            turn_error.provider = Some(provider.to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+                binding_key: format!("global/{binding}"),
+                message: format!(
+                    "provider authentication failed: provider={provider} \
+                     kind=user_reauth_required binding=global/{binding}"
+                ),
+            });
+            abandoned_turn("LLM failure terminal turn", turn_error)
+        };
+        let own = sign_in_required("openai", "own_sign_in");
+        let target = sign_in_required("anthropic", "fallback_key");
+        let target_document = failure_document_json(&target);
+        assert_eq!(target_document["error"]["code"], "PROVIDER_ERROR");
+        assert_eq!(
+            (failure_exit_status(&own), failure_exit_status(&target)),
+            (crate::EXIT_ERROR, crate::EXIT_ERROR)
+        );
+        let rename = |text: String| {
+            text.replace("fallback_key", "own_sign_in")
+                .replace("anthropic", "openai")
+        };
+        let renamed: serde_json::Value =
+            serde_json::from_str(&rename(target_document.to_string())).unwrap();
+        assert_eq!(
+            renamed,
+            failure_document_json(&own),
+            "the two documents differ in the binding and its provider only"
+        );
+        assert_eq!(
+            sign_in_hint(&target).as_deref(),
+            Some(
+                "Sign-in required for binding global/fallback_key. Run `rkat auth login` \
+                 for its provider, then run this command again."
+            ),
+            "the line names the target's binding"
+        );
+        assert_eq!(
+            sign_in_hint(&target).map(rename),
+            sign_in_hint(&own),
+            "the two lines differ in the binding only"
+        );
+
+        let mut held = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::FatalFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "fallback-origin session requires explicit model reconfiguration",
+        );
+        held.provider = Some("anthropic".to_string());
+        held.model = Some("claude-sonnet-4-5".to_string());
+        held.retryable = Some(false);
+        held.reason = Some(AgentErrorReason::ModelFallbackResumeHeld {
+            provider: meerkat_core::Provider::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        });
+        let held = abandoned_turn("fatal turn failure", held);
+        let held_document = failure_document_json(&held);
+        println!("CLI, a turn held on a fallback target: {held_document}");
+        assert_eq!(
+            held_document["error"]["code"], "INTERNAL_ERROR",
+            "a held fallback target keeps the internal error: {held_document}"
+        );
+        assert_eq!(
+            held_document["error"]["details"]["error"]["reason"]["reason_type"],
+            "model_fallback_resume_held",
+            "{held_document}"
+        );
+        assert_eq!(failure_exit_status(&held), crate::EXIT_ERROR);
+        assert_eq!(
+            sign_in_hint(&held),
+            None,
+            "a held turn gets no sign-in line"
+        );
+    }
+
     /// A provider sign-in that needs to be renewed (`user_reauth_required`,
     /// what a Copilot mint returns when its model listing refused the token
     /// twice) exits 1 either way. A build that meets it is the typed

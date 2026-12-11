@@ -20,6 +20,19 @@
 //! bound to a run that never committed. `resolve_held_durable_tail`
 //! requeues that input only when the store proves it is not the tail's own,
 //! and consumes with the tail an input the tail's cursor binds.
+//!
+//! The failed-run rows close the same tail for a run that was not cancelled:
+//! one that fails, after a tool round was committed, with a failure that is
+//! no terminal of its turn (a model call whose authorization cannot be
+//! obtained). The runtime closes that run in the same process: its caller is
+//! told the failure, the inputs the run bound end with it, the tool round
+//! stays in the transcript and is not run again, and the session keeps
+//! serving. A run that fails so before any round was committed is run again.
+//!
+//! The release rows end the process with run A open after its tool round
+//! and ask, at the next start, for run A's release to an ordinary requeue.
+//! The release is refused on both profiles; the WholeBlob row then attaches
+//! the session, and run A resumes from its tail.
 
 use super::*;
 use async_trait::async_trait;
@@ -60,6 +73,11 @@ pub(super) enum Step {
     /// One call of the `probe` tool, once the test releases it.
     HeldTool,
     Text(&'static str),
+    /// Fail the request as a model call whose authorization cannot be
+    /// obtained fails: with no terminal of the run's turn.
+    Unauthorized,
+    /// The same failure, once the test releases the request.
+    HeldUnauthorized,
 }
 
 pub(super) struct ScriptedModel {
@@ -212,6 +230,23 @@ impl LlmClient for ScriptedModel {
                 )
             }
             Step::Text(answer) => Box::pin(stream::iter(text(answer))),
+            Step::Unauthorized => Box::pin(stream::iter(vec![Err(
+                meerkat_client::LlmError::OperationAuthorizationUnavailable,
+            )])),
+            Step::HeldUnauthorized => Box::pin(
+                stream::once(async move {
+                    self.entered.add_permits(1);
+                    self.release
+                        .acquire()
+                        .await
+                        .expect("release the model")
+                        .forget();
+                    vec![Err(
+                        meerkat_client::LlmError::OperationAuthorizationUnavailable,
+                    )]
+                })
+                .flat_map(stream::iter),
+            ),
         }
     }
 
@@ -3860,4 +3895,682 @@ async fn wait_for_input_run(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// A run that fails after committed work is closed in the process
+// ---------------------------------------------------------------------------
+//
+// A model call whose authorization cannot be obtained fails its run with no
+// terminal of the run's turn. The runtime answers such a failure by running
+// the run's inputs again, and that stands for a run of which nothing is
+// committed. A run that has committed a tool round is settled in the same
+// process instead, on both profiles: its input ends with it, the run is
+// closed as interrupted with the call and its result kept, and the session
+// keeps serving.
+
+/// What the store holds of `input`: its phase, how often it was staged for a
+/// run, its terminal and the run it names.
+async fn stored_end(
+    start: &Start,
+    id: &SessionId,
+    input: &meerkat_core::lifecycle::InputId,
+) -> (
+    meerkat_runtime::input_state::InputLifecycleState,
+    u32,
+    Option<meerkat_runtime::input_state::InputTerminalOutcome>,
+    Option<RunId>,
+) {
+    let row = input_rows(start.runtime_store.as_ref(), id)
+        .await
+        .into_iter()
+        .find(|row| row.state.input_id == *input)
+        .expect("the input keeps a stored row");
+    (
+        row.seed.phase,
+        row.seed.attempt_count,
+        row.seed.terminal_outcome,
+        row.seed.last_run_id,
+    )
+}
+
+/// The stored end of an input that ended with its failed run after one
+/// attempt: abandoned, under the reason that says neither that it ran nor
+/// that it did not.
+fn ended_with_its_failed_run() -> (
+    meerkat_runtime::input_state::InputLifecycleState,
+    u32,
+    Option<meerkat_runtime::input_state::InputTerminalOutcome>,
+) {
+    (
+        meerkat_runtime::input_state::InputLifecycleState::Abandoned,
+        1,
+        Some(
+            meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::input_state::InputAbandonReason::ResumedRunFailed,
+            },
+        ),
+    )
+}
+
+/// The waiter of a run that failed at a model call whose authorization
+/// could not be obtained is told the run's failure, terminally, with the
+/// cause.
+fn assert_the_runs_failure_is_told(
+    answer: &Option<Result<CompletionOutcome, CompletionWaitError>>,
+) {
+    assert!(
+        matches!(
+            answer,
+            Some(Ok(CompletionOutcome::AbandonedWithError { reason, error, .. }))
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure
+                    && error.terminal
+                    && reason.contains("operation authorization unavailable")
+        ),
+        "the run's waiter is told once, terminally, that its run failed, with the cause: \
+         {answer:?}"
+    );
+}
+
+/// No reload is asked of the session's runtime, and it keeps serving.
+async fn assert_the_runtime_keeps_serving(start: &Start, id: &SessionId) {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    assert_eq!(
+        start
+            .machine
+            .durability_reload_required(id)
+            .await
+            .map(|required| format!("{} / {}", required.operation, required.reason)),
+        None,
+        "no reload is asked of the session's runtime"
+    );
+    let state = start.machine.runtime_state(id).await;
+    assert!(
+        matches!(
+            state,
+            Ok(meerkat_runtime::RuntimeState::Idle | meerkat_runtime::RuntimeState::Attached)
+        ),
+        "the session's runtime keeps serving: {state:?}"
+    );
+}
+
+/// A run that made one tool round fails at its next model call, which
+/// cannot be authorized. The tool ran once and is not asked for again: the
+/// run's waiter is told the failure, the run's input ends with the run after
+/// its one attempt, the store holds no provisional tail, the committed
+/// transcript keeps the input (`its_row`), the call and its result and a
+/// notice closes the run, and no reload is asked. A prompt after it is
+/// answered in the same process, over that transcript. The run's input is a
+/// prompt or a peer's message: neither is taken again.
+async fn a_run_that_fails_after_a_tool_round_is_closed_in_the_process(
+    head_canonical: bool,
+    input: Input,
+    its_row: &str,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = Stores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    client.push(Step::Tool);
+    client.push(Step::Unauthorized);
+    client.push(Step::Text("second answer"));
+    let first = input.id().clone();
+    let answer = start
+        .admit_input_waiter(&id, input)
+        .await
+        .await
+        .expect("waiter task");
+    assert_the_runs_failure_is_told(&answer);
+    start.wait_runtime_settled(&id).await;
+
+    assert_eq!(
+        (
+            client.tool_runs.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+        ),
+        (1, 2),
+        "the tool ran once, and the model was asked for the round and for what follows it, \
+         and not again"
+    );
+    let (phase, attempts, terminal, _) = stored_end(&start, &id, &first).await;
+    assert_eq!(
+        (phase, attempts, terminal),
+        ended_with_its_failed_run(),
+        "the run's input was staged once and ends with the run"
+    );
+    assert_eq!(
+        start.tail_run(&id).await,
+        None,
+        "the failed run's provisional tail is closed in this process"
+    );
+    let closed_run = vec![
+        its_row.to_string(),
+        "assistant tool use".to_string(),
+        "tool results".to_string(),
+        "notice Generic".to_string(),
+    ];
+    assert_eq!(
+        start.committed_rows(&id).await,
+        closed_run,
+        "the committed transcript keeps the input, the call and its result, and a notice \
+         closes the run"
+    );
+    assert_the_runtime_keeps_serving(&start, &id).await;
+
+    let later = start.turn(&id, "second").await;
+    assert!(
+        matches!(later, Some(CompletionOutcome::Completed(ref run)) if run.text == "second answer"),
+        "a prompt after the failed run is answered in the same process: {later:?}"
+    );
+    let mut history = closed_run;
+    history.extend([
+        "user second".to_string(),
+        "assistant second answer".to_string(),
+    ]);
+    assert_eq!(
+        start.committed_rows(&id).await,
+        history,
+        "history keeps the failed run's round, closed as interrupted, then the next turn"
+    );
+    assert_eq!(
+        client.tool_runs.load(Ordering::SeqCst),
+        1,
+        "the tool is not run again by the later prompt"
+    );
+    assert_eq!(start.tail_run(&id).await, None);
+}
+
+#[tokio::test]
+async fn a_run_that_fails_after_a_tool_round_is_closed_in_the_process_whole_blob() {
+    a_run_that_fails_after_a_tool_round_is_closed_in_the_process(
+        false,
+        Input::Prompt(PromptInput::new("first", None)),
+        "user first",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_that_fails_after_a_tool_round_is_closed_in_the_process_head_canonical() {
+    a_run_that_fails_after_a_tool_round_is_closed_in_the_process(
+        true,
+        Input::Prompt(PromptInput::new("first", None)),
+        "user first",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_peer_message_whose_run_fails_after_a_tool_round_ends_with_it_whole_blob() {
+    a_run_that_fails_after_a_tool_round_is_closed_in_the_process(
+        false,
+        peer_message("peer body"),
+        "notice Comms",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_peer_message_whose_run_fails_after_a_tool_round_ends_with_it_head_canonical() {
+    a_run_that_fails_after_a_tool_round_is_closed_in_the_process(
+        true,
+        peer_message("peer body"),
+        "notice Comms",
+    )
+    .await;
+}
+
+/// The control: the same failure at the run's first model call, when
+/// nothing of the run is committed. The runtime runs the input again, as
+/// before, and it completes on its second attempt.
+async fn a_run_that_fails_at_its_first_model_call_is_run_again(head_canonical: bool) {
+    let root = TempDir::new().expect("temp");
+    let stores = Stores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    client.push(Step::Unauthorized);
+    client.push(Step::Text("after the second ask"));
+    let prompt = Input::Prompt(PromptInput::new("first", None));
+    let first = prompt.id().clone();
+    let _first_attempt = start
+        .admit_input_waiter(&id, prompt)
+        .await
+        .await
+        .expect("waiter task");
+    start.wait_runtime_settled(&id).await;
+
+    let (phase, attempts, terminal, _) = stored_end(&start, &id, &first).await;
+    assert_eq!(
+        (phase, attempts, terminal),
+        (
+            meerkat_runtime::input_state::InputLifecycleState::Consumed,
+            2,
+            Some(meerkat_runtime::input_state::InputTerminalOutcome::Consumed),
+        ),
+        "the input is run again and is consumed by its second attempt"
+    );
+    assert_eq!(
+        client.requests.load(Ordering::SeqCst),
+        2,
+        "the model is asked once for each attempt"
+    );
+    assert_eq!(
+        start.committed_rows(&id).await,
+        vec![
+            "user first".to_string(),
+            "assistant after the second ask".to_string(),
+        ],
+        "the committed transcript holds the prompt once and the second attempt's answer"
+    );
+    assert_the_runtime_keeps_serving(&start, &id).await;
+}
+
+#[tokio::test]
+async fn a_run_that_fails_at_its_first_model_call_is_run_again_whole_blob() {
+    a_run_that_fails_at_its_first_model_call_is_run_again(false).await;
+}
+
+#[tokio::test]
+async fn a_run_that_fails_at_its_first_model_call_is_run_again_head_canonical() {
+    a_run_that_fails_at_its_first_model_call_is_run_again(true).await;
+}
+
+/// A prompt is queued behind the run while its tool runs. When the run fails
+/// after its round, it is closed, and the queued prompt runs next, once: its
+/// caller is answered, and the model is shown the failed run's call, its
+/// result and the notice. The failed run's own input is not run again.
+async fn an_input_queued_behind_a_run_that_fails_after_a_tool_round_runs_next(
+    head_canonical: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = Stores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    client.push(Step::Tool);
+    client.push(Step::Unauthorized);
+    client.push(Step::Text("an answer after the failure"));
+    client.hold_next_tool_call();
+    let prompt = Input::Prompt(PromptInput::new("first", None));
+    let first = prompt.id().clone();
+    let first_waiter = start.admit_input_waiter(&id, prompt).await;
+    tokio::time::timeout(DEADLINE, client.tool_entered.acquire())
+        .await
+        .expect("the run reaches its tool call")
+        .expect("tool gate")
+        .forget();
+    let behind = Input::Prompt(PromptInput::new("queued behind", None));
+    let second = behind.id().clone();
+    let second_waiter = start.admit_input_waiter(&id, behind).await;
+    client.tool_release.add_permits(1);
+
+    let answer = first_waiter.await.expect("first waiter task");
+    assert_the_runs_failure_is_told(&answer);
+    let told = second_waiter.await.expect("second waiter task");
+    assert!(
+        matches!(
+            told,
+            Some(Ok(CompletionOutcome::Completed(ref run)))
+                if run.text == "an answer after the failure"
+        ),
+        "the caller of the input behind the run is answered: {told:?}"
+    );
+    start.wait_runtime_settled(&id).await;
+
+    assert_eq!(
+        (
+            client.tool_runs.load(Ordering::SeqCst),
+            client.requests.load(Ordering::SeqCst),
+        ),
+        (1, 3),
+        "the tool ran once, and the model was asked for the round, for what follows it and \
+         once for the input behind the run"
+    );
+    let (phase, attempts, terminal, failed_run) = stored_end(&start, &id, &first).await;
+    assert_eq!(
+        (phase, attempts, terminal),
+        ended_with_its_failed_run(),
+        "the failed run's input was staged once and ends with the run"
+    );
+    let (phase, attempts, terminal, next_run) = stored_end(&start, &id, &second).await;
+    assert_eq!(
+        (phase, attempts, terminal),
+        (
+            meerkat_runtime::input_state::InputLifecycleState::Consumed,
+            1,
+            Some(meerkat_runtime::input_state::InputTerminalOutcome::Consumed),
+        ),
+        "the input behind the run ran once and is consumed"
+    );
+    assert_ne!(
+        failed_run, next_run,
+        "the input behind the run ran as a run of its own"
+    );
+    assert_eq!(
+        start.committed_rows(&id).await,
+        history_with_closed_run_a("queued behind", "an answer after the failure"),
+        "history keeps the failed run's round, closed as interrupted, then the queued turn"
+    );
+    assert_eq!(start.tail_run(&id).await, None);
+    assert_the_runtime_keeps_serving(&start, &id).await;
+}
+
+#[tokio::test]
+async fn an_input_queued_behind_a_run_that_fails_after_a_tool_round_runs_next_whole_blob() {
+    an_input_queued_behind_a_run_that_fails_after_a_tool_round_runs_next(false).await;
+}
+
+#[tokio::test]
+async fn an_input_queued_behind_a_run_that_fails_after_a_tool_round_runs_next_head_canonical() {
+    an_input_queued_behind_a_run_that_fails_after_a_tool_round_runs_next(true).await;
+}
+
+/// A steer joins run A at the model boundary after A's tool round, and A's
+/// model call at that boundary cannot be authorized. The save run A writes
+/// as it ends holds the steer's content, so the steer ends with the run:
+/// consumed, never staged for a run of its own, its content in the committed
+/// transcript once, and its waiter told that it was consumed with the
+/// interrupted run. With `queued`, a prompt queued behind run A runs next.
+async fn a_steer_that_joined_a_run_that_fails_is_consumed_with_it(
+    head_canonical: bool,
+    queued: bool,
+) {
+    let root = TempDir::new().expect("temp");
+    let stores = Stores::new(head_canonical, &root);
+    let client = Arc::new(ScriptedModel::new());
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    client.push(Step::Tool);
+    client.push(Step::HeldUnauthorized);
+    client.push(Step::Text("an answer after the failure"));
+    client.push(Step::Text("a second answer after the failure"));
+    let (turn_a, run_a, steered, steer_id) =
+        a_steer_joins_run_a_at_its_next_model_boundary(&start, &client, &id).await;
+    let queued_waiter = if queued {
+        Some(
+            start
+                .admit_input_waiter(&id, Input::Prompt(PromptInput::new("queued behind", None)))
+                .await,
+        )
+    } else {
+        None
+    };
+    client.release.add_permits(1);
+
+    let answer = tokio::time::timeout(DEADLINE, turn_a)
+        .await
+        .expect("run A's waiter is answered")
+        .expect("turn A task");
+    assert!(
+        matches!(
+            answer,
+            Some(CompletionOutcome::AbandonedWithError { ref reason, ref error, .. })
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure
+                    && error.terminal
+                    && reason.contains("operation authorization unavailable")
+        ),
+        "run A's waiter is told the run's failure, with the cause: {answer:?}"
+    );
+    let steer_answer = tokio::time::timeout(DEADLINE, steered)
+        .await
+        .expect("the steer's waiter is answered")
+        .expect("steer waiter task");
+    assert!(
+        matches!(
+            steer_answer,
+            Some(Err(CompletionWaitError::ConsumedWithInterruptedRun { ref run_id }))
+                if *run_id == run_a
+        ),
+        "the steer's waiter is told that it was consumed with the interrupted run: \
+         {steer_answer:?}"
+    );
+    if let Some(waiter) = queued_waiter {
+        let told = waiter.await.expect("queued waiter task");
+        assert!(
+            matches!(
+                told,
+                Some(Ok(CompletionOutcome::Completed(ref run)))
+                    if run.text == "an answer after the failure"
+            ),
+            "the caller of the prompt behind run A is answered: {told:?}"
+        );
+    }
+    start.wait_runtime_settled(&id).await;
+
+    let (phase, attempts, terminal, steer_run) = stored_end(&start, &id, &steer_id).await;
+    assert_eq!(
+        (phase, attempts, terminal, steer_run),
+        (
+            meerkat_runtime::input_state::InputLifecycleState::Consumed,
+            0,
+            Some(meerkat_runtime::input_state::InputTerminalOutcome::Consumed),
+            Some(run_a.clone()),
+        ),
+        "the steer is consumed with run A and was never staged for a run of its own"
+    );
+    assert_eq!(
+        client.tool_runs.load(Ordering::SeqCst),
+        1,
+        "run A's tool ran once"
+    );
+    let mut history = vec![
+        "user first".to_string(),
+        "assistant tool use".to_string(),
+        "tool results".to_string(),
+        "user steered".to_string(),
+        "notice Generic".to_string(),
+    ];
+    if queued {
+        history.extend([
+            "user queued behind".to_string(),
+            "assistant an answer after the failure".to_string(),
+        ]);
+    }
+    assert_eq!(
+        start.committed_rows(&id).await,
+        history,
+        "the steer's content is in the committed transcript once, inside the closed run"
+    );
+    assert_eq!(start.tail_run(&id).await, None);
+    assert_the_runtime_keeps_serving(&start, &id).await;
+
+    let later_answer = if queued {
+        "a second answer after the failure"
+    } else {
+        "an answer after the failure"
+    };
+    let later = start.turn(&id, "later").await;
+    assert!(
+        matches!(later, Some(CompletionOutcome::Completed(ref run)) if run.text == later_answer),
+        "a prompt after the failed run is answered: {later:?}"
+    );
+    history.extend([
+        "user later".to_string(),
+        format!("assistant {later_answer}"),
+    ]);
+    assert_eq!(
+        start.committed_rows(&id).await,
+        history,
+        "no later turn carries the steer again"
+    );
+}
+
+#[tokio::test]
+async fn a_steer_that_joined_a_run_that_fails_is_consumed_with_it_whole_blob() {
+    a_steer_that_joined_a_run_that_fails_is_consumed_with_it(false, false).await;
+}
+
+#[tokio::test]
+async fn a_steer_that_joined_a_run_that_fails_is_consumed_with_it_head_canonical() {
+    a_steer_that_joined_a_run_that_fails_is_consumed_with_it(true, false).await;
+}
+
+#[tokio::test]
+async fn a_steer_that_joined_a_run_that_fails_beside_a_queued_prompt_is_consumed_with_it_whole_blob()
+ {
+    a_steer_that_joined_a_run_that_fails_is_consumed_with_it(false, true).await;
+}
+
+#[tokio::test]
+async fn a_steer_that_joined_a_run_that_fails_beside_a_queued_prompt_is_consumed_with_it_head_canonical()
+ {
+    a_steer_that_joined_a_run_that_fails_is_consumed_with_it(true, true).await;
+}
+
+// ---------------------------------------------------------------------------
+// A release of the run at the next start
+//
+// The process ends with run A open after its tool round, and the next
+// start's registration marks run A resumable. Its host asks for run A's
+// release to an ordinary requeue (`MeerkatMachine::release_resumable_run`)
+// before it attaches the session. A release discards the run's tail, the
+// round with it, and returns the run's input to its lane, so the prompt
+// would begin again.
+// ---------------------------------------------------------------------------
+
+/// The first process of a release row, on a runtime of its own: run A makes
+/// one tool round and is held at its second model call. The process reports
+/// the session and run A, and goes on until its runtime is shut down.
+async fn hold_run_a_in_a_process_of_its_own(
+    stores: Arc<Stores>,
+    root: Arc<TempDir>,
+    client: Arc<ScriptedModel>,
+    report: tokio::sync::oneshot::Sender<(SessionId, RunId)>,
+) {
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    let (_turn_a, run_a) = run_a_held_after_a_round_commit(&start, &client, &id).await;
+    let _ = report.send((id, run_a));
+    std::future::pending::<()>().await;
+}
+
+/// What is read when the host of the next start asks for run A's release.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseAskedOfRunA {
+    /// Whether the release was refused, with a text that says the run is
+    /// not released.
+    refused: bool,
+    /// The run the registration marks once the release was asked, and the
+    /// run whose tail stands in the store.
+    marked_run: Option<RunId>,
+    tail_run: Option<RunId>,
+    /// How often the `probe` tool ran, in both processes, once the row
+    /// ended.
+    tool_runs: usize,
+    /// Where the row attaches the session after the release was asked: how
+    /// many requests the next start's model received, and the committed
+    /// transcript once its runtime settled.
+    attached: Option<(usize, Vec<String>)>,
+}
+
+/// The release is refused and releases nothing: the registration keeps run A
+/// marked and the store keeps its tail, on both profiles.
+///
+/// On a store that keeps a session as one document the row then attaches
+/// the session, and run A resumes from its tail: one more request answers
+/// it, the tool is not run again, and the transcript holds the round once.
+/// The HeadCanonical row ends at the refusal: this fixture attaches a
+/// session by its strict committed read, which a run's applied checkpoint
+/// ahead of the committed snapshot refuses.
+///
+/// A release that was taken, on a store that keeps a session as one
+/// document, discarded the tail: the transcript lost the round, and the
+/// prompt was answered again without it. On a SQLite realm the store refused
+/// to discard the checkpoint it had applied, so the release failed with the
+/// store's own text.
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round(head_canonical: bool) {
+    let root = Arc::new(TempDir::new().expect("temp"));
+    let stores = Arc::new(Stores::new(head_canonical, &root));
+    let client = Arc::new(ScriptedModel::new());
+    let first_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the first process's runtime");
+    let (report, reported) = tokio::sync::oneshot::channel();
+    drop(first_runtime.spawn(hold_run_a_in_a_process_of_its_own(
+        Arc::clone(&stores),
+        Arc::clone(&root),
+        Arc::clone(&client),
+        report,
+    )));
+    let (id, run_a) = tokio::time::timeout(DEADLINE, reported)
+        .await
+        .expect("the first process reports")
+        .expect("the first process sends its report");
+    // The process ends as a crash ends it: every task of it ends where it is.
+    first_runtime.shutdown_background();
+    let requests_before = client.requests.load(Ordering::SeqCst);
+
+    let start = Start::open(&stores, &root, &client);
+    start.cold_attach(&id).await;
+    start
+        .machine
+        .prepare_bindings(id.clone())
+        .await
+        .expect("the next start registers the session");
+    assert_eq!(
+        start.machine.resumable_run_id(&id).await,
+        Some(run_a.clone()),
+        "the next start's registration marks run A resumable"
+    );
+    let released = start.machine.release_resumable_run(&id, &run_a).await;
+    let marked_run = start.machine.resumable_run_id(&id).await;
+    let tail_run = start.tail_run(&id).await;
+    let attached = if head_canonical {
+        None
+    } else {
+        // The host attaches the session, as a surface does at a start.
+        client.push(Step::Text("after the restart"));
+        start.materialize(Some(&id)).await;
+        start.wait_runtime_settled(&id).await;
+        Some((
+            client.requests.load(Ordering::SeqCst) - requests_before,
+            start.committed_rows(&id).await,
+        ))
+    };
+    assert_eq!(
+        ReleaseAskedOfRunA {
+            refused: matches!(
+                &released,
+                Err(meerkat_runtime::RuntimeDriverError::Internal(text))
+                    if text.contains("is not released")
+            ),
+            marked_run,
+            tail_run,
+            tool_runs: client.tool_runs.load(Ordering::SeqCst),
+            attached,
+        },
+        ReleaseAskedOfRunA {
+            refused: true,
+            marked_run: Some(run_a.clone()),
+            tail_run: Some(run_a.clone()),
+            tool_runs: 1,
+            attached: (!head_canonical).then(|| {
+                (
+                    1,
+                    vec![
+                        "user first".to_string(),
+                        "assistant tool use".to_string(),
+                        "tool results".to_string(),
+                        "assistant after the restart".to_string(),
+                    ],
+                )
+            }),
+        },
+        "the release is refused and releases nothing, and where the row attaches the session \
+         run A resumes from its tail (the release answered {released:?})"
+    );
+}
+
+#[tokio::test]
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round_whole_blob() {
+    a_release_at_the_next_start_is_refused_after_a_tool_round(false).await;
+}
+
+#[tokio::test]
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round_head_canonical() {
+    a_release_at_the_next_start_is_refused_after_a_tool_round(true).await;
 }

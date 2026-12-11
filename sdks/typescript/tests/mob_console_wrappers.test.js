@@ -683,6 +683,65 @@ describe("Mob console wrappers (phase 7)", () => {
   });
 });
 
+describe("reconcile on a stopped or completed mob", () => {
+  // The server's refusal is the one a spawn on such a mob gets: -32602 and
+  // `invalid state transition: <state> -> Running`. The request goes out on
+  // the client's stdin and the answer comes back through its line reader.
+  for (const state of ["Stopped", "Completed"]) {
+    it(`mobReconcile rejects with the refusal of a ${state} mob`, async () => {
+      const client = new MeerkatClient();
+      const requests = [];
+      client.process = {
+        stdin: {
+          write(line) {
+            const request = JSON.parse(line);
+            requests.push(request);
+            queueMicrotask(() =>
+              client.handleLine(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: request.id,
+                  error: {
+                    code: -32602,
+                    message: `invalid state transition: ${state} -> Running`,
+                  },
+                }),
+              ),
+            );
+            return true;
+          },
+        },
+      };
+      const refused = await client
+        .mobReconcile(
+          "mob-1",
+          [{ profile: "worker", agent_identity: "worker-1" }],
+          { retire_stale: true },
+        )
+        .then(
+          () => assert.fail("mob/reconcile answered a report"),
+          (error) => error,
+        );
+      assert.deepEqual(
+        requests.map(({ method, params }) => ({ method, params })),
+        [
+          {
+            method: "mob/reconcile",
+            params: {
+              mob_id: "mob-1",
+              desired: [{ profile: "worker", agent_identity: "worker-1" }],
+              options: { retire_stale: true },
+            },
+          },
+        ],
+      );
+      assert.ok(refused instanceof MeerkatError);
+      assert.equal(refused.code, "-32602");
+      assert.ok(refused.message.includes(`${state} -> Running`), refused.message);
+    });
+  }
+});
+
 describe("member fork at a message boundary", () => {
   it("issues mob/fork_member with the boundary and validates the fork", async () => {
     const client = new MeerkatClient();

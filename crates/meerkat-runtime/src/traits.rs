@@ -540,7 +540,8 @@ pub trait RuntimeControlPlane: Send + Sync {
     /// Recycle a runtime (reset driver and recover state).
     ///
     /// Refused while the runtime holds a run marked resumable: resume that
-    /// run, release it (`MeerkatMachine::release_resumable_run`) or settle it
+    /// run, release it (`MeerkatMachine::release_resumable_run`, which a run
+    /// whose tail holds committed work refuses) or settle it
     /// (`MeerkatMachine::settle_retained_run`) first. A stop of the session
     /// is not that: it leaves the runtime stopped, where no recycle is
     /// taken. The refusal is [`RuntimeControlPlaneError::Internal`] with a

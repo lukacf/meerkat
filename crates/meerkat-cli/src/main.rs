@@ -2159,6 +2159,8 @@ enum Commands {
         block_tools: Vec<String>,
 
         /// Session label (key=value, repeatable). Attached at creation for filtering.
+        /// With `--resume`, the labels named replace the session's stored labels (the
+        /// whole set, not a merge); a resume without `--label` keeps them.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label, hide_short_help = true, help_heading = "Advanced options")]
         labels: Vec<(String, String)>,
 
@@ -22246,6 +22248,34 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     }
 }
 
+/// The sessions `rkat session list` lists: the realm's sessions under the
+/// command's limit, offset and label filter.
+#[cfg(feature = "session-store")]
+async fn sessions_listed(
+    limit: usize,
+    offset: Option<usize>,
+    labels: Vec<(String, String)>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Vec<meerkat_core::service::SessionSummary>> {
+    let (config, _) = load_config(scope).await?;
+    let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+    let query = SessionQuery {
+        limit: Some(limit),
+        offset,
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(std::collections::BTreeMap::from_iter(labels))
+        },
+    };
+
+    let sessions = service
+        .list(query)
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}")))?;
+    Ok(sessions)
+}
+
 /// List sessions from the realm-scoped persistent backend.
 async fn list_sessions(
     limit: usize,
@@ -22260,21 +22290,7 @@ async fn list_sessions(
     }
     #[cfg(feature = "session-store")]
     {
-        let (config, _) = load_config(scope).await?;
-        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
-        let query = SessionQuery {
-            limit: Some(limit),
-            offset,
-            labels: if labels.is_empty() {
-                None
-            } else {
-                Some(std::collections::BTreeMap::from_iter(labels))
-            },
-        };
-
-        let sessions = service.list(query).await.map_err(|e| {
-            exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}"))
-        })?;
+        let sessions = sessions_listed(limit, offset, labels, scope).await?;
 
         if sessions.is_empty() {
             println!("No sessions found.");
@@ -28129,6 +28145,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "session-store")]
+    mod session_label_rows;
     #[cfg(feature = "mob")]
     mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
@@ -36566,6 +36584,54 @@ default_model = "gemma"
             }
             _ => unreachable!("expected session list command"),
         }
+    }
+
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
     }
 
     #[test]

@@ -1751,8 +1751,8 @@ anything is committed (the tool error `attention_mark_not_made`), and the
 ledger stays open. A host that did not opt in is not touched by this, and
 neither is a write over a store that holds no ledger yet. From 0.9.20 this
 refuses, on an opted-in realm whose store holds a ledger, the WorkGraph tool
-writes of a command-line run's own session (`rkat run`, `rkat resume`; the
-members of a mob that run's mob host hosts write through the store object
+writes of a command-line run's own session (`rkat run`, also with `--resume`;
+the members of a mob that run's mob host hosts write through the store object
 that holds the witness) and the CLI's own WorkGraph write commands
 (`rkat workgraph goal-create` and the other writers): each goes through a
 store object of its own. The sessions and mob members of a running

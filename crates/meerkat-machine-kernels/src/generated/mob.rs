@@ -17203,8 +17203,14 @@ pub enum TransitionId {
     BindObjectiveOwnerIdempotentRunning,
     RecoverObjectiveConclusion,
     ReconcileRunning,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileStopped,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileCompleted,
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ReconcileDestroyed,
     ObserveRuntimeReady,
     StartupMarkReadyRunning,

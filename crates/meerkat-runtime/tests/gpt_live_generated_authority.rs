@@ -8303,6 +8303,78 @@ fn busy_source_start_failure_requeues_without_abandoning_the_interaction() {
 }
 
 #[test]
+fn abandoned_delegation_refuses_worker_start_before_and_after_recovery() {
+    let mut authority = opened_authority();
+    bind_only(&mut authority);
+    admit_parallel_delegation_with_turn(&mut authority, 0, false);
+
+    let mut allowed = mm::MeerkatMachineAuthority::recover_from_state(authority.state().clone())
+        .expect("the queued delegation is recoverable before abandonment");
+    let authorized = authorize_parallel_worker(&mut allowed, 0, &channel_worker(0))
+        .expect("the same queued delegation may start while its interaction is not abandoned");
+    assert!(matches!(
+        authorized.effects(),
+        [mm::MeerkatMachineEffect::LiveDelegationWorkerStartAuthorized {
+            operation_id,
+            worker_identity,
+            ..
+        }] if operation_id == &channel_operation(0) && worker_identity == &channel_worker(0)
+    ));
+    let recovered_allowed =
+        mm::MeerkatMachineAuthority::recover_from_state(allowed.state().clone())
+            .expect("the authorized control remains recoverable");
+    assert_eq!(recovered_allowed.state(), allowed.state());
+
+    let abandoned = apply(
+        &mut authority,
+        mm::MeerkatMachineInput::AbandonLiveInteraction {
+            channel_id: CHANNEL.to_string(),
+            runtime_id: runtime_id(),
+            fence_token: fence(),
+            generation: generation(),
+            interaction_id: channel_interaction(0),
+        },
+    )
+    .expect("a queued delegation can abandon its still-open interaction");
+    assert_eq!(
+        abandoned.effects(),
+        &[mm::MeerkatMachineEffect::LiveInteractionAbandoned {
+            channel_id: CHANNEL.to_string(),
+            interaction_id: channel_interaction(0),
+        }]
+    );
+    assert_eq!(
+        schedule_state(&authority, 0),
+        Some(mm::LiveDelegationScheduleState::Created)
+    );
+    assert_eq!(active_worker_count(&authority), 0);
+    let before = authority.state().clone();
+    assert!(
+        before
+            .live_abandoned_interactions
+            .contains(&channel_interaction(0))
+    );
+    let recovered = mm::MeerkatMachineAuthority::recover_from_state(before.clone())
+        .expect("the abandoned queued delegation is valid recoverable state");
+
+    for mut rejected in [Box::new(authority), Box::new(recovered)] {
+        assert!(matches!(
+            authorize_parallel_worker(&mut rejected, 0, &channel_worker(0)),
+            Err(mm::MeerkatMachineTransitionError::GuardRejected { .. })
+        ));
+        assert_eq!(
+            rejected.state(),
+            &before,
+            "refusing an abandoned interaction must leave all authority state unchanged"
+        );
+        let recovered_again =
+            mm::MeerkatMachineAuthority::recover_from_state(rejected.state().clone())
+                .expect("the refused start must not create invalid worker custody");
+        assert_eq!(recovered_again.state(), &before);
+    }
+}
+
+#[test]
 fn cancellation_resolution_is_accepted_after_the_worker_terminal_races_it() {
     for (index, physical_retire) in [(1usize, false), (2usize, true)] {
         let mut authority = opened_authority();

@@ -707,7 +707,12 @@ owner and are rejected on this session route.
 
 ### GET /sessions
 
-List sessions. Supports optional label filters via query parameters.
+List sessions. The query takes `limit`, `offset` and a repeatable `label`
+filter: each `label` value is one `key=value` pair, URL-encoded
+(`?label=env%3Dprod&label=team%3Dinfra`), and the list returns the sessions
+that carry every pair. A pair is split at its first `=`, so a value may
+contain `=` and may be empty. A `label` value without `=`, and a key named
+with two different values, answer 400.
 
 ```json Response
 {

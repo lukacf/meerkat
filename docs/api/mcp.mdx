@@ -763,11 +763,15 @@ ask its user.
   refresh that ends it. To stop its use at once, call
   `HostAuthService::mcp_logout`, which removes the credential from the host
   (it revokes nothing at the authorization server). Ending the credential on
-  a refresh the server rejects holds for standard OAuth error responses (for
-  example `invalid_client` for a secret the server no longer accepts): a
-  server that reports errors with HTTP 200 keeps the credential, every use
-  retries the refresh and fails with a typed error, and `mcp_status` can keep
-  reporting `Authorized`, as with Core's other OAuth refreshes. Nothing is
+  a refresh the server rejects holds for the refusals that are permanent for
+  Core's other OAuth refreshes too (see
+  [Refresh coordination](/guides/auth#refresh-coordination)): HTTP 401 or
+  403, or one of the OAuth `error` codes listed there (for example
+  `invalid_client` for a secret the server no longer accepts), whatever HTTP
+  status carries the code, HTTP 200 included. Any other refusal, and an HTTP
+  200 whose body is neither a token nor an OAuth error, keeps the credential:
+  every use retries the refresh and fails with a typed error, and
+  `mcp_status` can keep reporting `Authorized`. Nothing is
   ever refreshed by another method instead (a confidential profile's
   credential as a public client, or a public profile's with a secret), nor
   through dynamic registration.

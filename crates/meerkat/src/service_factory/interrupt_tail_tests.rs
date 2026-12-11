@@ -28,6 +28,11 @@
 //! told the failure, the inputs the run bound end with it, the tool round
 //! stays in the transcript and is not run again, and the session keeps
 //! serving. A run that fails so before any round was committed is run again.
+//!
+//! The release rows end the process with run A open after its tool round
+//! and ask, at the next start, for run A's release to an ordinary requeue.
+//! The release is refused on both profiles; the WholeBlob row then attaches
+//! the session, and run A resumes from its tail.
 
 use super::*;
 use async_trait::async_trait;
@@ -4412,4 +4417,160 @@ async fn a_steer_that_joined_a_run_that_fails_beside_a_queued_prompt_is_consumed
 async fn a_steer_that_joined_a_run_that_fails_beside_a_queued_prompt_is_consumed_with_it_head_canonical()
  {
     a_steer_that_joined_a_run_that_fails_is_consumed_with_it(true, true).await;
+}
+
+// ---------------------------------------------------------------------------
+// A release of the run at the next start
+//
+// The process ends with run A open after its tool round, and the next
+// start's registration marks run A resumable. Its host asks for run A's
+// release to an ordinary requeue (`MeerkatMachine::release_resumable_run`)
+// before it attaches the session. A release discards the run's tail, the
+// round with it, and returns the run's input to its lane, so the prompt
+// would begin again.
+// ---------------------------------------------------------------------------
+
+/// The first process of a release row, on a runtime of its own: run A makes
+/// one tool round and is held at its second model call. The process reports
+/// the session and run A, and goes on until its runtime is shut down.
+async fn hold_run_a_in_a_process_of_its_own(
+    stores: Arc<Stores>,
+    root: Arc<TempDir>,
+    client: Arc<ScriptedModel>,
+    report: tokio::sync::oneshot::Sender<(SessionId, RunId)>,
+) {
+    let start = Start::open(&stores, &root, &client);
+    let id = start.materialize(None).await;
+    let (_turn_a, run_a) = run_a_held_after_a_round_commit(&start, &client, &id).await;
+    let _ = report.send((id, run_a));
+    std::future::pending::<()>().await;
+}
+
+/// What is read when the host of the next start asks for run A's release.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseAskedOfRunA {
+    /// Whether the release was refused, with a text that says the run is
+    /// not released.
+    refused: bool,
+    /// The run the registration marks once the release was asked, and the
+    /// run whose tail stands in the store.
+    marked_run: Option<RunId>,
+    tail_run: Option<RunId>,
+    /// How often the `probe` tool ran, in both processes, once the row
+    /// ended.
+    tool_runs: usize,
+    /// Where the row attaches the session after the release was asked: how
+    /// many requests the next start's model received, and the committed
+    /// transcript once its runtime settled.
+    attached: Option<(usize, Vec<String>)>,
+}
+
+/// The release is refused and releases nothing: the registration keeps run A
+/// marked and the store keeps its tail, on both profiles.
+///
+/// On a store that keeps a session as one document the row then attaches
+/// the session, and run A resumes from its tail: one more request answers
+/// it, the tool is not run again, and the transcript holds the round once.
+/// The HeadCanonical row ends at the refusal: this fixture attaches a
+/// session by its strict committed read, which a run's applied checkpoint
+/// ahead of the committed snapshot refuses.
+///
+/// A release that was taken, on a store that keeps a session as one
+/// document, discarded the tail: the transcript lost the round, and the
+/// prompt was answered again without it. On a SQLite realm the store refused
+/// to discard the checkpoint it had applied, so the release failed with the
+/// store's own text.
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round(head_canonical: bool) {
+    let root = Arc::new(TempDir::new().expect("temp"));
+    let stores = Arc::new(Stores::new(head_canonical, &root));
+    let client = Arc::new(ScriptedModel::new());
+    let first_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the first process's runtime");
+    let (report, reported) = tokio::sync::oneshot::channel();
+    drop(first_runtime.spawn(hold_run_a_in_a_process_of_its_own(
+        Arc::clone(&stores),
+        Arc::clone(&root),
+        Arc::clone(&client),
+        report,
+    )));
+    let (id, run_a) = tokio::time::timeout(DEADLINE, reported)
+        .await
+        .expect("the first process reports")
+        .expect("the first process sends its report");
+    // The process ends as a crash ends it: every task of it ends where it is.
+    first_runtime.shutdown_background();
+    let requests_before = client.requests.load(Ordering::SeqCst);
+
+    let start = Start::open(&stores, &root, &client);
+    start.cold_attach(&id).await;
+    start
+        .machine
+        .prepare_bindings(id.clone())
+        .await
+        .expect("the next start registers the session");
+    assert_eq!(
+        start.machine.resumable_run_id(&id).await,
+        Some(run_a.clone()),
+        "the next start's registration marks run A resumable"
+    );
+    let released = start.machine.release_resumable_run(&id, &run_a).await;
+    let marked_run = start.machine.resumable_run_id(&id).await;
+    let tail_run = start.tail_run(&id).await;
+    let attached = if head_canonical {
+        None
+    } else {
+        // The host attaches the session, as a surface does at a start.
+        client.push(Step::Text("after the restart"));
+        start.materialize(Some(&id)).await;
+        start.wait_runtime_settled(&id).await;
+        Some((
+            client.requests.load(Ordering::SeqCst) - requests_before,
+            start.committed_rows(&id).await,
+        ))
+    };
+    assert_eq!(
+        ReleaseAskedOfRunA {
+            refused: matches!(
+                &released,
+                Err(meerkat_runtime::RuntimeDriverError::Internal(text))
+                    if text.contains("is not released")
+            ),
+            marked_run,
+            tail_run,
+            tool_runs: client.tool_runs.load(Ordering::SeqCst),
+            attached,
+        },
+        ReleaseAskedOfRunA {
+            refused: true,
+            marked_run: Some(run_a.clone()),
+            tail_run: Some(run_a.clone()),
+            tool_runs: 1,
+            attached: (!head_canonical).then(|| {
+                (
+                    1,
+                    vec![
+                        "user first".to_string(),
+                        "assistant tool use".to_string(),
+                        "tool results".to_string(),
+                        "assistant after the restart".to_string(),
+                    ],
+                )
+            }),
+        },
+        "the release is refused and releases nothing, and where the row attaches the session \
+         run A resumes from its tail (the release answered {released:?})"
+    );
+}
+
+#[tokio::test]
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round_whole_blob() {
+    a_release_at_the_next_start_is_refused_after_a_tool_round(false).await;
+}
+
+#[tokio::test]
+async fn a_release_at_the_next_start_is_refused_after_a_tool_round_head_canonical() {
+    a_release_at_the_next_start_is_refused_after_a_tool_round(true).await;
 }

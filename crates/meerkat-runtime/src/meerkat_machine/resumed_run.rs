@@ -683,12 +683,15 @@ impl MeerkatMachine {
     /// again, or append again, without it.
     ///
     /// The one answer to that question. The session layer asks it before it
-    /// discards the tail of a failed run whose inputs would be replayed, and
-    /// the runtime loop asks it before it hands such a failure over as
-    /// replayable: a run whose tail holds committed work is never replayed.
-    /// Its failure is settled in the process instead, as a failed resumed
-    /// run's is: its inputs end with it, in the commit of its terminal, and
-    /// its tail is closed as an interrupted run with every row kept.
+    /// discards the tail of a failed run whose inputs would be replayed, the
+    /// runtime loop asks it before it hands such a failure over as
+    /// replayable, and the release of a run marked resumable
+    /// ([`Self::release_resumable_run`]) asks it before it discards the
+    /// run's tail: a run whose tail holds committed work is never replayed.
+    /// A release of such a run is refused. Its failure is settled in the
+    /// process, as a failed resumed run's is: its inputs end with it, in the
+    /// commit of its terminal, and its tail is closed as an interrupted run
+    /// with every row kept.
     ///
     /// On a WholeBlob store the answer is read from the tail's document
     /// (`Self::whole_blob_tail_holds_committed_work`): a call of the run,
@@ -810,9 +813,16 @@ impl MeerkatMachine {
     /// nothing and fails. A registration that no longer marks `run_id`
     /// releases nothing.
     ///
-    /// A run whose tail records that it re-based is refused, and nothing is
-    /// released: its inputs are already in the committed body, so running
-    /// them again would duplicate them. Settle such a run instead.
+    /// A run whose tail holds committed work of the run
+    /// ([`Self::run_tail_holds_committed_work`]) is refused, and nothing is
+    /// released: the run stays marked, with its tail and its inputs as they
+    /// were. A call of the run that the tail holds, written or staged, may
+    /// have run: a release would discard its record and begin the run's
+    /// inputs again from a transcript without it. The inputs of a run whose
+    /// tail records that it re-based are already in the committed body, so
+    /// running them again would duplicate them. Resume such a run, or settle
+    /// it ([`Self::settle_retained_run`]). A tail that cannot be read
+    /// refuses the release too.
     pub async fn release_resumable_run(
         &self,
         session_id: &meerkat_core::types::SessionId,
@@ -836,6 +846,19 @@ impl MeerkatMachine {
             if driver.run_tail_records_rebase(run_id).await? {
                 return Err(RuntimeDriverError::Internal(format!(
                     "run {run_id} of session {session_id} is not released: its provisional tail records its re-base, so its inputs are already committed; settle it instead"
+                )));
+            }
+            let holds_committed_work = driver
+                .run_tail_holds_committed_work(session_id, run_id)
+                .await
+                .map_err(|error| {
+                    RuntimeDriverError::Internal(format!(
+                        "run {run_id} of session {session_id} is not released: its provisional tail could not be read: {error}"
+                    ))
+                })?;
+            if holds_committed_work {
+                return Err(RuntimeDriverError::Internal(format!(
+                    "run {run_id} of session {session_id} is not released: its provisional tail holds committed work of the run, so a call of the run may have run; resume the run or settle it instead"
                 )));
             }
             if !driver.discard_run_provisional_tail(run_id).await? {

@@ -22,6 +22,12 @@
 //! ends with the run, the run is closed as interrupted, with the call and
 //! its result kept and a notice for the model, and the session keeps
 //! serving: an input queued behind the run runs next.
+//!
+//! The last row is about the next start. The process ends with the run open
+//! after its command ran, the next process's registration marks the run
+//! resumable, and its host asks for the run's release to an ordinary
+//! requeue. The release is refused and the run resumes from its tail, so the
+//! command is not started again there either.
 
 use super::unsettled_restart::{Durable, Process};
 use super::*;
@@ -920,5 +926,183 @@ async fn a_tool_call_that_ran_is_not_dispatched_again_when_the_next_request_cann
         process.client.requests.load(Ordering::SeqCst),
         2,
         "the model is asked for the round and for what follows it, and not again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A release of the run at the next start
+//
+// The process ends with the run open: the command ran, the round's second
+// commit landed with its result, and the model was asked again. The next
+// process's registration marks the run resumable. Its host may resume the
+// run, settle it (`MeerkatMachine::settle_retained_run`) or ask for its
+// release to an ordinary requeue (`MeerkatMachine::release_resumable_run`).
+// A release discards the run's tail and returns its input to its lane, so
+// the prompt would begin again from a transcript without the call.
+// ---------------------------------------------------------------------------
+
+/// The first process of a row whose process ends with its run open, on a
+/// runtime of its own. The run's command runs to its end, the round's second
+/// commit lands with the result, and the model is asked again and never
+/// answers. The process reports its session then, and goes on until its
+/// runtime is shut down.
+async fn run_until_the_model_is_asked_again(
+    durable: Arc<Durable>,
+    report: tokio::sync::oneshot::Sender<meerkat_core::SessionId>,
+) {
+    let process = Process::open(
+        &durable,
+        AcquireMode::Exclusive,
+        vec![ModelStep::Shell(SHELL_ROUND), ModelStep::Hold],
+    )
+    .await;
+    let (session_id, _completion) = start_the_command(&process, &durable).await;
+    release_the_command(&durable);
+    let asked_by = tokio::time::Instant::now() + ANSWER_DEADLINE;
+    while durable.control.model_requests().len() < 2 && tokio::time::Instant::now() < asked_by {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = report.send(session_id);
+    std::future::pending::<()>().await;
+}
+
+/// What is read when the host of the next start asks for the release of a
+/// run whose command ran.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseAskedAtTheNextStart {
+    /// Whether the release was refused, with a text that says the run is
+    /// not released.
+    refused: bool,
+    /// Whether the registration still marks the run once the release was
+    /// asked, and whether the run's tail still stands in the store.
+    still_marked: bool,
+    tail_stands: bool,
+    /// The session's stored inputs once an executor was attached and each
+    /// reads a terminal.
+    inputs: Vec<StoredInput>,
+    /// How often the command was started, and how often it ran to its end.
+    starts: usize,
+    runs: usize,
+    /// How many requests the next start's model received that carried no
+    /// call of the command: the prompt, asked from a transcript without it.
+    asked_without_the_call: usize,
+    /// The committed transcript.
+    committed: Vec<String>,
+}
+
+/// The host of the next start asks for the release of the run whose command
+/// ran. The release is refused and releases nothing: the registration keeps
+/// the run marked and the store keeps its tail, with the call and its
+/// result. Once an executor is attached the run resumes from that tail: the
+/// model is shown the call and its result, the command is neither started
+/// nor run again, and the run's input, staged once, is consumed.
+///
+/// A release that was taken discarded the run's tail and returned its input
+/// to its lane: the prompt began again from a transcript without the call,
+/// the model asked for the command again, and it ran a second time.
+#[tokio::test]
+async fn a_command_that_ran_is_not_started_again_when_its_run_is_released_at_the_next_start() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let first_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the first process's runtime");
+    let (report, reported) = tokio::sync::oneshot::channel();
+    drop(first_runtime.spawn(run_until_the_model_is_asked_again(
+        Arc::clone(&durable),
+        report,
+    )));
+    let session_id = tokio::time::timeout(TURN_DEADLINE, reported)
+        .await
+        .expect("the first process reports")
+        .expect("the first process sends its report");
+    assert_eq!(
+        durable.control.model_requests().len(),
+        2,
+        "the first process's model was asked again after the command's round"
+    );
+    assert_eq!(
+        (lines(&durable, "starts"), lines(&durable, "runs")),
+        (1, 1),
+        "the first process's run started the command once, and it ran to its end"
+    );
+    // The process ends as a crash ends it: every task of it ends where it is.
+    first_runtime.shutdown_background();
+
+    let next = Process::open(
+        &durable,
+        AcquireMode::Takeover,
+        vec![ModelStep::ShellUnlessShown(ASKED_AGAIN, ANY_CALL); 4],
+    )
+    .await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    // The next start's registration, with no executor yet: it marks the run.
+    next.machine
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("the next start registers the session");
+    let run = next
+        .machine
+        .resumable_run_id(&session_id)
+        .await
+        .expect("the next start's registration marks the open run resumable");
+    let released = next.machine.release_resumable_run(&session_id, &run).await;
+    let still_marked = next.machine.resumable_run_id(&session_id).await.as_ref() == Some(&run);
+    let tail_stands = next
+        .runtime_store
+        .load_whole_blob_provisional_tail(&runtime_id)
+        .await
+        .expect("the store serves the runtime")
+        .is_some_and(|tail| tail.authority().run_id() == &run);
+    // The host attaches an executor, as a surface does at a start.
+    let session = next
+        .service
+        .load_authoritative_session(&session_id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed");
+    next.materialize(session).await;
+    let inputs = settled_inputs(&next, &session_id).await;
+    let asked_without_the_call = durable
+        .control
+        .model_requests()
+        .iter()
+        .skip(2)
+        .filter(|request| !request.to_string().contains(ANY_CALL))
+        .count();
+    assert_eq!(
+        ReleaseAskedAtTheNextStart {
+            refused: matches!(
+                &released,
+                Err(meerkat_runtime::RuntimeDriverError::Internal(text))
+                    if text.contains("is not released")
+            ),
+            still_marked,
+            tail_stands,
+            inputs,
+            starts: lines(&durable, "starts"),
+            runs: lines(&durable, "runs"),
+            asked_without_the_call,
+            committed: committed_rows_of(&next.service, &session_id).await,
+        },
+        ReleaseAskedAtTheNextStart {
+            refused: true,
+            still_marked: true,
+            tail_stands: true,
+            inputs: vec![consumed(1)],
+            starts: 1,
+            runs: 1,
+            asked_without_the_call: 0,
+            committed: vec![
+                "user run it once".to_string(),
+                "assistant tool use".to_string(),
+                "tool results".to_string(),
+                "assistant probed".to_string(),
+            ],
+        },
+        "the release is refused and releases nothing, and the run resumes from its tail with \
+         the call and its result (the release answered {released:?})"
     );
 }

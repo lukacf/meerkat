@@ -6727,27 +6727,6 @@ ReconcileRunning(desired, retire_stale) ==
     /\ UnchangedFrame_ba08eaacf3044ba5
 
 
-ReconcileStopped(desired, retire_stale) ==
-    /\ phase = "Stopped"
-    /\ phase' = "Stopped"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_9cc4ffda6e074d75
-
-
-ReconcileCompleted(desired, retire_stale) ==
-    /\ phase = "Completed"
-    /\ phase' = "Completed"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_9cc4ffda6e074d75
-
-
-ReconcileDestroyed(desired, retire_stale) ==
-    /\ phase = "Destroyed"
-    /\ phase' = "Destroyed"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_9cc4ffda6e074d75
-
-
 ObserveRuntimeReady(agent_runtime_id, fence_token, runtime_epoch_id) ==
     /\ phase = "Running"
     /\ (agent_runtime_id \in live_runtime_ids)
@@ -29817,9 +29796,6 @@ Next ==
     \/ (phase = "Running") /\ \E owner_id \in AgentIdentityValues : \E objective_id \in StringValues : BindObjectiveOwnerIdempotentRunning(owner_id, objective_id)
     \/ (phase = "Running") /\ \E member_id \in AgentIdentityValues : \E objective_id \in StringValues : \E outcome \in StringValues : RecoverObjectiveConclusion(member_id, objective_id, outcome)
     \/ (phase = "Running") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : ReconcileRunning(desired, retire_stale)
-    \/ (phase = "Stopped") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : ReconcileStopped(desired, retire_stale)
-    \/ (phase = "Completed") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : ReconcileCompleted(desired, retire_stale)
-    \/ (phase = "Destroyed") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : ReconcileDestroyed(desired, retire_stale)
     \/ (phase = "Running") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E runtime_epoch_id \in OptionRuntimeEpochIdValues : ObserveRuntimeReady(agent_runtime_id, fence_token, runtime_epoch_id)
     \/ (phase = "Running") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : StartupMarkReadyRunning(agent_runtime_id, fence_token)
     \/ (phase = "Stopped") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : StartupMarkReadyStopped(agent_runtime_id, fence_token)

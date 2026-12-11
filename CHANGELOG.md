@@ -255,6 +255,45 @@ them.
   Until now the record grew without bound for the life of a session, by
   about 3 KiB a turn, and nothing in a stock host reads it.
 
+- **A reconcile of a stopped or completed mob is refused (behavior change):**
+  `MobHandle::reconcile`
+  and `mob/reconcile` on a stopped or completed mob answered Ok; they now
+  answer `MobError::InvalidTransition` (to `Running`), as a spawn on such a
+  mob is answered: on JSON-RPC an error with code -32602 and the message
+  `invalid state transition: Stopped -> Running` (or `Completed`), raised as
+  `MeerkatError` by the Python and TypeScript clients, and nothing is
+  spawned or retired. A destroyed mob answers an error, as before. The Ok
+  was not a reconcile of the list it was given: the mob machine took the
+  input in those phases without computing which members to spawn and
+  retire, so the answer reported the lists of the last reconcile made while
+  the mob ran. A member named again by the new list could be retired by it,
+  when its retire in that earlier reconcile had failed, with no failure
+  reported. A caller that reconciles a stopped mob resumes it first
+  (`mob/lifecycle` with `resume`) and then reconciles; a completed mob is
+  not reconciled. In Meta, `UnifiedRuntime::reconcile` records the desired
+  members as its baseline only once the mob has taken the reconcile, so a
+  refused reconcile leaves the last baseline as it was.
+
+- **Rust hosts that release a run a restart marked resumable (behavior
+  change):** `MeerkatMachine::release_resumable_run` keeps its signature and
+  now refuses a run whose provisional tail holds committed work of the run:
+  a tool round, whose call may have run, besides the run's re-base, which it
+  refused already. A release discards the run's tail and returns its inputs
+  to their lanes, to start a run of their own. Up to 0.9.22, on a store that
+  keeps a session as one document (a JSONL or a memory realm, a host store),
+  the release of a run after a tool round answered `Ok`: the prompt began
+  again from a transcript without the call, the model asked for the call
+  again, and a shell command that had run was run a second time. Now such a
+  release answers `RuntimeDriverError::Internal`, with a text that says the
+  run is not released, and releases nothing: the run stays marked, with its
+  tail and its inputs as they were. Resume the run, or settle it
+  (`MeerkatMachine::settle_retained_run`). A run whose tail holds no
+  committed work is released as before. The answer is the same on a SQLite
+  realm, where such a release failed before as well: the store refused to
+  discard a checkpoint it had applied, and the release answered the store's
+  text. The release is a call of a Rust embedder: no stock surface makes
+  it.
+
 ### Added
 
 - `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
@@ -301,6 +340,20 @@ them.
   loads a mob it still runs the attention ledger's host start step, once in
   the process, and it binds the pursuit of every mob that becomes managed,
   which makes that mob's start-time pass.
+
+- `generate_image` can use Gemini Nano Banana 3. A request that names
+  `model: "gemini-nano-banana-3"` (with `provider: "gemini"`, with its alias
+  `google`, or with no provider where Gemini is a configured image provider)
+  is sent to that model on the Gemini API's `generateContent` image route,
+  with the `aspect_ratio` and `image_size` values (`1K`, `2K`, `4K`) the
+  other Gemini image models take. The model is used only when a request
+  names it: the Gemini image default stays `gemini-nano-banana-2.1`, a
+  request that names no model is sent as before, and no configuration value
+  selects the new model. Google offers it on the paid tier of the Gemini API
+  only. Not offered through `generate_image`: the model's 8K output, its
+  editing additions (transparent backgrounds, layers, masks, upscaling) and
+  the Interactions API. No wire type, schema or SDK changes; the image
+  generation guide lists the model.
 
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
@@ -1208,6 +1261,16 @@ them.
   method is the runtime store's own (`load_input_states`, for example), not
   the surface method that asked for it, and the wait for the end of a
   controller custody of the in-memory image is reported as before.
+
+- Gemini image requests no longer carry an output token limit. The request
+  that `generate_image` sends to a Gemini image model was built on a text
+  request and so carried `generationConfig.maxOutputTokens: 4096`, a value
+  no image request chose. Its generation config is now the image modality
+  and the image config alone. This changes the request for every Gemini
+  image model, the default `gemini-nano-banana-2.1` included: the
+  provider's own limit applies to them now. Gemini Nano Banana 3 refuses a
+  request that carries the limit (HTTP 400, `INVALID_ARGUMENT`), so the
+  model could not be used while it was sent.
 
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
@@ -2327,6 +2390,14 @@ them.
   when such a member is built. Nothing stored changes shape, and nothing
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
+
+- Callers that reconcile a stopped or completed mob. `MobHandle::reconcile`
+  and `mob/reconcile` answered Ok there and now answer
+  `MobError::InvalidTransition` (to `Running`); on JSON-RPC code -32602,
+  raised as `MeerkatError` by the Python and TypeScript clients. Resume a
+  stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
+  completed mob is not reconciled. Nothing stored changes, and a store
+  written by this release is read by 0.9.22 as before.
 
 ### Known issues
 

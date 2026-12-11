@@ -30,11 +30,18 @@
 //! takes the settlement of a resumed run, for the same reason: a call of its
 //! committed rounds may have run. The loop asks the store the one question
 //! (`MeerkatMachine::run_tail_holds_committed_work`), which the session
-//! service asks too before it would discard such a tail. The last section
+//! service asks too before it would discard such a tail. Its section
 //! holds its rows: the run closed in the process, an input queued behind it,
 //! a steer its closing save holds, a steer its round commit does not list,
 //! the steer kept in its image, the tail without a call, and the readings
 //! of the question.
+//!
+//! The release of a run a restart marked resumable
+//! (`MeerkatMachine::release_resumable_run`) asks the same question: a run
+//! whose tail holds committed work is not released to an ordinary requeue,
+//! which would discard that tail and begin the run's inputs again. The
+//! closing section holds its rows: a call and its result, a staged call, and
+//! the re-base.
 //!
 //! The session service hands a failure inside its own apply to the loop as
 //! the run's own error and keeps the run's tail; no row here goes through
@@ -3910,4 +3917,177 @@ async fn the_input_of_a_failed_ordinary_run_stores_the_reason_a_failed_resumed_r
         "the reading of the settled input: the failed run's receipt, and the reason a failed \
          resumed run's input stores"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A marked run whose tail holds committed work is not released to requeue
+// ---------------------------------------------------------------------------
+
+/// How the tail a row stands holds committed work of the run that the next
+/// registration marks resumable.
+#[derive(Debug, Clone, Copy)]
+enum HeldWork {
+    /// As a round's second commit leaves it: the call and its result are
+    /// rows of the tail's document.
+    CallAndResult,
+    /// As a round's first commit leaves it: the tail's cursor stages the
+    /// call, which may have been dispatched.
+    StagedCall,
+    /// The run re-based: its inputs are in the committed body.
+    Rebase,
+}
+
+/// What is read when the release of a marked run is asked for.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseAsked {
+    /// Whether the release was refused, with a text that says the run is
+    /// not released.
+    refused: bool,
+    /// The run the registration marks once the release was asked.
+    marked_run: Option<RunId>,
+    /// The run whose provisional tail stands in the store.
+    tail_run: Option<RunId>,
+    /// What the store holds of the run's input.
+    stored: StoredBinding,
+    /// What the executor was asked for once one was attached: the kind and
+    /// the inputs of each dispatch.
+    dispatches: Vec<(Option<RuntimeExecutionKind>, Vec<InputId>)>,
+}
+
+/// A run is abandoned with its process while its tail holds committed work
+/// of it, `held`, and the next registration marks it resumable. Its host
+/// asks for the run's release to an ordinary requeue
+/// (`MeerkatMachine::release_resumable_run`), before any executor is
+/// attached. The release is refused and releases nothing: the registration
+/// keeps the run marked, the store keeps the run's tail and the input's row
+/// as they were, and once an executor is attached the SAME run is asked for
+/// again, as a resumed run, with its own input.
+///
+/// A release that was taken discarded the tail, the call's record with it,
+/// and returned the input to its lane: the executor was asked for a new,
+/// ordinary run of the input, which begins from a transcript without the
+/// call.
+async fn the_release_of_a_marked_run_that_holds_committed_work_is_refused(held: HeldWork) {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let Abandoned {
+        session_id,
+        batch,
+        crashed_run,
+        ..
+    } = abandon_with_waiting_steers(&store, &[], false).await;
+    let bound = std::slice::from_ref(&batch);
+    match held {
+        HeldWork::CallAndResult => {
+            stand_a_tail_with_a_call(
+                &store,
+                &session_id,
+                &crashed_run,
+                StoodTail::RoundCommit(bound),
+                &[],
+            )
+            .await;
+        }
+        HeldWork::StagedCall => {
+            stand_a_tail(&store, &session_id, &crashed_run, |session| {
+                session
+                    .set_run_cursor(&meerkat_core::SessionRunCursor::new(
+                        crashed_run.clone(),
+                        bound.to_vec(),
+                        0,
+                        meerkat_core::RunResumePoint::ToolsPending {
+                            assistant_message: a_round_that_asks_for_a_call(&crashed_run),
+                        },
+                    ))
+                    .expect("the run cursor is recorded");
+            })
+            .await;
+        }
+        HeldWork::Rebase => {
+            stand_a_tail(&store, &session_id, &crashed_run, |session| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    crashed_run.clone(),
+                    bound.to_vec(),
+                    0,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                session
+                    .set_run_cursor(&cursor)
+                    .expect("the run cursor is recorded");
+            })
+            .await;
+        }
+    }
+
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
+    );
+    let _bindings = machine
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    assert_eq!(
+        machine.resumable_run_id(&session_id).await,
+        Some(crashed_run.clone()),
+        "the next registration marks the run resumable"
+    );
+    let stored_before = stored_binding(&store, &session_id, &batch).await;
+    assert_eq!(
+        (stored_before.1.as_ref(), stored_before.2.as_ref()),
+        (Some(&crashed_run), None),
+        "the store holds the run's input bound to the run, with no terminal"
+    );
+
+    let released = machine
+        .release_resumable_run(&session_id, &crashed_run)
+        .await;
+    let marked_run = machine.resumable_run_id(&session_id).await;
+    let tail_run = standing_tail_run(&store, &session_id).await;
+    let stored = stored_binding(&store, &session_id, &batch).await;
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&machine), session_id.clone()).await;
+    rig.wait_for_apply_calls(1).await;
+    assert_eq!(
+        ReleaseAsked {
+            refused: matches!(
+                &released,
+                Err(RuntimeDriverError::Internal(text)) if text.contains("is not released")
+            ),
+            marked_run,
+            tail_run,
+            stored,
+            dispatches: kinds_and_inputs(&scripted_dispatches(&rig)),
+        },
+        ReleaseAsked {
+            refused: true,
+            marked_run: Some(crashed_run.clone()),
+            tail_run: Some(crashed_run.clone()),
+            stored: stored_before,
+            dispatches: vec![(Some(RuntimeExecutionKind::ResumeRun), vec![batch.clone()])],
+        },
+        "{held:?}: the release is refused and releases nothing, and the run resumes with its \
+         own input (the release answered {released:?})"
+    );
+}
+
+/// The tail holds the call and its result, as a round's second commit
+/// leaves it.
+#[tokio::test]
+async fn a_marked_run_whose_tail_holds_a_call_and_its_result_is_not_released() {
+    the_release_of_a_marked_run_that_holds_committed_work_is_refused(HeldWork::CallAndResult).await;
+}
+
+/// The tail's cursor stages the call, as a round's first commit leaves it:
+/// the call may have been dispatched.
+#[tokio::test]
+async fn a_marked_run_whose_tail_stages_a_call_is_not_released() {
+    the_release_of_a_marked_run_that_holds_committed_work_is_refused(HeldWork::StagedCall).await;
+}
+
+/// The tail's cursor records the run's re-base: the refusal the release
+/// already made, asked here through the release itself.
+#[tokio::test]
+async fn a_marked_run_whose_tail_records_its_rebase_is_not_released() {
+    the_release_of_a_marked_run_that_holds_committed_work_is_refused(HeldWork::Rebase).await;
 }

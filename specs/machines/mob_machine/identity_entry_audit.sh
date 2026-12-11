@@ -302,7 +302,6 @@ entry_covered_actions=(
   ResolveAgentLaneMemberAdmissionAdmittedStopped
   ResolveAgentLaneMemberAdmissionIdentityMemberStopped
   ReconcileRunning
-  ReconcileStopped
   EnsureMemberRunningExisting
   EnsureMemberRunningMissing
   SeedMemberResidencyRunning

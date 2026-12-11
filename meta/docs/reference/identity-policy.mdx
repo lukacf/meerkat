@@ -504,3 +504,42 @@ see [Access control](/concepts/access-control)), which say who may call the
 methods at all, and then by this policy, with the caller as the requester:
 `{"kind": "human"}` for a signed-in person, `{"kind": "host", "surface":
 "console"}` for a Console that signs nobody in.
+
+A caller is a `human` only where the sign-in names persons. A token of a
+shared account names no person (see "Shared and personal accounts" in
+[Authentication](/guides/authentication)), so a caller signed in under one
+is the host on the `console` surface for this policy, as the caller of a
+Console that signs nobody in is.
+
+A rule selects a Console caller when its `requester` matches that caller, or
+when it names no requester at all. A rule for the SDK host (`{"kind":
+"host", "surface": "rpc"}`) or for an agent selects neither of the two. So a
+policy that lets people create agents on the Console has a rule that
+selects them: for a person, for the host on the `console` surface, or for
+both:
+
+```json
+{ "approval": { "rules": [
+    { "change": ["create"],
+      "requester": { "kind": "human" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } },
+    { "change": ["create"],
+      "requester": { "kind": "host", "surface": "console" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } }
+] } }
+```
+
+`{"kind": "human"}` selects every person the sign-in names: a human
+requester has no other member a selector reads, and which people may create
+at all is the access actions' answer.
+
+The Console offers **New agent** where the launch's policy is enabled, the
+Console is not read-only and, where access control is enforced, the
+caller's access actions let them create. It does not read the rules for
+that. A profile whose create by the caller no rule covers gets the default
+outcome, and under the default `deny` it reads **Not allowed** in the form,
+without a reason, and cannot be picked. Where no rule covers a create by
+the caller at all, that is what the person sees of every profile: New agent
+is offered, and no profile in its form can be picked.

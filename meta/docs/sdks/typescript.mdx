@@ -1088,7 +1088,10 @@ signed-in caller, which is the default, refuses it, and the call rejects
 with the gateway's error: an `RpcError` with the code `-32600` and the data
 `kind` `unauthenticated`. Before the gateway is started the call rejects
 with `NotConnectedError`. An answer that is no JSON-RPC answer is a
-`TransportError`, as is a route that cannot be reached.
+`TransportError`, as is a route that cannot be reached. The Python SDK's
+`list_identities()` reports the Console's refusal another way: it raises
+`TransportError`, whose text names the status 401 and holds the gateway's
+answer.
 
 The listing is a read model, and for a moment after a change it can lag. An
 answer can predate an agent created a moment before, or hold only that

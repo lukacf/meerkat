@@ -320,6 +320,10 @@ executor; this does not promise rollback of effects already executed.
 ### read and list
 
 - `read(id)` and `list(query)` are non-blocking with respect to in-flight turns.
+- A `read` of a session whose turn is running, and the question whether a
+  session is live (`has_live_session`), are answered from the session's
+  committed state and from what its live session last published. Neither
+  waits for the turn.
 - Persistent services can include durable sessions from the realm backend.
 - Presence in `list()` is not the same as “live session exists”; runtime-owned seams must answer liveness.
 - A caller that asks about one session reads that session. The persistent

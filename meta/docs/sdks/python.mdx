@@ -2119,6 +2119,14 @@ Earlier SDKs had no setter and hosts overrode
 `console_config_path`; both now have builder methods and the override is no
 longer needed.
 
+`runtime.list_identities()` reads the roster over the console's HTTP route
+and carries no token, so only a console opened this way answers it. A
+console that requires a signed-in caller refuses the call, and the SDK
+raises `TransportError`: its text names the status 401 and holds the
+gateway's answer, whose `kind` is `unauthenticated`. The TypeScript SDK's
+`listIdentities()` reports the same refusal another way: it throws the
+gateway's error itself, an `RpcError` with that `kind`.
+
 The gateway binds `127.0.0.1` on an ephemeral port by default. To publish it
 from another container, `.http_listen("0.0.0.0:8080")` together with either
 `.auth(...)` or the explicit `.allow_remote()` acknowledgement, and

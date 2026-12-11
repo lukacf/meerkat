@@ -202,9 +202,10 @@ that route (`unsupported_level` with the levels the entry states among
 `supported_levels_unavailable` when the entry states none or the account's
 list is not loaded). A turn reasoning preference of `xhigh` is applied on
 the same two routes and recorded as not applied elsewhere. A turn that
-prefers `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
-without it; the requests that follow on the target, in the same turn and in
-later ones, are judged on the target's own route. On `gemini-4-neon` Meerkat
+prefers `xhigh` and falls back to `gemini-4-hydrogen` is judged on the
+target's own route from the retry itself on: on those two routes the retry
+carries `xhigh`, and the requests that follow on the target, in the same
+turn and in later ones, are judged the same way. On `gemini-4-neon` Meerkat
 does not send it: `xhigh` is refused as
 `unsupported_level` (`supported`: `low`, `medium`, `high`). The Gemini
 `provider_tag` has no `xhigh` for any model, so the level is chosen with

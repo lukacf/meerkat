@@ -31,13 +31,13 @@ impl MobActor {
         mut declarations: Vec<IdentityDeclaration>,
         change: Option<Box<DeclaredChangeWrite>>,
     ) -> Result<DeclarationStep, MobError> {
-        // The labels the step's roster declarations name, taken out of the
+        // The labels the step's declarations name, taken out of the
         // declarations: the step's verdicts say which of their identities
-        // keep their member's seat. A store-owned identity's labels are its
-        // row's, which its own step follows.
+        // keep their member's seat. A declaration under created custody
+        // carries none: the apply dropped them where it collected its
+        // entries, since a store-owned identity's labels are its row's.
         let declared_labels: Vec<(AgentIdentity, BTreeMap<String, String>)> = declarations
             .iter_mut()
-            .filter(|declaration| !declaration.created_custody)
             .filter_map(|declaration| {
                 declaration
                     .declared_labels

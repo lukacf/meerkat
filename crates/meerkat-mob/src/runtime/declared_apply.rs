@@ -319,15 +319,26 @@ impl DeclaredEntry {
         self
     }
 
-    /// Set the labels a roster-owned identity's declaration names over the
-    /// labels of the member build its spec carries
-    /// ([`Self::declared_labels`], by the one seat rule:
-    /// [`SpawnMemberSpec::seat_declared_labels`]): every member the apply
+    /// What the labels a declaration names do where the apply collects its
+    /// entries ([`Self::declared_labels`]).
+    ///
+    /// A declaration under created custody states none, whatever its host
+    /// wrote: a store-owned identity's labels are its row's, so they are
+    /// dropped here, before a seat or a kept member could take them. This
+    /// is the one place that custody is asked about them.
+    ///
+    /// A roster-owned identity's are set over the labels of the member
+    /// build its spec carries, by the one seat rule
+    /// ([`SpawnMemberSpec::seat_declared_labels`]): every member the apply
     /// builds from the spec is then seated with them. A declaration of
-    /// lifecycle facts only builds no member, and a store-owned identity's
-    /// labels are its row's.
+    /// lifecycle facts only builds no member; its labels go on to the
+    /// declaration step, which sets them on a member it leaves on its seat.
     fn seat_declared_labels(&mut self) {
-        if self.spec.created_custody || !self.build.carries_member_build() {
+        if self.spec.created_custody {
+            self.declared_labels = None;
+            return;
+        }
+        if !self.build.carries_member_build() {
             return;
         }
         if let Some(named) = self.declared_labels.as_ref() {

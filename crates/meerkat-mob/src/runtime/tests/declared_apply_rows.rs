@@ -2680,6 +2680,237 @@ async fn a_restamp_carries_the_labels_its_declaration_names() {
     assert_eq!(mob.generation("scout").await, Some(Generation::new(1)));
 }
 
+/// A declaration that moves a member's role with its declared migration and
+/// names other labels is carried out in one apply, as a move of the runtime
+/// mode is: the member is migrated on its own session at its next
+/// generation, and its roster entry and the migration's seat row read the
+/// declared labels beside the label only its seat carried. The labels of
+/// the build the declaration carries are not read.
+///
+/// RED: follow the labels of kept and restamped identities alone (leave
+/// `RoleMigrate` out of `MobActor::follow_declared_labels`): the migrated
+/// member reads the group it was seated with, in the roster and in its new
+/// seat row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_migration_carries_the_labels_its_declaration_names() {
+    let mob = ApplyMob::new("apply-labels-migration").await;
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("built", "yes"), ("group", "Research")],
+            &[("group", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    mob.wake("scout").await;
+
+    let moved = || {
+        let mut spec = spec_as("scout", "lead", crate::MobRuntimeMode::TurnDriven);
+        spec.labels = Some(label_map(&[("built", "later"), ("group", "Customized")]));
+        DeclaredRoster::complete([DeclaredEntry::new(spec)
+            .with_declared_labels(label_map(&[("desk", "north"), ("group", "Field")]))])
+        .with_role_migration("scout", "worker")
+    };
+    let migrated = mob.apply_settled(moved(), "scout").await;
+    assert!(
+        matches!(
+            answer(&migrated, "scout"),
+            DeclaredEntryOutcome::RoleMigrated { generation } if *generation == Generation::new(1)
+        ),
+        "{migrated:?}"
+    );
+    let carried = [("built", "yes"), ("desk", "north"), ("group", "Field")];
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&carried),
+        "the migrated member reads the declared labels beside its seat's own"
+    );
+    assert_eq!(
+        seat_row_labels(&mob.journal().await, "scout"),
+        Some(label_map(&carried)),
+        "the migration's seat row carries them"
+    );
+    assert_eq!(
+        mob.session("scout").await,
+        session,
+        "the migration keeps the member's session"
+    );
+}
+
+/// A followed label wakes the watchers of the mob's machine state, and a
+/// declaration the entry already agrees with wakes none. A label set on a
+/// roster entry is no machine fact, so the step that sets it has to tell
+/// whoever lists the mob's members. The declarations are of one identity,
+/// as a host's is before a member's wake: a complete roster's seal tells
+/// the watchers by itself.
+///
+/// RED: tell nobody after a follow (drop the publish at the end of
+/// `MobActor::follow_declared_labels`), or leave the roster's revision as
+/// it is when an entry's labels move (`RosterAuthority::follow_declared_labels`):
+/// the watcher is not woken by the followed label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_label_wakes_the_machine_state_watchers() {
+    let mob = ApplyMob::new("apply-labels-wake").await;
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("group", "Research")],
+            &[("group", "Research")],
+        ))
+        .await;
+    assert!(seated_on(&seated, "scout").is_some(), "{seated:?}");
+    let one = |group: &str| {
+        DeclaredRoster::partial([
+            declared_facts_only("scout").with_declared_labels(label_map(&[("group", group)]))
+        ])
+    };
+    // The seat's own steps have ended before the watcher is marked.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut watch = mob.handle.machine_state_watch_rx.clone();
+    let _ = watch.borrow_and_update();
+
+    let agreed = mob.apply(one("Research")).await;
+    assert!(
+        matches!(answer(&agreed, "scout"), DeclaredEntryOutcome::Kept),
+        "{agreed:?}"
+    );
+    assert!(
+        !watch.has_changed().expect("the actor runs"),
+        "a declaration the entry agrees with wakes no watcher"
+    );
+
+    let followed = mob.apply(one("Field")).await;
+    assert!(
+        matches!(answer(&followed, "scout"), DeclaredEntryOutcome::Kept),
+        "{followed:?}"
+    );
+    assert_eq!(mob.labels("scout").await, label_map(&[("group", "Field")]));
+    assert!(
+        watch.has_changed().expect("the actor runs"),
+        "a followed label wakes the watchers"
+    );
+}
+
+/// A member held for a role move reads the labels its declaration names.
+/// `scout`'s declaration moves its role with no declared migration and
+/// names another group: the apply holds the move, at this apply and at the
+/// next, and nothing of the member moves. Its roster entry reads the
+/// declared group all the same, on the same session and generation: a
+/// label is no part of the role move that is held.
+///
+/// RED: leave a held role move out of the followed verdicts
+/// (`RoleMigrationHeld` in `MobActor::follow_declared_labels`): the held
+/// member reads the group it was seated with for as long as the hold lasts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_held_for_a_role_move_reads_the_labels_its_declaration_names() {
+    let mob = ApplyMob::new("apply-labels-held-move").await;
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("group", "Research")],
+            &[("group", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    let moved = || {
+        DeclaredRoster::complete([
+            declared_as("scout", "lead", crate::MobRuntimeMode::TurnDriven)
+                .with_build(DeclaredBuild::FactsOnly)
+                .with_declared_labels(label_map(&[("group", "Field")])),
+        ])
+    };
+    for attempt in ["the first apply", "the next apply"] {
+        let held = mob.apply(moved()).await;
+        assert!(
+            matches!(
+                answer(&held, "scout"),
+                DeclaredEntryOutcome::RoleMigrationHeld { .. }
+            ),
+            "{attempt}: {held:?}"
+        );
+        assert_eq!(
+            mob.labels("scout").await,
+            label_map(&[("group", "Field")]),
+            "{attempt}: the held member reads the declared group"
+        );
+        assert_eq!(
+            mob.session("scout").await,
+            session,
+            "{attempt}: the same session"
+        );
+        assert_eq!(
+            mob.generation("scout").await,
+            Some(Generation::new(0)),
+            "{attempt}: the same generation"
+        );
+    }
+}
+
+/// A member whose rotation waits reads the labels its declaration names.
+/// On a service that keeps its members' sessions in memory only, a
+/// declaration that moves a member's runtime mode rotates it, and a member
+/// that holds work defers the rotation. `scout` holds work (its kickoff's
+/// turn runs on) when its declaration moves its runtime mode and names
+/// another group: the apply answers deferred, the member stays on its
+/// session, and its roster entry reads the declared group meanwhile.
+///
+/// RED: leave a rotation out of the followed verdicts (`RoleRotate` in
+/// `MobActor::follow_declared_labels`): the entry reads the group the
+/// member was seated with while the rotation waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_that_waits_leaves_the_declared_labels_read() {
+    let mob = ApplyMob::new("apply-labels-rotation-waits").await;
+    let mut working = spec_as("scout", "worker", crate::MobRuntimeMode::AutonomousHost)
+        .with_initial_message(meerkat_core::types::ContentInput::from("Keep working."));
+    working.labels = Some(label_map(&[("group", "Research")]));
+    let embodied = mob
+        .apply(DeclaredRoster::complete([
+            DeclaredEntry::new(working).with_declared_labels(label_map(&[("group", "Research")]))
+        ]))
+        .await;
+    let session = match answer(&embodied, "scout") {
+        DeclaredEntryOutcome::Embodied { session_id, .. } => session_id.clone(),
+        other => panic!("the identity is embodied: {other:?}"),
+    };
+    // The kickoff's turn runs on: the member holds work.
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !mob
+        .service
+        .recorded_start_turn_prompts()
+        .await
+        .iter()
+        .any(|(ran_on, ran)| ran_on == &session && ran == "Keep working.")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scout's kickoff never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    mob.service.keep_member_sessions_in_memory();
+
+    let mut moved = spec_as("scout", "worker", crate::MobRuntimeMode::TurnDriven);
+    moved.labels = Some(label_map(&[("group", "Field")]));
+    let waiting = mob
+        .apply(DeclaredRoster::complete([
+            DeclaredEntry::new(moved).with_declared_labels(label_map(&[("group", "Field")]))
+        ]))
+        .await;
+    assert!(
+        matches!(
+            answer(&waiting, "scout"),
+            DeclaredEntryOutcome::Deferred { .. }
+        ),
+        "a member that holds work defers its rotation: {waiting:?}"
+    );
+    assert_eq!(mob.session("scout").await, session, "the same session");
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&[("group", "Field")]),
+        "the entry reads the declared group while the rotation waits"
+    );
+}
+
 /// A changed label takes effect at the apply even where the runtime mode
 /// change of the same declaration waits for the member's work. `scout`
 /// holds work (its kickoff's turn runs on) when its declaration moves its

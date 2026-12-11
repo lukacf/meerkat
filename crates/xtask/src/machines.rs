@@ -6226,7 +6226,11 @@ pub fn parse_tlc_coverage_line(line: &str) -> Option<(String, TlcCoverageCounts)
 /// them on, and the crate's library tests stop on its test-feature canary
 /// without them. `cargo_backed_steps_pass_each_packages_test_features` holds
 /// this list to the manifest.
-const KERNEL_TEST_FEATURES: &[&str] = &["test-oracle", "transition-exclusivity-checks"];
+const KERNEL_TEST_FEATURES: &[&str] = &[
+    "test-oracle",
+    "transition-exclusivity-checks",
+    "typed-records",
+];
 
 fn run_generated_kernel_tests(root: &Path) -> Result<()> {
     let mut cmd = repo_cargo_command(root);

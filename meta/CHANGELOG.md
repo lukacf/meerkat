@@ -105,6 +105,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- The Console shows a member's kickoff from the member's own record. The
+  gateway writes one Console frame for each phase a mob records of a
+  member's kickoff (kind `member_kickoff_updated`, under the member's
+  identity, with the phase, the error of a failed kickoff and the member's
+  role), and the activity rail, Today and the logs read it: "Kickoff
+  started", and "Kickoff failed" as a warning with the reason. Until now the
+  Console learned of a kickoff only from the notice a wired peer received,
+  so a member wired to nobody showed no kickoff at all, a failed one
+  included. A kickoff needs no first message: a mob runs one for a fresh
+  `autonomous_host` member (the default runtime mode) at every spawn, so
+  nearly every spawn of such a member now writes three frames (pending,
+  starting, started), not only a spawn with a first message, and whatever
+  counts a member's Console events counts them. The spawns
+  that run no kickoff write none: a member its mob spawns again from an
+  adopted identity's declaration (an identity reconcile spawn), a resume of
+  a session whose first turn already started, and a `turn_driven` member
+  spawned with no first message. Where a peer's notice of the same phase is
+  held too, the two are one line. The frame is read by whoever may view the
+  member, where the gateway can tie the record to the member's seat. A
+  record it cannot tie to one is read by administrators only on a console
+  that identifies people; the Console guide lists the cases, a member with
+  no session in the gateway's process among them. A pending record is such a
+  record when the gateway reads it before its member is on the roster, which
+  is the usual order, because a mob writes it when it admits the spawn: on
+  such a console that "Kickoff pending" is read by administrators only, and
+  whoever may view the member reads the kickoff from "Kickoff starting" on.
+  In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
+  records from its first start on this release (a mob's first start, and a
+  mob created again under its id, also look back 1,024 journal events for
+  them); a member of a mob that a member's own tool created has none, and
+  its kickoff shows only through the notices its wired peers receive, as
+  before. The frame is removable by the console log's retention, and a
+  gateway of this release walks the old end of a log that declares one once
+  more at its first start (see "Console log retention" in the configuration
+  reference). A Console of an earlier release names the frame in one
+  neutral line.
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -280,6 +318,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a kind Core adds fails the Console's tests until the list has it.
   Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
   and are shown, as dividers.
+- The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
+  the log still held at a clean stop was written only when the runtime was
+  dropped, after `shutdown()` had returned. A host that closed its store's
+  client between the two lost the batch, and the `event_log_flush_failure`
+  line it got promised a retry that nothing could make; a host whose
+  executor ended right after the drop lost the batch with no line at all.
+  Shutdown now closes the log's intake when it closes the event router, the
+  log sends the store what it holds in one last flush, and shutdown waits
+  for that flush until the end of its event drain window (`drain_timeout`,
+  30 seconds by default and on the stock gateways): a store that answers
+  within what is left of the window has the batch when the call returns,
+  and the published shutdown horizon is unchanged. The window is the one
+  the event drains already share, and it starts before the mob's own stop
+  and teardown: a shutdown whose teardown uses it up gives the last flush
+  no wait. A last flush still running when shutdown stops waiting is
+  reported with the number of events the store has not taken (`event log
+  flush did not end within the shutdown's event drain window; N events not
+  yet in the store, lost if the process exits before the store answers`)
+  and left running; a log that holds no event is not reported. A stop over
+  a store that never answers therefore takes the rest of the window where
+  it returned without waiting. A refused last flush is not retried, and its
+  line says so and how many events are lost: `event log flush failed:
+  <error>; N events lost: this was the log's last flush and there is no
+  retry`. The line of every other refused flush now says how many events
+  wait for the retry it promises (`N events kept for retry; will retry in
+  ...`). The log's first flush tick comes one flush interval after the log
+  starts, like every later one. It was due at the start, so events the log
+  was handed before its flush task first ran were written at once, whatever
+  the interval was; where the store refused that write at the start and the
+  runtime stopped next, the line of that flush promised a retry ahead of
+  the last flush's line. The shutdown report is as it was: the line carries
+  the outcome of the last flush. A runtime that is dropped without a
+  shutdown is as before: its last flush runs only if the executor lives
+  long enough.
 
 - A member whose own profile puts an identity tool behind a grant is no
   longer left broken by the start that follows a kill of the gateway

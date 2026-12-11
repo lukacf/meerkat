@@ -16690,10 +16690,11 @@ pub enum RoutingStatusUnavailable {
     RuntimeUnsupported,
     /// The roster read returned no current session for this identity.
     ///
-    /// Named for the fact observed, not for a cause inferred from it. The
-    /// roster names no session for an UNKNOWN member, as it names none for a
-    /// member that holds none, so this one observation covers two different
-    /// situations that this surface does not tell apart:
+    /// Named for the fact observed, not for a cause inferred from it. Meta's
+    /// `member_status` answers an UNKNOWN member with a well-formed "unknown"
+    /// status carrying no session rather than an error, so this one observation
+    /// covers two different situations that this surface genuinely cannot tell
+    /// apart:
     ///
     ///  - an identity that was materialized but never addressed (identity-first
     ///    activates on address, so this is the normal post-restart state), and
@@ -16701,13 +16702,16 @@ pub enum RoutingStatusUnavailable {
     ///
     /// An earlier spelling of this variant asserted the first of those. It was
     /// wrong for the second, and a caller sweeping a fleet would have read a
-    /// mistyped identity as legitimately unaddressed. Both keep this one
-    /// reason: a caller must not read it as proof that the identity exists.
+    /// mistyped identity as legitimately unaddressed. Distinguishing them would
+    /// need a roster read that reports absence as absence; that is a property of
+    /// `member_status`, not of routing status, and is deliberately not papered
+    /// over here.
     NoCurrentSession,
-    /// The mob could not resolve the member at all: its actor has ended, or
-    /// the handle may not list its members. This is a ROSTER failure, not a
-    /// statement about any session: keeping it separate stops a refused
-    /// lookup from being reported as if meerkat had lost a session it held.
+    /// The mob could not resolve the member at all: it refused the lookup
+    /// (its actor has ended, or the handle may not list its members, for
+    /// example). This is a ROSTER failure, not a statement about any
+    /// session: keeping it separate stops a refused lookup from being
+    /// reported as if meerkat had lost a session it held.
     MemberLookupFailed(String),
     /// A session was resolved AND meerkat answered `RuntimeDriverError::NotFound`
     /// for it. Only this exact pairing earns this verdict. Unlike the absences
@@ -16850,10 +16854,11 @@ fn control_decision_now_ms() -> u64 {
 }
 
 /// Core's admission of a member status read through `handle`, decided
-/// without a command to the mob's actor. The reads of a member's tools, of
-/// its model routing status and of its guidance status once asked Core for
-/// the member's status only to learn its session; they answer where that
-/// status read was admitted, and nowhere else.
+/// without a command to the mob's actor, for the reads of a member that is
+/// not materialized ([`member_session_for_read`]). The reads of such a
+/// member's tools, of its model routing status and of its guidance status
+/// once asked Core for the member's status only to learn its session; they
+/// answer where that status read was admitted, and nowhere else.
 ///
 /// - An actor that has ended takes no command: the read is refused as the
 ///   closed command channel refused it.
@@ -16863,7 +16868,9 @@ fn control_decision_now_ms() -> u64 {
 ///   instant is seen one publication later than the actor itself sees it.
 /// - The agent lane's own gates ran before its handle was minted, and a
 ///   status read addresses no member the lane's rules name: admitted.
-/// - An internal handle presents no principal: refused.
+/// - An internal handle presents no principal: refused, as Core's gate
+///   refuses an internal send of a command of this class. Only Core mints
+///   such a handle.
 fn member_status_read_admission(handle: &MobHandle) -> Result<(), MobError> {
     if handle.machine_state_changes().is_closed() || handle.actor_task_watch().has_ended() {
         return Err(MobError::ActorCommandChannelClosed);
@@ -16884,35 +16891,44 @@ fn member_status_read_admission(handle: &MobHandle) -> Result<(), MobError> {
     }
 }
 
-/// The session the mob's roster binds the member `member_id` to, for a read
-/// that needs nothing else of the member. It is read from the roster's
-/// entry of the member, under Core's admission of a member status read
-/// ([`member_status_read_admission`]) and with no status read behind it: a
-/// status read of a member that is not materialized reads the member's
-/// committed session from the store, and these reads used its answer for
-/// the session id alone. `None` for a name the roster does not hold and for
-/// a member that holds no session.
+/// The current session of the member `member_id`, for a read that needs
+/// nothing else of the member.
+///
+/// A member Core holds seated and not materialized in this process (Dormant,
+/// or Waking until its wake ends) is answered from the machine state the
+/// mob's actor last published: the session Core binds the member to, read
+/// under Core's admission of a member status read
+/// ([`member_status_read_admission`]) with no command to the actor. A status
+/// read of such a member reads its committed session from the store, and
+/// these reads used that answer for the session id alone. Every other
+/// member, and a name the mob does not hold, is asked through the member
+/// status read, as before: its answer is `None` for such a name and for a
+/// member that holds no session.
 ///
 /// `roster_member_id_for_supplied_id`, NOT `mob_member_id`. Since the
 /// stable-identity lowering the roster is keyed by the encoded DURABLE
 /// identity, so a CURRENT runtime alias (`rt:{identity}:{generation}`)
 /// handed straight to `mob_member_id` builds a roster key nobody owns. That
-/// does not fail loudly: the roster holds no entry under it, and a read
-/// would report no current session for a perfectly healthy addressed
-/// member. The normalizer's own doc names this exact trap. A stale alias is
-/// refused by the surfaces before this lookup.
+/// does not fail loudly: `member_status` answers with a well-formed
+/// "unknown" status carrying no session, and a read would report no current
+/// session for a perfectly healthy addressed member. The normalizer's own
+/// doc names this exact trap. A stale alias is refused by the surfaces
+/// before this lookup.
 async fn member_session_for_read(
     handle: &MobHandle,
     member_id: &str,
 ) -> Result<Option<meerkat_core::types::SessionId>, MobError> {
-    member_status_read_admission(handle)?;
     let mid = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
-    Ok(handle.resolve_bridge_session_id_observation(&mid).await)
+    if !handle.member_unmaterialized(&mid) {
+        return Ok(handle.member_status(&mid).await?.current_session_id);
+    }
+    member_status_read_admission(handle)?;
+    Ok(handle.resolve_bridge_session_id(&mid).await)
 }
 
-/// Resolve an identity to the session the mob's roster binds it to
-/// (`member_session_for_read`), then read that session's routing status.
-/// Mirrors `resolved_tools_for_member`.
+/// Resolve an identity to its current session (`member_session_for_read`),
+/// then read that session's routing status. Mirrors
+/// `resolved_tools_for_member`.
 pub async fn model_routing_status_for_member(
     handle: &MobHandle,
     session_service: Option<&Arc<dyn MobSessionService>>,
@@ -16939,7 +16955,7 @@ pub async fn model_routing_status_for_member(
     model_routing_status_for_session(session_service, member_id, session_id).await
 }
 
-/// Resolve a supplied member id to the session the mob's roster binds it to
+/// Resolve a supplied member id to its current session
 /// (`member_session_for_read`), then read that session's visible tools: a
 /// live read, refused for a session that is not live in this process.
 /// Mirrors `model_routing_status_for_member`. The SUPPLIED identity is what
@@ -16965,8 +16981,9 @@ pub async fn resolved_tools_for_member(
 /// id the caller used, which the answer echoes). A member live in this
 /// process answers its live session's tools. Such a member keeps no tool
 /// record, so one that is not live answers the typed `no_build_recorded`,
-/// with its session and no tools. The read asks Core for no member status
-/// ([`member_session_for_read`]) and wakes nothing.
+/// with its session and no tools. A member that is not materialized is
+/// asked for no member status ([`member_session_for_read`]), and the read
+/// wakes nothing.
 pub(crate) async fn resolved_tools_answer_for_member(
     handle: &MobHandle,
     session_service: Option<&Arc<dyn MobSessionService>>,

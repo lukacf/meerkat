@@ -3189,10 +3189,22 @@ pub(super) async fn handle_identity_resolved_tools(
             }
             // A registered identity answers from its live session, or, when
             // Core holds it Dormant, from its tool record: the read never
-            // wakes it (`tools_source` says which).
+            // wakes it (`tools_source` says which). A status read Core could
+            // not serve refuses typed, never answering from the member plane.
             if let Some(identity_runtime) = identity_runtime
                 && let Ok(parsed) = crate::identity_first::AgentIdentity::parse(&identity)
-                && let Ok(status) = identity_runtime.status(&parsed).await
+                && let Some(status) = match identity_runtime.status(&parsed).await {
+                    Ok(status) => Some(status),
+                    Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => None,
+                    Err(err) => {
+                        return JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(crate::rpc::identity_json_rpc_error(&err)),
+                        };
+                    }
+                }
                 && let Some(session_id) = status.session_id
             {
                 match identity_runtime
@@ -3229,7 +3241,8 @@ pub(super) async fn handle_identity_resolved_tools(
             // A member that is no registered identity (one spawned at
             // runtime) answers from its live session, or, when it is not
             // live, the typed `no_build_recorded`: it keeps no tool record.
-            // Its session is the roster's, read with no member status read.
+            // While it is not materialized its session is read from the
+            // mob's published state, with no member status read.
             match resolved_tools_answer_for_member(
                 &mob.mob_handle(),
                 mob.mob_runtime().session_service(),

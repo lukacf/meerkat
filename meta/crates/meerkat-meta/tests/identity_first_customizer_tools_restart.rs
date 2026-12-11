@@ -2969,8 +2969,8 @@ fn assert_no_build_recorded(reply: &serde_json::Value, name: &str, session_id: &
     assert!(answered_tools(answer).is_empty(), "{answer}");
 }
 
-/// A live worker's tools read answers its live session's tools, on the
-/// session the roster names.
+/// A live worker's tools read answers its live session's tools, on its
+/// session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tools_read_of_a_live_worker_answers_its_live_tools() {
     const MOB_ID: &str = "customizer-tools-restart-read-live";
@@ -3307,9 +3307,11 @@ async fn a_handle_without_the_list_scope_is_refused_the_reads_of_a_restored_work
     runtime.shutdown().await;
 }
 
-/// A mob whose actor has ended answers the three reads as a member status
-/// read of it is answered: the actor takes no command, so the member is not
-/// looked up.
+/// A mob whose actor has ended answers the three reads of a member that is
+/// not materialized as a member status read of it is answered: the actor
+/// takes no command, so the member is not looked up. The state the mob last
+/// published still holds the member not materialized and bound to its
+/// session, and the reads do not answer from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reads_of_a_mob_whose_actor_ended_answer_that_the_member_was_not_looked_up() {
     use meerkat_meta::mob_handle_runtime::{GuidanceStatusUnavailable, RoutingStatusUnavailable};
@@ -3318,9 +3320,21 @@ async fn the_reads_of_a_mob_whose_actor_ended_answer_that_the_member_was_not_loo
     const WORKER: &str = "ended-read-worker";
     let temp = tempfile::TempDir::new().expect("temp dir");
     let state = temp.path().join("state");
-    let (runtime, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let (first, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
     let handle = runtime.mob_runtime().handle();
     custody_wait::teardown_settled(&runtime.shutdown().await);
+    assert!(
+        handle.member_unmaterialized(&roster_id(WORKER)),
+        "the state the mob last published holds {WORKER} not materialized"
+    );
+    assert!(
+        handle
+            .resolve_bridge_session_id(&roster_id(WORKER))
+            .await
+            .is_some(),
+        "the state the mob last published binds {WORKER} to its session"
+    );
     let closed = match handle.member_status(&roster_id(WORKER)).await {
         Err(error) => error.to_string(),
         Ok(status) => panic!("the shutdown left an actor that reads a member status: {status:?}"),

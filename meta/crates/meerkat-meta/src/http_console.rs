@@ -24636,7 +24636,8 @@ async fn handle_console_runtime_rpc_with_visibility(
             // A member that is no registered identity (one spawned at
             // runtime) answers from its live session, or, when it is not
             // live, the typed `no_build_recorded`: it keeps no tool record.
-            // Its session is the roster's, read with no member status read.
+            // While it is not materialized its session is read from the
+            // mob's published state, with no member status read.
             match resolved_tools_answer_for_member(
                 &runtime.handle(),
                 runtime.session_service(),

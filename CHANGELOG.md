@@ -1624,8 +1624,8 @@ them.
   of a completed mob's host does. The JSON-RPC error code is unchanged
   (`-32602`), nothing of the bind is recorded or sent, as before, and the
   repeat of a bind of a host that is already bound is answered as it was.
-  Every release from 0.8.0 through 0.9.23 has this defect on a stopped or
-  completed mob, and every release from 0.8.50 through 0.9.23 while a stop
+  Every release from 0.8.0 through 0.9.22 has this defect on a stopped or
+  completed mob, and every release from 0.8.50 through 0.9.22 while a stop
   waits.
 
 - A mob member's work graph call no longer waits on a read of the member's

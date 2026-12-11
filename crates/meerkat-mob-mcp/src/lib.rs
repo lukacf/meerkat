@@ -19112,9 +19112,9 @@ impl MobMcpState {
     /// host gives the mob one before the bind
     /// ([`MobHandle::ensure_owner_bridge_session`]): a session minted here,
     /// which no agent holds and which makes nobody the mob's owner. A mob
-    /// that has an owner keeps it. Only a running mob takes the binding, as
-    /// only a running mob takes a new host: for a mob in another state the
-    /// bind below answers.
+    /// that has an owner keeps it. Only a running mob takes the binding, and
+    /// none that a lifecycle operation is closing, as only such a mob takes a
+    /// new host: for a mob in another state the bind below answers.
     pub async fn mob_bind_host(
         &self,
         mob_id: &MobId,
@@ -19122,7 +19122,10 @@ impl MobMcpState {
     ) -> Result<meerkat_mob::HostBindReport, MobError> {
         let handle = self.handle_for(mob_id).await?;
         match handle.ensure_owner_bridge_session(SessionId::new()).await {
-            Ok(_) | Err(MobError::InvalidTransition { .. }) => {}
+            Ok(_)
+            | Err(
+                MobError::InvalidTransition { .. } | MobError::LifecycleOperationPending { .. },
+            ) => {}
             Err(error) => return Err(error),
         }
         handle.bind_host(request).await

@@ -10752,7 +10752,9 @@ impl MobHandle {
     /// there, as for a mob the agent created.
     ///
     /// MobMachine takes the binding in a running mob only: any other state
-    /// answers [`MobError::InvalidTransition`] and writes nothing.
+    /// answers [`MobError::InvalidTransition`] and writes nothing. A running
+    /// mob that a lifecycle operation is closing takes none either: it
+    /// answers [`MobError::LifecycleOperationPending`] and writes nothing.
     ///
     /// A host act: no agent tool reaches it, and the agent lane refuses it.
     /// Gated by [`crate::ControlScope::AdminHost`].

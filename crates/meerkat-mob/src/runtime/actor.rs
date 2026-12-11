@@ -6006,6 +6006,26 @@ pub(super) fn lifecycle_origin_fenced(state: &mob_dsl::MobMachineState) -> bool 
         || state.placed_completion_lifecycle_intent.is_some()
 }
 
+/// What a host is told when MobMachine refuses the owner binding of a running
+/// mob that has no owner. The one guard left then is the mob's lifecycle
+/// origin: while a lifecycle operation is closing it, the mob takes no owner,
+/// and the refusal says so, as the submit path says it. Any other refusal
+/// stands as it was made.
+pub(super) fn owner_binding_refusal(
+    state: &mob_dsl::MobMachineState,
+    refusal: MobError,
+) -> MobError {
+    if !lifecycle_origin_fenced(state) {
+        return refusal;
+    }
+    MobError::LifecycleOperationPending {
+        intent: state
+            .placed_completion_lifecycle_intent
+            .map(|intent| format!("{intent:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".to_string()),
+    }
+}
+
 /// What the host's keep answers when MobMachine took it WITHOUT clearing
 /// the owner-archive cleanup, decided from two facts read from the machine:
 /// whether the mob owes the cleanup, and whether its lifecycle quiesce is
@@ -59584,14 +59604,19 @@ impl MobActor {
             return Err(self.invalid_transition_to(MobState::Running));
         }
         let dsl_offered = mob_dsl::SessionId::from_domain(&offered);
-        let prepared = self.prepare_dsl_input_transition(
-            mob_dsl::MobMachineInput::BindOwnerBridgeSession {
-                bridge_session_id: dsl_offered.clone(),
-                destroy_on_owner_archive: false,
-                implicit_delegation_mob: false,
-            },
-            "ensure_owner_bridge_session",
-        )?;
+        // A running mob whose lifecycle is closing takes no owner: MobMachine
+        // refuses the binding, and the host is told the operation that is
+        // pending, not an internal error.
+        let prepared = self
+            .prepare_dsl_input_transition(
+                mob_dsl::MobMachineInput::BindOwnerBridgeSession {
+                    bridge_session_id: dsl_offered.clone(),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+                "ensure_owner_bridge_session",
+            )
+            .map_err(|refusal| owner_binding_refusal(self.dsl_authority.state(), refusal))?;
         let bound = prepared.transition.effects().iter().any(|effect| {
             matches!(
                 effect,
@@ -72209,6 +72234,28 @@ mod autonomous_stop_planning_tests {
         state.placed_completion_lifecycle_intent =
             Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
         assert!(lifecycle_origin_fenced(&state));
+    }
+
+    /// The owner binding MobMachine refuses: in a mob whose lifecycle origin
+    /// is open the refusal stands as it was made; while a lifecycle operation
+    /// is closing the mob, the host is told that operation.
+    #[test]
+    fn an_owner_binding_refused_while_a_lifecycle_closes_is_answered_as_pending() {
+        let refusal = || MobError::Internal("MobMachine refused the binding".to_string());
+        let mut state = mob_dsl::MobMachineState::default();
+        let open = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&open, MobError::Internal(message) if message == "MobMachine refused the binding"),
+            "a refusal in a mob whose lifecycle origin is open stands as made: {open}"
+        );
+        state.placed_completion_lifecycle_quiescing = true;
+        state.placed_completion_lifecycle_intent =
+            Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
+        let closing = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&closing, MobError::LifecycleOperationPending { intent } if intent == "stop"),
+            "a refusal while a stop closes the mob names the stop: {closing}"
+        );
     }
 }
 

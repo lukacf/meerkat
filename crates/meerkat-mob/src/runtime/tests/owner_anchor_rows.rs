@@ -242,7 +242,8 @@ async fn a_mob_that_is_not_running_takes_no_owner() {
 /// A journal that cannot take the binding: the offer answers an error, and
 /// MobMachine does not hold an owner the journal does not hold. The actor
 /// stops for a cold start, as for every durable write whose outcome it
-/// cannot know, so a later offer is not answered by this actor.
+/// cannot know: after the failed offer it answers no read either, and a
+/// read reaches no journal.
 #[tokio::test]
 async fn an_owner_binding_the_journal_refuses_is_not_held() {
     let events = Arc::new(FaultInjectedMobEventStore::new());
@@ -278,10 +279,10 @@ async fn an_owner_binding_the_journal_refuses_is_not_held() {
         Vec::<SessionId>::new(),
         "the refused binding is not in the journal"
     );
-    let later = mob.ensure_owner_bridge_session(SessionId::new()).await;
+    let status = mob.status().await;
     assert!(
-        later.is_err(),
-        "the actor stopped for a cold start and answers no later offer: {later:?}"
+        status.is_err(),
+        "the actor stopped for a cold start and answers no read: {status:?}"
     );
 }
 

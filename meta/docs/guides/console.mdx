@@ -1938,7 +1938,10 @@ listed gateway with what the page knows of it:
 | Cannot be read | The browser got no answer the page may read: the gateway is unreachable, or the sign-in in front of it answered in a way a page of another origin is not shown. |
 
 The page reads each listed gateway when the console loads, once a minute
-while the tab is visible, and when you come back to the tab.
+while the tab is visible, and when you come back to the tab. It reads them
+for the person signed in at the page's own gateway: once that sign-in has
+ended, the page shows its sign-in state and reads no listed gateway until
+someone signs in again.
 
 Choose an entry to show that gateway. The whole console is then that
 gateway's, as it shows itself to you: its roster and topology, its chats,
@@ -1953,7 +1956,9 @@ which opens that gateway's own console in a new tab. Sign in there and come
 back: the page reads the gateway again. This page never holds another
 gateway's credentials and signs nobody in. A gateway that cannot be read
 offers the same new tab and **Try again**, and one whose access control is
-off says so and shows nothing of it.
+off says so and shows nothing of it. A listed gateway whose access control
+is switched off while the page shows it ends the page's stream; the page
+says so at once and shows it again when you ask, once it is switched on.
 
 What this browser keeps for a gateway (queued messages, drafts, the
 arrangement of its agent list) is kept under that gateway and that person,

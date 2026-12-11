@@ -134,7 +134,9 @@ it (the next minor on the 0.x line, else the next major: `>=0.9.11 <0.10.0`
 becomes `>=0.10.0 <0.11.0`); a floor or an exact requirement above that
 version moves down to it, and a strict floor at it becomes inclusive (`>0.9.11`
 becomes `>=0.9.11`). The version bumps run it so that a bump moves
-those pins in the same commit. A
+those pins in the same commit. Each manifest it moves is named on the output
+(`moved in-repo pins in <path>`) as soon as that file is written, so a caller
+that stages by those names has them also when a later write fails. A
 registry lock entry and a requirement with a hash cannot move this way and stay
 findings, as do pins in prose and code, which the docs stamper or a person
 moves.
@@ -153,6 +155,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from json.decoder import scanstring
 from pathlib import Path, PurePosixPath
 
@@ -1270,13 +1273,16 @@ def manifest_file(path: str) -> bool:
             or re.fullmatch(r"(?:.*[-_.])?requirements(?:[-_.].*)?\.txt", name) is not None)
 
 
-def write_pins(root: Path, findings: list[Finding]) -> list[str]:
-    """Move every movable finding in a dependency manifest to its expected version, in place."""
+def write_pins(root: Path, findings: list[Finding]) -> Iterator[str]:
+    """Move every movable finding in a dependency manifest to its expected version, in place.
+
+    Each manifest is given as soon as it is written, so that the caller names it before the next
+    one is touched: a write that fails at a later file has then named what it moved before.
+    """
     by_path: dict[str, list[Finding]] = {}
     for finding in findings:
         if finding.movable and finding.pinned and manifest_file(finding.path):
             by_path.setdefault(finding.path, []).append(finding)
-    changed = []
     for path, items in sorted(by_path.items()):
         full = root / path
         text = full.read_text(encoding="utf-8")
@@ -1292,8 +1298,7 @@ def write_pins(root: Path, findings: list[Finding]) -> list[str]:
             updated = "\n".join(lines)
         if updated != text:
             full.write_text(updated, encoding="utf-8")
-            changed.append(path)
-    return changed
+            yield path
 
 
 def write_npm_manifest(text: str, items: list[Finding]) -> str:
@@ -1324,6 +1329,7 @@ def run(root: Path, config_path: Path, write: bool, out=sys.stdout, err=sys.stde
             # An allowed pin (an upgrade fixture, or a pin another change removes)
             # stays as it is: only the pins the check would report move.
             unallowed = [finding for finding in scanner.findings if not covering(finding, allowlist)]
+            # Each manifest is named as soon as it is written, before the next one is touched.
             for path in write_pins(root, unallowed):
                 print(f"moved in-repo pins in {path}", file=out)
             allowlist = load_allowlist(config)

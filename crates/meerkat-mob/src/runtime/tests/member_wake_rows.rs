@@ -5378,6 +5378,392 @@ async fn three_kickoff_notices_of_one_member_to_one_peer_arrive_in_order() {
     fixture.finish().await;
 }
 
+/// Spawn an autonomous worker whose spawn states `kickoff_notices`, as a
+/// host's spawn does: its first message is its kickoff, and its kickoff run
+/// starts at its spawn.
+async fn spawn_kickoff_member_with(
+    fixture: &WakeFixture,
+    label: &str,
+    kickoff_notices: crate::KickoffNotices,
+) -> AgentIdentity {
+    let member = AgentIdentity::from(format!("{label}-{}", Uuid::new_v4().simple()));
+    let mut spec =
+        SpawnMemberSpec::new("worker", member.clone()).with_kickoff_notices(kickoff_notices);
+    spec.runtime_mode = Some(crate::MobRuntimeMode::AutonomousHost);
+    tokio::time::timeout(WAIT, fixture.handle.spawn_spec(spec))
+        .await
+        .expect("the spawn answers")
+        .expect("spawn the kickoff member");
+    member
+}
+
+/// Seat a turn-driven worker whose spawn states `kickoff_notices` and wait
+/// until it is Live with its binding landed. It owes no kickoff: the rows
+/// that use it realize kickoff notices for it through the actor.
+async fn spawn_worker_with_kickoff_notices(
+    fixture: &WakeFixture,
+    label: &str,
+    kickoff_notices: crate::KickoffNotices,
+) -> AgentIdentity {
+    let identity = AgentIdentity::from(format!("{label}-{}", Uuid::new_v4().simple()));
+    let mut spec =
+        SpawnMemberSpec::new("worker", identity.clone()).with_kickoff_notices(kickoff_notices);
+    spec.continuity_intent = SpawnContinuityIntent::DurableIdentity {
+        continuity_key: identity.to_string(),
+    };
+    tokio::time::timeout(WAIT, fixture.handle.spawn_spec(spec))
+        .await
+        .expect("the spawn answers")
+        .expect("spawn the worker");
+    fixture
+        .wait_residency(&identity, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.wait_binding_landed(&identity).await;
+    identity
+}
+
+/// Wait until `member`'s kickoff resolved and answer the phase its own
+/// status holds.
+async fn resolved_kickoff_phase(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> Option<crate::MobMemberKickoffPhase> {
+    fixture
+        .handle
+        .wait_for_members_kickoff_complete(std::slice::from_ref(member), Some(WAIT))
+        .await
+        .expect("the member's kickoff resolves")
+        .into_iter()
+        .next()
+        .and_then(|(_, status)| status.kickoff)
+        .map(|kickoff| kickoff.phase)
+}
+
+/// Every kind of kickoff notice, in the order these rows realize them.
+const EVERY_KICKOFF_NOTICE: [&str; 6] = [
+    "mob.kickoff_pending",
+    "mob.kickoff_starting",
+    "mob.kickoff_callback_pending",
+    "mob.kickoff_started",
+    "mob.kickoff_failed",
+    "mob.kickoff_cancelled",
+];
+
+/// The opt-out alone, on a real kickoff: a member whose spawn states
+/// `KickoffNotices::Off` runs its kickoff as any member does, its own status
+/// holds the phase, and its wired peer is told nothing of it. The control is
+/// in the same mob: a member spawned after it that states nothing tells the
+/// same peer both phases, once each, in order.
+///
+/// And nothing of MobMachine changes with the option: what the machine
+/// emitted for the two members' kickoffs (the effects of every kickoff input
+/// and every notice the actor was handed to realize) is the same list. The
+/// choice is read after that, where the notice would be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_spawned_with_kickoff_notices_off_keeps_its_kickoff_and_tells_no_peer() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off").await;
+    let peer = fixture.spawn("notices-off-peer").await;
+
+    let quiet =
+        spawn_kickoff_member_with(&fixture, "notices-off-quiet", crate::KickoffNotices::Off).await;
+    let quiet_phase = resolved_kickoff_phase(&fixture, &quiet).await;
+    let plain = spawn_kickoff_member(&fixture, "notices-off-plain").await;
+    let plain_phase = resolved_kickoff_phase(&fixture, &plain).await;
+
+    // The plain member's notices are the row's clock: once the peer holds
+    // its started notice, a notice of the quiet member, spawned before it,
+    // would be with the peer too.
+    let told_of_plain = kickoff_notices_settled(
+        &fixture,
+        std::slice::from_ref(&peer),
+        std::slice::from_ref(&plain),
+    )
+    .await;
+    let told_of_quiet = kickoff_notice_kinds(&fixture, &peer, &quiet).await;
+    let mob_id = fixture.handle.mob_id();
+    let emitted_for_quiet =
+        crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(mob_id, &quiet);
+    let emitted_for_plain =
+        crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(mob_id, &plain);
+    let recorded = (
+        fixture.handle.member_kickoff_notices(&quiet).await,
+        fixture.handle.member_kickoff_notices(&plain).await,
+    );
+    let started = Some(crate::MobMemberKickoffPhase::Started);
+    assert!(
+        quiet_phase == started
+            && plain_phase == started
+            && told_of_plain == vec![starting_then_started()]
+            && told_of_quiet.is_empty()
+            && recorded
+                == (
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::WiredPeers
+                )
+            && emitted_for_quiet == emitted_for_plain
+            && emitted_for_quiet
+                .iter()
+                .any(|emitted| emitted == "notice to realize:mob.kickoff_started"),
+        "a member spawned with kickoff notices off: its own status holds {quiet_phase:?} \
+         (Started expected, as the plain member's {plain_phase:?}); the peer was told \
+         {told_of_quiet:?} of it (nothing expected) and {told_of_plain:?} of the plain member \
+         (starting, then started expected); the mob recorded {recorded:?} (off, wired peers \
+         expected); MobMachine emitted {emitted_for_quiet:?} for it and {emitted_for_plain:?} \
+         for the plain member (the same list expected, with the started notice in it)"
+    );
+    fixture.finish().await;
+}
+
+/// Every kickoff notice kind of a member recorded with kickoff notices off
+/// is withheld, and every kind of a member that states the default arrives,
+/// once and in order. The notices are realized through the actor, as it
+/// does for MobMachine's effect, so the kinds this fixture's model double
+/// cannot reach (pending, callback pending, failed, cancelled) are covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kickoff_notice_kind_is_withheld_for_a_member_recorded_with_kickoff_notices_off() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-every-kind").await;
+    let peer = fixture.spawn("every-kind-peer").await;
+    let quiet =
+        spawn_worker_with_kickoff_notices(&fixture, "every-kind-quiet", crate::KickoffNotices::Off)
+            .await;
+    let plain = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "every-kind-plain",
+        crate::KickoffNotices::WiredPeers,
+    )
+    .await;
+
+    for intent in EVERY_KICKOFF_NOTICE {
+        emit_kickoff_notice(&fixture, &quiet, intent).await;
+    }
+    for intent in EVERY_KICKOFF_NOTICE {
+        emit_kickoff_notice(&fixture, &plain, intent).await;
+    }
+    let of_plain =
+        kickoff_notice_kinds_settled(&fixture, &peer, &plain, EVERY_KICKOFF_NOTICE.len()).await;
+    let of_quiet = kickoff_notice_kinds(&fixture, &peer, &quiet).await;
+    assert!(
+        of_plain == kinds(&EVERY_KICKOFF_NOTICE) && of_quiet.is_empty(),
+        "the peer holds {of_plain:?} of the member that tells its peers (every kind, once, in \
+         order expected) and {of_quiet:?} of the member recorded with kickoff notices off \
+         (nothing expected)"
+    );
+    fixture.finish().await;
+}
+
+/// Only the kickoff notices are withheld. A member spawned with kickoff
+/// notices off still reaches its wired peer with an ordinary message: sent
+/// after its silent kickoff to a peer that was released meanwhile, the
+/// message wakes the peer once and is delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_message_of_a_member_spawned_with_kickoff_notices_off_still_wakes_its_peer() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-later-message").await;
+    let peer = fixture.spawn("later-message-peer").await;
+    let quiet =
+        spawn_kickoff_member_with(&fixture, "later-message-quiet", crate::KickoffNotices::Off)
+            .await;
+    assert_eq!(
+        resolved_kickoff_phase(&fixture, &quiet).await,
+        Some(crate::MobMemberKickoffPhase::Started)
+    );
+    fixture.release(&peer).await;
+    let builds_before = fixture.preparer.prepared_count();
+
+    let body = token("later-message");
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            quiet.clone(),
+            peer.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await
+    .expect("the send answers")
+    .expect("the released peer is woken and the message handed off");
+    assert_eq!(receipt.to, peer);
+    assert_eq!(fixture.delivered_count(&peer, &body).await, 1);
+    fixture
+        .wait_residency(&peer, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        builds_before + 1,
+        "the message woke the peer once"
+    );
+    assert!(
+        kickoff_notice_kinds(&fixture, &peer, &quiet)
+            .await
+            .is_empty(),
+        "and the peer holds no kickoff notice of the member"
+    );
+    fixture.finish().await;
+}
+
+/// A successor keeps the choice its member was seated with. Two members
+/// spawned with kickoff notices off are replaced, one by a same-session
+/// successor (`respawn_member`) and one by a respawn on a new session
+/// (`respawn`). The mob still records the choice for each member's new
+/// incarnation, and a kickoff notice realized for either reaches no peer.
+/// The notice of the member spawned beside them, which states the default,
+/// is realized the same way and reaches the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_keeps_the_kickoff_notices_its_member_was_seated_with() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-successor").await;
+    let peer = fixture.spawn("successor-notices-peer").await;
+    let same_session = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-same-session",
+        crate::KickoffNotices::Off,
+    )
+    .await;
+    let respawned = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-respawned",
+        crate::KickoffNotices::Off,
+    )
+    .await;
+    let plain = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-plain",
+        crate::KickoffNotices::WiredPeers,
+    )
+    .await;
+    let before = (
+        fixture.entry(&same_session).await.generation,
+        fixture.entry(&respawned).await.generation,
+    );
+
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .respawn_member(same_session.clone(), crate::runtime::MemberRespawn::new()),
+    )
+    .await
+    .expect("the same-session respawn answers")
+    .expect("the member is respawned on its own session");
+    tokio::time::timeout(WAIT, fixture.handle.respawn(respawned.clone(), None))
+        .await
+        .expect("the respawn answers")
+        .expect("the member is respawned");
+    let after = (
+        fixture.entry(&same_session).await.generation,
+        fixture.entry(&respawned).await.generation,
+    );
+    let recorded = (
+        fixture.handle.member_kickoff_notices(&same_session).await,
+        fixture.handle.member_kickoff_notices(&respawned).await,
+        fixture.handle.member_kickoff_notices(&plain).await,
+    );
+
+    emit_kickoff_notice(&fixture, &same_session, "mob.kickoff_started").await;
+    emit_kickoff_notice(&fixture, &respawned, "mob.kickoff_started").await;
+    emit_kickoff_notice(&fixture, &plain, "mob.kickoff_started").await;
+    let of_plain = kickoff_notice_kinds_settled(&fixture, &peer, &plain, 1).await;
+    let of_successors = (
+        kickoff_notice_kinds(&fixture, &peer, &same_session).await,
+        kickoff_notice_kinds(&fixture, &peer, &respawned).await,
+    );
+    assert!(
+        before.0 != after.0
+            && before.1 != after.1
+            && recorded
+                == (
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::WiredPeers
+                )
+            && of_plain == kinds(&["mob.kickoff_started"])
+            && of_successors.0.is_empty()
+            && of_successors.1.is_empty(),
+        "two members seated with kickoff notices off and replaced (generations {before:?} \
+         before, {after:?} after; a new one expected for each): the mob records {recorded:?} \
+         for the same-session successor, the respawned member and the member that tells its \
+         peers (off, off, wired peers expected); the peer holds {of_successors:?} of the two \
+         successors (nothing expected) and {of_plain:?} of the member that tells its peers \
+         (its started notice expected)"
+    );
+    fixture.finish().await;
+}
+
+/// No agent-facing spawn tool takes the option. The operator tools
+/// `spawn_member` and `spawn_many_members` list no `kickoff_notices`
+/// argument, and a call that states one all the same is served as a call
+/// that states nothing: the argument is not read, and the spawned member's
+/// kickoff tells its wired peer both phases, once each, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_spawn_tool_does_not_take_kickoff_notices_and_its_member_tells_its_peers() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-operator-tools").await;
+    let peer = fixture.spawn("operator-tools-peer").await;
+    let tools: Arc<dyn AgentToolDispatcher> =
+        Arc::new(super::super::tools::MobOperatorToolDispatcher::new(
+            fixture.handle.clone(),
+            true,
+            generated_mob_operator_authority_with_scope(
+                fixture.handle.mob_id().as_str(),
+                fixture.handle.live_incarnation(),
+            ),
+        ));
+    let listed: Vec<String> = tools
+        .tools()
+        .iter()
+        .filter(|tool| {
+            let name = tool.name.to_string();
+            name == "spawn_member" || name == "spawn_many_members"
+        })
+        .map(|tool| tool.input_schema.to_string())
+        .collect();
+    assert_eq!(listed.len(), 2, "both operator spawn tools are listed");
+    assert!(
+        listed
+            .iter()
+            .all(|schema| !schema.contains("kickoff_notices")),
+        "neither operator spawn tool lists a kickoff_notices argument: {listed:?}"
+    );
+
+    let single = AgentIdentity::from(format!("operator-single-{}", Uuid::new_v4().simple()));
+    let batched = AgentIdentity::from(format!("operator-batched-{}", Uuid::new_v4().simple()));
+    let spec = |member: &AgentIdentity| {
+        serde_json::json!({
+            "profile": "worker",
+            "member_id": member.as_str(),
+            "runtime_mode": "autonomous_host",
+            "kickoff_notices": "off",
+        })
+    };
+    for (tool, args) in [
+        ("spawn_member", spec(&single)),
+        (
+            "spawn_many_members",
+            serde_json::json!({ "specs": [spec(&batched)] }),
+        ),
+    ] {
+        let args = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+        tokio::time::timeout(
+            WAIT,
+            tools.dispatch(ToolCallView {
+                id: "operator-kickoff-notices",
+                name: tool,
+                args: &args,
+            }),
+        )
+        .await
+        .expect("the spawn tool answers")
+        .expect("the spawn tool seats the member");
+    }
+    let members = [single, batched];
+    let told = kickoff_notices_settled(&fixture, std::slice::from_ref(&peer), &members).await;
+    assert_eq!(
+        told,
+        vec![starting_then_started(), starting_then_started()],
+        "the peer is told both kickoff phases of each member an operator spawn tool seated, \
+         whatever the call stated for kickoff_notices"
+    );
+    fixture.finish().await;
+}
+
 /// At the pending bound of a member and a peer the notice dropped is the
 /// oldest one still queued, never the one being sent, so the latest phase
 /// reaches the peer. With the bound at two: the starting notice is being

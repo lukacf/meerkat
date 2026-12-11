@@ -87,6 +87,10 @@ _GATEWAY_CASES = {
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[session_builder]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[agent_customizer]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[session_builder]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[agent_customizer]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[session_builder]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[agent_customizer]",
     ),
     "test_identity_family_real_gateway.py": (
         "test_list_names_every_agent_the_same_way",
@@ -96,6 +100,7 @@ _GATEWAY_CASES = {
         "test_operation_reads_a_change_by_either_name",
         "test_create_commits_a_dormant_agent",
         "test_update_changes_an_agent_and_says_when_instructions_apply",
+        "test_a_display_group_is_the_label_group_wherever_the_agent_is_read",
         "test_archive_and_unarchive_keep_the_agent",
         "test_remove_retires_the_name_for_good",
         "test_changes_hold_refuses_every_change_until_released",

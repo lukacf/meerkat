@@ -340,6 +340,79 @@ async fn a_respawn_whose_start_row_may_be_durable_stops_the_actor_for_replay() {
     resumed.shutdown().await.expect("shutdown the resumed mob");
 }
 
+/// The start row's append is refused and the journal, read back, does not
+/// hold the row: the retirement never started, and this process can tell.
+/// The respawn answers that failure, the member keeps its incarnation, no
+/// abandonment row is written, and the mob serves on; once the journal takes
+/// the row again the next respawn replaces the member.
+#[tokio::test]
+async fn a_respawn_whose_start_row_is_refused_and_read_back_absent_is_answered_and_the_mob_serves_on()
+ {
+    let mob = ResumableMob::new();
+    let handle = mob.create().await;
+    let identity = AgentIdentity::from("respawn-start-row-refused");
+    mob.spawn(&handle, &identity).await;
+    let before = handle
+        .get_member(&identity)
+        .await
+        .expect("the member lookup")
+        .expect("the member");
+
+    mob.events.fail_appends_for("MemberRetirementStarted").await;
+    let respawned = tokio::time::timeout(STEP, handle.respawn(identity.clone(), None))
+        .await
+        .expect("the respawn answers within the bound");
+    mob.events
+        .allow_appends_for("MemberRetirementStarted")
+        .await;
+    assert!(
+        respawned.is_err(),
+        "the respawn does not replace the member: {respawned:?}"
+    );
+    let status = tokio::time::timeout(STEP, handle.status())
+        .await
+        .expect("the status read answers within the bound");
+    assert!(
+        matches!(status, Ok(MobState::Running)),
+        "the mob serves on: {status:?}"
+    );
+    let started = mob
+        .events
+        .replay_all()
+        .await
+        .expect("the journal")
+        .iter()
+        .any(|event| {
+            matches!(
+                &event.kind,
+                MobEventKind::MemberRetirementStarted { agent_identity, .. }
+                    if *agent_identity == identity
+            )
+        });
+    assert!(!started, "premise: the journal holds no start row");
+    let after = handle
+        .get_member(&identity)
+        .await
+        .expect("the member lookup after the failed respawn")
+        .expect("the member stands");
+    assert_eq!(
+        after.agent_runtime_id, before.agent_runtime_id,
+        "the member keeps its incarnation"
+    );
+    assert!(
+        mob.abandoned_generations(&identity).await.is_empty(),
+        "nothing was preserved, so no abandonment row is written"
+    );
+    let replaced = tokio::time::timeout(STEP, handle.respawn(identity.clone(), None))
+        .await
+        .expect("the next respawn answers within the bound");
+    assert!(
+        replaced.is_ok(),
+        "the next respawn of the same member replaces it: {replaced:?}"
+    );
+    handle.shutdown().await.expect("shutdown the mob");
+}
+
 /// A respawn of a member that is already retiring skips MobMachine's
 /// respawn admission, the only place the fresh-life path asks for a running
 /// mob. In a stopped mob its retirement, and the replacement after it, end

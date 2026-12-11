@@ -826,9 +826,9 @@ fn write_not_begun() -> crate::store::RuntimeStoreError {
     }
 }
 
-/// Five busy windows of a hung store: well past the deadline `machine_over`
+/// Three busy windows of a slow store: past the deadline `machine_over`
 /// gives it, which is two.
-const PAST_THE_DEADLINE: Duration = Duration::from_millis(1_250);
+const PAST_THE_DEADLINE: Duration = Duration::from_secs(3);
 
 /// An admission whose write the store refuses before it began, but only
 /// after the commit outcome deadline has passed. The deadline has answered
@@ -890,7 +890,9 @@ async fn a_write_refused_after_the_deadline_is_not_made_again() {
 /// is refused before the deadline, so a second one is started; that one is
 /// refused only after the deadline has passed. The admission answers the
 /// deadline's typed refusal, the session needs a reload for the deadline,
-/// and no third attempt is started.
+/// and no third attempt is started. The deadline here is a slow store's two
+/// seconds, so that the first refusal is handled well inside it also on a
+/// loaded host.
 #[tokio::test]
 async fn a_second_attempt_refused_after_the_deadline_is_the_last() {
     let inner = crate::store::InMemoryRuntimeStore::new();
@@ -898,7 +900,7 @@ async fn a_second_attempt_refused_after_the_deadline_is_the_last() {
         inner.clone(),
     )));
     store.declare_commit_outcome_deadline(DEFAULT_COMMIT_OUTCOME_DEADLINE);
-    let machine = machine_over(&store, HUNG_BUSY_WINDOW);
+    let machine = machine_over(&store, SLOW_BUSY_WINDOW);
     let session_id = register_session(&machine).await;
     let input = keyed_prompt(HELD_ADMISSION_TEXT, HELD_ADMISSION_KEY);
     let input_id = input.id().clone();

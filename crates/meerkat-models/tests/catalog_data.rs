@@ -1106,6 +1106,49 @@ fn gemini_nano_banana_21_owns_the_gemini_image_default() {
     ));
 }
 
+/// Nano Banana 3 is offered beside the default: a request that names it gets
+/// its own row on the native route, and the Gemini default stays Nano Banana
+/// 2.1.
+#[test]
+fn gemini_nano_banana_3_is_selectable_by_model_and_is_not_the_default() {
+    let model = image_generation_model(Provider::Gemini, "gemini-nano-banana-3")
+        .expect("Nano Banana 3 must be cataloged");
+    assert_eq!(model.provider, Provider::Gemini);
+    assert_eq!(model.model_id, "gemini-nano-banana-3");
+    assert_eq!(model.display_name, "Gemini Nano Banana 3");
+    assert_eq!(model.tier, ModelTier::Supported);
+    assert_eq!(
+        model.route,
+        ImageGenerationModelRoute::GeminiNativeModel {
+            image_size_parameter: ImageGenerationSizeParameter::Supported,
+        }
+    );
+    assert_eq!(
+        image_generation_provider_for_model("gemini-nano-banana-3"),
+        Some(Provider::Gemini)
+    );
+    assert!(
+        image_generation_model(Provider::OpenAI, "gemini-nano-banana-3").is_none(),
+        "the row belongs to Gemini alone"
+    );
+
+    // The default is untouched, and the provider's models hold both.
+    let default = default_image_generation_model(Provider::Gemini)
+        .expect("Gemini must have an image-generation default");
+    assert_eq!(default.model_id, IMAGE_DEFAULT_GEMINI);
+    let gemini = image_generation_provider_defaults()
+        .iter()
+        .find(|defaults| defaults.provider == Provider::Gemini)
+        .expect("Gemini must have image-generation provider defaults");
+    assert_eq!(gemini.default_model_id, IMAGE_DEFAULT_GEMINI);
+    for model_id in ["gemini-nano-banana-3", IMAGE_DEFAULT_GEMINI] {
+        assert!(
+            gemini.models.iter().any(|model| model.model_id == model_id),
+            "{model_id} must be among Gemini's image models"
+        );
+    }
+}
+
 #[test]
 fn gpt_image_26_sunburst_owns_the_openai_image_default() {
     let default = default_image_generation_model(Provider::OpenAI)

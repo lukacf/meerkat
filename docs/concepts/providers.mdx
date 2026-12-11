@@ -740,15 +740,19 @@ managed store answers it. A credential the provider refuses while that
 record still holds it as usable (a rejected API key, for one) keeps the
 reason `llm_auth_error`, and so does a session whose host keeps no such
 record. A session that runs on a [model fallback](#model-fallback) target
-answers the reason for the target's binding. A turn that starts on such a
-target while the target's credential is not usable as it stands (it
-requires a new sign-in, or a refresh of it is pending) reaches no request,
-so it does not answer `auth_reauth_required`: it is held with the reason
-`model_fallback_resume_held` (`reason: "auth_unavailable"`, with the
-target's `provider` and `model`). The hold ends once the credential is
-usable again, or when the session's model is set explicitly. The run's
-failed event is unchanged: it names the failure's cause kind, not this
-reason.
+answers the reason for the target's binding. That holds also for a turn
+that starts on such a target after the target's sign-in was refused: the
+turn sends nothing and answers as a request refused for that cause does, a
+failed turn that is not retryable, with `auth_reauth_required` and the
+target's binding. A target whose credential is due for a refresh, or is
+being refreshed, is admitted, and its turn meets the refresh at the
+request, as a session on its own binding does. A turn is held with the
+reason `model_fallback_resume_held` (`reason: "auth_unavailable"`, with the
+target's `provider` and `model`) only while the host holds no credential
+for the target (a sign-out released it, or none was ever taken). That hold
+ends once a credential is there, or when the session's model is set
+explicitly. The run's failed event is unchanged: it names the failure's
+cause kind, not this reason.
 
 **What to do.** Have a person sign in again. For the device sign-in that is
 `rkat auth login copilot`. Then send the request again. Do not repeat it
@@ -1211,6 +1215,12 @@ Each step of a fallback is a typed event of the session (wire shapes in the
 
 The first three carry `retry`, the retry the step belongs to
 (`retry.plan.attempt` is the number of the failed attempt).
+
+No model fallback event is emitted for a turn that is refused or held at
+its start on a fallback target (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)):
+`model_fallback_target_failed` reports a failed model call, and none was
+made.
 
 The events are the carrier. A caller that reads the session's event stream is
 told which targets were skipped and why; a caller that reads only the turn's

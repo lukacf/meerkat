@@ -6260,6 +6260,11 @@ where
     /// Structured metadata captured from that concrete error before the
     /// public result is normalized into `AgentError::TerminalFailure`.
     pub(crate) terminal_error_metadata: Option<crate::TurnErrorMetadata>,
+    /// The reason the fallback-resume admission gave when it refused the
+    /// current attempt because the fallback target's credential requires a
+    /// new sign-in. Set as that attempt returns and taken by its failure's
+    /// completion, so the turn error carries the admission's own answer.
+    pub(crate) fallback_resume_sign_in: Option<Box<crate::event::AgentErrorReason>>,
     /// True once the current run has accepted `RunCompleted` hooks.
     pub(crate) run_completed_hooks_applied: bool,
     /// True once the current run's public `RunCompleted` event has been

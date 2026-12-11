@@ -54,6 +54,41 @@ them.
   handed the level in this field and is the one to send it as
   `thinkingLevel`; a client that reports no route is never handed it.
 
+- **Rust hosts that match the generated AuthMachine vocabulary
+  exhaustively:** the AuthMachine decides whether a session that already
+  runs on its model fallback target is admitted to its next request (see
+  Changed). In the `auth_machine::dsl` bridge copies (`meerkat-runtime`) and
+  the catalog types (`meerkat-machine-schema`,
+  `catalog::dsl::auth_machine`), `AuthMachineInput` and
+  `AuthMachineInputVariant` gain `ResolveFallbackResumeAdmission`,
+  `AuthMachineEffect` and `AuthMachineEffectVariant` gain
+  `FallbackResumeAdmissionResolved { disposition }`, each after every
+  variant already published, and the enum
+  `FallbackResumeAdmissionDisposition` (`HoldNoCredential`,
+  `HoldNewSignInRequired`, `Admit`) is new. In the kernel
+  (`meerkat-machine-kernels`, `generated::auth`),
+  `inputs::ResolveFallbackResumeAdmission`,
+  `effects::FallbackResumeAdmissionResolved` and
+  `FallbackResumeAdmissionDisposition` are new; `Input` and `InputKind` gain
+  `ResolveFallbackResumeAdmission`; `Effect` and `EffectKind` gain
+  `FallbackResumeAdmissionResolved`; and `TransitionId` gains, after every
+  variant already published, `ResolveFallbackResumeAdmissionAdmitValid`,
+  `ResolveFallbackResumeAdmissionAdmitExpiring`,
+  `ResolveFallbackResumeAdmissionAdmitExpired`,
+  `ResolveFallbackResumeAdmissionAdmitRefreshing`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialValid`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialExpiring`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialExpired`,
+  `ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing`,
+  `ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired` and
+  `ResolveFallbackResumeAdmissionHoldAbsentReleased`, so no existing
+  variant's discriminant moves. No state field is added, and no restore
+  transition is added or renamed. Exhaustive matches must add the new
+  variants. `meerkat_core::handles::AuthLeaseHandle` gains the provided
+  method `resolve_fallback_resume_admission`, whose default refuses, and
+  `meerkat_core::handles::FallbackResumeAdmission` is new: neither breaks an
+  existing implementation.
+
 - **Rust hosts that hold a session's operations registry or build a job
   delivery sink (behavior change):** a
   `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its
@@ -1082,9 +1117,42 @@ them.
   (network timeout, connection reset, rate limited or server error), which
   the agent loop retries. A refused renewal still requires a new sign-in
   and keeps no token serving, and a session build during the outage still
-  fails as `source_unavailable`. This is for a session whose own binding is
-  the sign-in: a session that runs on it as a model fallback target is
-  still held before a request while the renewal is pending.
+  fails as `source_unavailable`. This holds for a session whose own binding
+  is the sign-in and for a session that runs on it as a model fallback
+  target: a turn that starts on the target while the renewal is pending is
+  admitted and meets the renewal at its request.
+
+- A turn that starts on a model fallback target whose credential is not
+  usable as it stands is no longer held in every case. Until now such a turn
+  was held before any request with the reason `model_fallback_resume_held`
+  whenever the target's credential was not usable as it stood. Now the
+  credential's lifecycle decides. A target whose credential is due for a
+  refresh, has expired or is being refreshed is admitted, and the turn's
+  request uses or refreshes the credential as a session on its own binding
+  does. A target whose sign-in requires a new one ends the turn before any
+  request, as a request refused for that cause does. A caller of that one
+  case sees these differences: the turn error's kind is `llm_failure` (was
+  `fatal_failure`); its reason is `auth_reauth_required` with the target's
+  binding key (was `model_fallback_resume_held`); its detail is the refused
+  request's text; it names the target's `provider` and no `model` (the hold
+  named both); each surface answers it as it answers that turn error on a
+  session's own binding, where it answered the hold as a fatal turn
+  failure: JSON-RPC with the provider failure's code `-32010`, the CLI with
+  `PROVIDER_ERROR` and its sign-in line for the target's binding, REST with
+  `TURN_ABANDONED` and the turn error in its details, the MCP server with
+  the typed turn error as `data.error`; and the failed run's event names
+  the LLM failure's cause. Nothing is sent in either answer, and neither is
+  retryable. Every other hold is unchanged: a turn on a target the host
+  holds no credential for (a sign-out released it, or none was taken) is
+  held as before, with `reason: "auth_unavailable"` and the target's
+  `provider` and `model`. A target whose binding may not refresh is
+  admitted too, and its turn ends at its request with the resolver's error
+  (`llm_auth_error`, "credential refresh required"), as on a session's own
+  binding. Where a fallback target is chosen the rule is unchanged: only a
+  credential that is usable as it stands is taken. No model fallback event
+  is emitted for a turn that is refused or held at its start:
+  `model_fallback_target_failed` reports a failed model call on the fallback
+  target, and none was made.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

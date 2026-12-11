@@ -1547,8 +1547,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           current(generation);
           const active = () => lifetimeRef.current.active && lifetimeRef.current.generation === generation;
           // A stream that needs a sign-in is the console's sign-in state too.
+          // So is the refusal of a listed gateway its refused state: such a
+          // gateway ends the page's streams when its access control is
+          // switched off, and refuses their reopening.
           const watch = (state: ConsoleTransportState) => {
             if (state.phase === "authentication-required") callerHandlersRef.current.onSignInRequired();
+            else if (state.phase === "forbidden" && consoleCallerFailure(state.error) === "remote_reach_refused") callerHandlersRef.current.onRemoteReachRefused();
           };
           return source.subscribeTimeline({ ...input, onTransportState: state => { if (active()) { input.onTransportState?.(state); watch(state); } } },
             frame => { if (active()) onFrame(frame); },

@@ -288,6 +288,73 @@ describe("a listed gateway whose access control is off", () => {
     await screen.findByTestId("sidebar-agent:east-only");
     expect(screen.queryByTestId("console-reach-refused")).toBeNull();
   });
+
+  it("is put into that state when it is switched off while it is shown: the page's stream ends there, and its reopening is refused", async () => {
+    const east = eastGateway();
+    twoGateways(homeGateway(), east);
+    // EAST's host switches its access control off: EAST ends the streams it
+    // holds open for the page, and answers every request of the page the
+    // refusal from then on.
+    let off = false;
+    const openStreams: Array<() => void> = [];
+    const refusedPaths: string[] = [];
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (!url.startsWith(EAST)) return routed(input, init);
+      if (off) {
+        refusedPaths.push(url.slice(EAST.length).replace(/\?.*$/, ""));
+        return refusal();
+      }
+      const response = await routed(input, init);
+      if (response.headers.get("content-type") !== "text/event-stream" || !response.body) return response;
+      // The stream as EAST serves it, with an end the row can bring about.
+      const reader = response.body.getReader();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let ended = false;
+          openStreams.push(() => {
+            if (ended) return;
+            ended = true;
+            // A stream the page has left already is closed: nothing to end.
+            try { controller.close(); } catch { /* closed by the page */ }
+            void reader.cancel().catch(() => {});
+          });
+          void (async () => {
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done || ended) break;
+                controller.enqueue(value);
+              }
+            } catch {
+              // The stream was ended from either side.
+            }
+          })();
+        },
+        cancel() {
+          void reader.cancel().catch(() => {});
+        },
+      });
+      return new Response(body, { status: response.status, headers: response.headers });
+    })(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await waitFor(() => expect(openStreams.length).toBeGreaterThan(0));
+
+    off = true;
+    act(() => { for (const end of openStreams.splice(0)) end(); });
+    // The page says so as soon as the stream's reopening is refused: it does
+    // not show EAST's views until its next read of EAST, a quarter of a
+    // minute later, finds out.
+    const state = await screen.findByTestId("console-reach-refused", {}, { timeout: 3_000 });
+    expect(state.getAttribute("data-reason")).toBe("access_control_off");
+    expect(screen.queryByTestId("meerkat-console")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+    expect(refusedPaths.length).toBeGreaterThan(0);
+    expect(refusedPaths.every((path) => path === "/console/timeline/stream"), `refused before the state: ${refusedPaths.join(", ")}`).toBe(true);
+  });
 });
 
 describe("the look of the page", () => {

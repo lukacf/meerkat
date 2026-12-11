@@ -341,6 +341,20 @@ them.
   the process, and it binds the pursuit of every mob that becomes managed,
   which makes that mob's start-time pass.
 
+- `generate_image` can use Gemini Nano Banana 3. A request that names
+  `model: "gemini-nano-banana-3"` (with `provider: "gemini"`, with its alias
+  `google`, or with no provider where Gemini is a configured image provider)
+  is sent to that model on the Gemini API's `generateContent` image route,
+  with the `aspect_ratio` and `image_size` values (`1K`, `2K`, `4K`) the
+  other Gemini image models take. The model is used only when a request
+  names it: the Gemini image default stays `gemini-nano-banana-2.1`, a
+  request that names no model is sent as before, and no configuration value
+  selects the new model. Google offers it on the paid tier of the Gemini API
+  only. Not offered through `generate_image`: the model's 8K output, its
+  editing additions (transparent backgrounds, layers, masks, upscaling) and
+  the Interactions API. No wire type, schema or SDK changes; the image
+  generation guide lists the model.
+
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
@@ -1226,6 +1240,16 @@ them.
   method is the runtime store's own (`load_input_states`, for example), not
   the surface method that asked for it, and the wait for the end of a
   controller custody of the in-memory image is reported as before.
+
+- Gemini image requests no longer carry an output token limit. The request
+  that `generate_image` sends to a Gemini image model was built on a text
+  request and so carried `generationConfig.maxOutputTokens: 4096`, a value
+  no image request chose. Its generation config is now the image modality
+  and the image config alone. This changes the request for every Gemini
+  image model, the default `gemini-nano-banana-2.1` included: the
+  provider's own limit applies to them now. Gemini Nano Banana 3 refuses a
+  request that carries the limit (HTTP 400, `INVALID_ARGUMENT`), so the
+  model could not be used while it was sent.
 
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed

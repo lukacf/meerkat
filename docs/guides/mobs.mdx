@@ -4577,8 +4577,11 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   host `MobHostActorOptions::with_member_work_orders(true)` passed to
   `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor` declares
   nothing). The one option does both things: the host states the
-  capability in every bind, rebind and status answer, and it builds the
-  members that were given the tools with them. The controlling host refuses
+  capability in its bind, rebind and status answers, and it builds the
+  members that were given the tools with them. A bind the host has already
+  taken is answered again from the record it stored then, so a host that
+  was started with or without the option after its bind shows that at the
+  next status poll of the running mob. The controlling host refuses
   to place a member of a named profile on a host that did not state it,
   before anything is sent to that host
   (`MobError::MemberWorkOrdersNotDeclared`, naming the host), and a member

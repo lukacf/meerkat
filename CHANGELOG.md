@@ -703,12 +703,14 @@ them.
   refused on a placement, and the other five order tools are not offered to
   a placed member. It is off unless both hosts choose it: the controlling
   host's side names the profiles whose placed members get the tools, and the
-  member host states that it serves them. The mob's definition names a
-  profile with the key `placed_work_orders` in the profile's tool table
+  member host states that it serves them. A profile makes the choice with
+  the key `placed_work_orders` in its tool table
   (`tools.placed_work_orders` on the wire, left out when false): each placed
-  spawn reads it from the role's profile as the definition holds it then, it
-  is stored with the definition, and a spawn's own profile cannot switch it
-  on. The key is taken wherever a definition or a realm profile is written:
+  spawn reads it from the role's profile, an inline profile as the mob's
+  definition holds it and a realm profile as the realm holds it at that
+  spawn. It is stored with the definition or with the realm profile, and a
+  spawn's own profile cannot switch it on. The key is taken wherever a
+  definition or a realm profile is written:
   a definition file, JSON-RPC `mob/create`, `mob/profile/create` and
   `mob/profile/update`, the MCP and the agent mob tools, and a mobpack's
   `definition.json`; REST takes neither. A Rust host can name profiles on

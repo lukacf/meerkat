@@ -4546,7 +4546,8 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   The key is the role's. Each placed spawn reads it from the role's profile:
   an inline profile as the definition the mob was created or resumed with
   states it, a realm profile the role names as the realm holds it at that
-  spawn. It is stored with the definition, so a resumed mob has it. A spawn's
+  spawn. It is stored with the definition, or with the realm profile, so a
+  resumed mob has it. A spawn's
   own profile is not asked: it can switch the tools neither on nor off, and
   no member states the key. On the
   wire it is the member `placed_work_orders` of a profile's tool config,

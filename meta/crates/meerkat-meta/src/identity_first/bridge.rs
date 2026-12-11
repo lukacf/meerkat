@@ -10199,7 +10199,9 @@ fn lower_build_draft(
     }
     // The draft's tools are dispatchers of this process. A member placed on
     // another host is built there, from that host's own configuration, and
-    // Core refuses a placed build that carries a dispatcher: it carries none.
+    // Core refuses a placed build that carries a dispatcher. A placed member
+    // is meant to have these tools as a local one does; until a tool of this
+    // process can reach it, its build carries none.
     if spec.placement.is_none()
         && let Some(dispatcher) = draft.local_external_tools.dispatcher()
     {

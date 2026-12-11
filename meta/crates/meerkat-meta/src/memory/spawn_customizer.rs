@@ -125,13 +125,14 @@ impl MemorySpawnCustomizer {
         // a dispatcher of this process, which cannot follow it and which
         // Core refuses on a placed spawn, and both the recorder's protocol
         // and the build's memory section tell the member to reach its
-        // memory through that tool: a placed member gets no memory surface,
-        // and its spawn is not blocked by one.
+        // memory through that tool. A placed member is meant to have agent
+        // memory as a local one does; until its memory can follow it, it
+        // gets no memory surface, and its spawn is not blocked by one.
         if let Some(host) = spec.placement.as_ref() {
             tracing::info!(
                 identity = %spec.identity,
                 host = %host.0,
-                "agent memory skipped for member: it is placed on a member host"
+                "agent memory is not given to a member placed on a member host yet"
             );
             return Ok(());
         }

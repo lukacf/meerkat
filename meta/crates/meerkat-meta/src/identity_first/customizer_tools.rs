@@ -600,8 +600,9 @@ impl CustomizerToolsSpawnCustomizer {
         // host's own configuration. The identity's dispatcher lives in this
         // process, so it cannot be attached to such a build, and Core refuses
         // a placed build that carries one
-        // (`NonPortablePerSpawnExternalTools`): a placed member carries none
-        // of the customizer's tools.
+        // (`NonPortablePerSpawnExternalTools`). A placed member is meant to
+        // have the customizer's tools as a local one does; until a tool of
+        // this process can reach it, it carries none of them.
         if spec.placement.is_some() {
             return;
         }

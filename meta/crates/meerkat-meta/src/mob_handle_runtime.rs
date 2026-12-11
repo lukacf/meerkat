@@ -4912,8 +4912,9 @@ fn install_agent_mob_tools(
 /// private-owner propagation ([`crate::private_owners::PrivateOwners`]), then
 /// the refusal of a personal MCP server on a member placed on another host,
 /// which reads the composition's personal accounts when it is asked
-/// (`crate::personal_accounts::placement`), then the runtime-plane guard,
-/// which runs last as it must.
+/// (`crate::personal_accounts::placement`), then the refusal to place a
+/// member whose profile gives the mob tools (`crate::placed_member_limits`),
+/// then the runtime-plane guard, which runs last as it must.
 fn child_spawn_member_customizer(
     first: Option<Arc<dyn meerkat_mob::SpawnMemberCustomizer>>,
     private_owners: &crate::private_owners::PrivateOwners,
@@ -4924,10 +4925,13 @@ fn child_spawn_member_customizer(
     crate::identity_first::ComposedSpawnMemberCustomizer::over(
         Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
             Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
-                first,
-                private_owners.child_spawn_customizer(),
+                Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
+                    first,
+                    private_owners.child_spawn_customizer(),
+                )),
+                placement,
             )),
-            placement,
+            crate::placed_member_limits::PlacedMobToolsGuard::customizer(),
         )),
         crate::member_comms_id::RuntimePlaneIdentityGuard::customizer(),
     )
@@ -13800,7 +13804,11 @@ impl LaunchMobComposition {
         // another host that would carry one; last, it gives each member a
         // private member asks for that member's owner. A launch that names
         // a member auth binding forces it onto each member right after the
-        // mob's own customizers, in every mob it builds.
+        // mob's own customizers, in every mob it builds. No mob it builds
+        // places a member whose profile gives the mob tools yet
+        // (`crate::placed_member_limits`): that refusal is asked after the
+        // personal server's, so a placed profile that earns both is still
+        // answered with the personal server's.
         let own_then_binding = match &self.member_auth_binding_customizer {
             Some(binding) => Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
                 wiring.spawn_member_customizer.clone(),
@@ -13808,19 +13816,21 @@ impl LaunchMobComposition {
             )),
             None => wiring.spawn_member_customizer.clone(),
         };
+        let own_then_personal = match &self.personal_placement_guard {
+            Some(guard) => Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
+                own_then_binding,
+                Arc::clone(guard),
+            )),
+            None => own_then_binding,
+        };
         builder = builder.with_spawn_member_customizer(
             crate::identity_first::ComposedSpawnMemberCustomizer::over(
                 crate::member_comms_id::runtime_plane_guarded_customizer(
                     mob_id,
-                    match &self.personal_placement_guard {
-                        Some(guard) => {
-                            Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
-                                own_then_binding,
-                                Arc::clone(guard),
-                            ))
-                        }
-                        None => own_then_binding,
-                    },
+                    Some(crate::identity_first::ComposedSpawnMemberCustomizer::over(
+                        own_then_personal,
+                        crate::placed_member_limits::PlacedMobToolsGuard::customizer(),
+                    )),
                 ),
                 self.private_owners.spawn_customizer(),
             ),

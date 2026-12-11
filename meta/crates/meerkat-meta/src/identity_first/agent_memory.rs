@@ -1705,14 +1705,15 @@ impl AgentCustomizer for AgentMemoryCustomizer {
         // An agent placed on a member host is built there. The recorder is
         // a dispatcher of this process, which cannot follow it, and both
         // the recorder's protocol and the build's memory section tell the
-        // agent to reach its memory through that tool: a placed agent is
-        // given none of the three. The host's own customizer was asked
-        // above, as for every agent.
+        // agent to reach its memory through that tool. A placed agent is
+        // meant to have agent memory as a local one does; until its memory
+        // can follow it, it is given none of the three. The host's own
+        // customizer was asked above, as for every agent.
         if let Some(host) = spec.placement.as_ref() {
             tracing::info!(
                 identity = %context.identity,
                 host = %host.0,
-                "agent memory skipped for agent: it is placed on a member host"
+                "agent memory is not given to an agent placed on a member host yet"
             );
             return Ok(());
         }

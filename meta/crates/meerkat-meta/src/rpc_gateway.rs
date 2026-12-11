@@ -8129,6 +8129,45 @@ comms = true
         );
     }
 
+    /// A MEMBER LABEL IS THE STAMP'S OR NOBODY'S. On a member's build a
+    /// member label is handed on from the labels its mob stamped and from
+    /// nowhere else: where the stamp holds no value for one of the five keys,
+    /// a label of that key on the request does not stand in for it.
+    #[test]
+    fn a_members_build_takes_no_member_label_from_its_request() {
+        let stamped: BTreeMap<String, String> = [
+            ("role", "security"),
+            ("agent_identity", "mk--sec"),
+            ("team", "main"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let mut req = callback_test_request(Some(meerkat_core::service::SessionBuildOptions {
+            peer_meta: Some(peer_meta_with(&stamped)),
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: "ops".to_string(),
+                role: "security".to_string(),
+                member: "mk--sec".to_string(),
+            }),
+            ..Default::default()
+        }));
+        let mut request_labels = stamped.clone();
+        request_labels.insert("mob_id".to_string(), "other".to_string());
+        request_labels.insert("profile_name".to_string(), "administrator".to_string());
+        request_labels.insert("meerkat_id".to_string(), "admin".to_string());
+        req.labels = Some(request_labels);
+
+        let options = callback_build_agent_options(&req, "b");
+
+        assert_eq!(options["profile_name"], "security", "{options}");
+        assert_eq!(
+            options["labels"],
+            serde_json::to_value(&stamped).expect("labels"),
+            "{options}"
+        );
+    }
+
     /// A BUILD'S SESSION ID IS ITS OWN. The session id handed to the build
     /// callback is the id of the session the build carries, and where the
     /// build carries none the option is absent. A label named `session_id`,

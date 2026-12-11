@@ -844,7 +844,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   record was removed costs the member one more seat without the threshold.
   A record that cannot be written refuses the first rebuild with nothing
   asked of Meerkat (`compact_member_rebuild_failed` at stage
-  `floor_install`). Over a launch that keeps its metadata in memory, and
+  `floor_install`), and so do the records a stopped gateway left while they
+  cannot be read. Over a launch that keeps its metadata in memory, and
   over an embedder's store without the three record methods (see Added), a
   restart forgets as through 0.9.22: the threshold stays on the seat with
   no record of it, nothing at a start takes it off, and an answer that

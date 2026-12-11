@@ -10084,7 +10084,8 @@ writes a record of the threshold to the realm's metadata store before it
 asks Meerkat for the seat that carries it, and the gateway removes the
 record once the threshold is off the seat and no removal is owed. A record
 that cannot be written refuses the rebuild with nothing asked of Meerkat
-(`compact_member_rebuild_failed` at `floor_install`, the plain failure).
+(`compact_member_rebuild_failed` at `floor_install`, the plain failure),
+and so do the records a stopped gateway left while they cannot be read.
 What a restart keeps depends on the store:
 
 - a durable metadata store keeps the record across restarts: `rpc_gateway`
@@ -10102,7 +10103,8 @@ What a restart keeps depends on the store:
 A gateway reads the records its store kept once, before its first delivery
 through the identity door or its first `meta/compact_member`, whichever
 comes first; a read that fails is logged and made again at the next of
-them. A record whose step never reached Meerkat is removed with nothing
+them, and no call writes a record of its own before that read was made. A
+record whose step never reached Meerkat is removed with nothing
 asked: after the point the record names, Meerkat's journal of the member's
 lifecycle holds neither a seat of the member nor the start of the
 retirement that seats its successor. Every other record owes the removal,
@@ -10128,11 +10130,12 @@ process left with the threshold on the seat, whose removal the next
 process's first delivery makes; a record whose step never reached Meerkat;
 a record whose step had started the retirement and seated nothing yet; a
 record whose removal had already been made, and one that names no point of
-the journal; a store without the three methods; and a record that cannot be
-written. On the stock bridge, a threshold a stopped process left, with its
-records in a SQLite file that the next process opens again, and the
-answer's ending over each kind of store. Not run on a gateway: no test
-stops a gateway process and starts it again.
+the journal; a store without the three methods; a record that cannot be
+written; and kept records that cannot be read, or that owe a removal, when
+a call comes to its first rebuild. On the stock bridge, a threshold a
+stopped process left, with its records in a SQLite file that the next
+process opens again, and the answer's ending over each kind of store. Not
+run on a gateway: no test stops a gateway process and starts it again.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.

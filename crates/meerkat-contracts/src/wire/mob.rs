@@ -55,6 +55,25 @@ pub enum WireMobRuntimeMode {
     TurnDriven,
 }
 
+/// Whether a spawned member's kickoff phases are told to its wired peers:
+/// `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+///
+/// The host states it per spawn. It is recorded with the member, and the
+/// member's respawn keeps it. The kickoff itself is the same for both
+/// values: the first message runs once, also after a process death, and the
+/// member's own status holds the phase.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WireMobKickoffNotices {
+    /// Each phase of the member's kickoff is sent to every peer wired to it
+    /// as a lifecycle notice the receiving agent is shown. The default.
+    #[default]
+    WiredPeers,
+    /// No peer is sent a notice of the member's kickoff.
+    Off,
+}
+
 /// How a mob member should be launched by `mob/spawn`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1814,6 +1833,12 @@ pub struct MobSpawnParams {
     /// surface-side check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers. Omitted means `wired_peers`, as before this member existed.
+    /// `off` sends them nothing; the first message is still recorded with
+    /// the membership and run once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kickoff_notices: Option<WireMobKickoffNotices>,
 }
 
 /// Response payload for `mob/spawn`.
@@ -1851,6 +1876,10 @@ pub struct MobSpawnSpecParams {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_binding: Option<WireAuthBindingRef>,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (see `mob/spawn`). Omitted means `wired_peers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kickoff_notices: Option<WireMobKickoffNotices>,
 }
 
 /// Request payload for `mob/spawn_many`.

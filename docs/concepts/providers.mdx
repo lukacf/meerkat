@@ -993,9 +993,10 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
     entry states none or the account's list is not loaded). A turn
     reasoning preference of `xhigh` is applied on the same two routes and
     recorded as not applied elsewhere. A turn that prefers `xhigh` and
-    falls back to `gemini-4-hydrogen` sends the retry itself without it;
-    the requests that follow on the target, in the same turn and in later
-    ones, are judged on the target's own route. The Gemini
+    falls back to `gemini-4-hydrogen` is judged on the target's own route
+    from the retry itself on: on those two routes the retry carries
+    `xhigh`, and the requests that follow on the target, in the same turn
+    and in later ones, are judged the same way. The Gemini
     `provider_tag` is not the way to choose the level: its `thinking_level`
     keeps the values `minimal`, `low`, `medium` and `high`, so a request
     whose tag names `xhigh` is rejected when it is read, and the model's

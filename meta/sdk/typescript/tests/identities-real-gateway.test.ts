@@ -23,9 +23,10 @@ import {
   INSTRUCTION_OUTCOME_KINDS,
   IdentityRefusedError,
   Meta,
+  RpcError,
   parseIdentityStatus,
 } from "../src/index.js";
-import type { IdentitiesHandle, MobHandle } from "../src/index.js";
+import type { IdentitiesHandle, MetaRuntime, MobHandle } from "../src/index.js";
 
 import { enterOwnHomes } from "./own-homes.js";
 
@@ -144,8 +145,12 @@ async function withGateway(
     identities: IdentitiesHandle,
     rpc: (m: string, p: unknown) => Promise<unknown>,
     mob: MobHandle,
+    runtime: MetaRuntime,
   ) => Promise<void>,
   policy: Record<string, unknown> | null = HOST_MAY_CHANGE_AGENTS,
+  // Whether the gateway's Console answers a caller that is not signed in.
+  // It refuses one unless the host opens it.
+  openConsole = false,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "meta-identities-"));
   // The gateway takes this process's environment when the runtime is built.
@@ -162,12 +167,14 @@ async function withGateway(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       .rosterProvider(roster as any);
     if (policy !== null) builder = builder.identityCreation(policy);
+    if (openConsole) builder = builder.consoleAuthRequired(false);
     const runtime = await builder.build();
     try {
       await run(
         runtime.identities,
         (method, params) => runtime._rpc(method, params as Record<string, unknown>),
         runtime.mobHandle(),
+        runtime,
       );
     } finally {
       await runtime.shutdown();
@@ -186,6 +193,16 @@ async function refusedBy(promise: Promise<unknown>): Promise<IdentityRefusedErro
     return error;
   }
   throw new Error("expected a refusal");
+}
+
+/** What `read` answers once `settled` holds of it, read again for at most ten seconds. */
+async function eventually<T>(read: () => Promise<T>, settled: (value: T) => boolean): Promise<T> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const value = await read();
+    if (settled(value) || Date.now() >= deadline) return value;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 /** Create `name` and return its spec digest. */
@@ -467,6 +484,98 @@ describe("identity family on a real gateway", () => {
       });
       assert.ok(raw.outcome === "done", JSON.stringify(raw));
       assert.deepEqual(await read(), { ...everywhere(""), displayGroup: undefined });
+    });
+  });
+
+  // `listIdentities` reads the roster over the gateway's Console route. Each
+  // agent, declared or created, has one record there, and the record says of
+  // it what its status and its member in the mob say.
+  it("the Console's listing names every agent as its status does", { skip }, async () => {
+    await withGateway(
+      async (identities, _rpc, mob, runtime) => {
+        const outcome = await identities.create(
+          [
+            {
+              name: "editor",
+              profile: "writer",
+              displayName: "Editor",
+              labels: { area: "features" },
+              displayGroup: "Review",
+              peers: ["scout"],
+            },
+          ],
+          { requestId: "create-editor" },
+        );
+        assert.ok(outcome.outcome === "done", JSON.stringify(outcome));
+
+        // The listing is a read model of the Console. For a moment after a
+        // create an answer can predate the agent, or hold its member's
+        // record alone: its name for a display name, and no member id. So
+        // the listing is read again, for ten seconds at most, until it
+        // names both agents with their member ids and their peers.
+        const listing = await eventually(
+          () => runtime.listIdentities(),
+          (records) =>
+            records.length === 2 &&
+            records.every((one) => one.memberId !== null && one.topologyPeers.length > 0),
+        );
+        const listed = new Map(listing.map((one) => [one.identity, one]));
+        assert.deepEqual([...listed.keys()].sort(), ["editor", "scout"]);
+        const members = new Map((await mob.listMembers()).map((one) => [one.agentIdentity, one]));
+        for (const name of ["editor", "scout"]) {
+          const record = listed.get(name);
+          const member = members.get(name);
+          assert.ok(record !== undefined && member !== undefined, name);
+          const status = await runtime.status(name);
+          assert.ok(status.sessionId !== null && status.agentRuntimeId !== null, name);
+          assert.ok(typeof status.memberId === "string", name);
+          // The identity to session map: the session, the member and the
+          // runtime id are the ones the agent's status names.
+          assert.deepEqual(
+            {
+              sessionId: record.sessionId,
+              memberId: record.memberId,
+              runtimeMemberId: record.runtimeMemberId,
+              displayName: record.displayName,
+            },
+            {
+              sessionId: status.sessionId,
+              memberId: status.memberId,
+              runtimeMemberId: status.agentRuntimeId,
+              displayName: status.displayName,
+            },
+            name,
+          );
+          assert.deepEqual([...record.topologyPeers], [...member.wiredTo], name);
+          assert.deepEqual(
+            [record.addressable, record.visibility, record.health, record.runtimeKey],
+            [true, "addressable", "ready", "default"],
+            name,
+          );
+        }
+        const editor = listed.get("editor");
+        assert.equal(editor?.sessionId, outcome.agents[0].sessionId);
+        assert.deepEqual(editor?.topologyPeers, ["scout"]);
+        // The labels of the agent's record, its display group among them, and
+        // under `role` its role in its mob: the name of its profile.
+        assert.deepEqual(editor?.labels, { area: "features", group: "Review", role: "writer" });
+        assert.equal(listed.get("scout")?.labels.role, "researcher");
+      },
+      HOST_MAY_CHANGE_AGENTS,
+      true,
+    );
+
+    // The Console admits a signed-in caller only, unless the host opens it,
+    // and this call carries no token. The gateway's refusal is the SDK's
+    // typed error, with the gateway's code and kind.
+    await withGateway(async (_identities, _rpc, _mob, runtime) => {
+      await assert.rejects(runtime.listIdentities(), (error: unknown) => {
+        assert.ok(error instanceof RpcError, String(error));
+        assert.equal(error.code, -32600);
+        assert.equal(error.method, "meta/console/list_identities");
+        assert.deepEqual(error.data, { kind: "unauthenticated", http_status: 401 });
+        return true;
+      });
     });
   });
 

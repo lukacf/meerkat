@@ -17891,6 +17891,9 @@ mod tests {
             inner: ScriptedTransport,
             grants: Mutex<VecDeque<ScriptedGrant>>,
             asked: AtomicU64,
+            /// What happens while the next refresh grant is in flight: after
+            /// the account asked for it, before its scripted answer.
+            during_the_next_grant: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         }
 
         impl SourceRefreshTransport {
@@ -17902,12 +17905,22 @@ mod tests {
                     inner: ScriptedTransport::new(responses),
                     grants: Mutex::new(grants.into_iter().collect()),
                     asked: AtomicU64::new(0),
+                    during_the_next_grant: Mutex::new(None),
                 })
             }
 
             /// How many refresh grants the account asked for.
             fn grants_asked(&self) -> u64 {
                 self.asked.load(Ordering::SeqCst)
+            }
+
+            /// Let `happening` take place while the next refresh grant is in
+            /// flight.
+            fn during_the_next_grant(
+                &self,
+                happening: impl std::future::Future<Output = ()> + Send + 'static,
+            ) {
+                *self.during_the_next_grant.lock() = Some(Box::pin(happening));
             }
 
             /// The GitHub tokens the account's token exchanges were sent
@@ -17954,6 +17967,10 @@ mod tests {
                     .lock()
                     .pop_front()
                     .expect("an unexpected refresh grant");
+                let happening = self.during_the_next_grant.lock().take();
+                if let Some(happening) = happening {
+                    happening.await;
+                }
                 let granted = |access: &str, lifetime: u64| OAuthTokenResult {
                     access_token: access.to_string(),
                     refresh_token: Some(SOURCE_REFRESH_TOKEN.to_string()),
@@ -18895,6 +18912,88 @@ mod tests {
                     "{case}: the lease holds the other holder's record"
                 );
             }
+        }
+
+        /// The lost race in the other order, which the refusal's class does
+        /// not reach: the other holder's record is in the store while the
+        /// refused grant is still in flight. When the refusal arrives the
+        /// stored record is no longer the one the refresh was prepared
+        /// against, so the refusal is not applied to the lease: the lease
+        /// stays in its refresh, and the holder's requests fail as stale.
+        /// The row pins the present outcome. A change that lets a lease in
+        /// use take a later stored sign-in serves the request after the
+        /// refusal, and turns this row.
+        #[tokio::test]
+        async fn a_refresh_refused_while_the_other_holder_stores_its_record_fails_as_stale() {
+            let clock = TestClock::new();
+            let token_url =
+                spawn_endpoint_refusing_with_a_success_status("bad_refresh_token").await;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock)
+                    .into_iter()
+                    .chain(second_derived_token(&clock, SOURCE_DUE)),
+                [ScriptedGrant::SentTo(token_url)],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+            transport.during_the_next_grant(another_holder_stores_its_refreshed_sign_in(
+                account
+                    .env
+                    .provider_auth_persistence()
+                    .expect("test persistence")
+                    .clone(),
+                account_identity(),
+                clock.at(SOURCE_DUE + 28_800),
+            ));
+
+            clock.set(SOURCE_DUE);
+            let refused = session.turn().await;
+            let phase_after_the_refusal = account.source_phase();
+            let next = session.turn().await;
+            let phase_after_the_next = account.source_phase();
+            let third = session.turn().await;
+            eprintln!(
+                "LOST-RACE [the other holder's record is stored while the refused grant is in \
+                 flight] the turn that met the refusal: {refused:?}; the lease then: \
+                 {phase_after_the_refusal:?}; the next request: {next:?}; the lease then: \
+                 {phase_after_the_next:?}; a third request: {third:?}; the lease then: {:?}; \
+                 grants asked: {}; bearers: {:?}; exchanges sent with: {:?}",
+                account.source_phase(),
+                transport.grants_asked(),
+                session.bearers(),
+                transport.exchanged_github_tokens(),
+            );
+
+            assert_eq!(
+                transport.grants_asked(),
+                1,
+                "control: the grant was asked once, with the refresh token the other holder \
+                 had used"
+            );
+            for (case, answer) in [
+                ("the turn that met the refusal", &refused),
+                ("the next request", &next),
+                ("a third request", &third),
+            ] {
+                assert!(
+                    format!("{answer:?}").contains("stale credential material"),
+                    "{case} fails as stale: {answer:?}"
+                );
+            }
+            assert_eq!(
+                transport.exchanged_github_tokens(),
+                ["github-source-two"],
+                "no exchange is sent with the other holder's GitHub token"
+            );
+            let refreshing = Some(meerkat_core::handles::AuthLeasePhase::Refreshing);
+            assert_eq!(
+                (
+                    phase_after_the_refusal,
+                    phase_after_the_next,
+                    account.source_phase()
+                ),
+                (refreshing, refreshing, refreshing),
+                "the refusal is not applied: the lease stays in its refresh"
+            );
         }
 
         /// Control. A refresh that fails with no observation of the endpoint

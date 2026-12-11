@@ -5963,16 +5963,22 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
     upload names archives only as
     `<directory>/*.tar.gz` or `<directory>/*.zip`, `gh release upload` stays
     with the semver baseline, and each publisher has such an upload (a
-    publisher the rule cannot see would pass it unread)."""
+    publisher the rule cannot see would pass it unread). A `gh release`
+    subcommand is read on every line of a step's script, a line that starts
+    with `#` too: a comment that names one the rule refuses is refused with
+    the rest."""
     violations: list[str] = []
     for job in _job_names(text):
         steps = _steps_of(text, job)
         uploads = 0
         for index, step in enumerate(steps):
             where = f"job `{job}` step `{step.name}`"
+            # The commands as the reader of commands joins them, and each
+            # line as it stands: a name is read on every line, as in
+            # _read_environment_faults.
             subcommands = dict.fromkeys(
                 match.group(1)
-                for command in _script_commands(step.run)
+                for command in (*_script_commands(step.run), *step.run.splitlines())
                 for match in GH_RELEASE_COMMAND.finditer(command)
             )
             for subcommand in subcommands:
@@ -5982,7 +5988,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                     violations.append(
                         f"{where} uploads with `gh release upload`; release archives go up through "
                         f"`{GH_RELEASE_ACTION}` in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read them, and "
-                        f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`"
+                        f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`; "
+                        "the rule reads every line of a step's script, a comment included"
                     )
                 else:
                     violations.append(
@@ -5990,7 +5997,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                         f"{' and '.join(f'`gh release {name}`' for name in GH_RELEASE_READS)}, and a file reaches one "
                         f"only through `{GH_RELEASE_ACTION}`, in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read "
                         f"the archives, or through the `gh release upload` of "
-                        f"{', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)}"
+                        f"{', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)}; "
+                        "the rule reads every line of a step's script, a comment included"
                     )
             action = step.fields.get("uses", "").split("@", 1)[0].strip()
             if job in ARCHIVE_PUBLISH_JOBS and action and action not in PUBLISHER_ACTIONS:
@@ -6127,13 +6135,14 @@ def check_archive_shape(text: str) -> list[str]:
     workflow's checkout. Right after a continued line a line that starts
     with `#` is the rest of that line for them, read like any other. The
     other rules read every line and step over none: what writes an archive
-    after a read, the count of a job's packing steps, and the three that
-    read a name (a variable that changes what the read runs, a file the
-    runner takes later steps' environment from, the action's variable for
-    the check). A comment that names a packing command or such a variable
-    is refused there with the rest. It counts against a script only: the
-    packing a script must do is a packing command on a line that does not
-    start with `#`.
+    after a read, the count of a job's packing steps, the three that read a
+    name (a variable that changes what the read runs, a file the runner
+    takes later steps' environment from, the action's variable for the
+    check), and the rule that names a `gh release` subcommand. A comment
+    that names a packing command, such a variable or a subcommand that rule
+    refuses is refused there with the rest. It counts against a script
+    only: the packing a script must do is a packing command on a line that
+    does not start with `#`.
 
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused

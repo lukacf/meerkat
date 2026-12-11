@@ -390,16 +390,17 @@ held to its commands, before a step's strict mode line and right before a
 read, and a comment there is reworded so that it does not end in a
 backslash. A line that starts with `#` right
 after a continued line is the rest of that line, and the rules read it like
-any other. Five rules step over no line at all, so a comment does not name
+any other. Six rules step over no line at all, so a comment does not name
 what they look for either: the three that read a name (a variable that
 changes what a read runs, in the jobs that pack or publish, above the
 workflow's jobs and in the Windows action; the files the runner takes later
 steps' environment and search path from, and `PATH`, in a publisher; the
-action's variable for the check), and the two that count what writes an
+action's variable for the check), the two that count what writes an
 archive (after the read in a packing step, and a build job's steps that
-pack). A comment counts against a script there and not for it: the packing
-a step must do stands on a line that does not start with `#`. The stamp's
-self-test runs each job's commands in
+pack), and the one that names a `gh release` subcommand, in every step of
+the workflow. A comment counts against a script there and not for it: the
+packing a step must do stands on a line that does not start with `#`. The
+stamp's self-test runs each job's commands in
 a directory that holds exactly what the job checks out, and each publisher's
 read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file

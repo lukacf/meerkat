@@ -436,14 +436,15 @@ them.
   keeps the two, joined, as a command of the step, so what stands on that
   line is read. A line that starts with `#` right after a
   continued line is the rest of that line, and the rules that step over
-  comment lines now read it so. Five rules now read every line, so a
+  comment lines now read it so. Six rules now read every line, so a
   comment that names what they look for is refused and is reworded: the
   three that read a name (a variable that changes what a read runs, in the
   jobs that pack or publish, above the workflow's jobs and in the Windows
   action; the runner's environment and search path files and `PATH`, in a
-  publisher; the action's variable for the check), and the two that count
+  publisher; the action's variable for the check), the two that count
   what writes an archive (after the read in a packing step, and a build
-  job's steps that pack). The
+  job's steps that pack), and the one that names a `gh release`
+  subcommand, in every step of the workflow. The
   release guide lists what a pass of the check does not say; it now says
   there that the semver baseline's attach job is held by less than a
   publisher, that an action is held by its name and not by its commit, and

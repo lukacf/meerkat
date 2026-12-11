@@ -155,6 +155,44 @@ describe("a console whose host lists a second gateway", () => {
     expect(sent.filter((request) => request.gateway === "home").every((request) => request.credentials !== "include")).toBe(true);
   });
 
+  it("does at the listed gateway what the person does there: a message written while it is shown is sent to it, with the browser's credentials, and the page's own gateway is asked nothing for it", async () => {
+    const home = homeGateway();
+    const east = eastGateway();
+    twoGateways(home, east);
+    const NOTE = "A note for the listed gateway";
+    // Every request that carried the note: to which gateway, with which credentials mode.
+    const carried: Sent[] = [];
+    vi.stubGlobal("fetch", ((routed) => (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(init.body ?? "").includes(NOTE)) {
+        carried.push({ gateway: String(input).startsWith(EAST) ? "east" : "home", path: String(input).replace(/\?.*$/, ""), credentials: init.credentials });
+      }
+      return routed(input, init);
+    })(globalThis.fetch));
+    const holdsNote = (gateway: TwoRootGateway) => gateway.requests.filter((request) => JSON.stringify(request).includes(NOTE));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    const composer = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(composer, { target: { value: NOTE } });
+      fireEvent.keyDown(composer, { key: "Enter" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(holdsNote(east).length).toBeGreaterThan(0));
+    await settle(500);
+    expect(carried.length).toBeGreaterThan(0);
+    expect(carried.filter((request) => request.gateway !== "east" || request.credentials !== "include")).toEqual([]);
+    expect(holdsNote(home)).toEqual([]);
+
+    // Back at the page's own gateway, nothing of it is shown or sent.
+    await show("home");
+    await homeIsShown();
+    await settle(500);
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(holdsNote(home)).toEqual([]);
+  });
+
   it("takes nothing from the listed gateway that names a script, a module or a path of that gateway's own page", async () => {
     const east = eastGateway({
       voice: { readiness_method: "meta/console/voice/readiness" },

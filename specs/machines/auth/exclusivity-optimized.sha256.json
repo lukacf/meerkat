@@ -1,14 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "AuthMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
-    "config_sha256": "8af1f01cf3d5336bad34e4d5ab0ce361ad97068b0bcca55ab36b4abf5da03e30",
-    "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
-    "output_companion_sha256": "641b2d6d8787ddbe1249abf4c20b83783471c53ec96ff92de232604c793feda6",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
+    "config_sha256": "6d02c3c3430240164b935a124b8131ebbce38a54732320b228b4d30dbc396229",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "9d3c549bd637c12f514febbeb0a8ef6a64ccbbedb758b63c4a61b5933ea69b1d",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",
@@ -1002,10 +1003,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "f694c74516528dfd49c18402067575da9044a95011d2fbdfc75ac5f7144e6e6e",
-    "config_sha256": "5421effaef8259aee832815a17d58a0a6c85a1acde9182d9084ae69d99ae7382",
-    "incoming_companion_sha256": "bba485815037ec59b3b3e563d19107686c3504c5c317fe47034239dbc5f48fc7",
-    "output_companion_sha256": "10ed6c9bb04d2ec61a9164dc483b74067efc5121b2d5b5dc4f279260bbab237e",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
+    "config_sha256": "731c10780c6c55c0e5bf4acca5781b557d4dd5585dab6b72467581f85e5a6b76",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "4dec265cca5c9ba238f26b382901206ea2f41be95ea775c92e22d4a03cbf8288",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",

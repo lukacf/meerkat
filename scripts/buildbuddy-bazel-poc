@@ -882,7 +882,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The client reads one rc file, the repository's, named here. Left to itself
+# it also reads the .bazelrc of HOME (which the client's environment names),
+# a system-wide file, and the .bazelrc of its workspace, the first directory
+# upward from the caller's that holds a MODULE.bazel or WORKSPACE file, which
+# need not be the repository's top level. The endpoint scan below reads the
+# repository's file alone: an endpoint flag in one of the others would be
+# among Bazel's options without a scan having seen it. So all three are off,
+# for every backend and command. They are startup options: the client takes
+# them only before the command.
+# What that closes, and what it does not: Bazel's rc files other than the
+# repository's are kept out by these three options. The client's plugins are
+# kept out by a switch in its environment (IS_BB_PLUGIN, further down).
+# bazelisk's own rc file (.bazeliskrc), which can name another Bazel, is NOT
+# kept out: it is read as before.
 startup_args=()
+startup_args+=(--nohome_rc --nosystem_rc --noworkspace_rc)
 startup_args+=(--bazelrc="${workspace_root}/.bazelrc")
 if [[ "${meerkat_bazel_backend}" != "gcp-local" ]]; then
   remote_header_dir="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-buildbuddy-auth.XXXXXX")"
@@ -1210,6 +1225,24 @@ if [[ -n "${remote_header_dir}" ]]; then
     exit 1
   fi
 fi
+# The client's plugins stay out of the run as well. They are the ones a
+# buildbuddy.yaml names, in HOME or in the client's workspace. Before the
+# client starts Bazel it runs each plugin's pre-bazel hook, which may rewrite
+# Bazel's arguments: after the endpoint check further down has read them, so
+# an endpoint a hook adds would get the API key unchecked. Those files are not
+# read here. The client expands environment variables in such a file before it
+# parses it, so what the file names cannot be told from its text. The client's
+# own switch is used instead: with IS_BB_PLUGIN=1 in its environment, which it
+# sets for a hook's own nested call, it loads no plugin. Like the sidecar's,
+# the switch is an environment variable of the client, so a client that does
+# not name it is refused.
+bb_client_env+=("IS_BB_PLUGIN=1")
+if [[ -n "${remote_header_dir}" ]]; then
+  if ! LC_ALL=C grep -a -q -F IS_BB_PLUGIN "${bb_path}" 2>/dev/null; then
+    echo "error: the bb client '${bb_bin}' does not name IS_BB_PLUGIN, the switch that keeps its plugins out of the run; a plugin's pre-bazel hook can change Bazel's arguments after the endpoint check, so an endpoint it adds would get the API key unchecked. Use the pinned client (make buildbuddy-install) or point BUILDBUDDY_BB at a client that honours the switch" >&2
+    exit 1
+  fi
+fi
 # A key that `bb login` stored (buildbuddy.api-key in the repository's own git
 # configuration) is one more way onto a command line: the bb client appends it
 # to Bazel's arguments as a --remote_header option whenever no such option is
@@ -1266,9 +1299,11 @@ fi
 # socket. Every endpoint token is checked: the client argv
 # (BUILDBUDDY_GRPC_URL/BUILDBUDDY_ENDPOINT and explicit flags, in both
 # `--flag=value` and `--flag value` form) and every line of the repository
-# .bazelrc. A .bazelrc shape this scan cannot read exactly (an import, or a
-# quoted endpoint flag) is refused rather than guessed at. The same scan names
-# the hosts the credential helper answers for.
+# .bazelrc, the one rc file the client reads (--nohome_rc, --nosystem_rc and
+# --noworkspace_rc among its startup options). A .bazelrc shape this scan
+# cannot read exactly (an import, or a quoted endpoint flag) is refused rather
+# than guessed at. The same scan names the hosts the credential helper answers
+# for.
 remote_endpoint_is_tls() {
   case "$1" in
     "" | grpcs://* | https://* | unix:*) return 0 ;;

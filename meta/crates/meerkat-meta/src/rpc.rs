@@ -3127,6 +3127,17 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // Members whose last wake ended for a cause that clears on its
+            // own and that have not become live, broken or retired since:
+            // not broken, serving nothing yet. Core wakes such a member
+            // again itself where it owes the member its start; its next
+            // caller wakes it otherwise. Each with MobMachine's kind of
+            // that end. Present only when there is one; a list Core refused
+            // is said to be unknown, never read as empty.
+            crate::unified_runtime::http::write_retrying_members(
+                &mut result,
+                &crate::mob_handle_runtime::retrying_members_of(&mob.mob_handle()),
+            );
             // The agents whose stored record this build cannot read: Core
             // holds each name reserved and nothing acts on it. Present only
             // when there is one; a list Core refused is said to be unknown,
@@ -3883,7 +3894,22 @@ async fn handle_unified_rpc_json_inner(
                     meerkat_id,
                 )
                 .await;
-                if let Err(message) = raw_target_validation.as_ref() {
+                // The member form's one typed option. It is read before
+                // anything is reserved or spawned: a value outside its two is
+                // refused, and nothing happens.
+                let kickoff_notices = spawn_member_kickoff_notices(&request.params);
+                if let Err(message) = kickoff_notices.as_ref() {
+                    JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: format!("Invalid params: {message}"),
+                            data: None,
+                        }),
+                    }
+                } else if let Err(message) = raw_target_validation.as_ref() {
                     JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
@@ -3928,7 +3954,7 @@ async fn handle_unified_rpc_json_inner(
                                 .or_else(|| raw_target_validation.as_ref().ok().cloned())
                                 .unwrap_or_else(|| meerkat_id.trim().to_string());
                             // Mob agent spawn: {"profile": "default", "meerkat_id": "agent-1"}
-                            let spec = meerkat_mob::SpawnMemberSpec::from_wire(
+                            let mut spec = meerkat_mob::SpawnMemberSpec::from_wire(
                                 profile.to_string(),
                                 member_id.clone(),
                                 request
@@ -3939,6 +3965,9 @@ async fn handle_unified_rpc_json_inner(
                                 None,
                                 None,
                             );
+                            if let Ok(Some(kickoff_notices)) = kickoff_notices {
+                                spec = spec.with_kickoff_notices(kickoff_notices);
+                            }
                             let spawn_result = Box::pin(mob.spawn(spec)).await;
                             drop(compatibility_reservation);
                             match spawn_result {
@@ -9703,6 +9732,24 @@ pub(crate) fn identity_json_rpc_error(
     }
 }
 
+/// The status of `identity` where it is a registered identity, for a read
+/// that answers a member that is no registered identity from the member
+/// plane. `None` for an unknown identity: the read falls through to the
+/// member plane. Every other failure of the status read is that read's own
+/// error: the read is refused with it, and never answers from the member
+/// plane in the identity's place. The Console's and the stdio gateway's
+/// `meta/identity/resolved_tools` both decide here.
+pub(crate) async fn registered_identity_status(
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    identity: &crate::identity_first::AgentIdentity,
+) -> Result<Option<crate::identity_first::IdentityStatus>, JsonRpcError> {
+    match identity_runtime.status(identity).await {
+        Ok(status) => Ok(Some(status)),
+        Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => Ok(None),
+        Err(err) => Err(identity_json_rpc_error(&err)),
+    }
+}
+
 /// The JSON-RPC error a keyed `meta/send` answers a refusal of the identity
 /// runtime with. A notice for an identity whose session this host does not
 /// serve (externally bound, or placed on another host) is a notice the keyed
@@ -10147,6 +10194,25 @@ pub(crate) fn row_is_of_the_selection(
     mob.is_none_or(|mob| mob.incarnation.is_some())
         && row_mob == mob.map(|mob| &mob.mob_id)
         && row_incarnation == mob.and_then(|mob| mob.incarnation)
+}
+
+/// The one typed option of `meta/spawn_member`'s member form: whether the
+/// phases of the spawned member's kickoff are told to its wired peers
+/// (`kickoff_notices`: `"wired_peers"` or `"off"`). A request that does not
+/// state it, or states `null`, states nothing, and the member tells its
+/// peers as before. Any other value is refused. The form's other members
+/// are read by name as before, and a member of another name is still
+/// ignored.
+fn spawn_member_kickoff_notices(
+    params: &Value,
+) -> Result<Option<meerkat_mob::KickoffNotices>, String> {
+    match params.get("kickoff_notices") {
+        None => Ok(None),
+        Some(stated) => {
+            serde_json::from_value::<Option<meerkat_mob::KickoffNotices>>(stated.clone())
+                .map_err(|error| format!("kickoff_notices: {error}"))
+        }
+    }
 }
 
 fn serialize_response(response: &JsonRpcResponse) -> String {

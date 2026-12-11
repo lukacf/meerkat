@@ -81,6 +81,53 @@ pub(crate) struct EndedForSuccessor {
     /// serve the member, which was retired instead: the wake's declaration
     /// seats the identity again with it, and asks the host for no other.
     pub(crate) composed_seat: Option<Box<AgentBuildDraft>>,
+    /// Why a delivery door's floor removal
+    /// ([`SuccessorCause::FloorOffAtDelivery`]) left the member as it was:
+    /// nothing was asked of Core, nothing was retired, and nothing stays
+    /// recorded for the step. `None` for every step that was carried out.
+    pub(crate) left: Option<LeftAtDelivery>,
+}
+
+/// Why a delivery door's floor removal
+/// ([`SuccessorCause::FloorOffAtDelivery`]) left the member as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeftAtDelivery {
+    /// The runtime that hosts the member's session holds work for it (an
+    /// accepted input that is queued, held or running, or a current run):
+    /// the removal waits for a later delivery.
+    HoldsWork,
+    /// Whether the member's session holds work cannot be read: the bridge
+    /// does not observe it, or the member holds no session.
+    WorkUnread,
+    /// Core's one-step successor on the member's session cannot take the
+    /// floor off, for this cause: the removal would retire the member
+    /// before its next seat is made, and a seat that is then refused would
+    /// leave the identity without a member.
+    NoOneStepSuccessor(String),
+}
+
+impl std::fmt::Display for LeftAtDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HoldsWork => f.write_str("the member holds work"),
+            Self::WorkUnread => f.write_str("whether the member holds work cannot be read"),
+            Self::NoOneStepSuccessor(cause) => write!(
+                f,
+                "no one-step successor on the member's session takes the floor off ({cause})"
+            ),
+        }
+    }
+}
+
+impl EndedForSuccessor {
+    /// A delivery door's floor removal that left the member as it was.
+    fn left_at_delivery(left: LeftAtDelivery) -> Self {
+        Self {
+            successor_seated: false,
+            composed_seat: None,
+            left: Some(left),
+        }
+    }
 }
 
 /// Why no one-step successor serves a roster identity's member, by what a
@@ -96,6 +143,17 @@ enum Unserved {
     /// No session of the member's is kept in a store, so a restart in
     /// between finds no archived session.
     NoStoredSession(&'static str),
+}
+
+impl Unserved {
+    /// The cause, as one clause about the member.
+    fn cause(&self) -> String {
+        match self {
+            Self::StoredSession(cause) => cause.clone(),
+            Self::PlacedOnAnotherHost => "its member is placed on another host".to_string(),
+            Self::NoStoredSession(cause) => (*cause).to_string(),
+        }
+    }
 }
 
 /// Say that a roster identity's member is retired and then woken, with the
@@ -160,8 +218,21 @@ pub(super) enum SuccessorCause {
     /// the one it names (`None` removes it): Core's same-session successor
     /// is seated with it, and where no such successor serves a roster
     /// identity's member, the roster's declaration lowers it into the build
-    /// it seats.
+    /// it seats. A floor is taken off again by the same cause with `None`,
+    /// whoever asks (the restoring rebuild, the removal after a first
+    /// rebuild that failed, the removal a later call finishes): the seat's
+    /// build is composed before anything is retired.
     CompactionFloor(Option<std::num::NonZeroU64>),
+    /// The removal of a compaction floor that a delivery door asks for
+    /// (`IdentityRuntime::try_owed_floor_removal_at_delivery`): as
+    /// [`Self::CompactionFloor`] with `None`, but only where the member
+    /// holds a seat throughout and holds no work. Core's one-step successor
+    /// is asked, for a member that still holds no work once the host has
+    /// composed the seat's build. A member that step does not serve, and a
+    /// member that would be retired with no build composed, is left as it
+    /// is, and so is a member that holds work: the answer says which
+    /// ([`EndedForSuccessor::left`]).
+    FloorOffAtDelivery,
 }
 
 /// Whether `binding` is the member of an identity whose record is its row in
@@ -433,10 +504,31 @@ impl IdentityRuntime {
         step: &'static str,
     ) -> Result<EndedForSuccessor, IdentityRuntimeError> {
         let bridge = self.core_bridge(identity)?;
+        let at_delivery = matches!(cause, SuccessorCause::FloorOffAtDelivery);
         let seat = match self.spec_record(identity).await? {
             SpecRecord::Store => SuccessorSeat::Row(self.adopt_row_spec_locked(identity).await?),
             SpecRecord::Roster => self.roster_successor_seat_locked(identity, live).await?,
         };
+        if at_delivery {
+            // A delivery door retires nobody: a member no one-step successor
+            // serves keeps its seat, and no build was composed for it.
+            if let SuccessorSeat::Retired(unserved) = &seat {
+                return Ok(EndedForSuccessor::left_at_delivery(
+                    LeftAtDelivery::NoOneStepSuccessor(unserved.cause()),
+                ));
+            }
+            // The member's work, read again now that the host has composed
+            // the seat's build and before anything is recorded or asked of
+            // Core: the step ends a run in flight, and a delivery asked for
+            // none of that. A member left here keeps its seat and its
+            // session; what the compose did stays done, as for a step Core
+            // refuses: the composed build's customizer tools are published
+            // to the identity's dispatcher.
+            if let Some(left) = self.work_holding_a_floor_removal(identity, live).await {
+                self.forget_lifecycle_build(identity);
+                return Ok(EndedForSuccessor::left_at_delivery(left));
+            }
+        }
         let prepared = match self
             .prepare_lifecycle_retirement(
                 identity,
@@ -455,24 +547,53 @@ impl IdentityRuntime {
         // cause is one.
         let floor_change = match cause {
             SuccessorCause::CompactionFloor(floor) => Some(floor),
+            SuccessorCause::FloorOffAtDelivery => Some(None),
             SuccessorCause::Respawn | SuccessorCause::Reload => None,
         };
         let seated = EndedForSuccessor {
             successor_seated: true,
             composed_seat: None,
+            left: None,
         };
         let (ended, answer) = match seat {
-            SuccessorSeat::Row(spec) => (
-                bridge
+            SuccessorSeat::Row(spec) => {
+                let ended = bridge
                     .respawn_member_on_own_session(identity, &spec, None, floor_change)
-                    .await,
-                seated,
-            ),
+                    .await;
+                if at_delivery
+                    && let Err(
+                        error @ (BridgeError::Unsupported { .. }
+                        | BridgeError::UnsupportedForMode { .. }),
+                    ) = &ended
+                {
+                    // Core's step does not serve the member, and nothing
+                    // started: what was recorded for it is taken back, and
+                    // the removal is left to the verb.
+                    let left = LeftAtDelivery::NoOneStepSuccessor(error.to_string());
+                    self.abandon_lifecycle_retirement(prepared).await;
+                    return Ok(EndedForSuccessor::left_at_delivery(left));
+                }
+                (ended, seated)
+            }
             SuccessorSeat::Composed(spec, draft) => {
                 match bridge
                     .respawn_member_on_own_session(identity, &spec, Some(&draft), floor_change)
                     .await
                 {
+                    // A delivery door retires nobody. Core's step does not
+                    // serve this member, and nothing started: the build the
+                    // host composed is dropped, what was recorded for the
+                    // step is taken back, and the member keeps its seat.
+                    Err(
+                        error @ (BridgeError::Unsupported { .. }
+                        | BridgeError::UnsupportedForMode { .. }),
+                    ) if at_delivery => {
+                        self.forget_lifecycle_build(identity);
+                        self.abandon_lifecycle_retirement(prepared).await;
+                        return Ok(EndedForSuccessor::left_at_delivery(
+                            LeftAtDelivery::NoOneStepSuccessor(error.to_string()),
+                        ));
+                    }
                     // Core's step does not serve this member, and nothing
                     // started: the member is retired, and the wake's
                     // declaration seats the identity again with the build
@@ -499,6 +620,7 @@ impl IdentityRuntime {
                             EndedForSuccessor {
                                 successor_seated: false,
                                 composed_seat: Some(draft),
+                                left: None,
                             },
                         )
                     }
@@ -601,6 +723,32 @@ impl IdentityRuntime {
             .compose_declared_build(&spec, installed.as_deref(), peers, managed_edges)
             .await?;
         Ok(SuccessorSeat::Composed(spec, Box::new(draft)))
+    }
+
+    /// Why a delivery door's floor removal leaves `live` as it is on
+    /// account of its work, if it does: the runtime that hosts its session
+    /// holds work for it
+    /// ([`super::super::bridge::SessionBridge::member_session_holds_work`]),
+    /// or that cannot be read (a bridge that does not observe it, a member
+    /// that holds no session, a runtime with no bridge). `None` for a
+    /// member whose session holds no work at the moment of the read. A
+    /// missing read is never taken for "no work".
+    pub(super) async fn work_holding_a_floor_removal(
+        &self,
+        identity: &AgentIdentity,
+        live: &MemberRuntimeBinding,
+    ) -> Option<LeftAtDelivery> {
+        let Some(session_id) = live.session_id.as_ref() else {
+            return Some(LeftAtDelivery::WorkUnread);
+        };
+        let Ok(bridge) = self.core_bridge(identity) else {
+            return Some(LeftAtDelivery::WorkUnread);
+        };
+        match bridge.member_session_holds_work(session_id).await {
+            Some(false) => None,
+            Some(true) => Some(LeftAtDelivery::HoldsWork),
+            None => Some(LeftAtDelivery::WorkUnread),
+        }
     }
 
     /// The roster pass's step for the identities whose record is their row:

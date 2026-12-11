@@ -20,7 +20,11 @@
 #   - the real client starts a sidecar unless BB_DISABLE_SIDECAR is set and
 #     points Bazel's build event backend at it; the sidecar connects for
 #     itself and sends none of the credential helper's headers, so the fake
-#     records whether it would have started one.
+#     records whether it would have started one;
+#   - the real client loads the plugins a buildbuddy.yaml names unless
+#     IS_BB_PLUGIN is 1 in its environment, and a plugin's hook may rewrite
+#     Bazel's arguments, so the fake records whether it would have loaded
+#     them.
 #
 # Every input below is a fake, generated per run, and the launcher runs under
 # `env -i` with only these values, so no real secret is ever in play. Values
@@ -66,6 +70,9 @@ printf '%s\n' "\$@" >"\${out}/argv.\${n}"
 : >"\${out}/bazelargv.\${n}"
 if [[ "\${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
   : >"\${out}/sidecar.\${n}"
+fi
+if [[ "\${IS_BB_PLUGIN:-}" != "1" ]]; then
+  : >"\${out}/plugins.\${n}"
 fi
 helpers=0
 for arg in "\$@"; do
@@ -201,6 +208,11 @@ check_client_env() {
     bad "${label}: the client's sidecar is on (the build events would go through it, without the credential helper's headers)"
   else
     ok "${label}: the client's sidecar is off, so Bazel makes every remote call itself"
+  fi
+  if [[ -e "${work}/out/plugins.${n}" ]]; then
+    bad "${label}: the client's plugins are on (a plugin's hook could change Bazel's arguments after the endpoint check)"
+  else
+    ok "${label}: the client's plugins are off, so no hook changes Bazel's arguments after the endpoint check"
   fi
 }
 

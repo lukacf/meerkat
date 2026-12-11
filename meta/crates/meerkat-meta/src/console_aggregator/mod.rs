@@ -31,6 +31,9 @@ mod member_cut_tests;
 mod member_frame_access_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod member_kickoff_frame_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_lookup_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -2143,18 +2146,35 @@ impl MetaConsoleAggregator {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Err(error) = recover_lagged_source_events(
+                            // A receiver that lagged stands at the oldest
+                            // event its channel holds, so while events
+                            // arrive each later read of it lags again. The
+                            // place to go on from is the channel's newest
+                            // event, taken before the recovery reads the
+                            // store: an event made meanwhile is in what the
+                            // recovery replays, in the new receiver or in
+                            // both, never in neither.
+                            let newest = live_rx.resubscribe();
+                            match recover_lagged_source_events(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 &events_for_live_recovery,
                             )
                             .await
                             {
-                                warn_event_not_written(
-                                    &runtime_key_for_live,
-                                    "lag recovery",
-                                    &error,
-                                );
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(()) => live_rx = newest,
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
+                                Err(error) => {
+                                    warn_event_not_written(
+                                        &runtime_key_for_live,
+                                        "lag recovery",
+                                        &error,
+                                    );
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2420,6 +2440,10 @@ impl MetaConsoleAggregator {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // As for a runtime's registration: the place to
+                            // go on from is the channel's newest event,
+                            // taken before the recovery reads the store.
+                            let newest = live_rx.resubscribe();
                             match recover_lagged_mob_events(
                                 &inner,
                                 &entry_for_live,
@@ -2428,7 +2452,12 @@ impl MetaConsoleAggregator {
                             .await
                             {
                                 Ok(WrittenForRegistration::RegistrationEnded) => break,
-                                Ok(WrittenForRegistration::Written) => {}
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(WrittenForRegistration::Written) => live_rx = newest,
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
                                 Err(error) => {
                                     warn_event_not_written(
                                         &entry_for_live.runtime_key,
@@ -3095,6 +3124,10 @@ impl MetaConsoleAggregator {
     /// A mob whose console events are not registered has no identity, as a
     /// mob no host has: both answer none, and nothing of another mob's
     /// identities is told.
+    ///
+    /// The read asks for the history pass of the session the identity
+    /// holds, and for none while Core holds its member seated and not
+    /// materialized in this process ([`record_member_unmaterialized`]).
     pub(crate) async fn inspect_identity_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -3186,7 +3219,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3273,7 +3314,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3375,7 +3424,14 @@ impl MetaConsoleAggregator {
             if !Box::pin(resolved_member_visible(&resolved, &record)).await {
                 return Ok(None);
             }
-            if let Some(session_id) = record.session_id.clone() {
+            // The member is in hand: its own mob says whether it is
+            // materialized ([`record_member_unmaterialized`] says why none
+            // is asked for one that is not).
+            if let Some(session_id) = record.session_id.clone()
+                && !resolved
+                    .handle
+                    .member_unmaterialized(&resolved.member.agent_identity)
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -7507,10 +7563,105 @@ async fn identity_runtime_topology_peers(
         .collect()
 }
 
+/// The mobs below a registration ([`mobs_below_the_registration`]), read at
+/// most once for each registration that one read of identities asks about.
+#[derive(Default)]
+struct MobsBelow(HashMap<uuid::Uuid, Vec<(meerkat_mob::MobId, MobHandle)>>);
+
+impl MobsBelow {
+    /// The mobs below `entry`'s registration; none without a mob tool state.
+    async fn of(&mut self, entry: &RuntimeEntry) -> &[(meerkat_mob::MobId, MobHandle)] {
+        let below = match self.0.remove(&entry.registration_id) {
+            Some(below) => below,
+            None => match entry.runtime.agent_mob_mcp_state() {
+                Some(state) => Box::pin(mobs_below_the_registration(entry, &state)).await,
+                None => Vec::new(),
+            },
+        };
+        self.0
+            .entry(entry.registration_id)
+            .or_insert(below)
+            .as_slice()
+    }
+}
+
+/// Whether `handle`'s mob holds the member `member` seated and not
+/// materialized in this process, on the session `expected`.
+async fn member_unmaterialized_on(
+    handle: &MobHandle,
+    member: &AgentIdentity,
+    expected: &meerkat_core::SessionId,
+) -> bool {
+    handle.member_unmaterialized(member)
+        && handle
+            .resolve_bridge_session_id_observation(member)
+            .await
+            .as_ref()
+            == Some(expected)
+}
+
+/// Whether Core holds the member `record` names, on the session
+/// `session_id`, seated and not materialized in this process (Dormant, or
+/// being woken).
+///
+/// A read of an identity (its inspection, the list of identities) asks for
+/// no history pass of such a session. The pass would read the member's
+/// whole committed session from the store, and nothing of it changes until
+/// the member runs: its wake changes the machine state, and the pass after
+/// it reads the session. An explicit read of its timeline reads it on
+/// demand (`session_backfill_targets_for_identity_of`), as it does for the
+/// runtime-wide sweep, which leaves such a member out for the same reason.
+///
+/// The member is looked up by its name: in the registration's own mob, or,
+/// for a member of a mob below the registration (named by its mob and its
+/// name there), in that mob (`below`). No member is listed and none is
+/// asked for its status. `false` when no such member holds the session: the
+/// pass is asked for, as it was.
+async fn record_member_unmaterialized(
+    entry: &RuntimeEntry,
+    record: &ConsoleIdentityRecord,
+    session_id: &str,
+    below: &mut MobsBelow,
+) -> bool {
+    let Ok(expected) = meerkat_core::SessionId::parse(session_id) else {
+        return false;
+    };
+    let member =
+        crate::member_comms_id::roster_member_id_for_supplied_id(&record.runtime_member_id);
+    if member_unmaterialized_on(&entry.runtime.handle(), &member, &expected).await {
+        return true;
+    }
+    let Some((mob_id, name)) =
+        crate::console_member_ref::parse_nested_member_identity(&record.runtime_member_id)
+    else {
+        return false;
+    };
+    if record.labels.get("source_mob_id").map(String::as_str) != Some(mob_id) {
+        return false;
+    }
+    let Some((_, handle)) = below
+        .of(entry)
+        .await
+        .iter()
+        .find(|(nested, _)| nested.as_str() == mob_id)
+    else {
+        return false;
+    };
+    member_unmaterialized_on(
+        handle,
+        &crate::member_comms_id::mob_member_id(name),
+        &expected,
+    )
+    .await
+}
+
 /// Ask for a session-history backfill of each listed live identity's session
 /// whose pass would read it now ([`identity_read_backfill_due`]): every read
 /// asks again for a session whose history may have moved since its last
 /// pass, and none for a session whose last pass already read what it holds.
+/// None is asked for a member that is not materialized
+/// ([`record_member_unmaterialized`]): what the record says of its health
+/// does not tell that.
 fn spawn_identity_backfills_for_records(
     inner: Arc<AggregatorInner>,
     records: &[ConsoleIdentityRecord],
@@ -7541,7 +7692,18 @@ fn spawn_identity_backfills_for_records(
     let activity = BackfillActivity::begin(&inner);
     tokio::spawn(async move {
         let _activity = activity;
+        let mut below = MobsBelow::default();
         for target in targets {
+            if Box::pin(record_member_unmaterialized(
+                &target.entry,
+                &target.record,
+                &target.session_id,
+                &mut below,
+            ))
+            .await
+            {
+                continue;
+            }
             if !Box::pin(identity_read_backfill_due(&inner, &target)).await {
                 continue;
             }
@@ -12346,6 +12508,13 @@ fn requested_member_match(
 /// The events a runtime registered for the default mob missed while its
 /// live projection lagged. A mob's registration recovers its own
 /// ([`recover_lagged_mob_events`]).
+///
+/// A lag lost events: the channel dropped what its receiver had not taken.
+/// The recovery replays from the registration's position, the log's stored
+/// watermark. Where the store no longer holds that position, or the
+/// registration has none (its log took none of its events), the loss is
+/// said in one gap marker and what the store still holds is written after
+/// it.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
@@ -12356,13 +12525,25 @@ async fn recover_lagged_source_events(
         .store
         .source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent)
         .await?;
-    match console_events.replay_all(watermark.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                project_console_event(inner.clone(), runtime_key, envelope).await?;
-            }
-        }
-        Err(err) => {
+    let replay = match watermark.as_deref() {
+        Some(position) => console_events
+            .replay_all(Some(position))
+            .await
+            .map_err(|err| {
+                format!(
+                    "{}:{}:{}",
+                    err.error, err.stream, err.requested_last_event_id
+                )
+            }),
+        // No position was asked for, as a mob's registration says it.
+        None => Err(format!(
+            "lagged:{}:",
+            crate::console_contracts::ALL_EVENTS_STREAM_NAME
+        )),
+    };
+    let held = match replay {
+        Ok(events) => events,
+        Err(reason) => {
             // The gap marker is the default mob's and is appended whatever
             // the registry holds by now, as before a frame was told its
             // writer: it names no mob, so it needs no registration.
@@ -12370,15 +12551,18 @@ async fn recover_lagged_source_events(
                 &inner,
                 runtime_key,
                 None,
-                format!(
-                    "{}:{}:{}",
-                    err.error, err.stream, err.requested_last_event_id
-                ),
+                reason,
                 policy,
                 FrameWriter::NoRegistration,
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
         }
+    };
+    for envelope in held {
+        project_console_event(inner.clone(), runtime_key, envelope).await?;
     }
     Ok(())
 }
@@ -12612,17 +12796,8 @@ async fn recover_lagged_mob_events(
         )
         .await?;
     }
-    match console_events.replay_all(cursor.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                if matches!(
-                    project_mob_console_event(inner, entry, envelope).await?,
-                    WrittenForRegistration::RegistrationEnded
-                ) {
-                    return Ok(WrittenForRegistration::RegistrationEnded);
-                }
-            }
-        }
+    let held = match console_events.replay_all(cursor.as_deref()).await {
+        Ok(events) => events,
         Err(err) => {
             if mob_write_permit(inner, entry).is_err() {
                 return Ok(WrittenForRegistration::RegistrationEnded);
@@ -12639,6 +12814,17 @@ async fn recover_lagged_mob_events(
                 FrameWriter::Registration(entry),
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
+        }
+    };
+    for envelope in held {
+        if matches!(
+            project_mob_console_event(inner, entry, envelope).await?,
+            WrittenForRegistration::RegistrationEnded
+        ) {
+            return Ok(WrittenForRegistration::RegistrationEnded);
         }
     }
     Ok(WrittenForRegistration::Written)
@@ -15684,6 +15870,10 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
+        /// The gate the held lookups of a session's interaction event
+        /// injector wait at, and which lookups are held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        held_injector_lookups: Arc<std::sync::Mutex<Option<HeldInjectorLookups>>>,
     }
 
     #[derive(Clone)]
@@ -15728,6 +15918,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Says whether the lookup of one session's interaction event injector is
+    /// held.
+    type HeldInjectorLookup =
+        Arc<dyn Fn(SessionId) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+    /// The lookups of interaction event injectors a row holds, and the gate
+    /// they wait at.
+    #[derive(Clone)]
+    struct HeldInjectorLookups {
+        gate: Arc<HistoryReadGate>,
+        held: HeldInjectorLookup,
+    }
+
     impl DelayedHistorySessionService {
         pub(crate) fn new(inner: Arc<dyn MobSessionService>, delay: Duration) -> Self {
             Self {
@@ -15745,6 +15948,61 @@ pub(crate) mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refused_event_sessions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                held_injector_lookups: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        /// Hold the lookups of a session's interaction event injector that
+        /// `held` says to hold, until the returned gate is released. A mob
+        /// looks a member's injector up more than once in a spawn, before it
+        /// admits the spawn and again while it readies the seated member for
+        /// its kickoff, and it looks other members' injectors up meanwhile:
+        /// `held` is asked at each lookup, with the session whose injector
+        /// is wanted. A lookup held after the member is on the roster keeps
+        /// the spawn in flight in the mob, admitted and with its first
+        /// records in the journal, until the lookup answers. One release
+        /// lets every held lookup go on, and every later one.
+        pub(super) fn hold_event_injector_lookups_when(
+            &self,
+            held: impl Fn(SessionId) -> futures::future::BoxFuture<'static, bool>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<HistoryReadGate> {
+            let gate = HistoryReadGate::new();
+            *self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock") = Some(HeldInjectorLookups {
+                gate: gate.clone(),
+                held: Arc::new(held),
+            });
+            gate
+        }
+
+        /// Wait where the lookup of `session_id`'s event injector is held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        async fn injector_lookup_allowed(&self, session_id: &SessionId) {
+            let lookups = self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock")
+                .clone();
+            let Some(lookups) = lookups else {
+                return;
+            };
+            if (lookups.held)(session_id.clone()).await {
+                lookups.gate.entered.add_permits(1);
+                // The permit goes back: the one release opens the gate for
+                // every lookup that waits and every one that follows.
+                drop(
+                    lookups
+                        .gate
+                        .release
+                        .acquire()
+                        .await
+                        .expect("release gate open"),
+                );
             }
         }
 
@@ -16039,6 +16297,7 @@ pub(crate) mod tests {
             &self,
             session_id: &SessionId,
         ) -> Option<Arc<dyn meerkat_core::event_injector::SubscribableInjector>> {
+            self.injector_lookup_allowed(session_id).await;
             self.inner.interaction_event_injector(session_id).await
         }
     }
@@ -24274,8 +24533,9 @@ comms = true
             identity_namespace: "stress".to_string(),
             visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
         });
-        // Registration replays the (empty) event log, then backfills every
-        // member's session history; its first read now waits on the gate.
+        // Registration replays the event log, which holds the members'
+        // kickoff records and nothing else, then backfills every member's
+        // session history; its first read now waits on the gate.
         held_read.wait_until_entered().await;
 
         let console_events = runtime.console_events();
@@ -24297,7 +24557,7 @@ comms = true
         let mut observed = 0;
         while observed < LIVE_EVENT_COUNT && Instant::now() < hang_guard {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            observed = count_console_event_frames(&aggregator, "stress/agent-0").await;
+            observed = count_burst_frames(&aggregator, "stress/agent-0").await;
         }
         assert_eq!(
             observed, LIVE_EVENT_COUNT,
@@ -24321,16 +24581,17 @@ comms = true
             "the released read finishes"
         );
         assert_eq!(
-            count_console_event_frames(&aggregator, "stress/agent-0").await,
+            count_burst_frames(&aggregator, "stress/agent-0").await,
             LIVE_EVENT_COUNT
         );
         let _ = runtime.mob_handle().stop().await;
     }
 
-    async fn count_console_event_frames(
-        aggregator: &MetaConsoleAggregator,
-        identity: &str,
-    ) -> usize {
+    /// The frames of the burst the log holds under `identity`: its
+    /// `text_delta` Console events. The member's kickoff records are
+    /// Console events of the same member too (three for its spawn) and
+    /// no part of the burst, so the count is of the burst's own kind.
+    async fn count_burst_frames(aggregator: &MetaConsoleAggregator, identity: &str) -> usize {
         let mut after = None;
         let mut count = 0;
         loop {
@@ -24349,7 +24610,10 @@ comms = true
             count += page
                 .frames
                 .iter()
-                .filter(|frame| frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent)
+                .filter(|frame| {
+                    frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent
+                        && frame.kind == "text_delta"
+                })
                 .count();
             after = page.next_cursor;
             if after.is_none() {

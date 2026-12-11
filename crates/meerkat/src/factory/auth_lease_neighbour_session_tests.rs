@@ -27,14 +27,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use meerkat_core::auth::{PersistedAuthMode, PersistedTokens, TokenKey, TokenStore};
 use meerkat_core::config::{ModelFallbackConfig, ModelFallbackTarget};
+use meerkat_core::event::{AgentErrorClass, AgentErrorReason, AgentErrorReport};
 use meerkat_core::handles::{GeneratedAuthLeaseHandle, LeaseKey};
 use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
 use meerkat_core::service::{
     CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions,
 };
 use meerkat_core::{
-    AuthBindingRef, AuthCredentialIdentity, BindingId, Config, Provider, RealmConfigSection,
-    RealmId, Session, SessionId,
+    AgentEvent, AuthBindingRef, AuthCredentialIdentity, BindingId, Config, ProfileId, Provider,
+    RealmConfigSection, RealmId, Session, SessionId, TurnTerminalCauseKind, TurnTerminalOutcome,
 };
 use meerkat_providers::auth_store::{
     EphemeralTokenStore, FileTokenStore, InMemoryCoordinator, ProviderAuthPersistence,
@@ -53,6 +54,9 @@ const LOGIN_MODEL: &str = "gpt-5.4";
 /// The model session A leaves for, served by the API-key binding.
 const BACKUP_MODEL: &str = "claude-sonnet-4-5";
 const LOGIN_BINDING: &str = "chatgpt_login";
+/// A second auth profile of the sign-in's method: a session's binding may
+/// name it in place of the binding's own profile.
+const LOGIN_PROFILE_OVERRIDE: &str = "chatgpt_login_other_profile";
 const BACKUP_BINDING: &str = "default_anthropic";
 /// A second API-key binding of the backup's provider: another credential
 /// than [`BACKUP_BINDING`], for a session that leaves that one.
@@ -64,6 +68,17 @@ const LOGIN_ANSWER: &str = "answered on the sign-in";
 const BACKUP_ANSWER: &str = "answered on the backup";
 /// A request whose text holds this is answered 429 by the sign-in's server.
 const RATE_LIMITED_PROMPT: &str = "this request meets the rate limit";
+/// A request whose text holds this is answered 401 by the API-key binding's
+/// server: the provider refuses the key.
+const REFUSED_KEY_PROMPT: &str = "this request meets a refused key";
+/// What the API-key binding's server says when it refuses the key. A turn
+/// error may repeat it as its detail, and nowhere else.
+const REFUSED_KEY_WORDS: &str = "the provider's own words about the refused key";
+/// A request whose text holds this is answered 429 by the API-key binding's
+/// server: the rate limit that makes a session on that binding fall back.
+/// The sign-in's server answers such a request (it holds no
+/// [`RATE_LIMITED_PROMPT`]).
+const BACKUP_RATE_LIMITED_PROMPT: &str = "this request meets the API key's rate limit";
 
 /// One request as the sign-in's loopback server received it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +92,9 @@ struct LoginCall {
 struct Wire {
     login: StdMutex<Vec<LoginCall>>,
     backup: StdMutex<Vec<String>>,
+    /// Run by the API-key binding's server when it refuses a key, before it
+    /// answers: what the host records while that request is under way.
+    on_refused_key: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Wire {
@@ -172,7 +190,9 @@ async fn login_responses(
         .into_response()
 }
 
-/// The Anthropic Messages route of the API-key binding.
+/// The Anthropic Messages route of the API-key binding: a 429 with nothing
+/// streamed for a request that holds [`BACKUP_RATE_LIMITED_PROMPT`], a 401
+/// for one that holds [`REFUSED_KEY_PROMPT`], a completed answer otherwise.
 async fn backup_messages(
     State(wire): State<Arc<Wire>>,
     axum::Json(body): axum::Json<serde_json::Value>,
@@ -181,6 +201,36 @@ async fn backup_messages(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(body["model"].as_str().unwrap_or_default().to_string());
+    if body.to_string().contains(BACKUP_RATE_LIMITED_PROMPT) {
+        // The server's wait is stated, as on the sign-in's server.
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "1")],
+            axum::Json(serde_json::json!({
+                "type": "error",
+                "error": {"type": "rate_limit_error", "message": "Rate limit reached"},
+            })),
+        )
+            .into_response();
+    }
+    if body.to_string().contains(REFUSED_KEY_PROMPT) {
+        if let Some(refused) = wire
+            .on_refused_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            refused();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "type": "error",
+                "error": {"type": "authentication_error", "message": REFUSED_KEY_WORDS},
+            })),
+        )
+            .into_response();
+    }
     let text_delta = serde_json::json!({
         "type": "content_block_delta",
         "delta": {"type": "text_delta", "text": BACKUP_ANSWER},
@@ -315,6 +365,10 @@ fn host_config(realm: &str, account: &str, login_base: &str, backup_base: &str) 
             metadata_defaults: Default::default(),
         },
     );
+    let login_auth = section.auth[LOGIN_BINDING].clone();
+    section
+        .auth
+        .insert(LOGIN_PROFILE_OVERRIDE.to_string(), login_auth);
     section.binding.insert(
         LOGIN_BINDING.to_string(),
         meerkat_core::ProviderBindingConfig {
@@ -357,6 +411,18 @@ fn fallback_to_the_backup(realm: &str) -> ModelFallbackConfig {
     fallback.policy.cross_provider = true;
     fallback.policy.trigger_after_attempts = 1;
     fallback.policy.require_tool_parity = false;
+    fallback
+}
+
+/// The reverse chain, for a session whose own binding is the API key: after
+/// one failed attempt, the sign-in's model on the sign-in.
+fn fallback_to_the_sign_in(realm: &str) -> ModelFallbackConfig {
+    let mut fallback = fallback_to_the_backup(realm);
+    fallback.chain = vec![ModelFallbackTarget {
+        model: LOGIN_MODEL.to_string(),
+        provider: Some(Provider::OpenAI),
+        auth_binding: Some(binding(realm, LOGIN_BINDING)),
+    }];
     fallback
 }
 
@@ -434,9 +500,40 @@ impl Host {
         store: Arc<dyn TokenStore>,
         credential_root: Option<PathBuf>,
     ) -> Self {
+        Self::over_config(
+            directory,
+            label,
+            login_base,
+            backup_base,
+            store,
+            credential_root,
+            true,
+        )
+    }
+
+    /// [`Self::over`], with a sign-in whose auth profile allows a refresh or
+    /// does not (`constraints.allow_refresh`).
+    fn over_config(
+        directory: &Path,
+        label: &str,
+        login_base: &str,
+        backup_base: &str,
+        store: Arc<dyn TokenStore>,
+        credential_root: Option<PathBuf>,
+        sign_in_may_refresh: bool,
+    ) -> Self {
         let realm = format!("neighbour_{label}");
         let account = format!("neighbour_{label}_sign_in");
-        let config = host_config(&realm, &account, login_base, backup_base);
+        let mut config = host_config(&realm, &account, login_base, backup_base);
+        config
+            .realm
+            .get_mut(&realm)
+            .expect("the row's realm is configured")
+            .auth
+            .get_mut(LOGIN_BINDING)
+            .expect("the sign-in's auth profile is configured")
+            .constraints
+            .allow_refresh = sign_in_may_refresh;
         let credential = config.realm[&realm].binding[LOGIN_BINDING]
             .credential_identity(&binding(&realm, LOGIN_BINDING));
         let backup_credential = config.realm[&realm].binding[BACKUP_BINDING]
@@ -489,11 +586,18 @@ impl Host {
     /// A sign-in: an OAuth record published to the host's lifecycle and
     /// stored, as a login does.
     async fn sign_in(&self, access_token: &str) {
+        self.sign_in_with(access_token, Some(format!("{access_token}-refresh")))
+            .await;
+    }
+
+    /// A sign-in whose record holds `refresh_token`: `None` for a record no
+    /// refresh can be made from.
+    async fn sign_in_with(&self, access_token: &str, refresh_token: Option<String>) {
         let issued = chrono::Utc::now();
         let tokens = PersistedTokens {
             auth_mode: PersistedAuthMode::ChatgptOauth,
             primary_secret: Some(access_token.to_string()),
-            refresh_token: Some(format!("{access_token}-refresh")),
+            refresh_token,
             id_token: None,
             expires_at: Some(issued + chrono::Duration::hours(1)),
             last_refresh: Some(issued),
@@ -544,6 +648,21 @@ impl Host {
         route: Route,
         fallback: bool,
     ) -> Result<(), String> {
+        let auth_binding = fresh.then(|| binding(&self.realm, route.binding()));
+        self.materialize_on(session, auth_binding, route, fallback)
+            .await
+    }
+
+    /// Materialize `session` on `route`: a fresh one on `auth_binding`, a
+    /// resumed one (`None`) on what it persisted.
+    async fn materialize_on(
+        &self,
+        session: Session,
+        auth_binding: Option<AuthBindingRef>,
+        route: Route,
+        fallback: bool,
+    ) -> Result<(), String> {
+        let fresh = auth_binding.is_some();
         let request = CreateSessionRequest {
             injected_context: Vec::new(),
             model: route.model().to_string(),
@@ -560,10 +679,13 @@ impl Host {
             initial_turn: InitialTurnPolicy::Defer,
             deferred_prompt_policy: DeferredPromptPolicy::Discard,
             build: Some(SessionBuildOptions {
-                model_fallback: fallback.then(|| fallback_to_the_backup(&self.realm)),
+                model_fallback: fallback.then(|| match route {
+                    Route::SignIn => fallback_to_the_backup(&self.realm),
+                    Route::Backup => fallback_to_the_sign_in(&self.realm),
+                }),
                 provider: fresh.then_some(route.provider()),
                 realm_id: Some(RealmId::parse(&self.realm).expect("valid test realm")),
-                auth_binding: fresh.then(|| binding(&self.realm, route.binding())),
+                auth_binding,
                 override_image_generation: meerkat_core::ToolCategoryOverride::Disable,
                 ..Default::default()
             }),
@@ -593,12 +715,25 @@ impl Host {
         self.create_session_on(Route::SignIn, fallback).await
     }
 
-    /// Create a session on `route`, with the fallback to the backup when
-    /// `fallback`.
+    /// Create a session on `route`, with its fallback when `fallback`: a
+    /// session on the sign-in falls back to the backup, one on the API-key
+    /// binding to the sign-in.
     async fn create_session_on(&self, route: Route, fallback: bool) -> Result<SessionId, String> {
         let session = Session::new();
         let session_id = session.id().clone();
         self.materialize(session, true, route, fallback)
+            .await
+            .map(|()| session_id)
+    }
+
+    /// Create a session on the sign-in whose binding names `profile` as the
+    /// auth profile to use in place of the binding's own.
+    async fn create_session_with_profile(&self, profile: &str) -> Result<SessionId, String> {
+        let session = Session::new();
+        let session_id = session.id().clone();
+        let mut auth_binding = binding(&self.realm, LOGIN_BINDING);
+        auth_binding.profile = Some(ProfileId::parse(profile).expect("valid test profile"));
+        self.materialize_on(session, Some(auth_binding), Route::SignIn, false)
             .await
             .map(|()| session_id)
     }
@@ -658,25 +793,60 @@ impl Host {
 
     /// One turn of `session`, and what the host got back.
     async fn turn(&self, session: &SessionId, prompt: &str) -> Turn {
+        match self.turn_outcome(session, prompt).await {
+            Ok(CompletionOutcome::Completed(run)) => Turn::Answered(run.text.clone()),
+            Ok(other) => Turn::Failed(format!(
+                "{other:?} | as JSON: {}",
+                serde_json::to_string(&other).expect("the outcome serializes")
+            )),
+            Err(refusal) => Turn::Failed(refusal),
+        }
+    }
+
+    /// One turn of `session`, and the runtime's own outcome: what a Rust
+    /// embedder reads. `Err` when the runtime did not accept the input.
+    async fn turn_outcome(
+        &self,
+        session: &SessionId,
+        prompt: &str,
+    ) -> Result<CompletionOutcome, String> {
         let completion = match self
             .adapter
             .accept_input_with_completion(session, Input::Prompt(PromptInput::new(prompt, None)))
             .await
         {
             Ok((_, completion)) => completion.expect("a completion handle"),
-            Err(error) => return Turn::Failed(format!("not accepted: {error} [{error:?}]")),
+            Err(error) => return Err(format!("not accepted: {error} [{error:?}]")),
         };
-        let outcome = tokio::time::timeout(std::time::Duration::from_mins(1), completion.wait())
+        Ok(
+            tokio::time::timeout(std::time::Duration::from_mins(1), completion.wait())
+                .await
+                .expect("the turn settles in time")
+                .expect("the completion resolves"),
+        )
+    }
+
+    /// Collect the error report of every failed run of `session` from now on.
+    async fn watch_run_failed(&self, session: &SessionId) -> Arc<StdMutex<Vec<AgentErrorReport>>> {
+        use futures::StreamExt as _;
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let mut events = self
+            .service
+            .subscribe_session_events(session)
             .await
-            .expect("the turn settles in time")
-            .expect("the completion resolves");
-        match outcome {
-            CompletionOutcome::Completed(run) => Turn::Answered(run.text.clone()),
-            other => Turn::Failed(format!(
-                "{other:?} | as JSON: {}",
-                serde_json::to_string(&other).expect("the outcome serializes")
-            )),
-        }
+            .expect("subscribe to the session's events");
+        let sink = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if let AgentEvent::RunFailed { error_report, .. } = event.payload {
+                    sink.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(error_report);
+                }
+            }
+        });
+        seen
     }
 
     /// Collect the model fallback events of `session` from now on, each in
@@ -760,8 +930,20 @@ impl Host {
     /// A rate-limited turn of `session` (named `who` in the record), and the
     /// model fallback events it emitted.
     async fn rate_limited_turn(&self, session: &SessionId, who: &str) -> (Turn, Vec<String>) {
+        self.rate_limited_turn_with(session, who, RATE_LIMITED_PROMPT)
+            .await
+    }
+
+    /// A turn of `session` whose `prompt` meets the rate limit of the
+    /// session's route, and the model fallback events it emitted.
+    async fn rate_limited_turn_with(
+        &self,
+        session: &SessionId,
+        who: &str,
+        prompt: &str,
+    ) -> (Turn, Vec<String>) {
         let watched = self.watch_model_fallback(session).await;
-        let turn = self.turn(session, RATE_LIMITED_PROMPT).await;
+        let turn = self.turn(session, prompt).await;
         // The session's events reach the watcher on a task of its own: wait
         // for the fallback's decision (a skip or a commit), not for a fixed
         // time. A turn that decided no fallback ends the wait at its bound.
@@ -897,6 +1079,20 @@ impl Stage {
             &self.servers.backup_base,
             Arc::clone(&self.store),
             None,
+        )
+    }
+
+    /// The stage's host, with a sign-in that may not refresh: its auth
+    /// profile states `allow_refresh = false`.
+    fn host_whose_sign_in_may_not_refresh(&self) -> Host {
+        Host::over_config(
+            self.temp.path(),
+            self.label,
+            &self.servers.login_base,
+            &self.servers.backup_base,
+            Arc::clone(&self.store),
+            None,
+            false,
         )
     }
 
@@ -1247,6 +1443,7 @@ async fn a_removed_credential_is_withdrawn_from_a_session_that_runs_on_it_as_its
         .await
         .expect("the removal succeeds");
     host.record_backup_lease("after the removal");
+    let sent_before = stage.servers.wire.backup_calls();
     let turn = host.turn(&x, "X's turn after the removal").await;
     eprintln!("LN-RECORD: X's turn after its fallback's credential was removed returned: {turn:?}");
     assert!(
@@ -1257,6 +1454,12 @@ async fn a_removed_credential_is_withdrawn_from_a_session_that_runs_on_it_as_its
                     && text.contains("AuthUnavailable")
         ),
         "X must not be served by a removed credential: {turn:?}"
+    );
+    assert_held_on_the_fallback_target("its credential was removed", &turn);
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before,
+        "the held turn reached no request"
     );
 }
 
@@ -1293,6 +1496,1010 @@ async fn a_removed_credential_is_not_fallen_back_to() {
             .any(|event| event.starts_with("ModelFallbackSkipped")
                 && event.contains("AuthUnavailable")),
         "Z's fallback to the removed credential is skipped as unavailable: {events:?}"
+    );
+}
+
+/// The turn error of a failed turn, from the JSON a surface serializes.
+fn failed_turn_error(turn: &Turn) -> serde_json::Value {
+    let Turn::Failed(text) = turn else {
+        panic!("the turn fails: {turn:?}");
+    };
+    let (_, json) = text
+        .split_once(" | as JSON: ")
+        .unwrap_or_else(|| panic!("the turn was accepted and its outcome serializes: {text}"));
+    let outcome: serde_json::Value = serde_json::from_str(json).expect("the outcome is JSON");
+    outcome["error"].clone()
+}
+
+/// The provider refuses the sign-in while a session lives on it: the
+/// sign-in's lease requires a new sign-in, as a refused refresh leaves it.
+/// The session's next turn sends nothing and ends with the reason that names
+/// the binding to sign in to. The failure's kind stays the LLM failure, and
+/// the reason holds what a refused build's public payload holds for the same
+/// binding: its realm and name, the provider and the kind, and nothing else.
+#[tokio::test]
+async fn a_turn_whose_sign_in_requires_a_new_one_names_the_binding() {
+    let stage = Stage::new("new_sign_in_required").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(false)
+        .await
+        .expect("the session starts on the sign-in");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+    let sent_before = stage.login_requests();
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    host.record_lease("after the provider refused the sign-in");
+    let turn = host.turn(&session, "a turn after the refusal").await;
+    eprintln!("LN-RECORD: the turn after the sign-in was refused returned: {turn:?}");
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        stage.login_requests(),
+        sent_before,
+        "control: nothing is sent with a refused sign-in"
+    );
+    assert_eq!(
+        error["kind"], "llm_failure",
+        "the failure's kind stays: {error}"
+    );
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={}/{LOGIN_BINDING}",
+                host.realm
+            ),
+        }),
+        "the turn names the binding that needs a new sign-in, in typed facts only: {error}"
+    );
+    assert_eq!(
+        error["retryable"], false,
+        "a new sign-in is needed, not another attempt: {error}"
+    );
+}
+
+/// A Rust embedder reads the same reason as typed data where it reads a
+/// failed turn: the runtime's outcome carries the turn error. The reason's
+/// message is the public message of a refused build's payload for the same
+/// binding. The failed run's event keeps what it carries for every LLM
+/// failure: the machine's cause, and no LLM reason.
+#[tokio::test]
+async fn a_rust_embedder_reads_the_required_sign_in_from_the_turn_error() {
+    let stage = Stage::new("new_sign_in_typed").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(false)
+        .await
+        .expect("the session starts on the sign-in");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+    let failed_runs = host.watch_run_failed(&session).await;
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let outcome = host
+        .turn_outcome(&session, "a turn after the refusal")
+        .await
+        .expect("the runtime accepts the input");
+    eprintln!("LN-RECORD: the typed outcome after the sign-in was refused: {outcome:?}");
+    let CompletionOutcome::AbandonedWithError { error, .. } = &outcome else {
+        panic!("the turn fails with its turn error: {outcome:?}");
+    };
+    assert_eq!(
+        error.kind,
+        TurnTerminalCauseKind::LlmFailure,
+        "the failure's kind stays"
+    );
+    assert_eq!(error.retryable, Some(false));
+    let refused_build = meerkat_core::service::SessionProviderAuthFailure {
+        kind: meerkat_core::AuthErrorKind::UserReauthRequired,
+        provider: Provider::OpenAI,
+        realm_id: Some(RealmId::parse(&host.realm).expect("valid test realm")),
+        binding_id: Some(BindingId::parse(LOGIN_BINDING).expect("valid test binding")),
+    };
+    assert_eq!(
+        error.reason,
+        Some(AgentErrorReason::AuthReauthRequired {
+            binding_key: format!("{}/{LOGIN_BINDING}", host.realm),
+            message: refused_build.public_message(),
+        }),
+        "the turn error names the binding as a refused build's public payload does"
+    );
+
+    // The session's events reach the watcher on a task of its own.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reports = loop {
+        let reports = failed_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !reports.is_empty() || tokio::time::Instant::now() >= deadline {
+            break reports;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    eprintln!("LN-RECORD: the failed run's event report: {reports:?}");
+    let [report] = reports.as_slice() else {
+        panic!("the turn's run fails once: {reports:?}");
+    };
+    assert_eq!(report.class, AgentErrorClass::Llm);
+    assert_eq!(
+        report.reason,
+        Some(AgentErrorReason::TurnTerminalCause {
+            outcome: TurnTerminalOutcome::Failed,
+            cause_kind: TurnTerminalCauseKind::LlmFailure,
+        }),
+        "the event names the machine's cause, as for every LLM failure"
+    );
+}
+
+/// The session's binding names another auth profile than the binding's own.
+/// The reason names the binding alone, its realm and its name, as a refused
+/// build's public payload does: neither the profile nor the credential
+/// account the binding signs in with.
+#[tokio::test]
+async fn a_turn_on_a_binding_with_a_profile_names_the_binding_alone() {
+    let stage = Stage::new("new_sign_in_profile").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session_with_profile(LOGIN_PROFILE_OVERRIDE)
+        .await
+        .expect("the session starts on the sign-in with the profile");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+    let (_, live_binding) = host.live_route(&session).await;
+    assert_eq!(
+        live_binding
+            .as_ref()
+            .and_then(|binding| binding.profile.as_ref())
+            .map(ProfileId::as_str),
+        Some(LOGIN_PROFILE_OVERRIDE),
+        "control: the session's binding names the profile: {live_binding:?}"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let turn = host.turn(&session, "a turn after the refusal").await;
+    eprintln!(
+        "LN-RECORD: the profiled session's turn after the sign-in was refused returned: {turn:?}"
+    );
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={}/{LOGIN_BINDING}",
+                host.realm
+            ),
+        }),
+        "the reason names the binding alone: {error}"
+    );
+    let reason = error["reason"].to_string();
+    assert!(
+        !reason.contains(LOGIN_PROFILE_OVERRIDE),
+        "the profile is not named: {reason}"
+    );
+    assert!(
+        !reason.contains(&format!("{}_sign_in", host.realm)),
+        "the credential account is not named: {reason}"
+    );
+}
+
+/// A session with a fallback chain whose own sign-in requires a new one. A
+/// fallback target is chosen only for a failure the loop may retry, and a
+/// refused credential is not one: the fallback policy's trigger list names
+/// an authentication failure, but the turn ends before the policy is asked.
+/// So the backup is not asked and the session stays on the route it had
+/// (two controls, which hold without the change too), and the turn ends on
+/// the session's own binding and names it.
+#[tokio::test]
+async fn a_session_with_a_chain_names_its_own_refused_sign_in_and_does_not_fall_back() {
+    let stage = Stage::new("new_sign_in_chain").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let turn = host.turn(&session, "a turn after the refusal").await;
+    eprintln!("LN-RECORD: the turn of the session with a chain returned: {turn:?}");
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        0,
+        "control: the chain is not consulted for a refused credential"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            LOGIN_MODEL.to_string(),
+            Some(binding(&host.realm, LOGIN_BINDING))
+        ),
+        "control: the session stays on its own route"
+    );
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={}/{LOGIN_BINDING}",
+                host.realm
+            ),
+        }),
+        "the turn names the session's own binding: {error}"
+    );
+}
+
+/// A session that runs on its fallback target fails on that target's
+/// credential. The reason is read for the credential the failing request
+/// ran on and names that binding, never the binding the session started on.
+///
+/// While the first binding's sign-in requires a new one and the target's
+/// credential stands, a key the provider refuses keeps the auth reason.
+/// When the host records, while the target's request is under way, that the
+/// target's credential requires a new sign-in, the reason names the target's
+/// binding. (The record is written by hand here, by the server as it refuses
+/// the key: a static key does not reach that state by itself, a sign-in
+/// whose refresh is refused inside the request does.)
+#[tokio::test]
+async fn a_turn_on_a_fallback_target_names_the_targets_binding_never_the_first_one() {
+    let stage = Stage::new("new_sign_in_target").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            BACKUP_MODEL.to_string(),
+            Some(binding(&host.realm, BACKUP_BINDING))
+        ),
+        "control: the session runs on the API-key binding"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the first binding's lease takes the provider's refusal");
+    let turn = host.turn(&session, REFUSED_KEY_PROMPT).await;
+    eprintln!("LN-RECORD: the target's turn while the first sign-in is refused returned: {turn:?}");
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({"reason_type": "llm_auth_error"}),
+        "control: the target's credential requires no new sign-in, whatever the first \
+         binding's does: {error}"
+    );
+
+    let target_lease = LeaseKey::from_credential_identity(&host.backup_credential);
+    let owner = host.owner.clone();
+    *stage
+        .servers
+        .wire
+        .on_refused_key
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+        // The row reads the lease afterwards: a mark the lease refused
+        // shows there.
+        let _ = owner.mark_reauth_required(&target_lease);
+    }));
+    let sent_before = stage.servers.wire.backup_calls();
+    let turn = host.turn(&session, REFUSED_KEY_PROMPT).await;
+    eprintln!(
+        "LN-RECORD: the target's turn whose credential is refused inside the request \
+         returned: {turn:?}"
+    );
+    host.record_backup_lease("after the refusal inside the request");
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before + 1,
+        "control: the request was sent on the target's credential"
+    );
+    assert_eq!(
+        host.owner
+            .snapshot(&LeaseKey::from_credential_identity(&host.backup_credential))
+            .phase,
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+        "control: the host recorded the refusal while the request was under way"
+    );
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["kind"], "llm_failure",
+        "the failure's kind stays: {error}"
+    );
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{BACKUP_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=anthropic kind=user_reauth_required \
+                 binding={}/{BACKUP_BINDING}",
+                host.realm
+            ),
+        }),
+        "the reason names the binding whose credential failed: {error}"
+    );
+}
+
+/// The turn error of a turn that ended because the credential of `binding`,
+/// served by `provider`, requires a new sign-in: what a request refused for
+/// that cause answers. The detail is the failed request's own text, and no
+/// model is named.
+fn sign_in_required_error(realm: &str, provider: &str, binding: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "llm_failure",
+        "terminal": true,
+        "outcome": "failed",
+        "detail": format!(
+            "Terminal failure: Failed (LlmFailure): LLM failure terminal turn: LLM error \
+             ({provider}): Authentication failed: user reauth required"
+        ),
+        "provider": provider,
+        "retryable": false,
+        "reason": {
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{realm}/{binding}"),
+            "message": format!(
+                "provider authentication failed: provider={provider} kind=user_reauth_required \
+                 binding={realm}/{binding}"
+            ),
+        },
+    })
+}
+
+/// The report of the one failed run of a watched session, once the session's
+/// events have reached the watcher (they arrive on a task of their own).
+async fn the_one_failed_run(
+    failed_runs: &Arc<StdMutex<Vec<AgentErrorReport>>>,
+) -> AgentErrorReport {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reports = loop {
+        let reports = failed_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !reports.is_empty() || tokio::time::Instant::now() >= deadline {
+            break reports;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let [report] = reports.as_slice() else {
+        panic!("the turn's run fails once: {reports:?}");
+    };
+    report.clone()
+}
+
+/// A turn that starts on a fallback target whose credential already requires
+/// a new sign-in sends nothing and answers what a request refused for that
+/// cause answers: the LLM failure whose reason names the target's binding,
+/// the one to sign in to. The failed run's event names the LLM failure's
+/// cause, as for every such failure. (The lease is marked by hand: a static
+/// key does not reach that state by itself.)
+#[tokio::test]
+async fn a_turn_that_starts_on_a_refused_fallback_target_names_the_targets_binding() {
+    let stage = Stage::new("held_target").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+
+    host.owner
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked");
+    host.record_backup_lease("after it was marked");
+    let failed_runs = host.watch_run_failed(&session).await;
+    let sent_before = stage.servers.wire.backup_calls();
+    let refused = host.turn(&session, "a later turn on the target").await;
+    eprintln!("LN-RECORD: the turn that starts on the refused target returned: {refused:?}");
+    let error = failed_turn_error(&refused);
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before,
+        "control: a turn that starts on a refused fallback target sends nothing"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            BACKUP_MODEL.to_string(),
+            Some(binding(&host.realm, BACKUP_BINDING))
+        ),
+        "control: the session stays on its fallback target"
+    );
+    assert_eq!(
+        error,
+        sign_in_required_error(&host.realm, "anthropic", BACKUP_BINDING),
+        "the turn names the target's binding, as a request refused for that cause does"
+    );
+    let report = the_one_failed_run(&failed_runs).await;
+    eprintln!("LN-RECORD: the failed run's event report on the refused target: {report:?}");
+    assert_eq!(
+        (report.class, report.reason),
+        (
+            AgentErrorClass::Llm,
+            Some(AgentErrorReason::TurnTerminalCause {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: TurnTerminalCauseKind::LlmFailure,
+            }),
+        ),
+        "the failed run's event names the LLM failure's cause"
+    );
+}
+
+/// The run of a turn that starts on a refused fallback target counts no
+/// model request. The count is not on any wire: a Rust embedder reads it
+/// from its own agent's counted run. Here the embedder's agent takes the
+/// session as the host stored it, on its fallback target, over a runtime of
+/// its own; the target's lease is marked after the agent is built (a build
+/// on a refused credential is refused before any turn).
+#[tokio::test]
+async fn a_turn_that_starts_on_a_refused_fallback_target_counts_no_model_request() {
+    let stage = Stage::new("held_target_count").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session_id = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session_id, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    let session = host
+        .service
+        .load_authoritative_session(&session_id)
+        .await
+        .expect("load the persisted session")
+        .expect("the session stays durable");
+
+    let runtime = MeerkatMachine::ephemeral();
+    let bindings = runtime
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("session runtime bindings");
+    let factory = AgentFactory::new(stage.temp.path().join("embedder-sessions"))
+        .with_provider_auth_persistence(host.persistence.clone())
+        .builtins(false);
+    let config = host_config(
+        &host.realm,
+        &format!("neighbour_{}_sign_in", stage.label),
+        &stage.servers.login_base,
+        &stage.servers.backup_base,
+    );
+    let mut build = crate::AgentBuildConfig::new(BACKUP_MODEL);
+    build.provider = Some(Provider::Anthropic);
+    build.realm_id = Some(RealmId::parse(&host.realm).expect("valid test realm"));
+    build.auth_binding = Some(binding(&host.realm, BACKUP_BINDING));
+    build.resume_session = Some(session);
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+    build.override_builtins = meerkat_core::ToolCategoryOverride::Disable;
+    build.override_image_generation = meerkat_core::ToolCategoryOverride::Disable;
+    let mut agent = factory
+        .build_agent(build, &config)
+        .await
+        .expect("the embedder's agent on the fallback target");
+    agent.set_runtime_execution_kind(Some(
+        meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+    ));
+
+    runtime
+        .generated_auth_lease_handle()
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked in the embedder's runtime");
+    let sent_before = stage.servers.wire.backup_calls();
+    let failure = match agent
+        .run_counted(meerkat_core::ContentInput::Text(
+            "a turn on the refused target".into(),
+        ))
+        .await
+    {
+        Ok(counted) => panic!(
+            "a turn on a refused fallback target must not answer: {:?}",
+            counted.result.text
+        ),
+        Err(failure) => failure,
+    };
+    eprintln!(
+        "LN-RECORD: the embedder's counted run on the refused target returned: \
+         count={:?} requests={} error={:?}",
+        failure.model_request_count,
+        failure.model_requests.len(),
+        failure.error
+    );
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before,
+        "control: nothing reached the target's server"
+    );
+    assert_eq!(
+        (failure.model_request_count, failure.model_requests.len()),
+        (Some(0), 0),
+        "the run counts no model request"
+    );
+    assert!(
+        matches!(
+            failure.error.as_ref(),
+            meerkat_core::error::AgentError::TerminalFailure {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: TurnTerminalCauseKind::LlmFailure,
+                ..
+            }
+        ),
+        "the run ends as a request refused for a required sign-in does: {:?}",
+        failure.error
+    );
+}
+
+/// The same fact reads alike wherever it is met. A session whose own binding
+/// requires a new sign-in and a session whose fallback target's binding does
+/// answer the same turn error, and the two differ in the binding they name
+/// and its provider, nowhere else: the binding key says where to sign in.
+/// Neither turn sends anything.
+#[tokio::test]
+async fn a_required_sign_in_reads_alike_on_an_own_binding_and_on_a_fallback_target() {
+    let stage = Stage::new("sign_in_pair").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let own = host
+        .create_session(false)
+        .await
+        .expect("the first session starts on the sign-in");
+    let on_target = host
+        .create_session(true)
+        .await
+        .expect("the second session starts on the sign-in with its fallback");
+    assert_eq!(
+        host.turn(&own, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the first session answers on the sign-in"
+    );
+    let (fell_back, events) = host
+        .rate_limited_turn(&on_target, "the second session")
+        .await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the second session's rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the sign-in's lease is marked");
+    host.owner
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked");
+    let login_before = stage.login_requests();
+    let backup_before = stage.servers.wire.backup_calls();
+    let own_turn = host.turn(&own, "a turn on the own binding").await;
+    let target_turn = host.turn(&on_target, "a turn on the fallback target").await;
+    eprintln!("LN-RECORD: the own binding's turn returned: {own_turn:?}");
+    eprintln!("LN-RECORD: the fallback target's turn returned: {target_turn:?}");
+    assert_eq!(
+        (stage.login_requests(), stage.servers.wire.backup_calls()),
+        (login_before, backup_before),
+        "control: neither turn sends anything"
+    );
+    let own_error = failed_turn_error(&own_turn);
+    let target_error = failed_turn_error(&target_turn);
+    assert_eq!(
+        own_error,
+        sign_in_required_error(&host.realm, "openai", LOGIN_BINDING),
+        "control: the own binding's answer"
+    );
+    // The target's answer with its binding and provider replaced by the own
+    // binding's: the binding's name first, since it holds the provider's.
+    let renamed: serde_json::Value = serde_json::from_str(
+        &target_error
+            .to_string()
+            .replace(BACKUP_BINDING, LOGIN_BINDING)
+            .replace("anthropic", "openai"),
+    )
+    .expect("the renamed answer is JSON");
+    assert_eq!(
+        renamed, own_error,
+        "the fallback target's answer differs from the own binding's in the binding and \
+         its provider only: {target_error}"
+    );
+}
+
+/// A turn that was held on the session's fallback target: the kind and the
+/// reason a held fallback target always had.
+#[track_caller]
+fn assert_held_on_the_fallback_target(case: &str, turn: &Turn) {
+    let error = failed_turn_error(turn);
+    assert_eq!(
+        (&error["kind"], &error["reason"]),
+        (
+            &serde_json::json!("fatal_failure"),
+            &serde_json::json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": BACKUP_MODEL,
+                "reason": "auth_unavailable",
+            }),
+        ),
+        "{case}: the turn is held on the fallback target: {error}"
+    );
+}
+
+/// A session on its fallback target is served while a refresh of the
+/// target's credential is pending (due, or under way), as a session on its
+/// own binding is: the request goes on and its own credential resolution
+/// decides. (The lease is moved by hand: a static key does not reach these
+/// states by itself.)
+#[tokio::test]
+async fn a_fallback_target_is_served_while_a_refresh_of_its_credential_is_pending() {
+    let stage = Stage::new("held_pending_refresh").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    let target = LeaseKey::from_credential_identity(&host.backup_credential);
+    let lease = host.owner.as_handle();
+    let sent_before = stage.servers.wire.backup_calls();
+
+    lease
+        .mark_expiring(&target)
+        .expect("the target's refresh is due");
+    let due = host.turn(&session, "a turn while the refresh is due").await;
+    eprintln!("LN-RECORD: the turn while the target's refresh is due returned: {due:?}");
+    host.record_backup_lease("after the turn while the refresh was due");
+    assert_eq!(
+        due,
+        answered(BACKUP_ANSWER),
+        "a session on its fallback target is served while the refresh is due"
+    );
+
+    lease
+        .begin_refresh(&target)
+        .expect("the target's refresh begins");
+    let under_way = host
+        .turn(&session, "a turn while the refresh is under way")
+        .await;
+    eprintln!(
+        "LN-RECORD: the turn while the target's refresh is under way returned: {under_way:?}"
+    );
+    host.record_backup_lease("after the turn while the refresh was under way");
+    assert_eq!(
+        under_way,
+        answered(BACKUP_ANSWER),
+        "a session on its fallback target is served while the refresh is under way"
+    );
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before + 2,
+        "both turns reached the target's server"
+    );
+}
+
+/// A session whose fallback target requires a new sign-in has two ways on:
+/// the sign-in, or an explicit model change. The change takes the session to
+/// the route it names, and it answers there (two controls, which hold
+/// without the change of this row's subject too). The refused turn before
+/// it named the target's binding.
+#[tokio::test]
+async fn an_explicit_model_change_leaves_a_refused_fallback_target() {
+    let stage = Stage::new("held_then_changed").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    host.owner
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked");
+    let refused = host.turn(&session, "a turn on the refused target").await;
+    eprintln!("LN-RECORD: the turn on the refused target returned: {refused:?}");
+
+    host.switch(&session, BACKUP_MODEL, Provider::Anthropic, SECOND_BINDING)
+        .await
+        .expect("the session's model is set explicitly");
+    let turn = host
+        .turn(&session, "a turn after the explicit change")
+        .await;
+    eprintln!("LN-RECORD: the turn after the explicit model change returned: {turn:?}");
+    assert_eq!(
+        turn,
+        answered(BACKUP_ANSWER),
+        "the session answers on the route it was set to"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            BACKUP_MODEL.to_string(),
+            Some(binding(&host.realm, SECOND_BINDING))
+        ),
+        "control: the session left the refused target"
+    );
+    assert_eq!(
+        failed_turn_error(&refused),
+        sign_in_required_error(&host.realm, "anthropic", BACKUP_BINDING),
+        "the refused turn named the target's binding"
+    );
+}
+
+/// Control. The hold is the fallback target's alone: a session whose own
+/// binding is that credential is served while a refresh of it is pending.
+/// (The lease is moved by hand, as above.)
+#[tokio::test]
+async fn a_session_on_its_own_binding_is_served_while_a_refresh_of_its_credential_is_pending() {
+    let stage = Stage::new("own_pending_refresh").await;
+    let host = stage.host();
+    let session = host
+        .create_session_on(Route::Backup, false)
+        .await
+        .expect("the session starts on the API-key binding");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(BACKUP_ANSWER),
+        "control: the session answers on the API-key binding"
+    );
+    let own = LeaseKey::from_credential_identity(&host.backup_credential);
+    let lease = host.owner.as_handle();
+
+    lease.mark_expiring(&own).expect("the refresh is due");
+    assert_eq!(
+        host.turn(&session, "a turn while the refresh is due").await,
+        answered(BACKUP_ANSWER),
+        "a session on its own binding is served while the refresh is due"
+    );
+    lease.begin_refresh(&own).expect("the refresh begins");
+    assert_eq!(
+        host.turn(&session, "a turn while the refresh is under way")
+            .await,
+        answered(BACKUP_ANSWER),
+        "a session on its own binding is served while the refresh is under way"
+    );
+}
+
+/// A fallback target whose binding may not refresh. A turn that starts on
+/// such a target while its credential is due for a refresh is admitted, and
+/// the request's own credential resolution ends it before anything is sent,
+/// exactly as it ends the turn of a session whose own binding that is: an
+/// LLM failure with the unit auth reason and the resolver's words. The
+/// answer names no binding on either session, since no new sign-in is
+/// required. (The lease is moved by hand. The sign-in's auth profile states
+/// that it may not refresh, and its stored record holds no refresh token:
+/// no refresh can start in this row.)
+#[tokio::test]
+async fn a_fallback_target_that_may_not_refresh_ends_the_turn_at_its_request() {
+    let stage = Stage::new("target_may_not_refresh").await;
+    let host = stage.host_whose_sign_in_may_not_refresh();
+    host.sign_in_with(FIRST_SIGN_IN, None).await;
+    let own = host
+        .create_session(false)
+        .await
+        .expect("the first session starts on the sign-in");
+    assert_eq!(
+        host.turn(&own, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the first session answers on the sign-in"
+    );
+    let on_target = host
+        .create_session_on(Route::Backup, true)
+        .await
+        .expect("the second session starts on the API-key binding with its fallback");
+    let (fell_back, events) = host
+        .rate_limited_turn_with(&on_target, "the second session", BACKUP_RATE_LIMITED_PROMPT)
+        .await;
+    assert_eq!(
+        fell_back,
+        answered(LOGIN_ANSWER),
+        "control: the second session's rate-limited turn is answered by its fallback, the \
+         sign-in; its model fallback events: {events:?}"
+    );
+    assert_eq!(
+        host.live_route(&on_target).await,
+        (
+            LOGIN_MODEL.to_string(),
+            Some(binding(&host.realm, LOGIN_BINDING))
+        ),
+        "control: the second session is on its fallback target, the sign-in"
+    );
+
+    host.owner
+        .as_handle()
+        .mark_expiring(&host.lease_key())
+        .expect("the sign-in's refresh is due");
+    host.record_lease("after its refresh became due");
+    let sent_before = stage.login_requests();
+    let own_turn = host.turn(&own, "a turn on the own binding").await;
+    host.record_lease("after the own binding's turn");
+    let target_turn = host.turn(&on_target, "a turn on the fallback target").await;
+    host.record_lease("after the fallback target's turn");
+    eprintln!("LN-RECORD: the own binding's turn returned: {own_turn:?}");
+    eprintln!("LN-RECORD: the fallback target's turn returned: {target_turn:?}");
+    assert_eq!(
+        stage.login_requests(),
+        sent_before,
+        "control: neither turn sends anything"
+    );
+    let own_error = failed_turn_error(&own_turn);
+    let target_error = failed_turn_error(&target_turn);
+    assert_eq!(
+        (&own_error["kind"], &own_error["reason"]),
+        (
+            &serde_json::json!("llm_failure"),
+            &serde_json::json!({"reason_type": "llm_auth_error"}),
+        ),
+        "control: the own binding's turn ends as an LLM failure with the unit auth reason: \
+         {own_error}"
+    );
+    assert!(
+        own_error["detail"].as_str().is_some_and(
+            |detail| detail.ends_with("Authentication failed: credential refresh required")
+        ),
+        "control: its detail is the resolver's words: {own_error}"
+    );
+    assert_eq!(
+        target_error, own_error,
+        "the fallback target's turn answers what the own binding's turn answers"
+    );
+    assert!(
+        !target_error.to_string().contains("binding"),
+        "the answer names no binding: {target_error}"
+    );
+    assert_eq!(
+        host.live_route(&on_target).await,
+        (
+            LOGIN_MODEL.to_string(),
+            Some(binding(&host.realm, LOGIN_BINDING))
+        ),
+        "control: the second session stays on its fallback target"
+    );
+}
+
+/// Control. A new sign-in on the binding heals the session that was
+/// refused: its next turn is answered with the new sign-in, and nothing of
+/// the refusal stays with the session.
+#[tokio::test]
+async fn a_new_sign_in_heals_the_session_whose_turn_was_refused() {
+    let stage = Stage::new("new_sign_in_heals").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(false)
+        .await
+        .expect("the session starts on the sign-in");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let refused = host.turn(&session, "a turn after the refusal").await;
+    assert_eq!(
+        failed_turn_error(&refused)["kind"],
+        "llm_failure",
+        "control: the turn fails on the refused sign-in: {refused:?}"
+    );
+
+    // A later publication than the first sign-in's, to the millisecond.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    host.sign_in(SECOND_SIGN_IN).await;
+    host.record_lease("after the new sign-in");
+    let healed = host.turn(&session, "a turn after the new sign-in").await;
+    eprintln!("LN-RECORD: the same session's turn after a new sign-in returned: {healed:?}");
+    assert_eq!(
+        healed,
+        answered(LOGIN_ANSWER),
+        "the same session answers again on the new sign-in, and a completed turn carries no error"
+    );
+    let last = stage.servers.wire.login_calls().last().cloned();
+    assert_eq!(
+        last.map(|call| call.authorization),
+        Some(format!("Bearer {SECOND_SIGN_IN}")),
+        "the healed turn is sent with the new sign-in's token"
+    );
+}
+
+/// Control. A provider that refuses a key the host still holds as usable is
+/// not a required new sign-in: the turn keeps the auth reason it had, and
+/// the provider's words stay in the detail.
+#[tokio::test]
+async fn a_turn_whose_key_the_provider_refuses_keeps_the_auth_reason() {
+    let stage = Stage::new("refused_key").await;
+    let host = stage.host();
+    let session = host
+        .create_session_on(Route::Backup, false)
+        .await
+        .expect("the session starts on the API-key binding");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(BACKUP_ANSWER),
+        "control: the session answers on the API-key binding"
+    );
+
+    let turn = host.turn(&session, REFUSED_KEY_PROMPT).await;
+    eprintln!("LN-RECORD: the turn whose key the provider refused returned: {turn:?}");
+    host.record_backup_lease("after the provider refused the key");
+    let error = failed_turn_error(&turn);
+    assert_eq!(error["kind"], "llm_failure", "{error}");
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({"reason_type": "llm_auth_error"}),
+        "the machine does not require a new sign-in for this credential: {error}"
+    );
+    assert!(
+        error["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(REFUSED_KEY_WORDS)),
+        "control: the provider's words are the turn's detail: {error}"
     );
 }
 

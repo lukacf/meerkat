@@ -1225,6 +1225,57 @@ mod tests {
         );
     }
 
+    /// The REST schedule host builds a scheduled session in its own realm
+    /// when the create spec names none, and in the named realm when the
+    /// spec names one. Its own realm is the realm its schedule service
+    /// states (`the_schedule_service_stands_in_the_realm_this_host_was_loaded_for`),
+    /// and a spec that names another realm is refused before this build.
+    #[tokio::test]
+    async fn scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none() {
+        let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+        let own = meerkat_core::RealmId::parse("rest-schedule").expect("realm id");
+        for named in [None, Some("rest-schedule")] {
+            let session_id = SessionId::new();
+            let bindings = machine
+                .prepare_bindings(session_id.clone())
+                .await
+                .expect("prepare runtime bindings");
+            let build = scheduled_session_build_config(
+                &SessionMaterializationSpec {
+                    model: "claude-sonnet-4-6".to_string(),
+                    system_prompt: None,
+                    max_tokens: None,
+                    provider: None,
+                    output_schema: None,
+                    structured_output_retries: None,
+                    provider_params: None,
+                    comms_name: None,
+                    peer_meta: None,
+                    labels: Default::default(),
+                    preload_skills: Vec::new(),
+                    additional_instructions: Vec::new(),
+                    realm_id: named.map(str::to_string),
+                    instance_id: None,
+                    backend: None,
+                    config_generation: None,
+                    keep_alive: false,
+                    app_context: None,
+                },
+                meerkat_core::Session::with_id(session_id),
+                bindings,
+                &own,
+                None,
+                "sqlite",
+            )
+            .expect("valid spec");
+            assert_eq!(
+                build.realm_id,
+                Some(own.clone()),
+                "a spec that names {named:?} is built in the host's realm"
+            );
+        }
+    }
+
     #[test]
     fn materialized_preload_skills_leaves_empty_preload_unset() {
         let preload_skills: Vec<SkillKey> = Vec::new();

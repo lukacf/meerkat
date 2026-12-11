@@ -92,6 +92,41 @@ Or `The standalone SDK selection is missing. Unpack a fresh copy.` Forge could
 not read a valid runtime or SDK selection from the extracted package. Verify
 the download again and extract it into a new folder.
 
+### The package and its runtimes do not match
+
+A package [records what it pairs](/forge/reference#version-and-runtimes):
+its Forge release, the Meta release of the setup team, the Meta release that
+agent teams install, and the application runtime. When a start finds another
+pairing than the recorded one, it stops with one line that names both sides.
+Each of these lines ends with what to do.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22. Unpack one complete Forge package into a new folder.
+```
+
+The code in the folder and the package around it are of two releases. The
+same holds for the lines that begin `This package is recorded as Forge`,
+`This Forge 0.3.1 compiles agent teams onto Meta`, `The Meta gateway this
+package carries for applications is of Meta`, `This package's pairing record
+differs from the package in its` and `This package has no pairing record`.
+They arise when one package was unpacked over another, or when files in the
+folder were replaced. Do not repair the folder: extract the downloaded
+package into a new, empty folder and start Forge there. The refusal changes
+nothing in the folder's state folder (`.studio`, or the folder
+`META_FORGE_HOME` names), where the saved setups are.
+
+```text
+This Forge 0.3.1 runs its guide on Meta 0.9.23; its Python environment has meerkat-meta 0.9.22. Run bash start.sh again in this folder. If this line returns, move .venv to another name and run it once more.
+```
+
+The SDKs in `.venv` are not the ones the package carries; the line can also
+name `meerkat-toolkit`, or say that the environment has none. `start.sh`
+installs both from the package at every start, so the line means that this
+installation did not take effect in this `.venv`. Run `bash start.sh` again;
+if the line returns, move `.venv` aside as shown under
+[The existing environment uses the wrong Python](#the-existing-environment-uses-the-wrong-python)
+and start once more.
+
 ### A gateway override is set
 
 ```text
@@ -400,27 +435,72 @@ seconds for the whole start:
 The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.
 ```
 
-A package built by an earlier Forge reports no steps. So does a package
-started from a terminal by its own commands, whatever Forge built it: its
-`start` command does not follow steps, and its limits are these. The
-installed package waits 240 seconds for the application and then says, in
-its own words:
+A package built by an earlier Forge reports no steps.
+
+An application that runs as a background service is started by the service
+support files saved when the service was installed, not by the Forge you
+run now. A service installed by an earlier Forge keeps the one limit, and
+asks its application for no steps, until **Apply support update** under
+**Installation support** replaces those files; see
+[Updates and recovery](/forge/concepts#updates-and-recovery).
+
+A package installed as a background service by its own commands follows the
+same steps, with the same two limits and the same stretch without a silence
+limit. Its service prints each step into its own log and ends a start with
+the sentences above. For an application that reports no step it waits 240
+seconds and then says, in its own words:
 
 ```text
 Native startup did not report readiness before exit or the time limit.
 ```
 
-The package's own `start` command waits 250 seconds for a background
-service and then prints:
+The package's own `start` and `restart` commands look once a second and
+print the step they find while they wait, so of several steps within one
+second they print the last. Until the application is ready `status` shows
+the last one as `startup`. A command without steps waits 250 seconds. Each
+step gives the command 250 seconds more, to at most 1,210 seconds; while the
+agent runtime starts it waits for all of those, as the service does. When
+its wait ends it prints the sentence every `start` had, and the last step if
+there was one:
 
 ```text
-The service has not reported verified native readiness. Its owned unit remains available for status or stop.
+The service has not reported verified native readiness. Its owned unit remains available for status or stop. Its last reported startup step: Starting the agent runtime.
 ```
 
-One start that Forge runs has a shorter limit until a later change: when
-Forge updates an application that runs as a background service, it waits 270
-seconds in all for the new version's start, whatever steps that start
-reports, and then puts the previous version back.
+The service manager starts a service again 30 seconds after a start that
+failed. The command follows the first start that reports a step. Once that
+start has ended without readiness the command waits no longer than a command
+without steps, 250 seconds from when it began, so a service that keeps
+failing does not hold it. The service keeps trying, and `status` shows where
+it is.
+
+A package run in the foreground by `bash start.sh` has no service around it:
+the two limits do not apply to it, and it reports no steps.
+
+When Forge updates an application that runs as a background service, it
+waits 270 seconds for the new version's start and gives the whole update
+1,200 seconds. A start that reports steps suspends both for as long as its
+own two limits allow it, to at most 1,200 seconds (agents whose admission is
+still pending suspend them too, within the same 1,200 seconds). A service
+whose support files were saved by an earlier Forge reports no step to the
+update, so its start has the 270 seconds alone until **Apply support
+update** replaces those files. When the start fails, or the 270 seconds end
+with no step and no readiness, Forge puts the previous version back and the
+update's record holds the reason, for a wait that ended:
+
+```text
+The owned background service did not supply fresh native startup and authenticated Console health in time.
+```
+
+Forge then starts the previous version and waits 270 seconds for it. Steps
+that this start reports suspend its 270 seconds and the update's 1,200 in
+the same way, for up to 1,200 seconds of their own: what the new version's
+start used is not taken from them. Pending admission has no second
+allowance. In both starts together it suspends within the 1,200 seconds it
+shares with the new version's steps. A previous version that reports no
+step has its 270 seconds. The worst case is an update whose two starts
+both report steps for as long as they may: its waits end 3,600 seconds
+after it began, the update's own 1,200 and 1,200 suspended by each start.
 
 Forge can also give the application's gateway a limit of its own, counted
 from the moment the gateway accepts the start: 1,200 seconds under a Forge

@@ -30,19 +30,20 @@ pub struct ModelFallbackClient {
 }
 
 /// The provider-tag knobs a caller explicitly asked for: `params`' tag with
-/// build-derived request defaults (`defaults`: prompt-cache policy, native
-/// tool bodies), web search and structured output cleared. Web search is
-/// judged by tool parity and structured output by schema compilation, so
-/// neither is a tag requirement here. `None` when nothing is left.
+/// the build-derived request defaults of each tag in `defaults`
+/// (prompt-cache policy, native tool bodies), web search and structured
+/// output cleared. Web search is judged by tool parity and structured output
+/// by schema compilation, so neither is a tag requirement here. `None` when
+/// nothing is left.
 fn provider_tag_requirements(
     params: &ProviderParamsOverride,
-    defaults: Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>,
+    defaults: &[Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>],
 ) -> Option<meerkat_core::lifecycle::run_primitive::ProviderTag> {
     use meerkat_core::lifecycle::run_primitive::ProviderTag;
     let mut remaining = params.clone();
     remaining.clear_web_search();
     let mut tag = remaining.provider_tag?;
-    if let Some(defaults) = defaults {
+    for defaults in defaults.iter().flatten() {
         tag.clear_matching_defaults(defaults);
     }
     let has_requirements = match &mut tag {
@@ -77,11 +78,21 @@ fn is_tool_choice_refusal(error: &meerkat_core::error::LlmProviderError) -> bool
 /// request.
 ///
 /// `request.provider_params` is the effective per-request value: explicit
-/// params with the source candidate's build-derived request defaults merged
-/// in, and `target` likewise carries the target's own. Those defaults describe
-/// how each provider lowers a request, not what the caller asked for (the
-/// OpenAI prompt-cache key even names the model), so each side's defaults are
-/// cleared before the provider tags are compared.
+/// params with build-derived request defaults merged in, and `target`
+/// likewise carries the target's own. Those defaults describe how each
+/// provider lowers a request, not what the caller asked for (the OpenAI
+/// prompt-cache key even names the model), so they are cleared before the
+/// provider tags are compared.
+///
+/// The request's defaults are the source candidate's on the failed request,
+/// and the target's own on the request the agent loop rebuilds for the
+/// target and has judged once more before the commit. A field of the request
+/// that equals either is therefore no requirement of the caller: the
+/// source's default is not the caller's, and a default of the target that
+/// the target's request still carries is a value the target sends in any
+/// case. A default the target's own params override is not such a value: a
+/// field of the request that equals it stays a requirement, which the
+/// target does not keep.
 fn preserves_request_requirements(
     request: &ModelFallbackRequest<'_>,
     source_defaults: Option<&meerkat_core::lifecycle::run_primitive::ProviderTag>,
@@ -114,10 +125,22 @@ fn preserves_request_requirements(
     {
         return false;
     }
-    match provider_tag_requirements(source, source_defaults) {
+    // The target's defaults that its request still carries: its defaults
+    // without the ones its own params override (`target` is what it sends,
+    // its params with its defaults merged in).
+    let carried_target_defaults = target_defaults.map(|defaults| {
+        let mut overridden = defaults.clone();
+        if let Some(sent) = target.provider_tag.as_ref() {
+            overridden.clear_matching_defaults(sent);
+        }
+        let mut carried = defaults.clone();
+        carried.clear_matching_defaults(&overridden);
+        carried
+    });
+    match provider_tag_requirements(source, &[source_defaults, carried_target_defaults.as_ref()]) {
         None => true,
         Some(required) => {
-            provider_tag_requirements(target, target_defaults).as_ref() == Some(&required)
+            provider_tag_requirements(target, &[target_defaults]).as_ref() == Some(&required)
         }
     }
 }
@@ -1726,6 +1749,201 @@ mod tests {
             )
             .expect("a same-provider target brings its own cache defaults");
         assert_eq!(switch.new_identity.model, "target");
+    }
+
+    /// The agent loop asks the fallback client twice: with the failed
+    /// request, and before the commit with the request rebuilt for the
+    /// target, whose provider tag then holds the target's own build-derived
+    /// defaults. Those are no requirement of the caller: the second answer
+    /// is the same switch, for a target of the same provider family and for
+    /// a target of another one. A knob that is no default of either
+    /// candidate stays a requirement on the rebuilt request. On the failed
+    /// request, a knob the target's own default already carries is kept by
+    /// the target, and the same knob with another value is not. Where the
+    /// target's own params override that default, the two answers change
+    /// places: the target sends the other value.
+    #[test]
+    fn the_request_rebuilt_for_the_target_is_admitted_with_the_targets_own_defaults() {
+        use meerkat_core::lifecycle::run_primitive::{
+            OpenAiPromptCacheOptions, OpenAiProviderTag, ProviderParamsCarrier, ProviderTag,
+        };
+        use meerkat_core::model_profile::capabilities::{
+            OpenAiPromptCacheMode, OpenAiPromptCacheTtl,
+        };
+        let cache_defaults = |model: &str| {
+            ProviderTag::OpenAi(OpenAiProviderTag {
+                prompt_cache_enabled: Some(true),
+                prompt_cache_key: Some(format!("meerkat:profile:openai:{model}")),
+                prompt_cache_options: Some(OpenAiPromptCacheOptions {
+                    mode: Some(OpenAiPromptCacheMode::Implicit),
+                    ttl: Some(OpenAiPromptCacheTtl::ThirtyMinutes),
+                }),
+                ..Default::default()
+            })
+        };
+        let with_defaults = |mut candidate: ModelFallbackCandidate| {
+            candidate.request_policy.provider_tool_defaults =
+                Some(cache_defaults(&candidate.identity.model));
+            candidate
+        };
+        let plain = |provider: Provider, model: &str| {
+            candidate(provider, model, Some(200_000), Some(4096), Arc::default())
+        };
+        // A request as a candidate's own build sends it: its params with its
+        // build-derived defaults.
+        let effective = |policy: &SessionLlmRequestPolicy| {
+            ProviderParamsCarrier {
+                params: policy.provider_params.clone().unwrap_or_default(),
+                tool_defaults: policy.provider_tool_defaults.clone(),
+            }
+            .effective_params()
+            .expect("defaults of the params' own family merge")
+        };
+        // What the client answers: the switch it names, or the reasons of
+        // the targets it skipped.
+        let answer = |client: &ModelFallbackClient,
+                      failure: &AgentError,
+                      params: &ProviderParamsOverride| {
+            client
+                .prepare_model_fallback(
+                    failure,
+                    &ModelFallbackRequest {
+                        provider_params: Some(params).filter(|params| !params.is_empty()),
+                        ..request(&[])
+                    },
+                )
+                .map(|switch| (switch.previous_identity.model, switch.new_identity.model))
+                .map_err(|skipped| {
+                    skipped
+                        .iter()
+                        .map(|target| target.reason)
+                        .collect::<Vec<_>>()
+                })
+        };
+        let the_switch = Ok(("primary".to_string(), "target".to_string()));
+
+        for (label, primary, target, policy) in [
+            (
+                "a target of the same family",
+                with_defaults(plain(Provider::OpenAI, "primary")),
+                with_defaults(plain(Provider::OpenAI, "target")),
+                ModelFallbackPolicy::default(),
+            ),
+            (
+                "a target of another family",
+                plain(Provider::Anthropic, "primary"),
+                with_defaults(plain(Provider::OpenAI, "target")),
+                cross_provider_policy(),
+            ),
+        ] {
+            let failed = effective(&primary.request_policy);
+            let failure = retryable_error(primary.identity.provider);
+            let client =
+                ModelFallbackClient::new(vec![primary, target], policy, Vec::new(), None).unwrap();
+            let switch = client
+                .prepare_model_fallback(
+                    &failure,
+                    &ModelFallbackRequest {
+                        provider_params: Some(&failed).filter(|params| !params.is_empty()),
+                        ..request(&[])
+                    },
+                )
+                .expect("the failed request is admitted");
+
+            // What the loop builds for the commit: the switch's own params.
+            let rebuilt = effective(&switch.request_policy);
+            assert!(
+                matches!(
+                    &rebuilt.provider_tag,
+                    Some(ProviderTag::OpenAi(tag))
+                        if tag.prompt_cache_key.as_deref()
+                            == Some("meerkat:profile:openai:target")
+                ),
+                "{label}: the rebuilt request carries the target's own defaults"
+            );
+            assert_eq!(
+                answer(&client, &failure, &rebuilt),
+                the_switch,
+                "{label}: the request rebuilt for the target is admitted as the same switch"
+            );
+
+            let mut seeded = rebuilt.clone();
+            if let Some(ProviderTag::OpenAi(tag)) = seeded.provider_tag.as_mut() {
+                tag.seed = Some(7);
+            }
+            assert_eq!(
+                answer(&client, &failure, &seeded),
+                Err(vec![ModelFallbackSkipReason::RequestUnsupported]),
+                "{label}: a knob that is no default of either candidate still skips the target"
+            );
+        }
+
+        let client = ModelFallbackClient::new(
+            vec![
+                plain(Provider::OpenAI, "primary"),
+                with_defaults(plain(Provider::OpenAI, "target")),
+            ],
+            Default::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let failure = retryable_error(Provider::OpenAI);
+        let cache_enabled = |enabled: bool| ProviderParamsOverride {
+            provider_tag: Some(ProviderTag::OpenAi(OpenAiProviderTag {
+                prompt_cache_enabled: Some(enabled),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(true)),
+            the_switch,
+            "a knob of the failed request that the target's own default carries is kept"
+        );
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(false)),
+            Err(vec![ModelFallbackSkipReason::RequestUnsupported]),
+            "the same knob with another value than the target's default skips the target"
+        );
+
+        // A target whose own params override that default sends the other
+        // value. The default is then no value the target's request carries:
+        // a knob of the failed request that equals it is a requirement the
+        // target does not keep, and the value the target sends is one it
+        // keeps, also on the request rebuilt for it.
+        let mut overriding = with_defaults(plain(Provider::OpenAI, "target"));
+        overriding.request_policy.provider_params = Some(cache_enabled(false));
+        let sent = effective(&overriding.request_policy);
+        assert!(
+            matches!(
+                &sent.provider_tag,
+                Some(ProviderTag::OpenAi(tag)) if tag.prompt_cache_enabled == Some(false)
+            ),
+            "the overriding target's request carries its own value, not its default"
+        );
+        let client = ModelFallbackClient::new(
+            vec![plain(Provider::OpenAI, "primary"), overriding],
+            Default::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(true)),
+            Err(vec![ModelFallbackSkipReason::RequestUnsupported]),
+            "a knob that equals a default the target's own params override skips the target"
+        );
+        assert_eq!(
+            answer(&client, &failure, &cache_enabled(false)),
+            the_switch,
+            "a knob with the value the overriding target sends is kept"
+        );
+        assert_eq!(
+            answer(&client, &failure, &sent),
+            the_switch,
+            "the request rebuilt for the overriding target is admitted as the same switch"
+        );
     }
 
     #[test]

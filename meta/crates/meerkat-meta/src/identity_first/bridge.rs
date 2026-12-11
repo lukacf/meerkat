@@ -30,6 +30,21 @@ use super::types::{
     DurableAgentSpec, FencingToken, RoleMigrationDeclaration, SessionSnapshot,
 };
 
+/// The boxed `Send` future an `#[async_trait]` method returns, spelled as
+/// the attribute spells it.
+///
+/// The exported bridge below writes its trait methods out by hand. It names
+/// their return type through this macro and not through a type alias, so
+/// that the signatures rustdoc shows for them stay what they were under the
+/// attribute.
+macro_rules! boxed_send {
+    ($lifetime:lifetime, $output:ty $(,)?) => {
+        ::core::pin::Pin<
+            Box<dyn ::core::future::Future<Output = $output> + ::core::marker::Send + $lifetime>,
+        >
+    };
+}
+
 /// Core's typed "no durable session exists for this id"
 /// (`SessionUnavailableForResume { reason: Absent }`), read as a variant
 /// match. This bridge spawns nothing fresh on it: the resume refuses it
@@ -5882,6 +5897,45 @@ pub trait SessionBridge: Send + Sync {
         None
     }
 
+    /// Whether the runtime of this process holds work for `session_id` now:
+    /// an accepted input that is queued, held or running
+    /// (`MeerkatMachine::session_has_active_inputs`), a run it records as
+    /// current (`MeerkatMachine::current_run`), or an operation in the
+    /// session's registry (`MeerkatMachine::ops_lifecycle_registry`) that is
+    /// not terminal: a wait the session bound for a job, a background
+    /// operation, a member seated under the session (a delegate, a helper,
+    /// a member it spawned). A member whose run has ended and that waits
+    /// holds work: its wait ends with the session's registration. A member
+    /// under whose session another member is seated holds work until that
+    /// member has ended.
+    ///
+    /// One operation is left out although it is not terminal: the session's
+    /// own seat. A member that no other session seated has its seat in its
+    /// own session's registry: an operation of kind `MobMemberChild` whose
+    /// source names the session itself as its child
+    /// (`OperationSource::SessionChild`), `Running` for as long as the
+    /// member is seated. Counted as work, it would make every such member
+    /// hold work for as long as it is seated, and no delivery would ever
+    /// take a threshold off. It is left out only while it is `Running`: a
+    /// seat that is being seated or retired counts as work. Every other
+    /// operation of that kind is a member seated under this session, and
+    /// counts as work while it is not terminal.
+    ///
+    /// `None` when this bridge cannot observe it, or when the session's
+    /// operations cannot be listed.
+    ///
+    /// The answer is the runtime's own record at the moment of the read, and
+    /// work can arrive right after it. A session this process's runtime does
+    /// not host holds no work in it, so the answer says nothing of a member
+    /// another host runs: a caller asks it only of a member whose session
+    /// this process hosts or holds dormant.
+    async fn member_session_holds_work(
+        &self,
+        _session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Spawn a new mob member for a freshly-created identity.
     ///
     /// The caller names no runtime id and no session: MobMachine mints both,
@@ -7260,15 +7314,35 @@ fn unmasked_resume_divergence(
 /// snapshotted into `SpawnMemberSpec::override_profile` with
 /// `auto_compact_threshold` replaced by the floor, which meerkat-mob lowers
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
-/// compaction-threshold authority). The registry is in-memory only, and the
-/// verb clears the entry when it rebuilds the member without the floor. The
-/// floor itself is persisted all the same: Core journals a spawn's override
-/// profile on the seat's `MemberSpawned` row and replays it at a restart, so
-/// a member seated with the floor builds with it until a later seat is made
-/// without it (the verb's restoring rebuild; a reset; a respawn of an
-/// identity the host's roster declares). A crash mid-verb therefore leaves
-/// the member compacting at the floor after the next boot, with no entry
-/// here.
+/// compaction-threshold authority).
+///
+/// The registry is in-memory only. The verb changes an entry, and a
+/// delivery door of the runtime that holds the registry settles an owed
+/// one. The verb clears the entry once the floor is off the member's seat.
+/// It keeps the entry with the removal owed when the call ended without
+/// taking the floor off although it was entitled to, or when a successor
+/// on the same session replaced the member. That removal is asked for by
+/// the member's next delivery that finds it without work, where the
+/// runtime holds this registry
+/// (`IdentityRuntime::try_owed_floor_removal_at_delivery`), and by the
+/// verb's next call for the identity, before anything else. A delivery that
+/// finds it cannot make the removal without retiring the member first, or
+/// cannot read the member's work, leaves it to the verb's next call, and no
+/// later delivery tries it. The verb keeps the entry as it is when the call
+/// ended with no right to rebuild the member (its maintenance turn may still
+/// run): later calls are refused until the process ends. A respawn or a
+/// reset of the identity leaves the entry alone, so an owed removal is still
+/// asked for after either.
+///
+/// The floor itself is persisted all the same: Core journals a spawn's
+/// override profile on the seat's `MemberSpawned` row and replays it at a
+/// restart, so a member seated with the floor builds with it until a later
+/// seat is made without it (the verb's restoring rebuild; the seat or the
+/// retirement it asks for when its first rebuild fails; the removal a later
+/// call or a delivery finishes; a reset; a respawn of an identity the host's
+/// roster declares). A process that ends mid-verb therefore leaves the member
+/// compacting at the floor after the next boot, with no entry here, and
+/// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
 pub struct CompactionFloorRegistry {
     floors: std::sync::Mutex<std::collections::BTreeMap<String, CompactionFloorEntry>>,
@@ -7282,6 +7356,22 @@ struct CompactionFloorEntry {
     floor: std::num::NonZeroU64,
     operation_id: Option<String>,
     apply_to_build: bool,
+    /// The call that seated the floor ended without taking it off again,
+    /// though it was entitled to, or a successor on the same session
+    /// replaced its member: the removal is owed. A delivery that finds the
+    /// member without work asks for it, and the verb's next call for the
+    /// identity asks for it before anything else. An entry that is
+    /// neither armed for a build nor owed belongs to a call still in
+    /// flight, or to one that ended with no right to rebuild the member
+    /// (its turn may still run), and holds the identity until the process
+    /// ends.
+    removal_owed: bool,
+    /// A delivery door found that it cannot take the owed floor off: the
+    /// removal would retire the member before its next seat is made, or
+    /// the member's work cannot be read
+    /// ([`CompactionFloorRegistry::leave_to_the_verb`]). No later delivery
+    /// tries it; the removal stays owed to the verb's next call.
+    left_to_the_verb: bool,
 }
 
 pub(crate) struct CompactionFloorChange<'a> {
@@ -7306,8 +7396,92 @@ impl CompactionFloorRegistry {
                     floor,
                     operation_id: Some(operation_id.to_string()),
                     apply_to_build: true,
+                    removal_owed: false,
+                    left_to_the_verb: false,
                 },
             );
+    }
+
+    /// Record that the call `operation_id` ended with `floor` possibly
+    /// still on `identity`'s seat, and that taking it off is owed: the
+    /// entry is kept, or made, for the verb's next call for the identity
+    /// ([`Self::owed_removal`]). It lowers no floor into a build.
+    pub(crate) fn owe_removal(
+        &self,
+        identity: &AgentIdentity,
+        operation_id: &str,
+        floor: std::num::NonZeroU64,
+    ) {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                identity.to_string(),
+                CompactionFloorEntry {
+                    floor,
+                    operation_id: Some(operation_id.to_string()),
+                    apply_to_build: false,
+                    removal_owed: true,
+                    left_to_the_verb: false,
+                },
+            );
+    }
+
+    /// The floor an earlier call left on `identity`'s seat and whose
+    /// removal is owed ([`Self::owe_removal`]), if any.
+    pub(crate) fn owed_removal(&self, identity: &AgentIdentity) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed)
+            .map(|entry| entry.floor)
+    }
+
+    /// The floor whose removal is owed ([`Self::owed_removal`]) and that a
+    /// delivery door may still try to take off: `None` once a door left
+    /// the removal to the verb ([`Self::leave_to_the_verb`]).
+    pub(crate) fn owed_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Option<std::num::NonZeroU64> {
+        self.floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity.as_str())
+            .filter(|entry| entry.removal_owed && !entry.left_to_the_verb)
+            .map(|entry| entry.floor)
+    }
+
+    /// A delivery door found that it cannot take `identity`'s owed floor
+    /// off: later deliveries do not try again. The removal stays owed, and
+    /// the verb's next call for the identity asks for it. An entry that
+    /// owes none stays as it is.
+    pub(crate) fn leave_to_the_verb(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = floors.get_mut(identity.as_str())
+            && entry.removal_owed
+        {
+            entry.left_to_the_verb = true;
+        }
+    }
+
+    /// The removal `identity`'s entry owed is done: the entry goes. An
+    /// entry that owes none stays.
+    pub(crate) fn settle_owed_removal(&self, identity: &AgentIdentity) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if floors
+            .get(identity.as_str())
+            .is_some_and(|entry| entry.removal_owed)
+        {
+            floors.remove(identity.as_str());
+        }
     }
 
     pub(crate) fn finish_owned_build(&self, identity: &AgentIdentity, operation_id: &str) {
@@ -7376,6 +7550,8 @@ impl CompactionFloorRegistry {
                     floor,
                     operation_id: None,
                     apply_to_build: true,
+                    removal_owed: false,
+                    left_to_the_verb: false,
                 },
             )
             .map(|entry| entry.floor)
@@ -9103,10 +9279,18 @@ impl MobSessionBridge {
         &self,
         declared: &DeclaredIdentity,
     ) -> (meerkat_mob::DeclaredEntry, Option<BridgeError>) {
+        // The labels the declaration names, stated to Core with either
+        // build. They are the declaration's wherever Core seats the
+        // identity's member or leaves it on its seat: a member Core keeps
+        // takes them on its roster entry, with no build composed and no
+        // customizer asked, and a seat Core makes from the composed build
+        // carries them over the build's own.
+        let declared_labels = declared_seat_labels(&declared.spec);
         let facts_only = || {
             meerkat_mob::DeclaredEntry::new(lifecycle_facts_spawn_spec(&declared.spec))
                 .with_build(meerkat_mob::DeclaredBuild::FactsOnly)
                 .with_held_creation(declared.held_creation)
+                .with_declared_labels(declared_labels.clone())
         };
         let DeclaredIdentityBuild::Composed(draft) = &declared.build else {
             return (facts_only(), None);
@@ -9125,7 +9309,8 @@ impl MobSessionBridge {
             Ok(spawn_spec) => (
                 meerkat_mob::DeclaredEntry::new(spawn_spec)
                     .with_build(meerkat_mob::DeclaredBuild::Composed)
-                    .with_held_creation(declared.held_creation),
+                    .with_held_creation(declared.held_creation)
+                    .with_declared_labels(declared_labels.clone()),
                 None,
             ),
             Err(error) => {
@@ -9317,6 +9502,30 @@ fn lifecycle_facts_spawn_spec(spec: &DurableAgentSpec) -> SpawnMemberSpec {
         ));
     }
     spawn_spec
+}
+
+/// The label keys a roster seat is marked with
+/// ([`DraftLabels::RosterMarked`]): the seat's lowering writes them over
+/// whatever a spec or a draft names under them, so no declaration states
+/// them.
+const ROSTER_SEAT_MARK_KEYS: [&str; 2] = ["agent_identity", "profile_name"];
+
+/// The labels `spec` names, as a roster declaration states them to Core
+/// ([`meerkat_mob::DeclaredEntry::with_declared_labels`]) and as every
+/// roster seat's lowering sets them over its draft's ([`lower_build_draft`]):
+/// every label of the spec but the two a roster seat is marked with
+/// ([`ROSTER_SEAT_MARK_KEYS`]). A label key the roster declares is the
+/// declaration's: every seat of the identity's member carries them, over
+/// the value the host's build step gave such a key, and a member Core keeps
+/// or restamps takes them on its roster entry. No build is composed and no
+/// customizer is asked for them, and a key only the host's build step adds
+/// stays as the member's seat carries it.
+fn declared_seat_labels(spec: &DurableAgentSpec) -> BTreeMap<String, String> {
+    spec.labels
+        .iter()
+        .filter(|(key, _)| !ROSTER_SEAT_MARK_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// The seat spec of an identity whose record is its row in the mob's
@@ -9899,9 +10108,11 @@ pub(crate) fn build_spawn_spec(
 /// What a lowered draft does with a seat's labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftLabels {
-    /// The seat takes the draft's labels with a roster spawn's marks (the
-    /// `agent_identity` and `profile_name` labels): the seat of an identity
-    /// whose record is its host's roster.
+    /// The seat takes the draft's labels, the labels its roster entry names
+    /// set over them (a declared key is the declaration's at every seat:
+    /// `SpawnMemberSpec::seat_declared_labels`), and a roster spawn's marks
+    /// (the `agent_identity` and `profile_name` labels): the seat of an
+    /// identity whose record is its host's roster.
     RosterMarked,
     /// The seat takes the draft's labels as they are, with none of a roster
     /// spawn's marks: the seat of an identity whose record is its row. Core
@@ -9931,16 +10142,21 @@ fn lower_build_draft(
     }
     let mut labels = draft.labels.clone();
     if marks == DraftLabels::RosterMarked {
+        let [identity_mark, profile_mark] = ROSTER_SEAT_MARK_KEYS;
         labels.insert(
-            "agent_identity".to_string(),
+            identity_mark.to_string(),
             spec.identity.as_str().to_string(),
         );
-        labels.insert(
-            "profile_name".to_string(),
-            spec.profile.as_str().to_string(),
-        );
+        labels.insert(profile_mark.to_string(), spec.profile.as_str().to_string());
     }
     spawn_spec.labels = Some(labels);
+    if marks == DraftLabels::RosterMarked {
+        // A label key the roster entry names is the declaration's at every
+        // seat, also where the host's build step gave the draft another
+        // value for it: the rule Core's declared apply seats by, through
+        // the same call.
+        spawn_spec.seat_declared_labels(&declared_seat_labels(spec));
+    }
     if !draft.additional_instructions.is_empty() {
         spawn_spec.additional_instructions = Some(draft.additional_instructions.clone());
     }
@@ -10225,6 +10441,58 @@ impl SessionBridge for MobSessionBridge {
         machine
             .current_session_registration_witness(session_id)
             .await
+    }
+
+    async fn member_session_holds_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Option<bool> {
+        let machine = crate::mob_handle_runtime::observed_runtime_adapter(
+            self.session_service.as_ref()?.as_ref(),
+        )?;
+        // The inputs first: an input accepted after this read and started
+        // before the next one is the run the next one reads.
+        if machine.session_has_active_inputs(session_id).await
+            || machine.current_run(session_id).await.is_some()
+        {
+            return Some(true);
+        }
+        // A member whose run has ended can still wait. An operation of its
+        // session that is not terminal counts as work: a wait it bound for
+        // a job and a background operation, which end with the session's
+        // registration, and a member seated under the session (a delegate,
+        // a helper, a member it spawned), until that member has ended.
+        //
+        // One operation is left out although it is not terminal: the
+        // session's own seat. A member that no other session seated has
+        // its seat in its own session's registry: an operation of kind
+        // `MobMemberChild` whose source names this session as its child
+        // (`OperationSource::SessionChild` of `session_id`), `Running` for
+        // as long as the member is seated. Counted as work, it would make
+        // every such member hold work for as long as it is seated, and no
+        // delivery would ever take a threshold off. A member seated under
+        // this session is an operation of the same kind and status, and
+        // its source tells it apart: it names another session, or none.
+        // The own seat counts as work while it is not `Running` (being
+        // seated or retired).
+        //
+        // A session the runtime keeps no operations for has none;
+        // operations that cannot be listed are not taken for none.
+        let Some(operations) = machine.ops_lifecycle_registry(session_id).await else {
+            return Some(false);
+        };
+        let operations =
+            meerkat_core::ops_lifecycle::OpsLifecycleRegistry::list_operations(&*operations)
+                .ok()?;
+        let own_seat_source =
+            meerkat_core::ops_lifecycle::OperationSource::session_child(session_id.clone());
+        Some(operations.iter().any(|operation| {
+            let own_seat = operation.kind
+                == meerkat_core::ops_lifecycle::OperationKind::MobMemberChild
+                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running
+                && operation.operation_source.as_ref() == Some(&own_seat_source);
+            !operation.terminal && !own_seat
+        }))
     }
 
     async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {
@@ -12822,37 +13090,57 @@ impl MobSessionBridge {
 /// through unchanged (a default body here would drop it or silently diverge
 /// from the inner bridge); `public_session_bridge_forwards_every_method`
 /// enforces it.
-#[async_trait]
 impl SessionBridge for super::PublicSessionBridge {
-    async fn raw_member_alias_exists(&self, alias: &str) -> Result<bool, BridgeError> {
-        self.bridge.raw_member_alias_exists(alias).await
+    fn raw_member_alias_exists<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        alias: &'life1 str,
+    ) -> boxed_send!('async_trait, Result<bool, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.raw_member_alias_exists_boxed(alias)
     }
 
-    async fn raw_member_aliases(
-        &self,
-        aliases: &BTreeSet<String>,
-    ) -> Result<BTreeSet<String>, BridgeError> {
-        self.bridge.raw_member_aliases(aliases).await
+    fn raw_member_aliases<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        aliases: &'life1 BTreeSet<String>,
+    ) -> boxed_send!('async_trait, Result<BTreeSet<String>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.raw_member_aliases_boxed(aliases)
     }
 
     fn observe_actor_loop_health(&self, health: Arc<ActorLoopHealth>) {
         self.bridge.observe_actor_loop_health(health);
     }
 
-    async fn reload_member_registration(
-        &self,
-        runtime_id: &AgentRuntimeId,
-    ) -> Result<Option<BridgeMemberReload>, BridgeError> {
-        self.bridge.reload_member_registration(runtime_id).await
+    fn reload_member_registration<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<Option<BridgeMemberReload>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.reload_member_registration_boxed(runtime_id)
     }
 
-    async fn release_member_run_starts_for_published_tools(
-        &self,
-        member_id: &MobAgentIdentity,
-    ) -> Result<(), BridgeError> {
-        self.bridge
-            .release_member_run_starts_for_published_tools(member_id)
-            .await
+    fn release_member_run_starts_for_published_tools<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member_id: &'life1 MobAgentIdentity,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.release_member_run_starts_for_published_tools_boxed(member_id)
     }
 
     fn members_holding_run_starts_for_published_tools(
@@ -12869,132 +13157,220 @@ impl SessionBridge for super::PublicSessionBridge {
             .member_holds_run_starts_for_published_tools(member_id)
     }
 
-    async fn resolve_member_build_preparation(
-        &self,
-        member_id: &MobAgentIdentity,
-    ) -> Result<(), BridgeError> {
-        self.bridge
-            .resolve_member_build_preparation(member_id)
-            .await
+    fn resolve_member_build_preparation<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member_id: &'life1 MobAgentIdentity,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.resolve_member_build_preparation_boxed(member_id)
     }
 
-    async fn member_durability(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Option<super::types::MemberDurability> {
-        self.bridge.member_durability(session_id).await
+    fn member_durability<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Option<super::types::MemberDurability>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_durability_boxed(session_id)
     }
 
-    async fn member_registration(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Option<meerkat_runtime::RuntimeSessionRegistrationWitness> {
-        self.bridge.member_registration(session_id).await
+    fn member_registration<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Option<meerkat_runtime::RuntimeSessionRegistrationWitness>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_registration_boxed(session_id)
     }
 
-    async fn create_session(
-        &self,
-        identity: &AgentIdentity,
-        spec: &DurableAgentSpec,
-        draft: &AgentBuildDraft,
-    ) -> Result<MemberRuntimeBinding, BridgeError> {
-        self.bridge.create_session(identity, spec, draft).await
+    fn member_session_holds_work<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Option<bool>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_session_holds_work_boxed(session_id)
     }
 
-    async fn create_session_held(
-        &self,
-        identity: &AgentIdentity,
-        spec: &DurableAgentSpec,
-        draft: &AgentBuildDraft,
-        pass: &super::held_bootstrap::HeldCreatePass,
-    ) -> Result<MemberRuntimeBinding, BridgeError> {
-        self.bridge
-            .create_session_held(identity, spec, draft, pass)
-            .await
+    fn create_session<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        spec: &'life2 DurableAgentSpec,
+        draft: &'life3 AgentBuildDraft,
+    ) -> boxed_send!('async_trait, Result<MemberRuntimeBinding, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.create_session_boxed(identity, spec, draft)
     }
 
-    async fn seat_dormant_members(
-        &self,
+    fn create_session_held<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        spec: &'life2 DurableAgentSpec,
+        draft: &'life3 AgentBuildDraft,
+        pass: &'life4 super::held_bootstrap::HeldCreatePass,
+    ) -> boxed_send!('async_trait, Result<MemberRuntimeBinding, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.create_session_held_boxed(identity, spec, draft, pass)
+    }
+
+    fn seat_dormant_members<'life0, 'async_trait>(
+        &'life0 self,
         requests: Vec<DormantSeatRequest>,
-    ) -> Result<Vec<(AgentIdentity, DormantSeatResult)>, BridgeError> {
-        self.bridge.seat_dormant_members(requests).await
+    ) -> boxed_send!('async_trait, Result<Vec<(AgentIdentity, DormantSeatResult)>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seat_dormant_members_boxed(requests)
     }
 
-    async fn apply_declared_roster(
-        &self,
+    fn apply_declared_roster<'life0, 'async_trait>(
+        &'life0 self,
         roster: DeclaredRosterRequest,
-    ) -> Result<DeclaredRosterAnswer, BridgeError> {
-        self.bridge.apply_declared_roster(roster).await
+    ) -> boxed_send!('async_trait, Result<DeclaredRosterAnswer, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.apply_declared_roster_boxed(roster)
     }
 
-    async fn preview_declared_roster(
-        &self,
+    fn preview_declared_roster<'life0, 'async_trait>(
+        &'life0 self,
         roster: DeclaredRosterRequest,
-    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
-        self.bridge.preview_declared_roster(roster).await
+    ) -> boxed_send!('async_trait, Result<DeclaredRosterPreviewAnswer, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.preview_declared_roster_boxed(roster)
     }
 
-    async fn stored_session_standing(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<StoredSessionStanding, BridgeError> {
-        self.bridge.stored_session_standing(session_id).await
+    fn stored_session_standing<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<StoredSessionStanding, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.stored_session_standing_boxed(session_id)
     }
 
-    async fn rotate_member(
-        &self,
-        identity: &AgentIdentity,
-        spec: &DurableAgentSpec,
-        draft: &AgentBuildDraft,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge.rotate_member(identity, spec, draft).await
+    fn rotate_member<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        spec: &'life2 DurableAgentSpec,
+        draft: &'life3 AgentBuildDraft,
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.rotate_member_boxed(identity, spec, draft)
     }
 
-    async fn settle_owed_compaction_projections(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<meerkat_session::OwedCompactionSettlement, BridgeError> {
-        self.bridge
-            .settle_owed_compaction_projections(identity)
-            .await
+    fn settle_owed_compaction_projections<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<meerkat_session::OwedCompactionSettlement, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.settle_owed_compaction_projections_boxed(identity)
     }
 
-    async fn release_member(&self, identity: &AgentIdentity) -> Result<(), BridgeError> {
-        self.bridge.release_member(identity).await
+    fn release_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.release_member_boxed(identity)
     }
 
-    async fn capture_queued_member_inputs(
-        &self,
-        identity: &AgentIdentity,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<QueuedMemberInputs, BridgeError> {
-        self.bridge
-            .capture_queued_member_inputs(identity, session_id)
-            .await
+    fn capture_queued_member_inputs<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        session_id: &'life2 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<QueuedMemberInputs, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.capture_queued_member_inputs_boxed(identity, session_id)
     }
 
-    async fn readmit_queued_member_inputs(
-        &self,
-        identity: &AgentIdentity,
-        session_id: &meerkat_core::types::SessionId,
+    fn readmit_queued_member_inputs<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        session_id: &'life2 meerkat_core::types::SessionId,
         inputs: QueuedMemberInputs,
-    ) {
-        self.bridge
-            .readmit_queued_member_inputs(identity, session_id, inputs)
-            .await;
+    ) -> boxed_send!('async_trait, ())
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.readmit_queued_member_inputs_boxed(identity, session_id, inputs)
     }
 
-    async fn resume_session(
-        &self,
-        identity: &AgentIdentity,
-        spec: &DurableAgentSpec,
-        draft: &AgentBuildDraft,
-        session_id: &meerkat_core::types::SessionId,
-        resume_from_role: Option<&meerkat_mob::ProfileName>,
-    ) -> Result<ResumeSessionOutcome, BridgeError> {
-        self.bridge
-            .resume_session(identity, spec, draft, session_id, resume_from_role)
-            .await
+    fn resume_session<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        spec: &'life2 DurableAgentSpec,
+        draft: &'life3 AgentBuildDraft,
+        session_id: &'life4 meerkat_core::types::SessionId,
+        resume_from_role: Option<&'life5 meerkat_mob::ProfileName>,
+    ) -> boxed_send!('async_trait, Result<ResumeSessionOutcome, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        'life5: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.resume_session_boxed(identity, spec, draft, session_id, resume_from_role)
     }
 
     fn declared_role_migration(
@@ -13004,73 +13380,117 @@ impl SessionBridge for super::PublicSessionBridge {
         self.bridge.declared_role_migration(identity)
     }
 
-    async fn live_member(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<MemberRuntimeBinding>, BridgeError> {
-        self.bridge.live_member(identity).await
+    fn live_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<MemberRuntimeBinding>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.live_member_boxed(identity)
     }
 
-    async fn live_member_scope(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<meerkat_mob::MemberDeliveryScope>, BridgeError> {
-        self.bridge.live_member_scope(identity).await
+    fn live_member_scope<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<meerkat_mob::MemberDeliveryScope>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.live_member_scope_boxed(identity)
     }
 
-    async fn ensure_member_live(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<MemberRuntimeBinding>, BridgeError> {
-        self.bridge.ensure_member_live(identity).await
+    fn ensure_member_live<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<MemberRuntimeBinding>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.ensure_member_live_boxed(identity)
     }
 
-    async fn wait_member_lifecycle_settled(
-        &self,
-        identity: &AgentIdentity,
+    fn wait_member_lifecycle_settled<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
         timeout: std::time::Duration,
-    ) -> Result<meerkat_mob::MemberLifecycleSettlement, BridgeError> {
-        self.bridge
-            .wait_member_lifecycle_settled(identity, timeout)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::MemberLifecycleSettlement, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.wait_member_lifecycle_settled_boxed(identity, timeout)
     }
 
-    async fn identity_convergence_status(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<
-        meerkat_mob::identity::IdentityStoredObservation<
-            meerkat_mob::identity::IdentityConvergenceStatus,
+    fn identity_convergence_status<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!(
+        'async_trait,
+        Result<
+            meerkat_mob::identity::IdentityStoredObservation<
+                meerkat_mob::identity::IdentityConvergenceStatus,
+            >,
+            BridgeError,
         >,
-        BridgeError,
-    > {
-        self.bridge.identity_convergence_status(identity).await
+    )
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_convergence_status_boxed(identity)
     }
 
-    async fn identity_intent_present(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<bool>, BridgeError> {
-        self.bridge.identity_intent_present(identity).await
+    fn identity_intent_present<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<bool>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_intent_present_boxed(identity)
     }
 
-    async fn member_binding_history(
-        &self,
-    ) -> Result<meerkat_mob::MemberBindingHistory, BridgeError> {
-        self.bridge.member_binding_history().await
+    fn member_binding_history<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::MemberBindingHistory, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_binding_history_boxed()
     }
 
-    async fn last_member_binding(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<meerkat_mob::MemberBinding>, BridgeError> {
-        self.bridge.last_member_binding(identity).await
+    fn last_member_binding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<meerkat_mob::MemberBinding>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.last_member_binding_boxed(identity)
     }
 
-    async fn member_lifecycle_journal_head(
-        &self,
-    ) -> Result<MemberLifecycleJournalHead, BridgeError> {
-        self.bridge.member_lifecycle_journal_head().await
+    fn member_lifecycle_journal_head<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<MemberLifecycleJournalHead, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_lifecycle_journal_head_boxed()
     }
 
     fn mob_incarnation(&self) -> Option<String> {
@@ -13081,63 +13501,106 @@ impl SessionBridge for super::PublicSessionBridge {
         self.bridge.member_session_service()
     }
 
-    async fn member_lifecycle_journal_page(
-        &self,
+    fn member_lifecycle_journal_page<'life0, 'async_trait>(
+        &'life0 self,
         after: u64,
         limit: usize,
-    ) -> Result<MemberLifecycleJournalPage, BridgeError> {
-        self.bridge
-            .member_lifecycle_journal_page(after, limit)
-            .await
+    ) -> boxed_send!('async_trait, Result<MemberLifecycleJournalPage, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_lifecycle_journal_page_boxed(after, limit)
     }
 
-    async fn member_standing(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<MemberStanding, BridgeError> {
-        self.bridge.member_standing(identity).await
+    fn member_standing<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<MemberStanding, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_standing_boxed(identity)
     }
 
-    async fn identity_entry(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<CoreIdentityEntry, BridgeError> {
-        self.bridge.identity_entry(identity).await
+    fn identity_entry<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<CoreIdentityEntry, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_entry_boxed(identity)
     }
 
-    async fn created_identities(&self) -> Result<Vec<DurableAgentSpec>, BridgeError> {
-        self.bridge.created_identities().await
+    fn created_identities<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<DurableAgentSpec>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.created_identities_boxed()
     }
 
-    async fn created_identity(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<Option<DurableAgentSpec>, BridgeError> {
-        self.bridge.created_identity(identity).await
+    fn created_identity<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<Option<DurableAgentSpec>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.created_identity_boxed(identity)
     }
 
-    async fn created_identities_of(
-        &self,
-        names: &[AgentIdentity],
-    ) -> Result<BTreeMap<AgentIdentity, DurableAgentSpec>, BridgeError> {
-        self.bridge.created_identities_of(names).await
+    fn created_identities_of<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        names: &'life1 [AgentIdentity],
+    ) -> boxed_send!('async_trait, Result<BTreeMap<AgentIdentity, DurableAgentSpec>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.created_identities_of_boxed(names)
     }
 
-    async fn created_identity_names(&self) -> Result<Vec<AgentIdentity>, BridgeError> {
-        self.bridge.created_identity_names().await
+    fn created_identity_names<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<AgentIdentity>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.created_identity_names_boxed()
     }
 
-    async fn seat_created_identities_owed_their_seat(
-        &self,
-    ) -> Result<Vec<AgentIdentity>, BridgeError> {
-        self.bridge.seat_created_identities_owed_their_seat().await
+    fn seat_created_identities_owed_their_seat<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<AgentIdentity>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seat_created_identities_owed_their_seat_boxed()
     }
 
-    async fn owned_peers(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<BTreeSet<AgentIdentity>, BridgeError> {
-        self.bridge.owned_peers(identity).await
+    fn owned_peers<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<BTreeSet<AgentIdentity>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.owned_peers_boxed(identity)
     }
 
     fn holds_identity_entry(&self, member: &MobAgentIdentity) -> bool {
@@ -13153,418 +13616,1450 @@ impl SessionBridge for super::PublicSessionBridge {
         self.bridge.lower_store_owned_seat_build(spec, draft, seat)
     }
 
-    async fn respawn_member_on_own_session(
-        &self,
-        identity: &AgentIdentity,
-        spec: &DurableAgentSpec,
-        composed: Option<&AgentBuildDraft>,
+    fn respawn_member_on_own_session<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+        spec: &'life2 DurableAgentSpec,
+        composed: Option<&'life3 AgentBuildDraft>,
         compaction_floor: Option<Option<std::num::NonZeroU64>>,
-    ) -> Result<(), BridgeError> {
-        self.bridge
-            .respawn_member_on_own_session(identity, spec, composed, compaction_floor)
-            .await
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.respawn_member_on_own_session_boxed(identity, spec, composed, compaction_floor)
     }
 
-    async fn identity_management(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<meerkat_mob::MemberIdentityManagement, BridgeError> {
-        self.bridge.identity_management(identity).await
+    fn identity_management<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::MemberIdentityManagement, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_management_boxed(identity)
     }
 
-    async fn durable_identity_members(
-        &self,
-    ) -> Result<Vec<meerkat_mob::MemberBinding>, BridgeError> {
-        self.bridge.durable_identity_members().await
+    fn durable_identity_members<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<meerkat_mob::MemberBinding>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.durable_identity_members_boxed()
     }
 
-    async fn identity_labelled_members(
-        &self,
-    ) -> Result<Vec<meerkat_mob::AgentIdentity>, BridgeError> {
-        self.bridge.identity_labelled_members().await
+    fn identity_labelled_members<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<meerkat_mob::AgentIdentity>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.identity_labelled_members_boxed()
     }
 
-    async fn durable_session_held(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<bool, BridgeError> {
-        self.bridge.durable_session_held(session_id).await
+    fn durable_session_held<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<bool, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.durable_session_held_boxed(session_id)
     }
 
-    async fn session_outlives_member(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<bool, BridgeError> {
-        self.bridge.session_outlives_member(session_id).await
+    fn session_outlives_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<bool, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.session_outlives_member_boxed(session_id)
     }
 
-    async fn deliver_admitted(
-        &self,
-        runtime_id: &AgentRuntimeId,
+    fn deliver_admitted<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
         delivery: BridgeDelivery,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge.deliver_admitted(runtime_id, delivery).await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_admitted_boxed(runtime_id, delivery)
     }
 
-    async fn deliver_admitted_with_recipient(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        delivery: &BridgeDelivery,
-    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
-        self.bridge
-            .deliver_admitted_with_recipient(runtime_id, delivery)
-            .await
+    fn deliver_admitted_with_recipient<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        delivery: &'life2 BridgeDelivery,
+    ) -> boxed_send!(
+        'async_trait,
+        Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError>,
+    )
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_admitted_with_recipient_boxed(runtime_id, delivery)
     }
 
-    async fn deliver_admitted_with_wake_context(
-        &self,
-        runtime_id: &AgentRuntimeId,
+    fn deliver_admitted_with_wake_context<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
         delivery: BridgeDelivery,
         wake_context: meerkat_core::lifecycle::TurnRequestContext,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge
-            .deliver_admitted_with_wake_context(runtime_id, delivery, wake_context)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_admitted_with_wake_context_boxed(runtime_id, delivery, wake_context)
     }
 
-    async fn deliver_host_human_input(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        expected_session: &meerkat_core::SessionId,
+    fn deliver_host_human_input<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        expected_session: &'life2 meerkat_core::SessionId,
         delivery: BridgeDelivery,
-    ) -> Result<meerkat_core::SessionId, BridgeError> {
-        self.bridge
-            .deliver_host_human_input(runtime_id, expected_session, delivery)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_host_human_input_boxed(runtime_id, expected_session, delivery)
     }
 
-    async fn deliver_host_human_operator_notice(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        expected_session: &meerkat_core::SessionId,
+    fn deliver_host_human_operator_notice<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        expected_session: &'life2 meerkat_core::SessionId,
         delivery: BridgeDelivery,
         mark: meerkat_runtime::OperatorNoticeMark,
-    ) -> Result<meerkat_core::SessionId, BridgeError> {
-        self.bridge
-            .deliver_host_human_operator_notice(runtime_id, expected_session, delivery, mark)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_host_human_operator_notice_boxed(runtime_id, expected_session, delivery, mark)
     }
 
-    async fn deliver_host_human_scheduled_send(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        expected_session: &meerkat_core::SessionId,
+    fn deliver_host_human_scheduled_send<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        expected_session: &'life2 meerkat_core::SessionId,
         delivery: BridgeDelivery,
-    ) -> Result<meerkat_core::SessionId, BridgeError> {
-        self.bridge
-            .deliver_host_human_scheduled_send(runtime_id, expected_session, delivery)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_host_human_scheduled_send_boxed(runtime_id, expected_session, delivery)
     }
 
-    async fn capture_member_delivery_scope(
-        &self,
-        runtime_id: &AgentRuntimeId,
-    ) -> Result<meerkat_mob::MemberDeliveryScope, ScopedDeliveryError> {
-        self.bridge.capture_member_delivery_scope(runtime_id).await
+    fn capture_member_delivery_scope<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::MemberDeliveryScope, ScopedDeliveryError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.capture_member_delivery_scope_boxed(runtime_id)
     }
 
-    async fn submit_at_scope(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        scope: &meerkat_mob::MemberDeliveryScope,
-        content: &meerkat_core::ContentInput,
+    fn submit_at_scope<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        scope: &'life2 meerkat_mob::MemberDeliveryScope,
+        content: &'life3 meerkat_core::ContentInput,
         handling_mode: HandlingMode,
-        delivery_identity: &meerkat_mob::MobDeliveryIdentity,
-    ) -> Result<meerkat_mob::WorkDeliveryReceipt, ScopedDeliveryError> {
-        self.bridge
-            .submit_at_scope(runtime_id, scope, content, handling_mode, delivery_identity)
-            .await
+        delivery_identity: &'life4 meerkat_mob::MobDeliveryIdentity,
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::WorkDeliveryReceipt, ScopedDeliveryError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.submit_at_scope_boxed(runtime_id, scope, content, handling_mode, delivery_identity)
     }
 
-    async fn recover_at_scope(
-        &self,
-        scope: &meerkat_mob::MemberDeliveryScope,
-        delivery_identity: &meerkat_mob::MobDeliveryIdentity,
+    fn recover_at_scope<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        scope: &'life1 meerkat_mob::MemberDeliveryScope,
+        delivery_identity: &'life2 meerkat_mob::MobDeliveryIdentity,
         deadline: std::time::Instant,
-    ) -> Result<meerkat_mob::ScopedWorkRecovery, ScopedDeliveryError> {
-        self.bridge
-            .recover_at_scope(scope, delivery_identity, deadline)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_mob::ScopedWorkRecovery, ScopedDeliveryError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.recover_at_scope_boxed(scope, delivery_identity, deadline)
     }
 
-    async fn retire_at_scope(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        scope: &meerkat_mob::MemberDeliveryScope,
-    ) -> Result<(), ScopedRetireError> {
-        self.bridge.retire_at_scope(runtime_id, scope).await
+    fn retire_at_scope<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        scope: &'life2 meerkat_mob::MemberDeliveryScope,
+    ) -> boxed_send!('async_trait, Result<(), ScopedRetireError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.retire_at_scope_boxed(runtime_id, scope)
     }
 
-    async fn deliver(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge.deliver(runtime_id, content).await
+    fn deliver<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_boxed(runtime_id, content)
     }
 
-    async fn deliver_with_mode(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
+    fn deliver_with_mode<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
         handling_mode: HandlingMode,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge
-            .deliver_with_mode(runtime_id, content, handling_mode)
-            .await
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_with_mode_boxed(runtime_id, content, handling_mode)
     }
 
-    async fn deliver_with_mode_and_context(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
-        injected_context: &[meerkat_core::ContentInput],
+    fn deliver_with_mode_and_context<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
+        injected_context: &'life3 [meerkat_core::ContentInput],
         handling_mode: HandlingMode,
-        interaction_id: Option<&str>,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge
-            .deliver_with_mode_and_context(
-                runtime_id,
-                content,
-                injected_context,
-                handling_mode,
-                interaction_id,
-            )
-            .await
+        interaction_id: Option<&'life4 str>,
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_with_mode_and_context_boxed(
+            runtime_id,
+            content,
+            injected_context,
+            handling_mode,
+            interaction_id,
+        )
     }
 
-    async fn deliver_awaiting_commit_with_mode_context_and_system_prompt(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
-        system_prompt: Option<&str>,
-        injected_context: &[meerkat_core::ContentInput],
+    fn deliver_awaiting_commit_with_mode_context_and_system_prompt<
+        'life0,
+        'life1,
+        'life2,
+        'life3,
+        'life4,
+        'life5,
+        'async_trait,
+    >(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
+        system_prompt: Option<&'life3 str>,
+        injected_context: &'life4 [meerkat_core::ContentInput],
         handling_mode: HandlingMode,
-        interaction_id: Option<&str>,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge
-            .deliver_awaiting_commit_with_mode_context_and_system_prompt(
-                runtime_id,
-                content,
-                system_prompt,
-                injected_context,
-                handling_mode,
-                interaction_id,
-            )
-            .await
+        interaction_id: Option<&'life5 str>,
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        'life5: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_awaiting_commit_with_mode_context_and_system_prompt_boxed(
+            runtime_id,
+            content,
+            system_prompt,
+            injected_context,
+            handling_mode,
+            interaction_id,
+        )
     }
 
-    async fn begin_awaiting_commit(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
-        system_prompt: Option<&str>,
-        injected_context: &[meerkat_core::ContentInput],
+    fn begin_awaiting_commit<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
+        system_prompt: Option<&'life3 str>,
+        injected_context: &'life4 [meerkat_core::ContentInput],
         handling_mode: HandlingMode,
-        interaction_id: Option<&str>,
-    ) -> Result<BridgeTurnReceipt, BridgeAdmissionError> {
-        self.bridge
-            .begin_awaiting_commit(
-                runtime_id,
-                content,
-                system_prompt,
-                injected_context,
-                handling_mode,
-                interaction_id,
-            )
-            .await
+        interaction_id: Option<&'life5 str>,
+    ) -> boxed_send!('async_trait, Result<BridgeTurnReceipt, BridgeAdmissionError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        'life5: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.begin_awaiting_commit_boxed(
+            runtime_id,
+            content,
+            system_prompt,
+            injected_context,
+            handling_mode,
+            interaction_id,
+        )
     }
 
     fn tracks_turn_output(&self) -> bool {
         self.bridge.tracks_turn_output()
     }
 
-    async fn begin_delivery_with_output(
-        &self,
-        runtime_id: &AgentRuntimeId,
+    fn begin_delivery_with_output<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
         delivery: BridgeDelivery,
-    ) -> Result<BridgeTurnReceipt, BridgeAdmissionError> {
-        self.bridge
-            .begin_delivery_with_output(runtime_id, delivery)
-            .await
+    ) -> boxed_send!('async_trait, Result<BridgeTurnReceipt, BridgeAdmissionError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.begin_delivery_with_output_boxed(runtime_id, delivery)
     }
 
-    async fn begin_governed_delivery(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        session_id: &meerkat_core::types::SessionId,
+    fn begin_governed_delivery<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        session_id: &'life2 meerkat_core::types::SessionId,
         input: meerkat_runtime::Input,
         custody: GovernedDeliveryCustody,
-    ) -> Result<GovernedDelivery, BridgeAdmissionError> {
-        self.bridge
-            .begin_governed_delivery(runtime_id, session_id, input, custody)
-            .await
+    ) -> boxed_send!('async_trait, Result<GovernedDelivery, BridgeAdmissionError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.begin_governed_delivery_boxed(runtime_id, session_id, input, custody)
     }
 
-    async fn begin_internal_governed_delivery(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        session_id: &meerkat_core::types::SessionId,
+    fn begin_internal_governed_delivery<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        session_id: &'life2 meerkat_core::types::SessionId,
         input: meerkat_runtime::Input,
         custody: GovernedDeliveryCustody,
-    ) -> Result<GovernedDelivery, BridgeAdmissionError> {
-        self.bridge
-            .begin_internal_governed_delivery(runtime_id, session_id, input, custody)
-            .await
+    ) -> boxed_send!('async_trait, Result<GovernedDelivery, BridgeAdmissionError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.begin_internal_governed_delivery_boxed(runtime_id, session_id, input, custody)
     }
 
-    async fn wake_for_governed_input(
-        &self,
-        identity: &AgentIdentity,
-    ) -> Result<(), BridgeAdmissionError> {
-        self.bridge.wake_for_governed_input(identity).await
+    fn wake_for_governed_input<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 AgentIdentity,
+    ) -> boxed_send!('async_trait, Result<(), BridgeAdmissionError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.wake_for_governed_input_boxed(identity)
     }
 
-    async fn governed_controller(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<meerkat_core::ControllerModelClient, BridgeAdmissionError> {
-        self.bridge
-            .governed_controller(runtime_id, session_id)
-            .await
+    fn governed_controller<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        session_id: &'life2 meerkat_core::types::SessionId,
+    ) -> boxed_send!(
+        'async_trait,
+        Result<meerkat_core::ControllerModelClient, BridgeAdmissionError>
+    )
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.governed_controller_boxed(runtime_id, session_id)
     }
 
-    async fn attach_live_mcp_server(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
+    fn attach_live_mcp_server<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
         attachment: meerkat_core::mcp_attachment::LiveMcpAttachment,
-    ) -> Result<
-        meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
-        meerkat_core::mcp_attachment::LiveMcpAttachError,
-    > {
-        self.bridge
-            .attach_live_mcp_server(session_id, attachment)
-            .await
+    ) -> boxed_send!(
+        'async_trait,
+        Result<
+            meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
+            meerkat_core::mcp_attachment::LiveMcpAttachError,
+        >,
+    )
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.attach_live_mcp_server_boxed(session_id, attachment)
     }
 
-    async fn deliver_with_mode_context_and_system_prompt(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        content: &meerkat_core::ContentInput,
-        system_prompt: Option<&str>,
-        injected_context: &[meerkat_core::ContentInput],
+    fn deliver_with_mode_context_and_system_prompt<
+        'life0,
+        'life1,
+        'life2,
+        'life3,
+        'life4,
+        'life5,
+        'async_trait,
+    >(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        content: &'life2 meerkat_core::ContentInput,
+        system_prompt: Option<&'life3 str>,
+        injected_context: &'life4 [meerkat_core::ContentInput],
         handling_mode: HandlingMode,
-        interaction_id: Option<&str>,
-    ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        self.bridge
-            .deliver_with_mode_context_and_system_prompt(
-                runtime_id,
-                content,
-                system_prompt,
-                injected_context,
-                handling_mode,
-                interaction_id,
-            )
-            .await
+        interaction_id: Option<&'life5 str>,
+    ) -> boxed_send!('async_trait, Result<meerkat_core::types::SessionId, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        'life5: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_with_mode_context_and_system_prompt_boxed(
+            runtime_id,
+            content,
+            system_prompt,
+            injected_context,
+            handling_mode,
+            interaction_id,
+        )
     }
 
-    async fn checkpoint_session(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<SessionSnapshot, BridgeError> {
-        self.bridge.checkpoint_session(runtime_id, session_id).await
+    fn checkpoint_session<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        session_id: &'life2 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<SessionSnapshot, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.checkpoint_session_boxed(runtime_id, session_id)
     }
 
-    async fn retire_member(&self, runtime_id: &AgentRuntimeId) -> Result<(), BridgeError> {
-        self.bridge.retire_member(runtime_id).await
+    fn retire_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.retire_member_boxed(runtime_id)
     }
 
-    async fn retire_reset_superseded_member(
-        &self,
-        runtime_id: &AgentRuntimeId,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<(), BridgeError> {
-        self.bridge
-            .retire_reset_superseded_member(runtime_id, session_id)
-            .await
+    fn retire_reset_superseded_member<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+        session_id: &'life2 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.retire_reset_superseded_member_boxed(runtime_id, session_id)
     }
 
-    async fn wire_peer(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) -> Result<(), BridgeError> {
-        self.bridge.wire_peer(a, b).await
+    fn wire_peer<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        a: &'life1 AgentRuntimeId,
+        b: &'life2 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.wire_peer_boxed(a, b)
     }
 
-    async fn wire_peers_batch(
-        &self,
-        edges: &[(AgentRuntimeId, AgentRuntimeId)],
-    ) -> Result<(), BridgeError> {
-        self.bridge.wire_peers_batch(edges).await
+    fn wire_peers_batch<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        edges: &'life1 [(AgentRuntimeId, AgentRuntimeId)],
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.wire_peers_batch_boxed(edges)
     }
 
-    async fn current_member_wires(
-        &self,
-    ) -> Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError> {
-        self.bridge.current_member_wires().await
+    fn current_member_wires<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.current_member_wires_boxed()
     }
 
-    async fn current_member_wires_any_half(
-        &self,
-    ) -> Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError> {
-        self.bridge.current_member_wires_any_half().await
+    fn current_member_wires_any_half<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.current_member_wires_any_half_boxed()
     }
 
-    async fn unwire_peer(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) -> Result<(), BridgeError> {
-        self.bridge.unwire_peer(a, b).await
+    fn unwire_peer<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        a: &'life1 AgentRuntimeId,
+        b: &'life2 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.unwire_peer_boxed(a, b)
     }
 
-    async fn inspect_member(
-        &self,
-        runtime_id: &AgentRuntimeId,
-    ) -> Result<MemberInspection, BridgeError> {
-        self.bridge.inspect_member(runtime_id).await
+    fn inspect_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        runtime_id: &'life1 AgentRuntimeId,
+    ) -> boxed_send!('async_trait, Result<MemberInspection, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inspect_member_boxed(runtime_id)
     }
 
-    async fn register_session_runtime_state(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-        identity: &AgentIdentity,
+    fn register_session_runtime_state<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+        identity: &'life2 AgentIdentity,
         generation: ContinuityGeneration,
         checkpoint_version: CheckpointVersion,
         fencing_token: FencingToken,
-    ) -> Result<CheckpointVersion, BridgeError> {
-        self.bridge
-            .register_session_runtime_state(
-                session_id,
-                identity,
-                generation,
-                checkpoint_version,
-                fencing_token,
-            )
-            .await
+    ) -> boxed_send!('async_trait, Result<CheckpointVersion, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.register_session_runtime_state_boxed(
+            session_id,
+            identity,
+            generation,
+            checkpoint_version,
+            fencing_token,
+        )
     }
 
-    async fn suspend_session_runtime_state(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<(), BridgeError> {
-        self.bridge.suspend_session_runtime_state(session_id).await
+    fn suspend_session_runtime_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.suspend_session_runtime_state_boxed(session_id)
     }
 
-    async fn unregister_session_runtime_state(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<(), BridgeError> {
-        self.bridge
-            .unregister_session_runtime_state(session_id)
-            .await
+    fn unregister_session_runtime_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<(), BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.unregister_session_runtime_state_boxed(session_id)
     }
 
-    async fn recover_committed_boundary(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<CommittedBoundaryRepair, BridgeError> {
-        self.bridge.recover_committed_boundary(session_id).await
+    fn recover_committed_boundary<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> boxed_send!('async_trait, Result<CommittedBoundaryRepair, BridgeError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.recover_committed_boundary_boxed(session_id)
+    }
+}
+
+// The bodies of `super::PublicSessionBridge`'s session bridge methods.
+//
+// The impl above carries no `#[async_trait]`: each of its async methods is
+// the attribute's expansion written out, and hands its body on to the
+// method of the same name here. A body is boxed in a method without
+// lifetime bounds, so the proof that its future is `Send` is made once for
+// the crate; under the bounds of the trait's method the compiler makes it
+// again for every method. A method added to that impl as an `async fn`
+// does not compile: write it in the same two parts.
+impl super::PublicSessionBridge {
+    fn raw_member_alias_exists_boxed<'a>(
+        &'a self,
+        alias: &'a str,
+    ) -> boxed_send!('a, Result<bool, BridgeError>) {
+        Box::pin(async move { self.bridge.raw_member_alias_exists(alias).await })
+    }
+
+    fn raw_member_aliases_boxed<'a>(
+        &'a self,
+        aliases: &'a BTreeSet<String>,
+    ) -> boxed_send!('a, Result<BTreeSet<String>, BridgeError>) {
+        Box::pin(async move { self.bridge.raw_member_aliases(aliases).await })
+    }
+
+    fn reload_member_registration_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<Option<BridgeMemberReload>, BridgeError>) {
+        Box::pin(async move { self.bridge.reload_member_registration(runtime_id).await })
+    }
+
+    fn release_member_run_starts_for_published_tools_boxed<'a>(
+        &'a self,
+        member_id: &'a MobAgentIdentity,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .release_member_run_starts_for_published_tools(member_id)
+                .await
+        })
+    }
+
+    fn resolve_member_build_preparation_boxed<'a>(
+        &'a self,
+        member_id: &'a MobAgentIdentity,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .resolve_member_build_preparation(member_id)
+                .await
+        })
+    }
+
+    fn member_durability_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Option<super::types::MemberDurability>) {
+        Box::pin(async move { self.bridge.member_durability(session_id).await })
+    }
+
+    fn member_registration_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Option<meerkat_runtime::RuntimeSessionRegistrationWitness>) {
+        Box::pin(async move { self.bridge.member_registration(session_id).await })
+    }
+
+    fn member_session_holds_work_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Option<bool>) {
+        Box::pin(async move { self.bridge.member_session_holds_work(session_id).await })
+    }
+
+    fn create_session_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        spec: &'a DurableAgentSpec,
+        draft: &'a AgentBuildDraft,
+    ) -> boxed_send!('a, Result<MemberRuntimeBinding, BridgeError>) {
+        Box::pin(async move { self.bridge.create_session(identity, spec, draft).await })
+    }
+
+    fn create_session_held_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        spec: &'a DurableAgentSpec,
+        draft: &'a AgentBuildDraft,
+        pass: &'a super::held_bootstrap::HeldCreatePass,
+    ) -> boxed_send!('a, Result<MemberRuntimeBinding, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .create_session_held(identity, spec, draft, pass)
+                .await
+        })
+    }
+
+    fn seat_dormant_members_boxed<'a>(
+        &'a self,
+        requests: Vec<DormantSeatRequest>,
+    ) -> boxed_send!('a, Result<Vec<(AgentIdentity, DormantSeatResult)>, BridgeError>) {
+        Box::pin(async move { self.bridge.seat_dormant_members(requests).await })
+    }
+
+    fn apply_declared_roster_boxed<'a>(
+        &'a self,
+        roster: DeclaredRosterRequest,
+    ) -> boxed_send!('a, Result<DeclaredRosterAnswer, BridgeError>) {
+        Box::pin(async move { self.bridge.apply_declared_roster(roster).await })
+    }
+
+    fn preview_declared_roster_boxed<'a>(
+        &'a self,
+        roster: DeclaredRosterRequest,
+    ) -> boxed_send!('a, Result<DeclaredRosterPreviewAnswer, BridgeError>) {
+        Box::pin(async move { self.bridge.preview_declared_roster(roster).await })
+    }
+
+    fn stored_session_standing_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<StoredSessionStanding, BridgeError>) {
+        Box::pin(async move { self.bridge.stored_session_standing(session_id).await })
+    }
+
+    fn rotate_member_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        spec: &'a DurableAgentSpec,
+        draft: &'a AgentBuildDraft,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move { self.bridge.rotate_member(identity, spec, draft).await })
+    }
+
+    fn settle_owed_compaction_projections_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<meerkat_session::OwedCompactionSettlement, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .settle_owed_compaction_projections(identity)
+                .await
+        })
+    }
+
+    fn release_member_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.release_member(identity).await })
+    }
+
+    fn capture_queued_member_inputs_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<QueuedMemberInputs, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .capture_queued_member_inputs(identity, session_id)
+                .await
+        })
+    }
+
+    fn readmit_queued_member_inputs_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        session_id: &'a meerkat_core::types::SessionId,
+        inputs: QueuedMemberInputs,
+    ) -> boxed_send!('a, ()) {
+        Box::pin(async move {
+            self.bridge
+                .readmit_queued_member_inputs(identity, session_id, inputs)
+                .await;
+        })
+    }
+
+    fn resume_session_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        spec: &'a DurableAgentSpec,
+        draft: &'a AgentBuildDraft,
+        session_id: &'a meerkat_core::types::SessionId,
+        resume_from_role: Option<&'a meerkat_mob::ProfileName>,
+    ) -> boxed_send!('a, Result<ResumeSessionOutcome, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .resume_session(identity, spec, draft, session_id, resume_from_role)
+                .await
+        })
+    }
+
+    fn live_member_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<MemberRuntimeBinding>, BridgeError>) {
+        Box::pin(async move { self.bridge.live_member(identity).await })
+    }
+
+    fn live_member_scope_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<meerkat_mob::MemberDeliveryScope>, BridgeError>) {
+        Box::pin(async move { self.bridge.live_member_scope(identity).await })
+    }
+
+    fn ensure_member_live_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<MemberRuntimeBinding>, BridgeError>) {
+        Box::pin(async move { self.bridge.ensure_member_live(identity).await })
+    }
+
+    fn wait_member_lifecycle_settled_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        timeout: std::time::Duration,
+    ) -> boxed_send!('a, Result<meerkat_mob::MemberLifecycleSettlement, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .wait_member_lifecycle_settled(identity, timeout)
+                .await
+        })
+    }
+
+    fn identity_convergence_status_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!(
+        'a,
+        Result<
+            meerkat_mob::identity::IdentityStoredObservation<
+                meerkat_mob::identity::IdentityConvergenceStatus,
+            >,
+            BridgeError,
+        >,
+    ) {
+        Box::pin(async move { self.bridge.identity_convergence_status(identity).await })
+    }
+
+    fn identity_intent_present_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<bool>, BridgeError>) {
+        Box::pin(async move { self.bridge.identity_intent_present(identity).await })
+    }
+
+    fn member_binding_history_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<meerkat_mob::MemberBindingHistory, BridgeError>) {
+        Box::pin(async move { self.bridge.member_binding_history().await })
+    }
+
+    fn last_member_binding_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<meerkat_mob::MemberBinding>, BridgeError>) {
+        Box::pin(async move { self.bridge.last_member_binding(identity).await })
+    }
+
+    fn member_lifecycle_journal_head_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<MemberLifecycleJournalHead, BridgeError>) {
+        Box::pin(async move { self.bridge.member_lifecycle_journal_head().await })
+    }
+
+    fn member_lifecycle_journal_page_boxed<'a>(
+        &'a self,
+        after: u64,
+        limit: usize,
+    ) -> boxed_send!('a, Result<MemberLifecycleJournalPage, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .member_lifecycle_journal_page(after, limit)
+                .await
+        })
+    }
+
+    fn member_standing_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<MemberStanding, BridgeError>) {
+        Box::pin(async move { self.bridge.member_standing(identity).await })
+    }
+
+    fn identity_entry_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<CoreIdentityEntry, BridgeError>) {
+        Box::pin(async move { self.bridge.identity_entry(identity).await })
+    }
+
+    fn created_identities_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<DurableAgentSpec>, BridgeError>) {
+        Box::pin(async move { self.bridge.created_identities().await })
+    }
+
+    fn created_identity_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<Option<DurableAgentSpec>, BridgeError>) {
+        Box::pin(async move { self.bridge.created_identity(identity).await })
+    }
+
+    fn created_identities_of_boxed<'a>(
+        &'a self,
+        names: &'a [AgentIdentity],
+    ) -> boxed_send!('a, Result<BTreeMap<AgentIdentity, DurableAgentSpec>, BridgeError>) {
+        Box::pin(async move { self.bridge.created_identities_of(names).await })
+    }
+
+    fn created_identity_names_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<AgentIdentity>, BridgeError>) {
+        Box::pin(async move { self.bridge.created_identity_names().await })
+    }
+
+    fn seat_created_identities_owed_their_seat_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<AgentIdentity>, BridgeError>) {
+        Box::pin(async move { self.bridge.seat_created_identities_owed_their_seat().await })
+    }
+
+    fn owned_peers_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<BTreeSet<AgentIdentity>, BridgeError>) {
+        Box::pin(async move { self.bridge.owned_peers(identity).await })
+    }
+
+    // Takes the nested option the trait's method takes.
+    #[allow(clippy::option_option)]
+    fn respawn_member_on_own_session_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+        spec: &'a DurableAgentSpec,
+        composed: Option<&'a AgentBuildDraft>,
+        compaction_floor: Option<Option<std::num::NonZeroU64>>,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .respawn_member_on_own_session(identity, spec, composed, compaction_floor)
+                .await
+        })
+    }
+
+    fn identity_management_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<meerkat_mob::MemberIdentityManagement, BridgeError>) {
+        Box::pin(async move { self.bridge.identity_management(identity).await })
+    }
+
+    fn durable_identity_members_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<meerkat_mob::MemberBinding>, BridgeError>) {
+        Box::pin(async move { self.bridge.durable_identity_members().await })
+    }
+
+    fn identity_labelled_members_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<meerkat_mob::AgentIdentity>, BridgeError>) {
+        Box::pin(async move { self.bridge.identity_labelled_members().await })
+    }
+
+    fn durable_session_held_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<bool, BridgeError>) {
+        Box::pin(async move { self.bridge.durable_session_held(session_id).await })
+    }
+
+    fn session_outlives_member_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<bool, BridgeError>) {
+        Box::pin(async move { self.bridge.session_outlives_member(session_id).await })
+    }
+
+    fn deliver_admitted_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        delivery: BridgeDelivery,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move { self.bridge.deliver_admitted(runtime_id, delivery).await })
+    }
+
+    fn deliver_admitted_with_recipient_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        delivery: &'a BridgeDelivery,
+    ) -> boxed_send!('a, Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError>)
+    {
+        Box::pin(async move {
+            self.bridge
+                .deliver_admitted_with_recipient(runtime_id, delivery)
+                .await
+        })
+    }
+
+    fn deliver_admitted_with_wake_context_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        delivery: BridgeDelivery,
+        wake_context: meerkat_core::lifecycle::TurnRequestContext,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_admitted_with_wake_context(runtime_id, delivery, wake_context)
+                .await
+        })
+    }
+
+    fn deliver_host_human_input_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        expected_session: &'a meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> boxed_send!('a, Result<meerkat_core::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_host_human_input(runtime_id, expected_session, delivery)
+                .await
+        })
+    }
+
+    fn deliver_host_human_operator_notice_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        expected_session: &'a meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> boxed_send!('a, Result<meerkat_core::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_host_human_operator_notice(runtime_id, expected_session, delivery, mark)
+                .await
+        })
+    }
+
+    fn deliver_host_human_scheduled_send_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        expected_session: &'a meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> boxed_send!('a, Result<meerkat_core::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_host_human_scheduled_send(runtime_id, expected_session, delivery)
+                .await
+        })
+    }
+
+    fn capture_member_delivery_scope_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<meerkat_mob::MemberDeliveryScope, ScopedDeliveryError>) {
+        Box::pin(async move { self.bridge.capture_member_delivery_scope(runtime_id).await })
+    }
+
+    fn submit_at_scope_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        scope: &'a meerkat_mob::MemberDeliveryScope,
+        content: &'a meerkat_core::ContentInput,
+        handling_mode: HandlingMode,
+        delivery_identity: &'a meerkat_mob::MobDeliveryIdentity,
+    ) -> boxed_send!('a, Result<meerkat_mob::WorkDeliveryReceipt, ScopedDeliveryError>) {
+        Box::pin(async move {
+            self.bridge
+                .submit_at_scope(runtime_id, scope, content, handling_mode, delivery_identity)
+                .await
+        })
+    }
+
+    fn recover_at_scope_boxed<'a>(
+        &'a self,
+        scope: &'a meerkat_mob::MemberDeliveryScope,
+        delivery_identity: &'a meerkat_mob::MobDeliveryIdentity,
+        deadline: std::time::Instant,
+    ) -> boxed_send!('a, Result<meerkat_mob::ScopedWorkRecovery, ScopedDeliveryError>) {
+        Box::pin(async move {
+            self.bridge
+                .recover_at_scope(scope, delivery_identity, deadline)
+                .await
+        })
+    }
+
+    fn retire_at_scope_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        scope: &'a meerkat_mob::MemberDeliveryScope,
+    ) -> boxed_send!('a, Result<(), ScopedRetireError>) {
+        Box::pin(async move { self.bridge.retire_at_scope(runtime_id, scope).await })
+    }
+
+    fn deliver_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move { self.bridge.deliver(runtime_id, content).await })
+    }
+
+    fn deliver_with_mode_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+        handling_mode: HandlingMode,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_with_mode(runtime_id, content, handling_mode)
+                .await
+        })
+    }
+
+    fn deliver_with_mode_and_context_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+        injected_context: &'a [meerkat_core::ContentInput],
+        handling_mode: HandlingMode,
+        interaction_id: Option<&'a str>,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_with_mode_and_context(
+                    runtime_id,
+                    content,
+                    injected_context,
+                    handling_mode,
+                    interaction_id,
+                )
+                .await
+        })
+    }
+
+    fn deliver_awaiting_commit_with_mode_context_and_system_prompt_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+        system_prompt: Option<&'a str>,
+        injected_context: &'a [meerkat_core::ContentInput],
+        handling_mode: HandlingMode,
+        interaction_id: Option<&'a str>,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_awaiting_commit_with_mode_context_and_system_prompt(
+                    runtime_id,
+                    content,
+                    system_prompt,
+                    injected_context,
+                    handling_mode,
+                    interaction_id,
+                )
+                .await
+        })
+    }
+
+    fn begin_awaiting_commit_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+        system_prompt: Option<&'a str>,
+        injected_context: &'a [meerkat_core::ContentInput],
+        handling_mode: HandlingMode,
+        interaction_id: Option<&'a str>,
+    ) -> boxed_send!('a, Result<BridgeTurnReceipt, BridgeAdmissionError>) {
+        Box::pin(async move {
+            self.bridge
+                .begin_awaiting_commit(
+                    runtime_id,
+                    content,
+                    system_prompt,
+                    injected_context,
+                    handling_mode,
+                    interaction_id,
+                )
+                .await
+        })
+    }
+
+    fn begin_delivery_with_output_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        delivery: BridgeDelivery,
+    ) -> boxed_send!('a, Result<BridgeTurnReceipt, BridgeAdmissionError>) {
+        Box::pin(async move {
+            self.bridge
+                .begin_delivery_with_output(runtime_id, delivery)
+                .await
+        })
+    }
+
+    fn begin_governed_delivery_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        session_id: &'a meerkat_core::types::SessionId,
+        input: meerkat_runtime::Input,
+        custody: GovernedDeliveryCustody,
+    ) -> boxed_send!('a, Result<GovernedDelivery, BridgeAdmissionError>) {
+        Box::pin(async move {
+            self.bridge
+                .begin_governed_delivery(runtime_id, session_id, input, custody)
+                .await
+        })
+    }
+
+    fn begin_internal_governed_delivery_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        session_id: &'a meerkat_core::types::SessionId,
+        input: meerkat_runtime::Input,
+        custody: GovernedDeliveryCustody,
+    ) -> boxed_send!('a, Result<GovernedDelivery, BridgeAdmissionError>) {
+        Box::pin(async move {
+            self.bridge
+                .begin_internal_governed_delivery(runtime_id, session_id, input, custody)
+                .await
+        })
+    }
+
+    fn wake_for_governed_input_boxed<'a>(
+        &'a self,
+        identity: &'a AgentIdentity,
+    ) -> boxed_send!('a, Result<(), BridgeAdmissionError>) {
+        Box::pin(async move { self.bridge.wake_for_governed_input(identity).await })
+    }
+
+    fn governed_controller_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<meerkat_core::ControllerModelClient, BridgeAdmissionError>) {
+        Box::pin(async move {
+            self.bridge
+                .governed_controller(runtime_id, session_id)
+                .await
+        })
+    }
+
+    fn attach_live_mcp_server_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+        attachment: meerkat_core::mcp_attachment::LiveMcpAttachment,
+    ) -> boxed_send!(
+        'a,
+        Result<
+            meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
+            meerkat_core::mcp_attachment::LiveMcpAttachError,
+        >,
+    ) {
+        Box::pin(async move {
+            self.bridge
+                .attach_live_mcp_server(session_id, attachment)
+                .await
+        })
+    }
+
+    fn deliver_with_mode_context_and_system_prompt_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        content: &'a meerkat_core::ContentInput,
+        system_prompt: Option<&'a str>,
+        injected_context: &'a [meerkat_core::ContentInput],
+        handling_mode: HandlingMode,
+        interaction_id: Option<&'a str>,
+    ) -> boxed_send!('a, Result<meerkat_core::types::SessionId, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .deliver_with_mode_context_and_system_prompt(
+                    runtime_id,
+                    content,
+                    system_prompt,
+                    injected_context,
+                    handling_mode,
+                    interaction_id,
+                )
+                .await
+        })
+    }
+
+    fn checkpoint_session_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<SessionSnapshot, BridgeError>) {
+        Box::pin(async move { self.bridge.checkpoint_session(runtime_id, session_id).await })
+    }
+
+    fn retire_member_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.retire_member(runtime_id).await })
+    }
+
+    fn retire_reset_superseded_member_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .retire_reset_superseded_member(runtime_id, session_id)
+                .await
+        })
+    }
+
+    fn wire_peer_boxed<'a>(
+        &'a self,
+        a: &'a AgentRuntimeId,
+        b: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.wire_peer(a, b).await })
+    }
+
+    fn wire_peers_batch_boxed<'a>(
+        &'a self,
+        edges: &'a [(AgentRuntimeId, AgentRuntimeId)],
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.wire_peers_batch(edges).await })
+    }
+
+    fn current_member_wires_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError>) {
+        Box::pin(async move { self.bridge.current_member_wires().await })
+    }
+
+    fn current_member_wires_any_half_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<Vec<(AgentRuntimeId, AgentRuntimeId)>, BridgeError>) {
+        Box::pin(async move { self.bridge.current_member_wires_any_half().await })
+    }
+
+    fn unwire_peer_boxed<'a>(
+        &'a self,
+        a: &'a AgentRuntimeId,
+        b: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.unwire_peer(a, b).await })
+    }
+
+    fn inspect_member_boxed<'a>(
+        &'a self,
+        runtime_id: &'a AgentRuntimeId,
+    ) -> boxed_send!('a, Result<MemberInspection, BridgeError>) {
+        Box::pin(async move { self.bridge.inspect_member(runtime_id).await })
+    }
+
+    fn register_session_runtime_state_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+        identity: &'a AgentIdentity,
+        generation: ContinuityGeneration,
+        checkpoint_version: CheckpointVersion,
+        fencing_token: FencingToken,
+    ) -> boxed_send!('a, Result<CheckpointVersion, BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .register_session_runtime_state(
+                    session_id,
+                    identity,
+                    generation,
+                    checkpoint_version,
+                    fencing_token,
+                )
+                .await
+        })
+    }
+
+    fn suspend_session_runtime_state_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move { self.bridge.suspend_session_runtime_state(session_id).await })
+    }
+
+    fn unregister_session_runtime_state_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<(), BridgeError>) {
+        Box::pin(async move {
+            self.bridge
+                .unregister_session_runtime_state(session_id)
+                .await
+        })
+    }
+
+    fn recover_committed_boundary_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> boxed_send!('a, Result<CommittedBoundaryRepair, BridgeError>) {
+        Box::pin(async move { self.bridge.recover_committed_boundary(session_id).await })
     }
 }
 
@@ -13591,6 +15086,65 @@ mod tests {
             correlation_id: None,
             requester: None,
         }
+    }
+
+    /// The labels a roster declaration states to Core are the spec's own,
+    /// without the two keys a roster seat is marked with: a declaration
+    /// that names a value for a mark states none for it, and the lowering
+    /// of a roster seat writes exactly those two keys over a draft.
+    #[test]
+    fn declared_seat_labels_leave_out_the_keys_a_roster_seat_is_marked_with() {
+        fn labels(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+        let mut spec = crate::identity_first::DurableAgentSpec {
+            identity: crate::identity_first::AgentIdentity::parse("scout").expect("identity"),
+            profile: meerkat_mob::ProfileName::from("lead"),
+            addressability: crate::identity_first::AgentAddressability::Addressable,
+            display_name: None,
+            labels: labels(&[
+                ("agent_identity", "someone-else"),
+                ("group", "Field"),
+                ("profile_name", "another-profile"),
+            ]),
+            context: None,
+            additional_instructions: Vec::new(),
+            initial_message: None,
+            runtime_mode_override: None,
+            backend: None,
+            binding: None,
+            placement: None,
+        };
+        assert_eq!(
+            super::declared_seat_labels(&spec),
+            labels(&[("group", "Field")]),
+            "a declaration states every label but a roster seat's marks"
+        );
+
+        spec.labels.clear();
+        let draft = crate::identity_first::IdentityRuntime::base_build_draft(&spec);
+        let lowered = super::build_spawn_spec(&spec, &draft, None)
+            .expect("a draft with no model lowers without a profile");
+        assert_eq!(
+            lowered.labels,
+            Some(labels(&[
+                ("agent_identity", "scout"),
+                ("profile_name", "lead"),
+            ])),
+            "a roster seat is lowered with its two marks"
+        );
+        assert_eq!(
+            lowered
+                .labels
+                .iter()
+                .flat_map(|labels| labels.keys().map(String::as_str))
+                .collect::<Vec<_>>(),
+            super::ROSTER_SEAT_MARK_KEYS,
+            "and the marks are the keys a declaration leaves out"
+        );
     }
 
     /// What a repair may carry across a member disposal, asserted at the owner.
@@ -14221,6 +15775,48 @@ mod tests {
             spawn.role_name.as_str(),
             "worker",
             "SpawnMemberSpec role remains the authoritative mob profile"
+        );
+    }
+
+    /// A roster seat's labels as the one lowering gives them: the labels
+    /// the roster entry names are set over the draft's
+    /// (`SpawnMemberSpec::seat_declared_labels`), so a key the host's build
+    /// step gave another value reads as declared, a key the draft lacks is
+    /// added, and the build step's own key stays. The two marks are the
+    /// seat's own: a roster entry that names a mark's key does not move it.
+    /// Every roster seat is lowered here: the declared apply's, the create
+    /// of an agent hosted on its first use (`create_session`, the held
+    /// create, the resume of a first-boot row), a respawn's successor and a
+    /// reset's fresh life.
+    #[test]
+    fn a_roster_seat_lowers_the_declared_labels_over_the_drafts() {
+        let labels = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let mut spec = durable_spec();
+        spec.labels = labels(&[
+            ("group", "Research"),
+            ("profile_name", "named by the roster"),
+            ("team", "Research"),
+        ]);
+        let mut draft = draft_with_provider_params(None);
+        draft.labels = labels(&[("built", "yes"), ("group", "Customized")]);
+
+        let seat = build_spawn_spec(&spec, &draft, None).expect("the draft lowers");
+
+        assert_eq!(
+            seat.labels,
+            Some(labels(&[
+                ("agent_identity", "agent:alpha"),
+                ("built", "yes"),
+                ("group", "Research"),
+                ("profile_name", "worker"),
+                ("team", "Research"),
+            ])),
+            "the declared keys as declared, the build step's own key and the two marks"
         );
     }
 

@@ -2489,6 +2489,31 @@ impl MeerkatMachine {
                 attempt,
                 MaterializationClaimRequest::ReleaseOnDrop,
                 None,
+                None,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::prepare_session_runtime_bindings_with_attempt`] for a caller
+    /// that must not re-admit a stopped attachment's residue: a session whose
+    /// registration is such a residue is refused before anything is staged,
+    /// and `met_stopped_residue` is set.
+    pub(super) async fn prepare_session_runtime_bindings_refusing_stopped_residue(
+        &self,
+        session_id: SessionId,
+        preparation: SessionBindingPreparation,
+        attempt: Option<&mut super::session_management::IdempotentBindingPreparationAttempt>,
+        met_stopped_residue: &std::sync::atomic::AtomicBool,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_with_claim(
+                session_id,
+                preparation,
+                attempt,
+                MaterializationClaimRequest::ReleaseOnDrop,
+                None,
+                Some(met_stopped_residue),
             )
         })
         .await
@@ -2501,6 +2526,7 @@ impl MeerkatMachine {
         attempt: Option<&mut super::session_management::IdempotentBindingPreparationAttempt>,
         claim: MaterializationClaimRequest<'_>,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
+        met_stopped_residue: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
         let (
             requested_claim_id,
@@ -2599,6 +2625,25 @@ impl MeerkatMachine {
                 .await
         {
             return Err(RuntimeDriverError::MaterializationRegistrationOwned { session_id });
+        }
+        // A caller that must not re-admit a stopped attachment's residue is
+        // answered here: under the registration transaction and M, where
+        // the take-over's own admission decides, and before a claim is
+        // granted or RegisterSession is staged. Nothing of the residue has
+        // changed, and the caller takes it over instead of registering.
+        if let Some(met_stopped_residue) = met_stopped_residue {
+            let residue = {
+                let sessions = self.sessions.read().await;
+                sessions.get(&session_id).is_some_and(|entry| {
+                    Self::is_stopped_attachment_residue(&session_id, entry)
+                })
+            };
+            if residue {
+                met_stopped_residue.store(true, std::sync::atomic::Ordering::Release);
+                return Err(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Stopped,
+                });
+            }
         }
         drop(registration_guard);
         let (
@@ -3251,6 +3296,7 @@ impl MeerkatMachine {
                     inserted_sink: &inserted_registration,
                 },
                 expected_registration.as_ref(),
+                None,
             )
             .await
             .map_err(|error| match error {

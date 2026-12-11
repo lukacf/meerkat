@@ -569,6 +569,13 @@ class DurableAgentSpec:
     ``ContentInput``); ``None`` leaves meerkat's fallback spawn prompt in
     place. Both fields are omitted from the wire when unset, so a roster that
     never sets them is byte-identical to earlier SDKs.
+
+    ``labels`` are the agent's labels. For the keys named here a roster
+    provider's entry is the authority, also over the value a build
+    customizer gives such a key: every seat of the agent's member carries
+    them, and at the next roster pass (a start, or ``reconcile``) each
+    label named here is set on the member, which keeps its conversation. A
+    label only taken out stays on the member until the agent is respawned.
     """
 
     identity: str
@@ -2116,11 +2123,13 @@ class ConsoleIdentityRecord:
     The typed identity -> session map: ``session_id`` is the member's
     current durable binding.
 
-    ``labels`` are display data: ``labels["role"]`` keeps the roster
-    provider's own value (often human role prose) and falls back to the
-    profile name only when the provider set none. It is not profile or
-    instruction authority; instructions come from the runtime's mob
-    definition and the projected roster.
+    ``labels`` are display data, as the Console shows them. Under
+    ``labels["role"]`` it lists the member's role in its mob (the name of
+    its profile), whatever label named ``role`` the member carries; an
+    agent with no live member is listed with its profile there, unless its
+    declared labels name a role. It is not profile or instruction
+    authority; instructions come from the runtime's mob definition and the
+    projected roster.
     """
 
     identity: str

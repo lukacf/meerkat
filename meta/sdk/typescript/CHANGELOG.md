@@ -50,6 +50,102 @@
   state recorded, and a start that does not find the key pairs brings every
   restored member up broken. An empty path throws. The Python builder has
   the same method, `session_identity_config_root(path)`.
+- `AgentSpec.displayGroup` and `AgentSet.displayGroup`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clearDisplayGroup` takes it off,
+  and `AgentRecord.displayGroup` reads it back, absent where the agent has
+  none. `displayGroup` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character throws a `TypeError`.
+  - The member beside a `labels.group` that names another group throws a
+    `TypeError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labelsRemove` contradicts. The same group named twice
+    is fine.
+  - `labels: { group: ... }` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.displayGroup` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
+    members, `display_group` and `clear_display_group`, with the same rule.
+- `rt.listIdentities()`: the roster as the Console lists it
+  (`meta/console/list_identities`), one `ConsoleIdentityRecord` per member.
+  Each record names the member's current session (`sessionId`), which makes
+  the listing the identity to session map. Beside it a record holds
+  `identity`, `displayName`, `memberId`, `runtimeKey`, `runtimeMemberId`,
+  `visibility`, `addressable`, `health`, `topologyPeers` and `labels`. The
+  Python SDK has the call as `list_identities()`; the TypeScript SDK had
+  none.
+  - The gateway serves the listing on its Console HTTP route alone, and the
+    call carries no token. So only a Console the host opened
+    (`consoleAuthRequired(false)`) answers it. A Console that requires a
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
+  - Before the gateway is started the call rejects with `NotConnectedError`.
+    An answer that is no JSON-RPC answer is a `TransportError`, as is a
+    route that cannot be reached. A record that names no identity is a
+    `ContractMismatchError`.
+  - `labels` are display data: under `role` the Console lists the member's
+    role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
+  - The listing is the host's whichever mob is named: the call is on the
+    runtime, not on a `MobHandle`.
+  - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.
+- `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
+  handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
+  `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,
+  `call_digest`). A run that is resumed after a restart sends a call again
+  under the same key; a tool whose effect must not happen twice deduplicates
+  on all four members. The member is optional, so an object a host built to
+  the interface as it was still type-checks. A call has no `dedupeKey` when
+  it was made outside a run's tool round, under a gateway that sends no key,
+  and where the key that arrived is not complete: the key never fails a
+  call. `ToolCallDedupeKey` and `parseToolCallDedupeKey`, which reads the
+  `dedupe_key` object of a `callback/call_tool` request, are exported. A
+  handler that takes fewer arguments is called as before.
+- Typed model-fallback events: `ModelFallbackSkippedEvent`,
+  `ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+  `ModelFallbackTargetFailedEvent` (any of them: `ModelFallbackEvent`) are
+  members of the event union, with the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, the types
+  `ModelFallbackModel`, `ModelFallbackRetry` and `ModelFallbackSkipReason`,
+  and the list `MODEL_FALLBACK_SKIP_REASONS`. A skipped event names the
+  target and the reason in `data.target`. The SDK delivers the same object
+  as before, an unknown event with the wire payload in `data`, so code that
+  reads `data` itself is unchanged; a guard answers `false` for a payload
+  it cannot type.
+- `MobHandle.spawnProfileMember(profile, meerkatId, options?)`: the typed
+  call for the member form of `meta/spawn_member`, which spawns a member
+  from a profile of the mob's definition that no roster row declares.
+  `options` is a `ProfileMemberSpawnOptions` (`initialMessage`,
+  `kickoffNotices`); the call answers a `ProfileMemberSpawnResult`
+  (`accepted`, and `meerkatId`, the member the gateway seated).
+  - `kickoffNotices` is `"wired_peers"` or `"off"` (the type
+    `KickoffNotices`; `KICKOFF_NOTICES` holds the two): whether the phases
+    of the member's kickoff are told to its wired peers. Left out, the spawn
+    states nothing and the peers are told. With `"off"` they are told
+    nothing, and nothing else changes: the first message is recorded and run
+    as before. A value outside the two throws a `TypeError` before anything
+    is sent. A gateway of 0.9.22 or earlier does not read the option: the
+    request is served and the notices are sent.
+  - The option is per spawn and exists on this method only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    `ensureMember()` spawns.
+- `RichMemberSnapshot.kickoff`: the member's kickoff state as the gateway
+  answers it in `meta/member_status` (`phase`, `error` when the kickoff
+  failed, `updated_at`), or `null` for a member that has no kickoff. The
+  typed snapshot left it out before; the member is optional in the type, and
+  `memberStatus()` always sets it. It is where a host that turned a member's
+  kickoff notices off reads the kickoff's outcome.
 - `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
   `InitProgressHandler`: a host observes the gateway's startup phases while
   `connect()` waits. The handler is called once for each

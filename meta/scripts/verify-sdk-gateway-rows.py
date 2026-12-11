@@ -19,8 +19,8 @@ and fails without it:
 Those lanes build a gateway and run for a release candidate only. This check
 builds nothing, and the root Makefile's ``ci-lanes-selftest`` runs it, which
 is a job of every pull request. It reads the two test trees, the two lists of
-named cases and ``scripts/sdk-gateway-rows.json``, and holds them to each
-other:
+named cases, ``scripts/sdk-gateway-rows.json`` and the two places that state
+the TypeScript check's receipt, and holds them to each other:
 
 - a test file that names the gateway variable or the lookup is a named
   case's file, or is listed in the JSON file with a class and a reason;
@@ -35,7 +35,16 @@ other:
   test carries its parameter in brackets, as its test id does
   (``test_x[first]``); the function is what is looked up, not the parameter.
   A TypeScript title is a whole string literal, or a template literal that
-  gives the case when its placeholders are filled.
+  gives the case when its placeholders are filled;
+- the receipt of the TypeScript check states one count everywhere. The
+  check prints ``TypeScript gateway acceptance: N named cases passed`` with
+  the length of its list of cases. Two places state that line with the
+  number written out, and a lane of a release candidate is the first to
+  read either: the row that runs the check and compares what it prints
+  (``crates/meerkat-meta/tests/sdk_productization.rs``), and the workflow
+  step that reads that row's output (``.github/workflows/meta-ci.yml``,
+  beside the meta directory). Here a case that is added to the list, or
+  taken from it, without both numbers fails on its pull request.
 
 A file is judged by its text, not by what it runs: the JSON file's class
 ``no_gateway_row`` is for a file that names the variable and starts no
@@ -43,7 +52,8 @@ gateway. ``--selftest`` runs the same check over small trees it writes and
 fails unless each of these defects is reported and a consistent tree passes.
 It checks each of its trees by a run of this script with ``--tree DIR``,
 the option that checks a meta directory other than the one that holds this
-script, and reads that run's exit status and output.
+script, and reads that run's exit status and output. The workflow is read
+from beside the directory that is checked.
 
 The limits of that reading. A test file reaches a gateway, for this check,
 when its text names the variable or the lookup, or, in Python, when it
@@ -91,6 +101,18 @@ PYTHON_NAMED = f"{PYTHON_TESTS}/conftest.py"
 TYPESCRIPT_SDK = "sdk/typescript"
 TYPESCRIPT_TESTS = f"{TYPESCRIPT_SDK}/tests"
 TYPESCRIPT_NAMED = f"{TYPESCRIPT_SDK}/scripts/productization.cjs"
+
+# The receipt of the TypeScript gateway check: the line by which the check
+# prints it, with the length of its list of cases, and the same line as a
+# place states it, with the number written out.
+RECEIPT_PRINTED = "console.log(`TypeScript gateway acceptance: ${cases.length} named cases passed`);"
+RECEIPT_STATED = re.compile(r"TypeScript gateway acceptance: (\d+) named cases passed")
+# The places that state it, by their paths from the meta directory: the row
+# that runs the check and compares what it prints, and the workflow step
+# that reads that row's output. The workflow lies beside the meta directory.
+RECEIPT_ROW = "crates/meerkat-meta/tests/sdk_productization.rs"
+RECEIPT_WORKFLOW = "../.github/workflows/meta-ci.yml"
+RECEIPT_PLACES = (RECEIPT_ROW, RECEIPT_WORKFLOW)
 
 # The classes a listed file may have. The JSON file's description says what
 # each means; `not_named_yet` is the one a file leaves by being named.
@@ -163,8 +185,9 @@ def python_named(conftest: Path) -> dict[str, tuple[str, ...]]:
     raise Unreadable(f"{PYTHON_NAMED} has no _GATEWAY_CASES")
 
 
-def typescript_named(check: Path) -> tuple[list[str], list[str]]:
-    """The gateway check of the TypeScript suite: the files it runs and its case names."""
+def typescript_named(check: Path) -> tuple[list[str], list[str], str]:
+    """The gateway check of the TypeScript suite: the files it runs, its case
+    names, and the text of the function that runs them."""
     try:
         text = check.read_text(encoding="utf-8")
     except OSError as error:
@@ -190,7 +213,40 @@ def typescript_named(check: Path) -> tuple[list[str], list[str]]:
         if not isinstance(case, str):
             raise Unreadable(f"{TYPESCRIPT_NAMED}: a line of `cases` is not one string: {entry}")
         cases.append(case)
-    return files, cases
+    return files, cases, body
+
+
+def receipt_problems(meta: Path, body: str, count: int) -> list[str]:
+    """The receipt of the TypeScript gateway check against the `count` of its
+    cases: the check, whose function's text is `body`, prints the receipt
+    with the length of its list, and every place that states the receipt
+    states it with that count."""
+    problems = []
+    if RECEIPT_PRINTED not in body:
+        problems.append(
+            f"typescript: runGatewayCases in {TYPESCRIPT_NAMED} does not print its receipt with the length of "
+            f"its list of cases: it holds no line {RECEIPT_PRINTED}"
+        )
+    for place in RECEIPT_PLACES:
+        try:
+            text = (meta / place).read_text(encoding="utf-8")
+        except OSError as error:
+            problems.append(
+                f"typescript: {place}, which states the receipt of the gateway check, cannot be read: {error}"
+            )
+            continue
+        stated = {int(number) for number in RECEIPT_STATED.findall(text)}
+        if not stated:
+            problems.append(
+                f"typescript: {place} does not state the receipt of the gateway check "
+                f"(TypeScript gateway acceptance: {count} named cases passed)"
+            )
+        for number in sorted(stated - {count}):
+            problems.append(
+                f"typescript: {place} states the receipt of the gateway check with {number} named cases, "
+                f"and the check names {count}: state {count} there"
+            )
+    return problems
 
 
 def read_list(path: Path, problems: list[str]) -> dict[str, dict[str, dict]]:
@@ -287,10 +343,10 @@ def check(meta: Path) -> tuple[list[str], str]:
     tests = meta / TYPESCRIPT_TESTS
     readers = typescript_readers(tests)
     try:
-        files, cases = typescript_named(meta / TYPESCRIPT_NAMED)
+        files, cases, body = typescript_named(meta / TYPESCRIPT_NAMED)
     except Unreadable as error:
         problems.append(str(error))
-        files, cases = [], []
+        files, cases, body = [], [], None
     judge(
         "typescript", tests, set(readers), set(files), listed["typescript"],
         f"runGatewayCases in {TYPESCRIPT_NAMED}", problems,
@@ -303,6 +359,10 @@ def check(meta: Path) -> tuple[list[str], str]:
         if not any(_titles(text, case) for case in cases):
             problems.append(f"typescript: {file} is run by the gateway check and holds none of its named cases")
     parts.append(_summary("typescript", readers, files, len(cases), listed["typescript"]))
+    # A list of cases that cannot be read has no count to hold a receipt to.
+    if body is not None:
+        problems += receipt_problems(meta, body, len(cases))
+    parts.append(f"the TypeScript check's receipt states {len(cases)} cases in {len(RECEIPT_PLACES)} places")
 
     return problems, "Meta SDK gateway rows: " + "; ".join(parts)
 
@@ -425,6 +485,19 @@ def _base() -> dict:
             "does a thing alone",
         ],
         "check": None,
+        # The line by which the check prints its receipt.
+        "printed": RECEIPT_PRINTED,
+        # The places that state the receipt, each with the count of
+        # `check_cases` where its text says `{count}`. A place that is None
+        # is not written.
+        "stated": {
+            RECEIPT_ROW: 'const RECEIPT: &str = "TypeScript gateway acceptance: {count} named cases passed";\n',
+            RECEIPT_WORKFLOW: (
+                "          need 1 '^ *TypeScript gateway acceptance: {count} named cases passed$'\n"
+                # The receipt of another check, with a count of its own.
+                "          need 1 '^ *Python gateway acceptance: 4 named cases passed$'\n"
+            ),
+        },
         "list": {
             "description": ["A list for the self-test."],
             "python": {
@@ -448,6 +521,10 @@ def _base() -> dict:
 
 
 def _write(root: Path, spec: dict) -> None:
+    """Writes the tree of `spec` with `root` as its meta directory. The
+    workflow goes beside `root`, so a tree has a directory of its own above
+    its meta directory."""
+
     def put(path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -465,9 +542,12 @@ def _write(root: Path, spec: dict) -> None:
             + "".join(f'    "tests/{name}",\n' for name in spec["check_files"])
             + "  ]);\n  const cases = [\n"
             + "".join(f"    {json.dumps(case)},\n" for case in spec["check_cases"])
-            + "  ];\n  return [output, cases];\n}\n\nasync function run() {}\n"
+            + "  ];\n  " + spec["printed"] + "\n}\n\nasync function run() {}\n"
         )
     put(root / TYPESCRIPT_NAMED, check_text)
+    for place, text in spec["stated"].items():
+        if text is not None:
+            put(root / place, text.replace("{count}", str(len(spec["check_cases"]))))
     list_text = spec["list_text"]
     put(root / LIST_NAME, json.dumps(spec["list"], indent=2) if list_text is None else list_text)
 
@@ -601,6 +681,51 @@ def _defects() -> list[tuple[str, callable, str]]:
     def list_without_an_sdk(spec):
         del spec["list"]["typescript"]
 
+    def case_added_and_no_count_follows(spec):
+        spec["typescript"]["named-real-gateway.test.ts"] += 'it("does one thing more", { skip: !gateway }, () => {});\n'
+        spec["check_cases"].append("does one thing more")
+        for place in RECEIPT_PLACES:
+            spec["stated"][place] = spec["stated"][place].replace("{count}", "6")
+
+    def row_states_a_case_fewer(spec):
+        spec["stated"][RECEIPT_ROW] = spec["stated"][RECEIPT_ROW].replace("{count}", "5")
+
+    def workflow_states_a_case_more(spec):
+        spec["stated"][RECEIPT_WORKFLOW] = spec["stated"][RECEIPT_WORKFLOW].replace("{count}", "7")
+
+    def workflow_states_the_receipt_twice(spec):
+        # The first statement has the count of the list, the second has not.
+        spec["stated"][RECEIPT_WORKFLOW] += spec["stated"][RECEIPT_WORKFLOW].replace("{count}", "5")
+
+    def row_states_the_receipt_twice(spec):
+        # The second statement has the count of the list, the first has not.
+        spec["stated"][RECEIPT_ROW] = spec["stated"][RECEIPT_ROW].replace("{count}", "7") + spec["stated"][RECEIPT_ROW]
+
+    def row_states_no_receipt(spec):
+        spec["stated"][RECEIPT_ROW] = 'const RECEIPT: &str = "TypeScript gateway acceptance passed";\n'
+
+    def workflow_states_no_count(spec):
+        spec["stated"][RECEIPT_WORKFLOW] = (
+            "          need 1 '^ *TypeScript gateway acceptance: [0-9]+ named cases passed$'\n"
+        )
+
+    def row_gone(spec):
+        spec["stated"][RECEIPT_ROW] = None
+
+    def workflow_gone(spec):
+        spec["stated"][RECEIPT_WORKFLOW] = None
+
+    def receipt_printed_with_a_number(spec):
+        spec["printed"] = 'console.log("TypeScript gateway acceptance: 6 named cases passed");'
+
+    def receipt_printed_by_another_function(spec):
+        spec["check"] = (
+            'function runGatewayCases() {\n  run(["tests/named-real-gateway.test.ts", "tests/mixed-real-gateway.test.ts"]);\n'
+            "  const cases = [\n"
+            + "".join(f"    {json.dumps(case)},\n" for case in spec["check_cases"])
+            + "  ];\n  return cases;\n}\n\nasync function run() {\n  " + RECEIPT_PRINTED + "\n}\n"
+        )
+
     return [
         ("a Python file that names the variable is neither named nor listed", unlisted_python,
          "python: test_listed_real_gateway.py reaches a gateway and is neither"),
@@ -673,6 +798,38 @@ def _defects() -> list[tuple[str, callable, str]]:
          "a line of `cases` is not one string: title,"),
         ("the list is not JSON", list_not_json, "scripts/sdk-gateway-rows.json cannot be read"),
         ("the list lacks an SDK", list_without_an_sdk, "must hold exactly `description`, `python` and `typescript`"),
+        ("a case is added to the check and the row's count stays", case_added_and_no_count_follows,
+         f"typescript: {RECEIPT_ROW} states the receipt of the gateway check with 6 named cases, "
+         "and the check names 7: state 7 there"),
+        ("a case is added to the check and the workflow's count stays", case_added_and_no_count_follows,
+         f"typescript: {RECEIPT_WORKFLOW} states the receipt of the gateway check with 6 named cases, "
+         "and the check names 7: state 7 there"),
+        ("the row states a case fewer than the check names", row_states_a_case_fewer,
+         f"typescript: {RECEIPT_ROW} states the receipt of the gateway check with 5 named cases, "
+         "and the check names 6: state 6 there"),
+        ("the workflow states a case more than the check names", workflow_states_a_case_more,
+         f"typescript: {RECEIPT_WORKFLOW} states the receipt of the gateway check with 7 named cases, "
+         "and the check names 6: state 6 there"),
+        ("the workflow states the receipt twice and the second count differs", workflow_states_the_receipt_twice,
+         f"typescript: {RECEIPT_WORKFLOW} states the receipt of the gateway check with 5 named cases, "
+         "and the check names 6: state 6 there"),
+        ("the row states the receipt twice and the first count differs", row_states_the_receipt_twice,
+         f"typescript: {RECEIPT_ROW} states the receipt of the gateway check with 7 named cases, "
+         "and the check names 6: state 6 there"),
+        ("the row states no receipt", row_states_no_receipt,
+         f"typescript: {RECEIPT_ROW} does not state the receipt of the gateway check "
+         "(TypeScript gateway acceptance: 6 named cases passed)"),
+        ("the workflow states the receipt with no count", workflow_states_no_count,
+         f"typescript: {RECEIPT_WORKFLOW} does not state the receipt of the gateway check "
+         "(TypeScript gateway acceptance: 6 named cases passed)"),
+        ("the row does not exist", row_gone,
+         f"typescript: {RECEIPT_ROW}, which states the receipt of the gateway check, cannot be read"),
+        ("the workflow does not exist", workflow_gone,
+         f"typescript: {RECEIPT_WORKFLOW}, which states the receipt of the gateway check, cannot be read"),
+        ("the check prints its receipt with a number", receipt_printed_with_a_number,
+         "does not print its receipt with the length of its list of cases"),
+        ("another function of the check prints the receipt", receipt_printed_by_another_function,
+         "does not print its receipt with the length of its list of cases"),
     ]
 
 
@@ -702,7 +859,9 @@ def selftest() -> int:
     if status != 2 or not errors:
         failures.append(f"a run with an option the script does not have: the exit status is {status}")
     with tempfile.TemporaryDirectory(prefix="meta-sdk-gateway-rows-") as scratch:
-        root = Path(scratch) / "consistent"
+        # Each tree is a meta directory under a directory of its own, which
+        # holds the tree's workflow beside it.
+        root = Path(scratch) / "consistent" / "meta"
         _write(root, _base())
         status, printed, errors = _reported(root)
         if status != 0 or errors:
@@ -711,7 +870,8 @@ def selftest() -> int:
             "Meta SDK gateway rows: python: 8 test files reach a gateway, 2 named with 4 cases, 7 listed "
             "(1 no_gateway_row, 1 own_runner, 1 needs_more, 4 not_named_yet), 1 of them named in part; "
             "typescript: 5 test files reach a gateway, 2 named with 6 cases, 4 listed "
-            "(1 no_gateway_row, 1 own_runner, 1 needs_more, 1 not_named_yet), 1 of them named in part\n"
+            "(1 no_gateway_row, 1 own_runner, 1 needs_more, 1 not_named_yet), 1 of them named in part; "
+            "the TypeScript check's receipt states 6 cases in 2 places\n"
         )
         if printed != expected:
             failures.append(f"the consistent tree's summary is {printed!r}")
@@ -719,7 +879,7 @@ def selftest() -> int:
         for number, (name, change, piece) in enumerate(defects):
             spec = _base()
             change(spec)
-            root = Path(scratch) / f"defect-{number}"
+            root = Path(scratch) / f"defect-{number}" / "meta"
             _write(root, spec)
             status, _, errors = _reported(root)
             if status == 0:
@@ -744,8 +904,8 @@ def report(meta: Path) -> int:
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
         print(
-            f"{len(problems)} problem(s). Name the file's cases where its SDK names them, or list it in "
-            f"meta/{LIST_NAME} with a class ({', '.join(CLASSES)}) and a reason.",
+            f"{len(problems)} problem(s). For a file that is neither named nor listed: name its cases where its "
+            f"SDK names them, or list it in meta/{LIST_NAME} with a class ({', '.join(CLASSES)}) and a reason.",
             file=sys.stderr,
         )
         return 1

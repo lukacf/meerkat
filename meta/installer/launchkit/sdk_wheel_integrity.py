@@ -35,6 +35,15 @@ def _require(condition, message):
         raise WheelIntegrityError(message)
 
 
+def _shown_version(value):
+    """A selected version as a refusal names it: only what has the form of one."""
+    return value if type(value) is str and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) else "(unreadable)"
+
+
+def _listed(versions):
+    return ", ".join(sorted(versions, key=lambda value: tuple(int(part) for part in value.split("."))))
+
+
 def read_wheel_members(content, *, expected_names, max_file_bytes, max_total_bytes, max_files,
         allow_directories=False):
     """Read only a bounded, exact ordinary ZIP inventory, without extraction."""
@@ -202,9 +211,11 @@ def check_meta_toolkit_wheels(meta_content, toolkit_content, *, meta, toolkit):
         _require(type(meta) is WheelByteExpectation and type(toolkit) is WheelByteExpectation,
             "The SDK pair requires explicit caller-held byte expectations.")
         _require(type(meta.version) is str and meta.version in SUPPORTED_META_VERSIONS,
-            "The selected Meta SDK version is not supported by this byte reader.")
+            f"The selected Meta SDK version {_shown_version(meta.version)} is not supported by this byte reader, "
+            f"which reads Meta {_listed(SUPPORTED_META_VERSIONS)}.")
         _require(type(toolkit.version) is str and toolkit.version in SUPPORTED_TOOLKIT_VERSIONS,
-            "The selected Toolkit SDK version is not supported by this byte reader.")
+            f"The selected Toolkit SDK version {_shown_version(toolkit.version)} is not supported by this byte "
+            f"reader, which reads Toolkit {_listed(SUPPORTED_TOOLKIT_VERSIONS)}.")
         meta_facts, meta_metadata = _check_selected_wheel(meta_content, meta,
             distribution="meerkat-meta", version=meta.version,
             required={"meerkat_meta/builder.py", "meerkat_meta/runtime.py", "meerkat_meta/_transport.py"})
@@ -227,9 +238,13 @@ def check_meta_toolkit_wheels(meta_content, toolkit_content, *, meta, toolkit):
         dependency, separator, marker = meta_dependencies[0].partition(";")
         version = re.escape(meta.version)
         exact_dependency = rf"\s*(?:==\s*{version}|\(\s*==\s*{version}\s*\))\s*"
+        other = re.fullmatch(r"\s*\(?\s*==\s*([0-9]+\.[0-9]+\.[0-9]+)\s*\)?\s*", dependency)
+        requires = (f"it requires Meta {other.group(1)}" if other and other.group(1) != meta.version
+            else "its requirement is not that one version under the native-host extra alone")
         _require(separator and re.fullmatch(exact_dependency, dependency)
             and _native_host_marker(marker),
-            "Toolkit native-host must require exactly the selected Meta SDK version.")
+            f"Toolkit {toolkit.version} native-host must require exactly the selected Meta SDK version "
+            f"{meta.version}; {requires}.")
         return meta_facts, toolkit_facts
     except WheelIntegrityError:
         raise

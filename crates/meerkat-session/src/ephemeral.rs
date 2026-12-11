@@ -2448,6 +2448,13 @@ enum SessionCommand {
         intents: Vec<meerkat_core::CompactionProjectionIntent>,
         reply_tx: oneshot::Sender<Result<(), meerkat_core::error::AgentError>>,
     },
+    /// Publish what the build queued on the agent's event channel, for a
+    /// create made with [`BuildEventPublication::ByCaller`]. It publishes
+    /// nothing once the session's first turn has started.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    PublishBuildEvents {
+        reply_tx: oneshot::Sender<()>,
+    },
     AbortUncommittedCompactionProjections {
         reply_tx: oneshot::Sender<Result<(), meerkat_core::error::AgentError>>,
     },
@@ -2794,6 +2801,10 @@ impl SessionCommand {
             | Self::ResolveLiveAssistantPlaybackTarget { .. } => false,
             #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
             Self::ClassifyCallbackResultIngress { .. } => false,
+            // Forwards queued events to the session's stream; it reads no
+            // transcript and changes no authority state.
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            Self::PublishBuildEvents { .. } => false,
             _ => true,
         }
     }
@@ -2956,6 +2967,224 @@ impl InstalledToolRestrictions {
     }
 }
 
+/// What the build of a live session's agent reported on the session's event
+/// channel before the session ran a turn, and which turn it belongs to.
+///
+/// A build that leaves a preloaded skill out reports it with a
+/// `skill_resolution_failed` event. What a build queued is published
+/// outside a turn, when the build ends, so the session's stream has it for
+/// a session that runs no turn. Two things are then still owed, and kept
+/// here until they are taken:
+///
+/// - The same envelopes, to the own sink of the first turn that starts,
+///   once and ahead of the run's events.
+/// - The list of skills, to the answers of the first turn that ends with a
+///   run result. A turn that ends in an error, a pending callback or an
+///   interrupt has no run result to carry the list, so it does not use the
+///   list up: a caller that reads answers and no events still learns it
+///   from the next turn that ends with a result. An answer written for the
+///   build itself, which names a skill before any turn has answered,
+///   settles the list in that turn's place.
+#[derive(Default)]
+struct BuildReport {
+    /// The envelopes the first turn's own sink is owed, until it has
+    /// received them.
+    owed_to_first_turn: Vec<EventEnvelope<AgentEvent>>,
+    /// The skills the build asked for and left out.
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+    /// A turn has started since the build. From then on nothing published
+    /// outside a turn is the build's.
+    turn_started: bool,
+    /// The inputs the running turn applied at its start, kept while no turn
+    /// has ended with a run result yet. A direct turn applies none.
+    running_turn_inputs: Option<Vec<InputId>>,
+    /// The inputs the answering turn applied at its start: the first turn
+    /// after the build that ended with a run result. Empty once an answer
+    /// written for the build itself settled what the build owes.
+    answering_turn_inputs: Option<Vec<InputId>>,
+    /// A turn started after the answering turn ended.
+    later_turn_started: bool,
+}
+
+/// What published an event outside a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishedOutsideATurn {
+    /// The publication of what a build queued: when the build ended, or at
+    /// the latest when the first turn starts.
+    ForTheBuild,
+    /// A reconciliation between turns.
+    ByAReconciliation,
+}
+
+impl BuildReport {
+    /// Record an event published outside a turn, before the session's
+    /// first turn started. A skill it reports as left out is kept for the
+    /// answering turn. The first turn's own sink is owed what was published
+    /// for the build, and a skill report whoever published it, so that a
+    /// reconciliation that ran first does not take the report away from the
+    /// turn. Anything else a reconciliation forwards is on the session's
+    /// stream only, and so is everything after the first turn started.
+    fn published_outside_a_turn(
+        &mut self,
+        envelope: &EventEnvelope<AgentEvent>,
+        by: PublishedOutsideATurn,
+    ) {
+        if self.turn_started {
+            return;
+        }
+        let failure = meerkat_core::SkillResolutionFailure::of_event(&envelope.payload);
+        if by == PublishedOutsideATurn::ForTheBuild || failure.is_some() {
+            self.owed_to_first_turn.push(envelope.clone());
+        }
+        if let Some(failure) = failure {
+            self.skill_resolution_failures.push(failure);
+        }
+    }
+
+    /// No turn has started since the build.
+    fn awaits_first_turn(&self) -> bool {
+        !self.turn_started
+    }
+
+    /// No turn has ended with a run result since the build: the list is
+    /// still owed to an answer.
+    fn awaits_answering_turn(&self) -> bool {
+        self.answering_turn_inputs.is_none()
+    }
+
+    /// A turn starts. `inputs` are the inputs it applies, given while the
+    /// list is still owed to an answer. The first turn after the build
+    /// takes what its own sink is owed; a later one takes nothing.
+    fn turn_started(&mut self, inputs: Option<Vec<InputId>>) -> Vec<EventEnvelope<AgentEvent>> {
+        if self.answering_turn_inputs.is_some() {
+            self.later_turn_started = true;
+        } else {
+            self.running_turn_inputs = inputs;
+        }
+        if self.turn_started {
+            return Vec::new();
+        }
+        self.turn_started = true;
+        std::mem::take(&mut self.owed_to_first_turn)
+    }
+
+    /// The running turn ended. The first one that ends with a run result is
+    /// the answering turn.
+    fn turn_ended(&mut self, with_run_result: bool) {
+        let inputs = self.running_turn_inputs.take();
+        if with_run_result && self.answering_turn_inputs.is_none() {
+            self.answering_turn_inputs = Some(inputs.unwrap_or_default());
+        }
+    }
+
+    /// The skills the build left out, for an answer read without naming an
+    /// input: the list until a turn starts after the answering turn ended.
+    fn skill_resolution_failures(&self) -> Vec<meerkat_core::SkillResolutionFailure> {
+        if self.later_turn_started {
+            return Vec::new();
+        }
+        self.skill_resolution_failures.clone()
+    }
+
+    /// The skills the build left out, for the answer of the request that
+    /// entered as `input`: the list when the answering turn applied that
+    /// input at its start.
+    fn skill_resolution_failures_for_input(
+        &self,
+        input: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let applied_by_answering_turn = self
+            .answering_turn_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.contains(input));
+        if !applied_by_answering_turn {
+            return Vec::new();
+        }
+        self.skill_resolution_failures.clone()
+    }
+
+    /// The skills the build left out, for an answer written for the build
+    /// itself and not for a turn: a create that answers when its session is
+    /// built, while its first turn runs on. An answer that names a skill
+    /// settles what the build owes. It stands where the answering turn's
+    /// answer would, so no turn's answer carries the list after it, whether
+    /// the turn that is running ends with a run result or not.
+    fn answered_for_the_build(&mut self) -> Vec<meerkat_core::SkillResolutionFailure> {
+        let failures = self.skill_resolution_failures();
+        if !failures.is_empty() && self.answering_turn_inputs.is_none() {
+            self.answering_turn_inputs = Some(Vec::new());
+        }
+        failures
+    }
+}
+
+type SharedBuildReport = Arc<std::sync::Mutex<BuildReport>>;
+
+fn lock_build_report(report: &SharedBuildReport) -> std::sync::MutexGuard<'_, BuildReport> {
+    report
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Who publishes what a session's build queued on its event channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildEventPublication {
+    /// The create publishes it when the build ends, before the session is
+    /// registered.
+    AtBuildEnd,
+    /// The caller publishes it with
+    /// [`EphemeralSessionService::publish_build_events`] once what it
+    /// installs after the create is in place: a durable event projection
+    /// installed before the publication records the events, and one
+    /// installed after it would not.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    ByCaller,
+}
+
+/// The mob member the built session names itself: its typed member binding.
+/// Where the session's own metadata carries none, it is the binding the
+/// build stated (`stated`, the create request's
+/// [`SessionBuildOptions::mob_member_binding`]): a builder that records
+/// nothing of the build on the session it answers still built that session
+/// as the member its creator stated. A binding the session records is the
+/// one answered; where the build stated another mob or another member, that
+/// is logged as a warning and nothing is refused, since the recorded
+/// binding is what the stored session answers once it is no longer live.
+/// `None` for a session built as no member, or the reason when the session
+/// the build answered is not this one or its metadata does not decode.
+fn built_as_member(
+    id: &SessionId,
+    stated: Option<meerkat_core::MobMemberBinding>,
+    snapshot: &Result<meerkat_core::Session, AgentError>,
+) -> Result<Option<meerkat_core::MobMemberBinding>, String> {
+    match snapshot {
+        Ok(session) if session.id() == id => session
+            .try_session_metadata()
+            .map(|metadata| {
+                let recorded = metadata.and_then(|metadata| metadata.mob_member_binding);
+                if let (Some(recorded), Some(stated)) = (&recorded, &stated)
+                    && (recorded.mob_id != stated.mob_id || recorded.member != stated.member)
+                {
+                    tracing::warn!(
+                        session_id = %id,
+                        recorded_mob_id = %recorded.mob_id,
+                        recorded_member = %recorded.member,
+                        stated_mob_id = %stated.mob_id,
+                        stated_member = %stated.member,
+                        "the member binding the built session records is not the one its build \
+                         stated; the recorded binding is the one answered"
+                    );
+                }
+                recorded.or(stated)
+            })
+            .map_err(|error| error.to_string()),
+        Ok(_) => Err(format!(
+            "the member binding for {id} came from a different session"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Handle stored in the sessions map.
 struct SessionHandle {
     /// Exact incarnation identity for this registry entry.  Logical-session
@@ -2993,6 +3222,13 @@ struct SessionHandle {
     created_at: SystemTime,
     /// Key-value labels attached at session creation.
     labels: BTreeMap<String, String>,
+    /// The mob member the session's build made it: the typed member binding
+    /// of the built agent's own session, read before the agent moved into
+    /// its task (where that session's metadata carries none, the binding
+    /// the create request's build stated), or why it could not be read. It
+    /// stands for the actor's life: the store-only writers of a binding
+    /// refuse a live session.
+    built_as_member: Result<Option<meerkat_core::MobMemberBinding>, String>,
     /// Public event injector for pushing external events.
     /// Extracted from the agent before it moves into its task.
     event_injector: Option<Arc<dyn meerkat_core::EventInjector>>,
@@ -3029,6 +3265,10 @@ struct SessionHandle {
     cancel_after_boundary_handle: Option<CancelAfterBoundarySender>,
     /// Live broadcast and bounded replay for session-wide event subscription.
     event_journal: Arc<SessionEventJournal>,
+    /// What this actor's build reported before the session ran a turn, and
+    /// which turn's answers it belongs to. Written by the session task and
+    /// by the create, read here for the answers of the first turn.
+    build_report: SharedBuildReport,
     /// Singular unbounded queue reserved for an installed persistent event
     /// projector. UI subscribers stay on the lossy broadcast lane, so UI lag
     /// cannot drop projector input.
@@ -3570,6 +3810,9 @@ struct SessionTaskControl {
     event_journal: Arc<SessionEventJournal>,
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     lossless_event_projection_tx: Arc<tokio::sync::Mutex<Option<Arc<LosslessEventProjectionSink>>>>,
+    /// What the build reported before the first turn; shared with the
+    /// session's handle, which reads it for that turn's answers.
+    build_report: SharedBuildReport,
     archive_snapshot_gate: Arc<ArchiveSnapshotGate>,
     /// Session-context DSL handle (W2-E / issue #264). `None` on standalone
     /// / ephemeral builds that have no runtime-backed DSL authority. The
@@ -3633,6 +3876,26 @@ impl SessionTaskControl {
         .await;
         #[cfg(not(all(feature = "session-store", not(target_arch = "wasm32"))))]
         self.event_journal.publish(Arc::new(envelope));
+    }
+
+    /// Publish what is queued on the agent's event channel while no turn
+    /// reads it: what a build reported, what a reconciliation between turns
+    /// finalized. Each event goes to the session's stream now, so it waits
+    /// for no turn and does not end with the actor. Before the session's
+    /// first turn the build report records it for that turn (see
+    /// [`BuildReport::published_outside_a_turn`]).
+    async fn publish_events_queued_outside_a_turn(
+        &self,
+        agent_event_rx: &mut mpsc::Receiver<AgentEvent>,
+        next_seq: &SessionEventLine,
+        source: &EventSourceIdentity,
+        by: PublishedOutsideATurn,
+    ) {
+        while let Ok(event) = agent_event_rx.try_recv() {
+            let envelope = stamp_event_envelope(next_seq, source, event);
+            lock_build_report(&self.build_report).published_outside_a_turn(&envelope, by);
+            self.publish_session_event(envelope).await;
+        }
     }
 
     fn advance_session_context_at(&self, observed_at: SystemTime, reason: &'static str) {
@@ -9359,6 +9622,101 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         }
     }
 
+    /// The skills the build of this live session's agent asked for and left
+    /// out, for the surface that answers for that build.
+    ///
+    /// The build reports each with a `skill_resolution_failed` event; this
+    /// is the same list for a caller that reads an answer and not the event
+    /// stream. The answering turn is the first turn after the build that
+    /// ends with a run result: a turn that ends in an error, a pending
+    /// callback or an interrupt has no result to carry the list and does
+    /// not use it up. The list holds from the build until a turn starts
+    /// after the answering turn ended, so the answering turn's answer reads
+    /// it and no later turn's answer does. A caller whose request entered
+    /// as a runtime input reads
+    /// [`Self::build_skill_resolution_failures_for_input`] instead, which
+    /// does not depend on when it is read. Empty for a session that is not
+    /// live.
+    pub async fn build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report).skill_resolution_failures()
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for the request whose
+    /// runtime input is `input_id`: the list when the answering turn (the
+    /// first turn after the build that ended with a run result) applied
+    /// that input at its start, and empty for every other input, whenever
+    /// it is read while the session is live. Each request the answering
+    /// turn applied at its start reads the list, and a request a later turn
+    /// applied reads none, although that later turn may have started before
+    /// the answering turn's answer was written. An input a run takes after
+    /// its start is not counted: its request reads none.
+    pub async fn build_skill_resolution_failures_for_input(
+        &self,
+        id: &SessionId,
+        input_id: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report)
+                    .skill_resolution_failures_for_input(input_id)
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for an answer written for
+    /// the build itself and not for a turn: a create that answers when its
+    /// session is built, while its first turn runs on. An answer that names
+    /// a skill settles what the build owes: no turn's answer carries the
+    /// list after it, also when the turn that is running ends without a run
+    /// result. Call it only for an answer that writes the list.
+    pub async fn settle_build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.sessions
+            .with_handle(id, |session| {
+                lock_build_report(&session.build_report).answered_for_the_build()
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Publish what the build of this live session queued on its event
+    /// channel, for a create made with [`BuildEventPublication::ByCaller`].
+    /// Returns once the session's stream has it. A session that is not
+    /// live, or whose actor is exiting, publishes nothing; a session whose
+    /// first turn already started published it at that turn's start.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn publish_build_events(&self, id: &SessionId) {
+        // The map is released before the actor round trip; see
+        // `session_command_tx`.
+        let command_tx = self
+            .sessions
+            .with_handle(id, |session| session.command_tx.clone())
+            .await;
+        let Some(command_tx) = command_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(SessionCommand::PublishBuildEvents { reply_tx })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = reply_rx.await;
+    }
+
     /// Subscribe to session-wide events.
     ///
     /// This stream is available as soon as the session is registered and emits
@@ -9542,6 +9900,40 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         state.is_active
     }
 
+    /// Whether a live session's actor runs a turn: its turn activity as the
+    /// actor last published it, and `false` once the actor has gone (its
+    /// command channel is closed), whatever it published last. What the
+    /// persistent service's list and summary say of a session.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    fn handle_runs_a_turn(handle: &SessionHandle) -> bool {
+        !handle.command_tx.is_closed() && handle.state_rx.borrow().is_active
+    }
+
+    /// Whether the live actor of session `id` runs a turn: `false` when no
+    /// actor is registered for it. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_actor_runs_a_turn(&self, id: &SessionId) -> bool {
+        self.sessions
+            .with_handle(id, Self::handle_runs_a_turn)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The sessions whose live actor runs a turn, in one pass over the
+    /// registry. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn sessions_running_a_turn(&self) -> std::collections::HashSet<SessionId> {
+        self.sessions
+            .read(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, handle)| Self::handle_runs_a_turn(handle))
+                    .map(|(session_id, _)| session_id.clone())
+                    .collect()
+            })
+            .await
+    }
+
     fn claim_start_turn(
         id: &SessionId,
         handle: &SessionHandle,
@@ -9591,8 +9983,14 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
     ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
         let origin = ActorMintOrigin::from_request(&req);
-        self.create_session_with_origin(req, reserved_create_admission, actor_witness_slot, origin)
-            .await
+        self.create_session_with_origin(
+            req,
+            reserved_create_admission,
+            actor_witness_slot,
+            origin,
+            BuildEventPublication::AtBuildEnd,
+        )
+        .await
     }
 
     pub(crate) async fn create_session_with_origin(
@@ -9601,6 +9999,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         reserved_create_admission: Option<RuntimeContextAdmissionGuard>,
         actor_witness_slot: Option<&LiveSessionActorWitnessSlot>,
         origin: ActorMintOrigin,
+        build_event_publication: BuildEventPublication,
     ) -> Result<(RunResult, LiveSessionActorWitness), SessionError> {
         // Remove the one-shot carrier before any builder or reusable build
         // options can retain it. Deferred creation has no admitted first work.
@@ -9710,12 +10109,19 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         };
 
         // Create the permanent event channel for this session.
-        let (agent_event_tx, agent_event_rx) = mpsc::channel::<AgentEvent>(EVENT_CHANNEL_CAPACITY);
+        let (agent_event_tx, mut agent_event_rx) =
+            mpsc::channel::<AgentEvent>(EVENT_CHANNEL_CAPACITY);
 
         // Build the agent
         // The agent takes exclusive ownership of the request's tool
         // dispatchers so session-time binding reaches them.
         let mut req = req;
+        // The member the build states this session to be, read before the
+        // builder takes the request.
+        let stated_member = req
+            .build
+            .as_ref()
+            .and_then(|build| build.mob_member_binding.clone());
         let agent = self
             .builder
             .build_agent_taking_tools(&mut req, agent_event_tx.clone())
@@ -9726,6 +10132,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         let session_id = agent.session_id();
         let snapshot = agent.session_clone();
         let allocation_at_insert = origin.for_registration(&session_id, &snapshot);
+        let built_as_member = built_as_member(&session_id, stated_member, &snapshot);
         let tool_restrictions = Arc::new(InstalledToolRestrictions::capture(&session_id, snapshot));
         let llm_identity = agent
             .durable_llm_identity()
@@ -9820,6 +10227,26 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         );
         #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
         let lossless_event_projection_tx = Arc::new(tokio::sync::Mutex::new(None));
+        // What the build queued on the session's channel (a preloaded skill
+        // it left out) is published now, outside a turn, so the session's
+        // stream has it although the session may never run a turn. The
+        // first turn's own sink and answers still receive it: the report
+        // keeps it for them. Nothing here suspends, and no reader exists
+        // before the session is registered below.
+        let build_report = SharedBuildReport::default();
+        match build_event_publication {
+            BuildEventPublication::AtBuildEnd => {
+                let source = EventSourceIdentity::session(session_id.clone());
+                let mut report = lock_build_report(&build_report);
+                while let Ok(event) = agent_event_rx.try_recv() {
+                    let envelope = stamp_event_envelope(&event_journal.line, &source, event);
+                    report.published_outside_a_turn(&envelope, PublishedOutsideATurn::ForTheBuild);
+                    event_journal.publish(Arc::new(envelope));
+                }
+            }
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            BuildEventPublication::ByCaller => {}
+        }
         let interrupt_notify = Arc::new(tokio::sync::Notify::new());
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -9850,6 +10277,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                     event_journal: Arc::clone(&event_journal),
                     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
                     lossless_event_projection_tx: Arc::clone(&lossless_event_projection_tx),
+                    build_report: Arc::clone(&build_report),
                     session_context: session_context.clone(),
                     archive_snapshot_gate: Arc::clone(&archive_snapshot_gate),
                 },
@@ -9891,6 +10319,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                 event_journal: Arc::clone(&event_journal),
                 #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
                 lossless_event_projection_tx: Arc::clone(&lossless_event_projection_tx),
+                build_report: Arc::clone(&build_report),
                 session_context: session_context.clone(),
                 archive_snapshot_gate: Arc::clone(&archive_snapshot_gate),
             },
@@ -9914,6 +10343,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             turn_admission: Arc::clone(&turn_admission),
             created_at,
             labels,
+            built_as_member,
             event_injector,
             interaction_event_injector,
             comms_runtime,
@@ -9932,6 +10362,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             event_journal,
             #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
             lossless_event_projection_tx,
+            build_report,
             live_close_notices: std::sync::Mutex::new(None),
         };
 
@@ -10484,6 +10915,24 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 .map(|archived| archived.view.clone())
                 .ok_or_else(|| SessionError::NotFound { id: id.clone() }),
         }
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        // Answered from what the session's build left on its handle, so the
+        // read never waits behind a running turn. Only a live session has
+        // one: an archived session is no longer listed, and is not found.
+        self.sessions
+            .with_handle(id, |handle| handle.built_as_member.clone())
+            .await
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?
+            .map_err(|reason| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "the member binding of session {id} could not be read from its build: {reason}"
+                )))
+            })
     }
 
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
@@ -11636,6 +12085,12 @@ async fn drain_session_task_commands<A: SessionAgent>(
             SessionCommand::ReconcileRuntimeCompactionProjections { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(meerkat_core::error::AgentError::Cancelled));
             }
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            SessionCommand::PublishBuildEvents { reply_tx } => {
+                // The actor is exiting before it ran a turn: what its build
+                // queued ends with it.
+                let _ = reply_tx.send(());
+            }
             SessionCommand::AbortUncommittedCompactionProjections { reply_tx } => {
                 // Cleanup is still mandatory while shutting down: dropping
                 // this command would strand an invisible stage after the
@@ -12270,6 +12725,12 @@ async fn session_task<A: SessionAgent>(
                 };
 
                 agent.set_skill_references(skill_references);
+                // While the build's report is still owed to an answer, keep
+                // the inputs this turn applies before the agent takes them:
+                // the turn that ends with a run result answers for the build.
+                let inputs_owed_an_answer = lock_build_report(&control.build_report)
+                    .awaits_answering_turn()
+                    .then(|| run_start_input_ids.clone());
                 // Every runtime dispatch names the inputs it bound to its run;
                 // a direct turn names none, which also clears the previous
                 // run's.
@@ -12507,7 +12968,20 @@ async fn session_task<A: SessionAgent>(
                     .is_some()
                     .then(|| agent.snapshot().message_count);
                 let mut run_started_observed = false;
-                let mut event_stream_open = true;
+                // The run begins. What the build's report owes this turn is
+                // handed over in a future of its own, boxed (see
+                // `hand_the_builds_report_to_a_starting_turn`): the envelopes
+                // it moves are not part of this task's poll frame, which lies
+                // under every frame of the turn.
+                let mut event_stream_open = hand_the_builds_report_to_a_starting_turn(
+                    &control,
+                    &mut agent_event_rx,
+                    &next_seq,
+                    &source,
+                    event_tx.as_ref(),
+                    inputs_owed_an_answer,
+                )
+                .await;
 
                 // Scope the pinned future so its mutable borrow of `agent` is
                 // released before we call `agent.snapshot()`.
@@ -12866,6 +13340,10 @@ async fn session_task<A: SessionAgent>(
                     }
                 };
                 drop(active_admission);
+                // Recorded before the turn's waiter hears: an answer of this
+                // turn reads the build's report by its input, and only a turn
+                // that ends with a run result has an answer to carry it.
+                lock_build_report(&control.build_report).turn_ended(result.is_ok());
                 let _ = result_tx.send(SessionTurnExecutionOutcome {
                     result,
                     machine_terminal_failure: if cleanup_failed {
@@ -12917,6 +13395,88 @@ async fn session_task<A: SessionAgent>(
     // unit marker, so an observed exit does not prove the release completed.
     agent.release_owned_resources().await;
     teardown_authorization.complete_task_exit();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type BuildReportHandOverFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type BuildReportHandOverFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>>;
+
+/// [`hand_the_builds_report_to_a_starting_turn_unboxed`], built and boxed in
+/// its own frame: the session task starts every turn through it.
+///
+/// A turn's whole path is polled beneath the session task's poll frame, and
+/// at opt-level 0 that frame reserves a slot for every value its function
+/// moves (see [`session_task_command`]). The hand-over moves event envelopes
+/// by value, into the session's stream and into the turn's own sink. Only
+/// the first turn after a build has any to move, and it moves them before
+/// its run begins; inline, their slots lay under every frame of every turn.
+/// Here they belong to a frame that exists only while the hand-over runs.
+#[inline(never)]
+fn hand_the_builds_report_to_a_starting_turn<'a>(
+    control: &'a SessionTaskControl,
+    agent_event_rx: &'a mut mpsc::Receiver<AgentEvent>,
+    next_seq: &'a SessionEventLine,
+    source: &'a EventSourceIdentity,
+    event_tx: Option<&'a mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    inputs_owed_an_answer: Option<Vec<InputId>>,
+) -> BuildReportHandOverFuture<'a> {
+    Box::pin(hand_the_builds_report_to_a_starting_turn_unboxed(
+        control,
+        agent_event_rx,
+        next_seq,
+        source,
+        event_tx,
+        inputs_owed_an_answer,
+    ))
+}
+
+/// A turn's run begins: what the build's report owes it. Awaited through
+/// [`hand_the_builds_report_to_a_starting_turn`], its boxed form.
+///
+/// If the turn is the first after the build, what is still queued outside a
+/// turn is published (nothing, where the build's publication already ran),
+/// and the turn's own sink, `event_tx`, is given what it is owed, once and
+/// ahead of the run's events. A later turn is owed nothing.
+/// `inputs_owed_an_answer` are the inputs the turn applies, given while the
+/// build's list of skills is still owed to an answer.
+///
+/// Returns whether the turn's own sink still takes events: `false` once its
+/// receiver is gone, and the turn then runs without streaming to it.
+async fn hand_the_builds_report_to_a_starting_turn_unboxed(
+    control: &SessionTaskControl,
+    agent_event_rx: &mut mpsc::Receiver<AgentEvent>,
+    next_seq: &SessionEventLine,
+    source: &EventSourceIdentity,
+    event_tx: Option<&mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    inputs_owed_an_answer: Option<Vec<InputId>>,
+) -> bool {
+    if lock_build_report(&control.build_report).awaits_first_turn() {
+        control
+            .publish_events_queued_outside_a_turn(
+                agent_event_rx,
+                next_seq,
+                source,
+                PublishedOutsideATurn::ForTheBuild,
+            )
+            .await;
+    }
+    let owed_to_this_turn =
+        lock_build_report(&control.build_report).turn_started(inputs_owed_an_answer);
+    let Some(event_tx) = event_tx else {
+        return true;
+    };
+    for envelope in owed_to_this_turn {
+        if event_tx.send(envelope).await.is_err() {
+            tracing::warn!(
+                "session event stream receiver dropped; continuing without streaming events"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 /// What a command of the session task that is not a turn reads and changes:
@@ -13135,11 +13695,34 @@ async fn session_task_command_unboxed<A: SessionAgent>(
             // (a finalized compaction's `CompactionCompleted`) to the
             // session's event stream before the runtime hears back, so
             // it neither waits for the next turn nor ends with the actor.
-            while let Ok(event) = agent_event_rx.try_recv() {
-                let envelope = stamp_event_envelope(next_seq, source, event);
-                control.publish_session_event(envelope).await;
-            }
+            control
+                .publish_events_queued_outside_a_turn(
+                    agent_event_rx,
+                    next_seq,
+                    source,
+                    PublishedOutsideATurn::ByAReconciliation,
+                )
+                .await;
             let _ = reply_tx.send(result);
+        }
+        #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+        SessionCommand::PublishBuildEvents { reply_tx } => {
+            // What the build queued is the build's until the first turn
+            // starts. A first turn that already started (a create that runs
+            // its first turn at once is asked after it) published it at its
+            // own start, and what is on the channel now belongs to the
+            // turns, which forward it to the stream and to their own sinks.
+            if lock_build_report(&control.build_report).awaits_first_turn() {
+                control
+                    .publish_events_queued_outside_a_turn(
+                        agent_event_rx,
+                        next_seq,
+                        source,
+                        PublishedOutsideATurn::ForTheBuild,
+                    )
+                    .await;
+            }
+            let _ = reply_tx.send(());
         }
         SessionCommand::AbortUncommittedCompactionProjections { reply_tx } => {
             let result = agent.abort_uncommitted_compaction_projections().await;
@@ -14545,6 +15128,323 @@ mod runtime_turn_metadata_tests {
                 .await
                 .expect("discard the test actor");
         });
+    }
+
+    /// The service answers which mob member a session it runs was built as
+    /// from the session its build produced: the typed member binding of a
+    /// session built as a member, none for a session built as no member
+    /// whatever its labels say, and not found for a session it does not run,
+    /// an archived one included.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_mob_member_it_was_built_as() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: "reviewer".to_owned(),
+        };
+        // Both sessions carry the two labels that name the member.
+        let request = |built_as: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(built_as) = built_as {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(built_as).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: Some(BTreeMap::from([
+                    ("mob_id".to_owned(), "alpha".to_owned()),
+                    ("agent_identity".to_owned(), "reviewer".to_owned()),
+                ])),
+            };
+            (id, request)
+        };
+
+        let (members, members_request) = request(Some(&member));
+        service
+            .create_session(members_request)
+            .await
+            .expect("create the session built as the member");
+        let (labelled, labelled_request) = request(None);
+        service
+            .create_session(labelled_request)
+            .await
+            .expect("create the session built as no member");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&members)
+                .await
+                .expect("the member's session answers"),
+            Some(member),
+            "a session built as a member answers its typed binding"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&labelled)
+                .await
+                .expect("the labelled session answers"),
+            None,
+            "a session built as no member answers none, whatever its labels say"
+        );
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&SessionId::new()).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "a session the service does not run is not found"
+        );
+        service.archive(&members).await.expect("archive the member");
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&members).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "an archived session is no longer run, and is not found"
+        );
+    }
+
+    /// A session whose builder records nothing of the build on the session
+    /// it answers is still built as the member its creator stated: where the
+    /// built session's own metadata carries no member binding, the service
+    /// answers the binding the create request's build states. A binding the
+    /// session carries is the one answered.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_live_session_answers_the_member_its_build_stated_where_its_session_records_none() {
+        let service = EphemeralSessionService::new(MetadataProbeBuilder::default(), 2);
+        let member = |name: &str| meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_owned(),
+            role: "reviewers".to_owned(),
+            member: name.to_owned(),
+        };
+        let stated = member("reviewer");
+        let recorded = member("recorded");
+        // Every build states `stated`; the session it answers records
+        // `recorded`, or nothing.
+        let request = |recorded: Option<&meerkat_core::MobMemberBinding>| {
+            let mut build = SessionBuildOptions::default();
+            let id = build.mint_fresh_session();
+            build.mob_member_binding = Some(stated.clone());
+            let mut metadata = serde_json::json!({
+                "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                "max_tokens": 1024, "tooling": {}
+            });
+            if let Some(recorded) = recorded {
+                metadata["mob_member_binding"] =
+                    serde_json::to_value(recorded).expect("the binding serializes");
+            }
+            build
+                .resume_session
+                .as_mut()
+                .expect("fresh seed")
+                .set_session_metadata(serde_json::from_value(metadata).expect("session metadata"))
+                .expect("install metadata on the fresh session");
+            let request = CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "gpt-5.5".to_owned(),
+                prompt: "".into(),
+                system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            };
+            (id, request)
+        };
+
+        let (silent, silent_request) = request(None);
+        service
+            .create_session(silent_request)
+            .await
+            .expect("create the session that records no binding");
+        let (carrying, carrying_request) = request(Some(&recorded));
+        service
+            .create_session(carrying_request)
+            .await
+            .expect("create the session that records a binding");
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(&silent)
+                .await
+                .expect("the session that records none answers"),
+            Some(stated.clone()),
+            "a session that records no binding answers the one its build stated"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(&carrying)
+                .await
+                .expect("the session that records one answers"),
+            Some(recorded),
+            "a binding the session carries is the one answered"
+        );
+    }
+
+    /// The warnings logged on the thread that installs this subscriber that
+    /// carry a recorded member binding, each as its fields by name.
+    #[derive(Clone, Default)]
+    struct BindingWarnings(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+    /// One event's fields by name, each as it is written.
+    #[derive(Default)]
+    struct EventFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for EventFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for BindingWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() == &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            if fields.0.contains_key("recorded_member") {
+                self.0.lock().expect("the warnings lock").push(fields.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A build that states another mob, or another member, than the binding
+    /// the built session records is answered the recorded binding, and one
+    /// warning says so, naming the session and both bindings. A build that
+    /// states the recorded mob and member, whatever role it states, or that
+    /// states none, is answered the recorded binding without a warning.
+    #[test]
+    fn a_build_that_states_another_member_than_its_session_records_is_warned_about() {
+        const ANSWERED: &str = "the recorded binding is the one answered";
+        let id = SessionId::new();
+        let member = |mob: &str, role: &str, name: &str| meerkat_core::MobMemberBinding {
+            mob_id: mob.to_owned(),
+            role: role.to_owned(),
+            member: name.to_owned(),
+        };
+        let recorded = member("alpha", "reviewers", "recorded");
+        let mut session = meerkat_core::Session::with_id(id.clone());
+        session
+            .set_session_metadata(
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": meerkat_core::session::session_metadata_schema_version(),
+                    "model": "gpt-5.5", "provider": meerkat_core::Provider::OpenAI,
+                    "max_tokens": 1024, "tooling": {},
+                    "mob_member_binding": recorded,
+                }))
+                .expect("session metadata"),
+            )
+            .expect("install metadata on the session");
+        let snapshot = Ok(session);
+
+        let warnings = BindingWarnings::default();
+        let capture = tracing::Dispatch::new(warnings.clone());
+        // A second registered dispatcher makes callsite interest come from
+        // every dispatcher, so a callsite another thread reached first under
+        // no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(BindingWarnings::default());
+        let _guard = tracing::dispatcher::set_default(&capture);
+
+        for (case, stated, warned) in [
+            (
+                "another member",
+                Some(member("alpha", "reviewers", "stated")),
+                true,
+            ),
+            (
+                "another mob",
+                Some(member("beta", "reviewers", "recorded")),
+                true,
+            ),
+            (
+                "another role only",
+                Some(member("alpha", "writers", "recorded")),
+                false,
+            ),
+            ("the recorded binding", Some(recorded.clone()), false),
+            ("none", None, false),
+        ] {
+            warnings.0.lock().expect("the warnings lock").clear();
+            let answer = built_as_member(&id, stated.clone(), &snapshot);
+            assert_eq!(
+                answer,
+                Ok(Some(recorded.clone())),
+                "{case}: the recorded binding is the one answered"
+            );
+            let logged = warnings.0.lock().expect("the warnings lock").clone();
+            let expected: Vec<std::collections::BTreeMap<String, String>> = stated
+                .filter(|_| warned)
+                .map(|stated| {
+                    [
+                        ("session_id", id.to_string()),
+                        ("recorded_mob_id", recorded.mob_id.clone()),
+                        ("recorded_member", recorded.member.clone()),
+                        ("stated_mob_id", stated.mob_id),
+                        ("stated_member", stated.member),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect()
+                })
+                .into_iter()
+                .collect();
+            let named: Vec<std::collections::BTreeMap<String, String>> = logged
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter(|(name, _)| name.as_str() != "message")
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(named, expected, "{case}: the warnings logged");
+            assert!(
+                logged.iter().all(|fields| fields
+                    .get("message")
+                    .is_some_and(|message| message.contains(ANSWERED))),
+                "{case}: the warning says which binding is answered: {logged:?}"
+            );
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -17799,6 +18699,15 @@ mod archive_shutdown_drain_tests {
     /// runtime closed and before the command receiver goes, and the task is
     /// asked there, then again once the drop has finished. Both times it has
     /// ended with its runtime: a stopped runtime runs nothing more of it.
+    ///
+    /// The session is asked at the same two moments whether it is active.
+    /// This service's read and list answer what the actor last published,
+    /// so the session reads as active at both, also once its task is gone.
+    /// What the persistent service's list and summary ask, whether the live
+    /// actor runs a turn, answers by the command channel as well: active
+    /// while the runtime still drops the task, whose command channel is
+    /// open, and not active once the task is dropped and the channel is
+    /// closed.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     #[test]
     fn a_session_task_ended_with_its_runtime_while_the_runtime_still_drops_it() {
@@ -17866,12 +18775,38 @@ mod archive_shutdown_drain_tests {
         dropping_rx
             .recv_timeout(WAITER_TIMEOUT)
             .expect("the stopping runtime drops the session task's run");
+        // Whether the session's read and its list entry say that it is
+        // active, in that order (`None` where one does not answer for it),
+        // then whether its live actor runs a turn, asked for the one session
+        // and for all of them.
+        let activity = |service: &Arc<EphemeralSessionService<DrainProbeBuilder>>| {
+            let read = process
+                .block_on(service.read(&session_id))
+                .ok()
+                .map(|view| view.state.is_active);
+            let listed = process
+                .block_on(service.list(meerkat_core::service::SessionQuery::default()))
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .into_iter()
+                        .find(|summary| summary.session_id == session_id)
+                        .map(|summary| summary.is_active)
+                });
+            let actor = process.block_on(service.live_actor_runs_a_turn(&session_id));
+            let among = process
+                .block_on(service.sessions_running_a_turn())
+                .contains(&session_id);
+            ((read, listed), (actor, among))
+        };
         let while_dropping =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_while_dropping = activity(&service);
         drop(release_tx);
         stopping.join().expect("the host's runtime stops");
         let once_dropped =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
+        let active_once_dropped = activity(&service);
         let turn_result =
             process.block_on(async move { tokio::time::timeout(WAITER_TIMEOUT, turn).await });
         let turn_lost_its_result = matches!(turn_result, Ok(Ok(Err(_))));
@@ -17882,6 +18817,17 @@ mod archive_shutdown_drain_tests {
             "a session task whose runtime stopped has ended with that runtime while the \
              runtime still drops it, before its command receiver goes, as after; the \
              turn's caller lost its result"
+        );
+        assert_eq!(
+            (active_while_dropping, active_once_dropped),
+            (
+                ((Some(true), Some(true)), (true, true)),
+                ((Some(true), Some(true)), (false, false)),
+            ),
+            "a session whose task's runtime stopped inside a turn: its read and its list \
+             entry say active while the runtime still drops the task and once the task is \
+             dropped, as its actor last published; whether its live actor runs a turn, asked \
+             for the one session and for all, says so only while the task is being dropped"
         );
     }
 }
@@ -18644,6 +19590,9 @@ mod staged_prompt_lowering_tests;
 
 #[cfg(test)]
 mod settled_fallback_event_tests;
+
+#[cfg(test)]
+mod build_event_publication_tests;
 
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 mod operator_instruction_tests;

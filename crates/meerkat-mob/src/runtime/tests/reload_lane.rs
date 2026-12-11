@@ -1906,11 +1906,13 @@ impl ReportingSessions {
             reporter,
             reporter_session,
         };
-        pair.send_reporter("before the owner is stranded")
+        let first = pair
+            .send_reporter("before the owner is stranded")
             .await
             .expect("the reporter works under its owner's session");
         pair.wait_for_reporter_prompt("before the owner is stranded")
             .await;
+        pair.wait_for_reporter_run_end(&first).await;
         assert_eq!(
             pair.reporting().await,
             vec![pair.reporter.clone()],
@@ -1933,6 +1935,35 @@ impl ReportingSessions {
             .await?
             .send(text.to_string(), HandlingMode::Queue)
             .await
+    }
+
+    /// Wait until the run of `delivery` has ended: its input's receipt is
+    /// resolved, which the runtime answers only once the run's boundary is
+    /// committed. The fixture returns after this point, so a store fault a
+    /// row arms for the reporter's session meets the row's own delivery and
+    /// no commit of the fixture's run: a fault armed while that commit was
+    /// still with the store failed it, and the row's delivery was refused.
+    async fn wait_for_reporter_run_end(&self, delivery: &MemberDeliveryReceipt) {
+        let input = delivery
+            .admission
+            .as_ref()
+            .expect("the reporter's delivery was admitted");
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.mob
+                .adapter
+                .wait_input_terminal_receipt(&self.reporter_session, &input.input_id),
+        )
+        .await
+        .expect("the reporter's run ends")
+        .expect("read the reporter's terminal receipt");
+        assert!(
+            matches!(
+                end,
+                Some(meerkat_runtime::terminal_status::InputTerminalReceiptWait::Resolved(_))
+            ),
+            "the reporter's run ended: {end:?}"
+        );
     }
 
     async fn reporter_prompts(&self) -> Vec<String> {

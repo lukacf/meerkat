@@ -6,7 +6,10 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::StreamExt;
-use meerkat_auth_core::auth_oauth::{exchange_refresh_token, oauth_refresh_error};
+use meerkat_auth_core::auth_oauth::{
+    CREDENTIAL_REQUEST_TIMEOUT, OAuthEndpoints, OAuthError, OAuthTokenResult, TokenRequestFailure,
+    TokenRequestProgress, exchange_refresh_token_with_progress, oauth_refresh_error,
+};
 use meerkat_auth_core::resolver::{
     LockedManagedStoreOAuthRefresh, ManagedStoreLifecycle, ManagedStoreOAuthRefreshPreparationSlot,
     OAuthLoginCredentialAdmission, load_managed_store_tokens_with_lifecycle,
@@ -398,6 +401,156 @@ impl CopilotExchangeUnavailable {
     }
 }
 
+/// What a token is wanted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenUse {
+    /// To build a client: a resolution, which reports the account's state as
+    /// it is.
+    Build,
+    /// To send a request of a client that is built.
+    Request,
+}
+
+/// One stored record of a device sign-in: its marker generation and its
+/// publication time, which together name it
+/// ([`CachedCopilotToken::source_published_at_millis`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceRecord {
+    generation: Option<u64>,
+    published_at_millis: Option<u64>,
+}
+
+impl SourceRecord {
+    fn of(tokens: &PersistedTokens) -> Self {
+        Self {
+            generation: meerkat_core::tokens_lifecycle_published_generation(tokens),
+            published_at_millis: CopilotAuthorizer::device_source_published_at(tokens),
+        }
+    }
+
+    /// Whether `cached` was minted from this record.
+    fn minted(&self, cached: &CachedCopilotToken) -> bool {
+        self.generation == Some(cached.source_generation)
+            && self.published_at_millis == cached.source_published_at_millis
+    }
+}
+
+/// The device sign-in's own refresh grant, when an attempt at it got no
+/// answer its endpoint decided: no status arrived (the request passed its
+/// bound, or failed on the network), or GitHub's token endpoint answered
+/// 408, 429 or a 5xx. Only such a grant keeps the derived token serving
+/// ([`CopilotAuthorizer::serve_through_source_outage`]). A refusal, a
+/// redirect, a destination the host egress profile refused, an answer that
+/// could not be used and a refresh that failed without asking the grant keep
+/// nothing serving.
+#[derive(Clone)]
+struct UnreachableSourceGrant {
+    /// The sign-in record the grant was asked for.
+    record: SourceRecord,
+    /// The retryable class a turn fails with once no valid token is left:
+    /// the class the token exchange gives the same failure.
+    retryable: meerkat_llm_core::LlmError,
+}
+
+impl UnreachableSourceGrant {
+    /// `failure` as that fact, or `None` for every failure that is not one.
+    fn observe(record: SourceRecord, failure: &TokenRequestFailure) -> Option<Self> {
+        let message = || format!("GitHub sign-in refresh failed: {}", failure.error);
+        let retryable = match (&failure.error, failure.progress) {
+            (
+                OAuthError::Timeout,
+                TokenRequestProgress::NoConnection | TokenRequestProgress::NoStatus,
+            ) => source_refresh_timeout(),
+            (OAuthError::Network(_), TokenRequestProgress::NoConnection) => {
+                meerkat_llm_core::LlmError::ConnectionReset
+            }
+            (OAuthError::Network(_), TokenRequestProgress::NoStatus) => {
+                meerkat_llm_core::LlmError::Unknown { message: message() }
+            }
+            (OAuthError::TokenEndpoint { .. }, TokenRequestProgress::Status(429)) => {
+                meerkat_llm_core::LlmError::RateLimited {
+                    retry_after_ms: None,
+                }
+            }
+            (OAuthError::TokenEndpoint { .. }, TokenRequestProgress::Status(408)) => {
+                source_refresh_timeout()
+            }
+            (
+                OAuthError::TokenEndpoint { .. },
+                TokenRequestProgress::Status(status @ 500..=599),
+            ) => meerkat_llm_core::LlmError::ServerError {
+                status,
+                message: message(),
+            },
+            _ => return None,
+        };
+        Some(Self { record, retryable })
+    }
+}
+
+/// The class of a sign-in refresh that timed out: on its request bound, or
+/// with HTTP 408 from GitHub's token endpoint.
+fn source_refresh_timeout() -> meerkat_llm_core::LlmError {
+    meerkat_llm_core::LlmError::NetworkTimeout {
+        duration_ms: CREDENTIAL_REQUEST_TIMEOUT.as_millis() as u64,
+    }
+}
+
+/// What the attempts at the sign-in's refresh grant showed. A refresh is
+/// coordinated: the request that ran an attempt and the requests that waited
+/// for its result receive the same failure, so the fact that the grant got
+/// no answer is kept on the account for all of them.
+#[derive(Default)]
+struct SourceGrantAttempts {
+    /// How many attempts ended. A request reads `last` only from an attempt
+    /// that ended after it asked for the refresh.
+    ended: u64,
+    /// What the last attempt showed, when its grant got no answer the
+    /// endpoint decided.
+    last: Option<UnreachableSourceGrant>,
+}
+
+/// The outage of a device sign-in's own refresh: its last grant got no
+/// answer the endpoint decided.
+#[derive(Clone)]
+struct SourceRefreshOutage {
+    grant: UnreachableSourceGrant,
+    /// The failure as the refresh reported it.
+    reason: String,
+    /// While the derived token serves, the grant is not asked again before
+    /// this instant.
+    retry_at: DateTime<Utc>,
+}
+
+impl SourceRefreshOutage {
+    /// The outage as a resolution sees it: a credential source that cannot
+    /// answer now, which clears on its own.
+    fn source_unavailable(&self) -> ProviderAuthError {
+        ProviderAuthError::Auth(AuthError::SourceUnavailable {
+            reason: self.reason.clone(),
+        })
+    }
+}
+
+/// Why the device sign-in's stored tokens could not be given.
+enum SourceLoadFailure {
+    /// The sign-in is due for its own refresh and the grant got no answer
+    /// the endpoint decided. `error` is the refresh's failure as a
+    /// resolution sees it.
+    Unreachable {
+        error: ProviderAuthError,
+        grant: UnreachableSourceGrant,
+    },
+    /// Every other failure.
+    Failed(ProviderAuthError),
+}
+
+impl From<ProviderAuthError> for SourceLoadFailure {
+    fn from(error: ProviderAuthError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 #[async_trait]
 trait CopilotHttpTransport: Send + Sync {
     async fn get(
@@ -405,6 +558,18 @@ trait CopilotHttpTransport: Send + Sync {
         url: &str,
         headers: HeaderMap,
     ) -> Result<CopilotHttpResponse, CopilotHttpTransportError>;
+
+    /// The sign-in's own refresh grant: one request to GitHub's token
+    /// endpoint through `http`, the redirect-free credential client. A
+    /// transport of this crate's tests answers the grant itself.
+    async fn refresh_grant(
+        &self,
+        http: &reqwest::Client,
+        endpoints: &OAuthEndpoints,
+        refresh_token: &str,
+    ) -> Result<OAuthTokenResult, TokenRequestFailure> {
+        exchange_refresh_token_with_progress(http, endpoints, refresh_token, None).await
+    }
 }
 
 /// Credential-bearing Copilot requests follow no redirects. A client build
@@ -684,7 +849,7 @@ impl CopilotRuntime {
         // retryable error while the outage lasts. Any other resolution fails
         // during the outage, and every other failure, an account action
         // included, fails it as before.
-        let primed = match authorizer.ensure_token().await {
+        let primed = match authorizer.ensure_token(TokenUse::Build).await {
             Ok(primed) => Some(primed),
             Err(CopilotTokenError::ExchangeUnavailable(..))
                 if env.admits_pending_account_limits() =>
@@ -840,6 +1005,18 @@ impl CopilotRuntime {
             .exchange_unavailable
             .as_ref()
             .map(|unavailable| unavailable.retryable.clone())
+    }
+
+    /// The retryable class of the outage of the account's sign-in refresh,
+    /// while its last grant got no answer the endpoint decided
+    /// ([`SourceRefreshOutage`]).
+    fn source_refresh_unreachable(
+        &self,
+        connection: &meerkat_llm_core::provider_runtime::ResolvedConnection,
+    ) -> Option<meerkat_llm_core::LlmError> {
+        let state = self.connection_state(connection)?;
+        let outage = state.source_refresh_outage.lock();
+        outage.as_ref().map(|outage| outage.grant.retryable.clone())
     }
 
     /// What the AuthMachine lease of `connection`'s account holds for a
@@ -1074,6 +1251,82 @@ impl CopilotHttpTransport for ScriptedAnswersTransport {
             retry_after: None,
             rate_limited: false,
             rate_limit_reset: None,
+        })
+    }
+
+    /// The sign-in's own refresh grant is answered from the same script, so
+    /// that nothing of a scripted runtime leaves the host. The next answer
+    /// is the token endpoint's, read arm by arm as the request reads an
+    /// answer it received (`send_token_request_with_progress` in
+    /// meerkat-auth-core): a redirect is refused by its status
+    /// (`refuse_credential_redirect`); any other status outside 2xx is the
+    /// endpoint's error with its whole body; a 2xx body is a grant when it
+    /// holds `access_token` (with `refresh_token`, `expires_in` and `scope`
+    /// when it holds them); a 2xx body without a token is read as
+    /// `undecoded_success_answer` reads it: the endpoint's refusal when it
+    /// holds an OAuth `error` member, of which only the code is kept with
+    /// the status the answer came with, and an answer that cannot be decoded
+    /// otherwise. A token body the request's own decoder would refuse for
+    /// another reason (a member of the wrong type) is not modelled.
+    async fn refresh_grant(
+        &self,
+        _http: &reqwest::Client,
+        _endpoints: &OAuthEndpoints,
+        _refresh_token: &str,
+    ) -> Result<OAuthTokenResult, TokenRequestFailure> {
+        self.requests.0.fetch_add(1, Ordering::SeqCst);
+        let answer = self
+            .answers
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| CopilotScriptedAnswer {
+                status: 599,
+                body: serde_json::json!({"message": "the script holds no answer for this request"}),
+            });
+        let answered = meerkat_auth_core::auth_oauth::TokenRequestProgress::Status(answer.status);
+        if (300..=399).contains(&answer.status) {
+            return Err(TokenRequestFailure::new(
+                meerkat_auth_core::auth_oauth::OAuthError::RedirectRefused {
+                    status: answer.status,
+                },
+                answered,
+            ));
+        }
+        if !(200..=299).contains(&answer.status) {
+            return Err(TokenRequestFailure::new(
+                meerkat_auth_core::auth_oauth::OAuthError::TokenEndpoint {
+                    status: answer.status,
+                    // A JSON null scripts an answer with an empty body.
+                    body: if answer.body.is_null() {
+                        String::new()
+                    } else {
+                        answer.body.to_string()
+                    },
+                },
+                answered,
+            ));
+        }
+        let Some(access_token) = answer.body["access_token"].as_str() else {
+            let refusal = meerkat_auth_core::auth_oauth::oauth_token_endpoint_error_code(
+                &answer.body.to_string(),
+            );
+            let error = match refusal {
+                Some(code) => meerkat_auth_core::auth_oauth::OAuthError::TokenEndpoint {
+                    status: answer.status,
+                    body: serde_json::json!({ "error": code }).to_string(),
+                },
+                None => meerkat_auth_core::auth_oauth::OAuthError::Network(
+                    "decode: error decoding response body".to_string(),
+                ),
+            };
+            return Err(TokenRequestFailure::new(error, answered));
+        };
+        Ok(OAuthTokenResult {
+            access_token: access_token.to_string(),
+            refresh_token: answer.body["refresh_token"].as_str().map(str::to_string),
+            id_token: None,
+            expires_in_secs: answer.body["expires_in"].as_u64(),
+            scope: answer.body["scope"].as_str().map(str::to_string),
         })
     }
 }
@@ -1626,8 +1879,10 @@ impl CopilotRoutedClient {
 
     /// A Copilot authorization failure as a turn sees it: while the account's
     /// token exchange is temporarily unavailable and no token is left to
-    /// serve, the exchange failure's retryable class; otherwise the
-    /// authorizer's own error. The authorizer reports that outage as
+    /// serve, the exchange failure's retryable class; while the device
+    /// sign-in's own refresh gets no answer its endpoint decided and no
+    /// token is left to serve, that outage's retryable class; otherwise the
+    /// authorizer's own error. The authorizer reports both outages as
     /// `SourceUnavailable`, and any other failure it cannot type as
     /// `RefreshFailed`.
     fn authorization_error(&self, error: AuthError) -> meerkat_llm_core::LlmError {
@@ -1635,6 +1890,11 @@ impl CopilotRoutedClient {
             error,
             AuthError::RefreshFailed(_) | AuthError::SourceUnavailable { .. }
         ) && let Some(retryable) = self.runtime.exchange_unavailable(&self.connection)
+        {
+            return retryable;
+        }
+        if matches!(error, AuthError::SourceUnavailable { .. })
+            && let Some(retryable) = self.runtime.source_refresh_unreachable(&self.connection)
         {
             return retryable;
         }
@@ -1874,7 +2134,11 @@ impl meerkat_llm_core::LlmClient for CopilotRoutedClient {
                     // The provider client reports its own authorization
                     // failure (after a 401, minting a new token) this way.
                     Err(error @ meerkat_llm_core::LlmError::AuthenticationFailed { .. }) => {
-                    Err(self.runtime.exchange_unavailable(&self.connection).unwrap_or(error))?;
+                    Err(self
+                        .runtime
+                        .exchange_unavailable(&self.connection)
+                        .or_else(|| self.runtime.source_refresh_unreachable(&self.connection))
+                        .unwrap_or(error))?;
                     }
                     Err(error) => Err(error)?,
                 }
@@ -2256,6 +2520,14 @@ struct CopilotAccountState {
     /// level source up to date before a run is refused for a list that is
     /// not loaded: it waits for the listing its own preparation started.
     model_discoveries_in_flight: tokio::sync::watch::Sender<usize>,
+    /// Device sign-in: what the attempts at the sign-in's own refresh grant
+    /// showed ([`SourceGrantAttempts`]).
+    source_grant_attempts: Mutex<SourceGrantAttempts>,
+    /// Device sign-in: the outage of the sign-in's own refresh, while its
+    /// last grant got no answer the endpoint decided
+    /// ([`SourceRefreshOutage`]). Ended by the first load of the sign-in
+    /// that ends another way.
+    source_refresh_outage: Mutex<Option<SourceRefreshOutage>>,
 }
 
 /// Whether the AuthMachine's verdict on the use of a device sign-in's
@@ -2407,7 +2679,18 @@ impl CopilotAccountState {
             source: Mutex::new(None),
             lease: Mutex::new(None),
             model_discoveries_in_flight: tokio::sync::watch::channel(0).0,
+            source_grant_attempts: Mutex::default(),
+            source_refresh_outage: Mutex::new(None),
         }
+    }
+
+    /// One attempt at the sign-in's refresh grant ended and showed
+    /// `unreachable`: the fact that its grant got no answer the endpoint
+    /// decided, or nothing.
+    fn source_grant_attempt_ended(&self, unreachable: Option<UnreachableSourceGrant>) {
+        let mut attempts = self.source_grant_attempts.lock();
+        attempts.ended += 1;
+        attempts.last = unreachable;
     }
 
     /// Keep `bearer`, the value a request was just signed with, for
@@ -2598,7 +2881,7 @@ pub struct CopilotAuthorizer {
 
 impl CopilotAuthorizer {
     pub async fn prime(&self) -> Result<(), ProviderAuthError> {
-        self.ensure_token()
+        self.ensure_token(TokenUse::Build)
             .await
             .map(|_| ())
             .map_err(CopilotTokenError::into_provider)
@@ -2647,7 +2930,10 @@ impl CopilotAuthorizer {
         }
     }
 
-    async fn ensure_token(&self) -> Result<CachedTokenView, CopilotTokenError> {
+    async fn ensure_token(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<CachedTokenView, CopilotTokenError> {
         let entry_flight_id = self
             .state
             .last_refresh_outcome
@@ -2657,7 +2943,13 @@ impl CopilotAuthorizer {
         loop {
             let (source_generation, task) = match self.state.mode {
                 CopilotCredentialMode::DeviceSignIn => {
-                    let source = self.load_source_tokens().await?;
+                    let source = match self.load_source_tokens(token_use).await {
+                        Ok(source) => source,
+                        Err(SourceLoadFailure::Unreachable { error, grant }) => {
+                            return self.serve_through_source_outage(token_use, error, grant);
+                        }
+                        Err(SourceLoadFailure::Failed(error)) => return Err(error.into()),
+                    };
                     let source_generation = meerkat_core::tokens_lifecycle_published_generation(
                         &source,
                     )
@@ -3034,7 +3326,25 @@ impl CopilotAuthorizer {
             .and_then(|publication| publication.credential_published_at_millis)
     }
 
-    async fn load_source_tokens(&self) -> Result<PersistedTokens, ProviderAuthError> {
+    /// The sign-in's stored tokens, refreshed first when the sign-in is due
+    /// for its own refresh. A refresh whose grant got no answer the endpoint
+    /// decided is [`SourceLoadFailure::Unreachable`]. Every other outcome
+    /// ends the outage the account holds for the refresh.
+    async fn load_source_tokens(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
+        let loaded = self.load_or_refresh_source_tokens(token_use).await;
+        if !matches!(loaded, Err(SourceLoadFailure::Unreachable { .. })) {
+            *self.state.source_refresh_outage.lock() = None;
+        }
+        loaded
+    }
+
+    async fn load_or_refresh_source_tokens(
+        &self,
+        token_use: TokenUse,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
         let mut managed =
             load_managed_store_tokens_with_lifecycle(&self.env, &self.binding).await?;
         match resolve_oauth_login_credential_disposition(
@@ -3044,16 +3354,137 @@ impl CopilotAuthorizer {
         )? {
             OAuthLoginCredentialAdmission::UseCached => Ok(managed.tokens),
             OAuthLoginCredentialAdmission::BeginRefresh => {
+                let record = SourceRecord::of(&managed.tokens);
+                if let Some(paused) = self.paused_source_refresh(token_use, record) {
+                    return Err(paused);
+                }
                 managed.release_prelock_lifecycle_guard();
-                self.refresh_source_token(managed).await
+                self.refresh_source_token(managed, record).await
             }
+        }
+    }
+
+    /// The outage the account holds for the sign-in's refresh, while it
+    /// answers in place of the grant: for a request of a built client, when
+    /// the outage is of the sign-in record `record`, its retry instant is
+    /// still ahead and the token minted from that record still serves
+    /// ([`Self::serving_through_source_outage`]). The grant is then not
+    /// asked again for every request. A build always asks it.
+    fn paused_source_refresh(
+        &self,
+        token_use: TokenUse,
+        record: SourceRecord,
+    ) -> Option<SourceLoadFailure> {
+        if token_use != TokenUse::Request {
+            return None;
+        }
+        let now = (self.env.now)();
+        let outage = self.state.source_refresh_outage.lock().clone()?;
+        if outage.grant.record != record || now >= outage.retry_at {
+            return None;
+        }
+        self.serving_through_source_outage(record, now)?;
+        Some(SourceLoadFailure::Unreachable {
+            error: outage.source_unavailable(),
+            grant: outage.grant,
+        })
+    }
+
+    /// The cached token and its expiry, while it serves requests of the
+    /// sign-in record `record` through an outage of that sign-in's refresh:
+    /// it was minted from that record and has not expired (Copilot refusing
+    /// it expires it). Its own exchange may be due: the sign-in it would be
+    /// exchanged from cannot be refreshed now.
+    fn serving_through_source_outage(
+        &self,
+        record: SourceRecord,
+        now: DateTime<Utc>,
+    ) -> Option<(CachedTokenView, DateTime<Utc>)> {
+        let cache = self.state.cache.read();
+        let cached = cache.as_ref()?;
+        (record.minted(cached) && now < cached.expires_at).then(|| {
+            (
+                CachedTokenView {
+                    generation: cached.generation,
+                    token: cached.token.clone(),
+                    api_base: cached.api_base.clone(),
+                    model_discovery_due: false,
+                    identity: cached.identity.clone(),
+                },
+                cached.expires_at,
+            )
+        })
+    }
+
+    /// The sign-in's own refresh got no answer its endpoint decided
+    /// (`grant`). A request of a built client keeps the token minted from
+    /// that sign-in record until the token expires, as during a token
+    /// exchange outage, and the grant is asked again after a short delay,
+    /// not for every request. Once no such token is left, the refresh's
+    /// failure `error` is returned and the account holds the outage, so the
+    /// turn fails with its retryable class
+    /// ([`CopilotRuntime::source_refresh_unreachable`]) and the next request
+    /// asks the grant again. A build is answered `error`, as before: it
+    /// reports the sign-in's state as it is.
+    fn serve_through_source_outage(
+        &self,
+        token_use: TokenUse,
+        error: ProviderAuthError,
+        grant: UnreachableSourceGrant,
+    ) -> Result<CachedTokenView, CopilotTokenError> {
+        if token_use != TokenUse::Request {
+            return Err(CopilotTokenError::Failed(error));
+        }
+        let now = (self.env.now)();
+        let serving = self.serving_through_source_outage(grant.record, now);
+        let reason = match &error {
+            ProviderAuthError::Auth(AuthError::SourceUnavailable { reason }) => reason.clone(),
+            other => other.to_string(),
+        };
+        let mut outage = self.state.source_refresh_outage.lock();
+        let standing = outage.as_ref().and_then(|standing| {
+            (serving.is_some() && standing.grant.record == grant.record && now < standing.retry_at)
+                .then_some(standing.retry_at)
+        });
+        let retry_at = match (standing, &serving) {
+            // The pause a grant attempt began is not extended by the
+            // requests it answers.
+            (Some(retry_at), _) => retry_at,
+            (None, Some((_, expires_at))) => {
+                tracing::warn!(
+                    credential_identity = %self.binding.credential_identity(),
+                    error = %reason,
+                    "GitHub sign-in refresh got no answer; the current Copilot token serves until it expires"
+                );
+                exchange_retry_at(now, None, *expires_at)
+            }
+            (None, None) => {
+                tracing::warn!(
+                    credential_identity = %self.binding.credential_identity(),
+                    error = %reason,
+                    retryable = %grant.retryable,
+                    "GitHub sign-in refresh got no answer and no valid Copilot token is left; the turn fails with the retryable error and is retried"
+                );
+                now
+            }
+        };
+        *outage = Some(SourceRefreshOutage {
+            grant,
+            reason,
+            retry_at,
+        });
+        drop(outage);
+        match serving {
+            Some((view, _)) => Ok(view),
+            None => Err(CopilotTokenError::Failed(error)),
         }
     }
 
     async fn refresh_source_token(
         &self,
         managed: meerkat_auth_core::resolver::ManagedStoreTokens,
-    ) -> Result<PersistedTokens, ProviderAuthError> {
+        record: SourceRecord,
+    ) -> Result<PersistedTokens, SourceLoadFailure> {
         let persistence = self
             .env
             .provider_auth_persistence()
@@ -3080,15 +3511,40 @@ impl CopilotAuthorizer {
                     .map_err(meerkat_auth_core::resolver::refresh_error_from_provider)
                 })
             });
-        refresh_github_tokens(
+        let attempts_ended_before = self.state.source_grant_attempts.lock().ended;
+        let refresh_error = match refresh_github_tokens(
             persistence,
             preparation,
             self.binding.credential_identity().clone(),
-            self.state.config.clone(),
+            Arc::clone(&self.state),
+            Arc::clone(&self.transport),
             self.env.force_refresh,
         )
         .await
-        .map_err(|error| ProviderAuthError::Auth(auth_error_from_refresh(error)))
+        {
+            Ok(refreshed) => return Ok(refreshed),
+            Err(refresh_error) => refresh_error,
+        };
+        // An outage needs both: the lifecycle judged the failure transient,
+        // and an attempt that ended after this request asked for the refresh
+        // showed that the grant for this sign-in record got no answer its
+        // endpoint decided. The verdict alone is not that fact: it is also
+        // the lifecycle's answer to failures that say nothing about the
+        // endpoint.
+        let transient = refresh_error.refresh_failure_disposition()
+            == Some(meerkat_core::auth::RefreshFailureDisposition::Transient);
+        let grant = {
+            let attempts = self.state.source_grant_attempts.lock();
+            (transient && attempts.ended > attempts_ended_before)
+                .then(|| attempts.last.clone())
+                .flatten()
+                .filter(|grant| grant.record == record)
+        };
+        let error = ProviderAuthError::Auth(auth_error_from_refresh(refresh_error));
+        Err(match grant {
+            Some(grant) => SourceLoadFailure::Unreachable { error, grant },
+            None => SourceLoadFailure::Failed(error),
+        })
     }
 
     fn mark_account_reauth_required(&self) -> Result<(), ProviderAuthError> {
@@ -3899,7 +4355,7 @@ impl CopilotAuthorizer {
 #[async_trait]
 impl HttpAuthorizer for CopilotAuthorizer {
     async fn prepare_request(&self) -> Result<(), AuthError> {
-        self.ensure_token()
+        self.ensure_token(TokenUse::Request)
             .await
             .map(|_| ())
             .map_err(|error| auth_error_from_provider(error.into_provider()))
@@ -4062,7 +4518,7 @@ impl CopilotAuthorizer {
         request: &mut HttpAuthorizationRequest<'_>,
     ) -> Result<u64, AuthError> {
         let token = self
-            .ensure_token()
+            .ensure_token(TokenUse::Request)
             .await
             .map_err(|error| auth_error_from_provider(error.into_provider()))?;
         if !url_is_within_api_base(request.url, &token.api_base) {
@@ -4978,7 +5434,8 @@ async fn refresh_github_tokens(
     persistence: ProviderAuthPersistence,
     prepare: meerkat_auth_core::resolver::ManagedStoreOAuthRefreshPrepareFn,
     credential_identity: AuthCredentialIdentity,
-    config: CopilotBackendConfig,
+    account: Arc<CopilotAccountState>,
+    transport: Arc<dyn CopilotHttpTransport>,
     force_refresh: bool,
 ) -> Result<PersistedTokens, RefreshError> {
     // The GitHub refresh grant follows no redirects; without that client no
@@ -4994,8 +5451,9 @@ async fn refresh_github_tokens(
         let token_store = token_store.clone();
         let key = refresh_key.clone();
         let preparation = preparation_for_refresh.clone();
-        let config = config.clone();
+        let account = Arc::clone(&account);
         let http = http.clone();
+        let transport = Arc::clone(&transport);
         Box::pin(async move {
             let current = token_store
                 .load_for(&key, TokenStoreAccess::Unattended)
@@ -5012,9 +5470,14 @@ async fn refresh_github_tokens(
             {
                 LockedManagedStoreOAuthRefresh::UseCached(cached) => Ok(cached),
                 LockedManagedStoreOAuthRefresh::Refresh(transaction) => {
+                    // What this attempt's grant shows is recorded on the
+                    // account when the attempt ends
+                    // ([`SourceGrantAttempts`]).
+                    let record = SourceRecord::of(&current);
                     let refresh_token = match current.refresh_token.clone() {
                         Some(refresh_token) => refresh_token,
                         None => {
+                            account.source_grant_attempt_ended(None);
                             return Err(transaction.fail(RefreshError::Observed {
                             message: "GitHub credential has no refresh token".to_string(),
                             observation:
@@ -5026,23 +5489,31 @@ async fn refresh_github_tokens(
                         meerkat_core::OAuthProviderIdentity::GitHubCopilot,
                         "",
                     );
-                    let configured = match config.endpoints() {
+                    let configured = match account.config.endpoints() {
                         Ok(configured) => configured,
                         Err(error) => {
+                            account.source_grant_attempt_ended(None);
                             return Err(transaction
                                 .fail(RefreshError::Refresh(error.to_string()))
                                 .await);
                         }
                     };
                     endpoints.token_url = configured.oauth_token_url.to_string();
-                    let result =
-                        match exchange_refresh_token(&http, &endpoints, &refresh_token, None).await
-                        {
-                            Ok(result) => result,
-                            Err(error) => {
-                                return Err(transaction.fail(oauth_refresh_error(error)).await);
-                            }
-                        };
+                    let result = match transport
+                        .refresh_grant(&http, &endpoints, &refresh_token)
+                        .await
+                    {
+                        Ok(result) => {
+                            account.source_grant_attempt_ended(None);
+                            result
+                        }
+                        Err(failure) => {
+                            account.source_grant_attempt_ended(UnreachableSourceGrant::observe(
+                                record, &failure,
+                            ));
+                            return Err(transaction.fail(oauth_refresh_error(failure.error)).await);
+                        }
+                    };
                     let now = Utc::now();
                     let expires_at = match result.expires_at_from(now) {
                         Ok(expires_at) => expires_at,
@@ -17370,6 +17841,1234 @@ mod tests {
                 1,
                 "both builds share one exchange"
             );
+        }
+
+        // ------------------------------------------------------------------
+        // The sign-in's own refresh
+        // ------------------------------------------------------------------
+
+        /// The refresh token the rows' sign-in holds.
+        const SOURCE_REFRESH_TOKEN: &str = "github-refresh-token";
+        /// The rows' sign-in expires this many seconds in.
+        const SOURCE_EXPIRES: i64 = 1_000;
+        /// A moment after it: the sign-in is due for its own refresh.
+        const SOURCE_DUE: i64 = 1_100;
+        /// The rows' first derived token expires this many seconds in, and
+        /// is due for a new exchange shortly before.
+        const DERIVED_EXPIRES: i64 = 3_600;
+
+        /// What the account's transport answers the sign-in's own refresh
+        /// grant with.
+        enum ScriptedGrant {
+            /// A new GitHub token.
+            Granted(&'static str),
+            /// No status: the request's connection failed first.
+            NotReached,
+            /// No status: the request passed its bound.
+            TimedOut,
+            /// No status: the request failed before one in a way that names
+            /// no failed connection.
+            Unanswered,
+            /// No status: the host's egress profile refused the destination
+            /// and nothing was sent.
+            EgressRefused,
+            /// The endpoint answered with a redirect, which is refused by
+            /// its status.
+            Redirected,
+            /// The endpoint answered this status, with this OAuth `error`
+            /// code when it stated one.
+            Answered(u16, Option<&'static str>),
+            /// A grant whose lifetime is out of range: the refresh fails
+            /// with no observation of the endpoint.
+            Unusable,
+            /// The real grant, sent to this token endpoint.
+            SentTo(String),
+        }
+
+        /// `ScriptedTransport` for the token exchange and `/models`, and a
+        /// script of answers to the sign-in's own refresh grant.
+        struct SourceRefreshTransport {
+            inner: ScriptedTransport,
+            grants: Mutex<VecDeque<ScriptedGrant>>,
+            asked: AtomicU64,
+            /// What happens while the next refresh grant is in flight: after
+            /// the account asked for it, before its scripted answer.
+            during_the_next_grant: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        }
+
+        impl SourceRefreshTransport {
+            fn new(
+                responses: impl IntoIterator<Item = CopilotHttpResponse>,
+                grants: impl IntoIterator<Item = ScriptedGrant>,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    inner: ScriptedTransport::new(responses),
+                    grants: Mutex::new(grants.into_iter().collect()),
+                    asked: AtomicU64::new(0),
+                    during_the_next_grant: Mutex::new(None),
+                })
+            }
+
+            /// How many refresh grants the account asked for.
+            fn grants_asked(&self) -> u64 {
+                self.asked.load(Ordering::SeqCst)
+            }
+
+            /// Let `happening` take place while the next refresh grant is in
+            /// flight.
+            fn during_the_next_grant(
+                &self,
+                happening: impl std::future::Future<Output = ()> + Send + 'static,
+            ) {
+                *self.during_the_next_grant.lock() = Some(Box::pin(happening));
+            }
+
+            /// The GitHub tokens the account's token exchanges were sent
+            /// with, in order.
+            fn exchanged_github_tokens(&self) -> Vec<String> {
+                self.inner
+                    .requests
+                    .lock()
+                    .iter()
+                    .filter_map(|(_, headers)| {
+                        headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.strip_prefix("token "))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            }
+        }
+
+        #[async_trait]
+        impl CopilotHttpTransport for SourceRefreshTransport {
+            async fn get(
+                &self,
+                url: &str,
+                headers: HeaderMap,
+            ) -> Result<CopilotHttpResponse, CopilotHttpTransportError> {
+                self.inner.get(url, headers).await
+            }
+
+            async fn refresh_grant(
+                &self,
+                http: &reqwest::Client,
+                endpoints: &OAuthEndpoints,
+                refresh_token: &str,
+            ) -> Result<OAuthTokenResult, TokenRequestFailure> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    refresh_token, SOURCE_REFRESH_TOKEN,
+                    "the grant sends the stored refresh token"
+                );
+                let grant = self
+                    .grants
+                    .lock()
+                    .pop_front()
+                    .expect("an unexpected refresh grant");
+                let happening = self.during_the_next_grant.lock().take();
+                if let Some(happening) = happening {
+                    happening.await;
+                }
+                let granted = |access: &str, lifetime: u64| OAuthTokenResult {
+                    access_token: access.to_string(),
+                    refresh_token: Some(SOURCE_REFRESH_TOKEN.to_string()),
+                    id_token: None,
+                    expires_in_secs: Some(lifetime),
+                    scope: None,
+                };
+                match grant {
+                    ScriptedGrant::Granted(access) => Ok(granted(access, 28_800)),
+                    ScriptedGrant::NotReached => Err(TokenRequestFailure::new(
+                        OAuthError::Network("connection refused".to_string()),
+                        TokenRequestProgress::NoConnection,
+                    )),
+                    ScriptedGrant::Unanswered => Err(TokenRequestFailure::new(
+                        OAuthError::Network("the request ended before an answer".to_string()),
+                        TokenRequestProgress::NoStatus,
+                    )),
+                    ScriptedGrant::EgressRefused => Err(TokenRequestFailure::new(
+                        OAuthError::EgressRefused(
+                            meerkat_core::auth::HttpEgressRefusal::HostNotAdmitted,
+                        ),
+                        TokenRequestProgress::NoStatus,
+                    )),
+                    ScriptedGrant::Redirected => Err(TokenRequestFailure::new(
+                        OAuthError::RedirectRefused { status: 302 },
+                        TokenRequestProgress::Status(302),
+                    )),
+                    ScriptedGrant::TimedOut => Err(TokenRequestFailure::new(
+                        OAuthError::Timeout,
+                        TokenRequestProgress::NoStatus,
+                    )),
+                    ScriptedGrant::Answered(status, code) => Err(TokenRequestFailure::new(
+                        OAuthError::TokenEndpoint {
+                            status,
+                            body: code
+                                .map(|code| serde_json::json!({ "error": code }).to_string())
+                                .unwrap_or_default(),
+                        },
+                        TokenRequestProgress::Status(status),
+                    )),
+                    ScriptedGrant::Unusable => Ok(granted("github-source-unusable", u64::MAX)),
+                    ScriptedGrant::SentTo(token_url) => {
+                        let mut endpoints = endpoints.clone();
+                        endpoints.token_url = token_url;
+                        exchange_refresh_token_with_progress(http, &endpoints, refresh_token, None)
+                            .await
+                    }
+                }
+            }
+        }
+
+        impl RouteAccount {
+            /// A new sign-in on the account whose GitHub token expires at
+            /// `expires_at` and holds a refresh token, published through
+            /// AuthMachine and stored, as a login whose tokens expire does.
+            async fn sign_in_refreshable(&self, github_token: &str, expires_at: DateTime<Utc>) {
+                let identity = account_identity();
+                let tokens = PersistedTokens {
+                    auth_mode: PersistedAuthMode::GithubCopilotOauth,
+                    primary_secret: Some(github_token.to_string()),
+                    refresh_token: Some(SOURCE_REFRESH_TOKEN.to_string()),
+                    id_token: None,
+                    expires_at: Some(expires_at),
+                    last_refresh: Some(Utc::now()),
+                    scopes: vec!["read:user".to_string()],
+                    account_id: None,
+                    metadata: serde_json::Value::Null,
+                };
+                let transition = meerkat_core::publish_token_lifecycle_acquired_for_identity(
+                    &self.auth_lease,
+                    &identity,
+                    &tokens,
+                )
+                .expect("publish the new sign-in");
+                let key = meerkat_core::auth::TokenKey::from_credential_identity(&identity);
+                let marked = meerkat_core::mark_tokens_lifecycle_published_for_transition(
+                    &key,
+                    &tokens,
+                    &transition,
+                )
+                .expect("mark the new sign-in");
+                self.env
+                    .provider_auth_persistence()
+                    .expect("test persistence")
+                    .token_store()
+                    .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+                    .await
+                    .expect("store the new sign-in");
+            }
+        }
+
+        /// The exchange answers of a session built at the clock's start: its
+        /// first derived token and the model list.
+        fn first_derived_token(clock: &TestClock) -> [CopilotHttpResponse; 2] {
+            [
+                token_at(
+                    "derived-one",
+                    clock.at(DERIVED_EXPIRES),
+                    DERIVED_EXPIRES as u64,
+                ),
+                models_response(),
+            ]
+        }
+
+        /// The exchange answers of a sign-in refreshed at `at`: its own
+        /// derived token and the model list.
+        fn second_derived_token(clock: &TestClock, at: i64) -> [CopilotHttpResponse; 2] {
+            [
+                token_at(
+                    "derived-two",
+                    clock.at(at + DERIVED_EXPIRES),
+                    DERIVED_EXPIRES as u64,
+                ),
+                models_response(),
+            ]
+        }
+
+        /// An account whose sign-in expires at [`SOURCE_EXPIRES`] and holds a
+        /// refresh token, and one session on it that minted `derived-one`
+        /// and took a turn with it. Each step is a control of the rows.
+        async fn session_on_an_expiring_sign_in(
+            transport: &Arc<SourceRefreshTransport>,
+            clock: &TestClock,
+        ) -> (RouteAccount, RouteSession) {
+            let account = RouteAccount::new(transport.clone(), clock).await;
+            account
+                .sign_in_refreshable("github-source-two", clock.at(SOURCE_EXPIRES))
+                .await;
+            let session = account.session([]).await;
+            assert_eq!(
+                transport.inner.request_count(),
+                2,
+                "control: the build minted a token and listed the models"
+            );
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: a turn before the sign-in is due is served: {events:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                0,
+                "control: no refresh before the sign-in is due"
+            );
+            (account, session)
+        }
+
+        /// The refresh grants that got no answer the endpoint decided: no
+        /// status at all, or a status that says to come back later.
+        fn unreachable_grants() -> [(&'static str, ScriptedGrant); 6] {
+            [
+                ("no connection", ScriptedGrant::NotReached),
+                ("no answer", ScriptedGrant::Unanswered),
+                ("a timeout", ScriptedGrant::TimedOut),
+                ("HTTP 503", ScriptedGrant::Answered(503, None)),
+                ("HTTP 429", ScriptedGrant::Answered(429, None)),
+                ("HTTP 408", ScriptedGrant::Answered(408, None)),
+            ]
+        }
+
+        /// While the sign-in's own refresh cannot be reached, the derived
+        /// token minted from that sign-in keeps serving until it expires, as
+        /// during a token exchange outage. The refresh is not tried again for
+        /// every request: it is asked again thirty seconds after an attempt
+        /// that got no answer, the token exchange's own retry delay, and the
+        /// requests in between do not move that instant. The first refresh
+        /// that succeeds brings the sign-in's own new token.
+        #[tokio::test]
+        async fn a_sign_in_refresh_that_cannot_be_reached_keeps_serving_the_derived_token() {
+            for (case, grant) in unreachable_grants() {
+                let clock = TestClock::new();
+                let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+                let back = SOURCE_DUE + pause;
+                let transport = SourceRefreshTransport::new(
+                    first_derived_token(&clock)
+                        .into_iter()
+                        .chain(second_derived_token(&clock, back)),
+                    [grant, ScriptedGrant::Granted("github-source-three")],
+                );
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                assert!(
+                    events.is_empty(),
+                    "{case}: a sign-in refresh that cannot be reached must not fail a turn the \
+                     derived token can still serve: {events:?}"
+                );
+                assert_eq!(
+                    transport.grants_asked(),
+                    1,
+                    "{case}: the sign-in's refresh was tried"
+                );
+
+                for later in [5, pause - 1] {
+                    clock.set(SOURCE_DUE + later);
+                    let events = session.turn().await;
+                    assert!(events.is_empty(), "{case}, {later} s later: {events:?}");
+                    assert_eq!(
+                        transport.grants_asked(),
+                        1,
+                        "{case}, {later} s later: the refresh is not tried again for every \
+                         request"
+                    );
+                }
+                assert_eq!(
+                    transport.inner.request_count(),
+                    2,
+                    "{case}: nothing is exchanged for a sign-in that is due"
+                );
+
+                clock.set(back);
+                let events = session.turn().await;
+                assert!(
+                    events.is_empty(),
+                    "{case}: the first turn after the outage is served: {events:?}"
+                );
+                assert_eq!(transport.grants_asked(), 2, "{case}");
+                assert_eq!(
+                    transport.inner.request_count(),
+                    4,
+                    "{case}: the refreshed sign-in mints its own token"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    [
+                        "Bearer derived-one",
+                        "Bearer derived-one",
+                        "Bearer derived-one",
+                        "Bearer derived-one",
+                        "Bearer derived-two"
+                    ],
+                    "{case}"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                    "{case}"
+                );
+            }
+        }
+
+        /// Once the derived token has expired, a sign-in refresh that cannot
+        /// be reached fails the turn with the class of that outage, which
+        /// the retry policy retries. Nothing is sent without a token, and
+        /// the first turn after the outage is served.
+        #[tokio::test]
+        async fn an_unreachable_sign_in_refresh_after_expiry_fails_the_turn_as_retryable() {
+            use meerkat_llm_core::LlmError;
+
+            for (case, grant) in unreachable_grants() {
+                let clock = TestClock::new();
+                let expired = DERIVED_EXPIRES + 100;
+                let back = expired + 100;
+                let transport = SourceRefreshTransport::new(
+                    first_derived_token(&clock)
+                        .into_iter()
+                        .chain(second_derived_token(&clock, back)),
+                    [grant, ScriptedGrant::Granted("github-source-three")],
+                );
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(expired);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    retried(error),
+                    "{case}: an unreachable sign-in refresh with no token left must fail the \
+                     turn as retryable, not as {error:?}"
+                );
+                let class_matches = match case {
+                    "no connection" => matches!(error, LlmError::ConnectionReset),
+                    "no answer" => matches!(error, LlmError::Unknown { .. }),
+                    "a timeout" | "HTTP 408" => matches!(error, LlmError::NetworkTimeout { .. }),
+                    "HTTP 503" => matches!(error, LlmError::ServerError { status: 503, .. }),
+                    "HTTP 429" => matches!(error, LlmError::RateLimited { .. }),
+                    other => panic!("an unlisted case: {other}"),
+                };
+                assert!(
+                    class_matches,
+                    "{case}: the turn fails with the outage's own class: {error:?}"
+                );
+                assert_eq!(transport.grants_asked(), 1, "{case}");
+                assert_eq!(
+                    transport.inner.request_count(),
+                    2,
+                    "{case}: nothing is exchanged for a sign-in that is due"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: nothing is sent without a token"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Expiring),
+                    "{case}: the sign-in stays due for its refresh"
+                );
+
+                clock.set(back);
+                let events = session.turn().await;
+                assert!(
+                    events.is_empty(),
+                    "{case}: the first turn after the outage is served: {events:?}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one", "Bearer derived-two"],
+                    "{case}"
+                );
+            }
+        }
+
+        /// A derived token the provider refuses while the sign-in's refresh
+        /// cannot be reached is not replaced: the sign-in a new one would be
+        /// minted from is due. The refresh is tried again at once, and the
+        /// turn fails with the outage's class, which the retry policy
+        /// retries, not as an authentication failure nobody can act on.
+        #[tokio::test]
+        async fn a_model_401_during_an_unreachable_sign_in_refresh_fails_the_turn_as_retryable() {
+            let clock = TestClock::new();
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [ScriptedGrant::NotReached, ScriptedGrant::NotReached],
+            );
+            let account = RouteAccount::new(transport.clone(), &clock).await;
+            account
+                .sign_in_refreshable("github-source-two", clock.at(SOURCE_EXPIRES))
+                .await;
+            let session = account.session([200, 401]).await;
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: a turn before the sign-in is due is served: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert!(
+                retried(error) && matches!(error, meerkat_llm_core::LlmError::ConnectionReset),
+                "a refused derived token during an unreachable sign-in refresh must fail the \
+                 turn with the outage's retryable class, not as {error:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                2,
+                "the refresh is tried again once the derived token no longer serves"
+            );
+            assert_eq!(
+                session.bearers(),
+                ["Bearer derived-one", "Bearer derived-one"],
+                "the refused token is not sent again"
+            );
+            assert_eq!(
+                transport.inner.request_count(),
+                2,
+                "nothing is exchanged for a sign-in that is due"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Expiring),
+                "the sign-in stays due for its refresh"
+            );
+        }
+
+        /// Control. A refused refresh requires a new sign-in and does not
+        /// keep serving: the derived token is still valid, and it is not
+        /// sent for a sign-in the provider refused.
+        #[tokio::test]
+        async fn a_refused_sign_in_refresh_does_not_keep_serving_the_derived_token() {
+            for (case, grant) in [
+                (
+                    "invalid_grant",
+                    ScriptedGrant::Answered(400, Some("invalid_grant")),
+                ),
+                ("HTTP 401", ScriptedGrant::Answered(401, None)),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(first_derived_token(&clock), [grant]);
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}: a refused refresh is an auth failure: {error:?}"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                    "{case}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: the derived token is not sent for a refused sign-in"
+                );
+            }
+        }
+
+        /// A refusal the lifecycle lists as permanent, carried by a status
+        /// that otherwise says to come back later (503, 429, 408). The
+        /// endpoint answered and refused, so this is no outage: the turn
+        /// fails as an auth failure that is not retried, the sign-in
+        /// requires a new one, and the derived token is not sent for it.
+        #[tokio::test]
+        async fn a_listed_refusal_under_a_come_back_later_status_does_not_keep_serving() {
+            for (case, grant) in [
+                (
+                    "HTTP 503 with invalid_grant",
+                    ScriptedGrant::Answered(503, Some("invalid_grant")),
+                ),
+                (
+                    "HTTP 429 with invalid_grant",
+                    ScriptedGrant::Answered(429, Some("invalid_grant")),
+                ),
+                (
+                    "HTTP 408 with invalid_grant",
+                    ScriptedGrant::Answered(408, Some("invalid_grant")),
+                ),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(first_derived_token(&clock), [grant]);
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}: a refusal is an auth failure that is not retried: {error:?}"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                    "{case}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: the derived token is not sent for a refused sign-in"
+                );
+            }
+        }
+
+        /// A refresh that could not be reached and is refused when it is
+        /// asked again. The refusal ends the outage: the turn fails as an
+        /// auth failure that is not retried, and the derived token that
+        /// served through the outage is not sent again.
+        #[tokio::test]
+        async fn a_refusal_after_an_unreachable_sign_in_refresh_ends_the_outage() {
+            let clock = TestClock::new();
+            let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [
+                    ScriptedGrant::NotReached,
+                    ScriptedGrant::Answered(400, Some("invalid_grant")),
+                ],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE + pause);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(error),
+                "a refusal after an outage is an auth failure that is not retried: {error:?}"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+            );
+            assert_eq!(
+                session.bearers(),
+                ["Bearer derived-one", "Bearer derived-one"],
+                "the derived token is not sent for the refused sign-in"
+            );
+            assert_eq!(transport.grants_asked(), 2);
+        }
+
+        /// A session build while the sign-in's own refresh cannot be reached
+        /// fails as `source_unavailable`: a build reports the sign-in's state
+        /// as it is and always asks the grant. The session that is built
+        /// already is still served by the derived token, and its request
+        /// inside the pause asks nothing.
+        #[tokio::test]
+        async fn a_session_build_during_a_sign_in_refresh_outage_fails_as_source_unavailable() {
+            let clock = TestClock::new();
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [ScriptedGrant::NotReached, ScriptedGrant::NotReached],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE + 5);
+            let built = account.try_session([]).await;
+            let outcome = match &built {
+                Ok(_) => "built".to_string(),
+                Err(error) => format!("refused: {error:?}"),
+            };
+            assert!(
+                matches!(
+                    &built,
+                    Err(ProviderAuthError::Auth(AuthError::SourceUnavailable { .. }))
+                ),
+                "a build during the outage fails as source_unavailable: {outcome}"
+            );
+            assert_eq!(transport.grants_asked(), 2, "a build always asks the grant");
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "the session that is built is still served: {events:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                2,
+                "the request in the pause asks nothing"
+            );
+        }
+
+        /// The outage ends with the first load that ends another way. Here
+        /// the sign-in's refresh is not reached and is granted when it is
+        /// asked again, so the outage is over. A derived token the provider
+        /// refuses after that fails the turn as an authentication failure,
+        /// which is not retried, and not with the retryable class of the
+        /// outage that ended.
+        #[tokio::test]
+        async fn a_model_401_after_a_sign_in_refresh_outage_ended_is_an_auth_failure() {
+            let clock = TestClock::new();
+            let pause = TOKEN_EXCHANGE_RETRY_SECONDS as i64;
+            let back = SOURCE_DUE + pause;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock)
+                    .into_iter()
+                    .chain(second_derived_token(&clock, back))
+                    .chain([
+                        token_at(
+                            "derived-three",
+                            clock.at(back + DERIVED_EXPIRES),
+                            DERIVED_EXPIRES as u64,
+                        ),
+                        models_response(),
+                    ]),
+                [
+                    ScriptedGrant::NotReached,
+                    ScriptedGrant::Granted("github-source-three"),
+                ],
+            );
+            let account = RouteAccount::new(transport.clone(), &clock).await;
+            account
+                .sign_in_refreshable("github-source-two", clock.at(SOURCE_EXPIRES))
+                .await;
+            let session = account.session([200, 200, 401, 401]).await;
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: a turn before the sign-in is due is served: {events:?}"
+            );
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            assert!(
+                events.is_empty(),
+                "control: the outage serves the derived token: {events:?}"
+            );
+            assert_eq!(
+                transport.grants_asked(),
+                1,
+                "control: the refresh was tried and not reached"
+            );
+
+            clock.set(back);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert_eq!(
+                transport.grants_asked(),
+                2,
+                "control: the refresh was granted when it was asked again"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                "control: the sign-in is renewed"
+            );
+            assert_eq!(
+                session.bearers(),
+                [
+                    "Bearer derived-one",
+                    "Bearer derived-one",
+                    "Bearer derived-two",
+                    "Bearer derived-three"
+                ],
+                "control: the renewed sign-in's token was sent and refused, and its \
+                 replacement was refused too"
+            );
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(error),
+                "a derived token refused after the outage ended is an authentication \
+                 failure, not the outage's retryable class: {error:?}"
+            );
+        }
+
+        /// What a refusing token endpoint says beside its code.
+        const REFUSAL_DESCRIPTION: &str = "the endpoint's own words about the refused grant";
+
+        /// A token endpoint that refuses every grant with a success status
+        /// and the OAuth `error` member `code`.
+        async fn spawn_endpoint_refusing_with_a_success_status(code: &'static str) -> String {
+            let app = axum::Router::new().route(
+                "/token",
+                axum::routing::post(move || async move {
+                    axum::Json(serde_json::json!({
+                        "error": code,
+                        "error_description": REFUSAL_DESCRIPTION,
+                    }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the token endpoint");
+            let address = listener.local_addr().expect("the endpoint's address");
+            tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve the token endpoint");
+            });
+            format!("http://{address}/token")
+        }
+
+        /// The turn of a session whose sign-in refresh, sent through the real
+        /// grant, is refused with a success status and the code `code`: the
+        /// account, the session and the turn's one error.
+        async fn turn_on_a_refresh_answered_by(
+            code: &'static str,
+        ) -> (RouteAccount, RouteSession, meerkat_llm_core::LlmError) {
+            let clock = TestClock::new();
+            let token_url = spawn_endpoint_refusing_with_a_success_status(code).await;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [ScriptedGrant::SentTo(token_url)],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("{code}: the turn fails once: {events:?}");
+            };
+            let error = error.clone();
+            assert_eq!(transport.grants_asked(), 1, "{code}");
+            assert!(
+                !format!("{error} {error:?}").contains(REFUSAL_DESCRIPTION),
+                "{code}: the endpoint's words do not reach the turn: {error:?}"
+            );
+            (account, session, error)
+        }
+
+        /// A refusal that the token endpoint answers with a success status
+        /// and an `error` member is the refusal it carries: a code the
+        /// lifecycle lists requires a new sign-in, as the same code under a
+        /// 400 does.
+        #[tokio::test]
+        async fn a_refusal_answered_with_a_success_status_requires_a_new_sign_in() {
+            let (account, session, error) = turn_on_a_refresh_answered_by("invalid_grant").await;
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(&error),
+                "a refused refresh is an auth failure: {error:?}"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                "the endpoint's refusal is a refusal, whatever status carries it"
+            );
+            assert_eq!(session.bearers(), ["Bearer derived-one"]);
+        }
+
+        /// The token endpoint's refusal of the refresh token itself
+        /// (`bad_refresh_token`) requires a new sign-in, whichever status
+        /// carries it: the sign-in is not left due for a refresh the same
+        /// token can never get. In both cases the turn fails as an auth
+        /// failure that is not retried, and the derived token is not served
+        /// on the refused sign-in (controls, which hold before the code is
+        /// listed too).
+        #[tokio::test]
+        async fn a_refused_refresh_token_requires_a_new_sign_in_under_either_status() {
+            // Under an error status, answered by the scripted grant.
+            let clock = TestClock::new();
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock),
+                [ScriptedGrant::Answered(400, Some("bad_refresh_token"))],
+            );
+            let (scripted_account, scripted_session) =
+                session_on_an_expiring_sign_in(&transport, &clock).await;
+            clock.set(SOURCE_DUE);
+            let events = scripted_session.turn().await;
+            let [Err(scripted_error)] = events.as_slice() else {
+                panic!("an error status: the turn fails once: {events:?}");
+            };
+            // Under a success status, through the real grant.
+            let (real_account, real_session, real_error) =
+                turn_on_a_refresh_answered_by("bad_refresh_token").await;
+
+            for (case, session, error) in [
+                ("an error status", &scripted_session, scripted_error),
+                ("a success status", &real_session, &real_error),
+            ] {
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}, control: the turn fails as an auth failure: {error:?}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}, control: the derived token is not sent for the refused sign-in"
+                );
+            }
+            assert_eq!(
+                (scripted_account.source_phase(), real_account.source_phase()),
+                (
+                    Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+                    Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired)
+                ),
+                "a refused refresh token requires a new sign-in, under an error status and \
+                 under a success status"
+            );
+        }
+
+        /// Control. A refusal whose code the lifecycle does not list stays
+        /// what it was: the sign-in stays due for its refresh, the turn
+        /// fails, and the derived token is not served on it.
+        #[tokio::test]
+        async fn a_refusal_the_lifecycle_does_not_list_leaves_the_sign_in_due() {
+            let (account, session, error) =
+                turn_on_a_refresh_answered_by("a_code_the_lifecycle_does_not_list").await;
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(&error),
+                "the turn fails as before: {error:?}"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Expiring)
+            );
+            assert_eq!(session.bearers(), ["Bearer derived-one"]);
+        }
+
+        /// The GitHub token of the record another holder of the stored
+        /// sign-in stores after its own refresh.
+        const OTHER_HOLDERS_TOKEN: &str = "github-source-other-holder";
+
+        /// Another holder of the same stored sign-in (another process on the
+        /// same store), whose own refresh the endpoint granted, stores what
+        /// it got: a new GitHub token and a new refresh token, published
+        /// under that holder's own lease, later than the account's sign-in.
+        /// The account's lease is not told.
+        async fn another_holder_stores_its_refreshed_sign_in(
+            persistence: ProviderAuthPersistence,
+            identity: AuthCredentialIdentity,
+            expires_at: DateTime<Utc>,
+        ) {
+            // A later publication than the account's own sign-in.
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+            let key = meerkat_core::auth::TokenKey::from_credential_identity(&identity);
+            let lease_key = meerkat_core::handles::LeaseKey::from_credential_identity(&identity);
+            let refreshed = PersistedTokens {
+                auth_mode: PersistedAuthMode::GithubCopilotOauth,
+                primary_secret: Some(OTHER_HOLDERS_TOKEN.to_string()),
+                refresh_token: Some("github-refresh-token-other-holder".to_string()),
+                id_token: None,
+                expires_at: Some(expires_at),
+                last_refresh: Some(Utc::now()),
+                scopes: vec!["read:user".to_string()],
+                account_id: None,
+                metadata: serde_json::Value::Null,
+            };
+            let transition = meerkat_core::handles::AuthLeaseHandle::acquire_lease(
+                &meerkat_runtime::RuntimeAuthLeaseHandle::new(),
+                &lease_key,
+                meerkat_core::persisted_token_expires_at_epoch_secs(&refreshed),
+            )
+            .expect("the other holder publishes its refreshed sign-in");
+            let marked = meerkat_core::mark_tokens_lifecycle_published_for_transition(
+                &key,
+                &refreshed,
+                &transition,
+            )
+            .expect("mark the other holder's record");
+            persistence
+                .token_store()
+                .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+                .await
+                .expect("the other holder stores its record");
+        }
+
+        /// A lost refresh race. Two holders share one stored sign-in and do
+        /// not share its refresh lock, and a refresh token serves once: the
+        /// holder whose grant arrives second is refused with
+        /// `bad_refresh_token`, under an error status or under a success
+        /// status, and the other holder stores the pair it was granted. The
+        /// account is the holder that lost, and the other holder's record
+        /// reaches the store after the refusal. The turn that met the
+        /// refusal fails: the store held nothing newer then. The next
+        /// request is served from the record the other holder stored: no new
+        /// sign-in is asked where the store holds a later one, and the
+        /// refused refresh token is not sent again.
+        #[tokio::test]
+        async fn the_holder_that_lost_a_refresh_race_is_served_from_the_other_holders_record() {
+            let refusing_with_a_success_status =
+                spawn_endpoint_refusing_with_a_success_status("bad_refresh_token").await;
+            for (case, grant) in [
+                (
+                    "an error status",
+                    ScriptedGrant::Answered(400, Some("bad_refresh_token")),
+                ),
+                (
+                    "a success status",
+                    ScriptedGrant::SentTo(refusing_with_a_success_status),
+                ),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(
+                    first_derived_token(&clock)
+                        .into_iter()
+                        .chain(second_derived_token(&clock, SOURCE_DUE)),
+                    [grant],
+                );
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let refused = session.turn().await;
+                let phase_after_the_refusal = account.source_phase();
+                another_holder_stores_its_refreshed_sign_in(
+                    account
+                        .env
+                        .provider_auth_persistence()
+                        .expect("test persistence")
+                        .clone(),
+                    account_identity(),
+                    clock.at(SOURCE_DUE + 28_800),
+                )
+                .await;
+                let next = session.turn().await;
+                eprintln!(
+                    "LOST-RACE [{case}; the other holder's record is stored after the \
+                     refusal] the turn that met the refusal: {refused:?}; the lease then: \
+                     {phase_after_the_refusal:?}; the next request: {next:?}; the lease then: \
+                     {:?}; grants asked: {}; bearers: {:?}; exchanges sent with: {:?}",
+                    account.source_phase(),
+                    transport.grants_asked(),
+                    session.bearers(),
+                    transport.exchanged_github_tokens(),
+                );
+
+                let [Err(error)] = refused.as_slice() else {
+                    panic!(
+                        "{case}, control: the turn that met the refusal fails once: {refused:?}"
+                    );
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}, control: the turn that met the refusal fails as an auth failure \
+                     that is not retried: {error:?}"
+                );
+                assert!(
+                    next.is_empty(),
+                    "{case}: the next request is served from the record the other holder \
+                     stored: {next:?}"
+                );
+                assert_eq!(
+                    transport.exchanged_github_tokens(),
+                    ["github-source-two", OTHER_HOLDERS_TOKEN],
+                    "{case}: the exchange is sent with the other holder's GitHub token"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one", "Bearer derived-two"],
+                    "{case}: the request is signed with the token derived from that record"
+                );
+                assert_eq!(
+                    transport.grants_asked(),
+                    1,
+                    "{case}: the refused refresh token is not sent again"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                    "{case}: the lease holds the other holder's record"
+                );
+            }
+        }
+
+        /// The lost race in the other order, which the refusal's class does
+        /// not reach: the other holder's record is in the store while the
+        /// refused grant is still in flight. When the refusal arrives the
+        /// stored record is no longer the one the refresh was prepared
+        /// against, so the refusal is not applied to the lease: the lease
+        /// stays in its refresh, and the holder's requests fail as stale.
+        /// The row pins the present outcome. A change that lets a lease in
+        /// use take a later stored sign-in serves the request after the
+        /// refusal, and turns this row.
+        #[tokio::test]
+        async fn a_refresh_refused_while_the_other_holder_stores_its_record_fails_as_stale() {
+            let clock = TestClock::new();
+            let token_url =
+                spawn_endpoint_refusing_with_a_success_status("bad_refresh_token").await;
+            let transport = SourceRefreshTransport::new(
+                first_derived_token(&clock)
+                    .into_iter()
+                    .chain(second_derived_token(&clock, SOURCE_DUE)),
+                [ScriptedGrant::SentTo(token_url)],
+            );
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+            transport.during_the_next_grant(another_holder_stores_its_refreshed_sign_in(
+                account
+                    .env
+                    .provider_auth_persistence()
+                    .expect("test persistence")
+                    .clone(),
+                account_identity(),
+                clock.at(SOURCE_DUE + 28_800),
+            ));
+
+            clock.set(SOURCE_DUE);
+            let refused = session.turn().await;
+            let phase_after_the_refusal = account.source_phase();
+            let next = session.turn().await;
+            let phase_after_the_next = account.source_phase();
+            let third = session.turn().await;
+            eprintln!(
+                "LOST-RACE [the other holder's record is stored while the refused grant is in \
+                 flight] the turn that met the refusal: {refused:?}; the lease then: \
+                 {phase_after_the_refusal:?}; the next request: {next:?}; the lease then: \
+                 {phase_after_the_next:?}; a third request: {third:?}; the lease then: {:?}; \
+                 grants asked: {}; bearers: {:?}; exchanges sent with: {:?}",
+                account.source_phase(),
+                transport.grants_asked(),
+                session.bearers(),
+                transport.exchanged_github_tokens(),
+            );
+
+            assert_eq!(
+                transport.grants_asked(),
+                1,
+                "control: the grant was asked once, with the refresh token the other holder \
+                 had used"
+            );
+            for (case, answer) in [
+                ("the turn that met the refusal", &refused),
+                ("the next request", &next),
+                ("a third request", &third),
+            ] {
+                assert!(
+                    format!("{answer:?}").contains("stale credential material"),
+                    "{case} fails as stale: {answer:?}"
+                );
+            }
+            assert_eq!(
+                transport.exchanged_github_tokens(),
+                ["github-source-two"],
+                "no exchange is sent with the other holder's GitHub token"
+            );
+            let refreshing = Some(meerkat_core::handles::AuthLeasePhase::Refreshing);
+            assert_eq!(
+                (
+                    phase_after_the_refusal,
+                    phase_after_the_next,
+                    account.source_phase()
+                ),
+                (refreshing, refreshing, refreshing),
+                "the refusal is not applied: the lease stays in its refresh"
+            );
+        }
+
+        /// Control. A refresh that fails with no observation of the endpoint
+        /// (here an answer whose lifetime is out of range) does not keep
+        /// serving, although the lifecycle calls it transient: serving
+        /// through a failed refresh rests on what the endpoint was seen to
+        /// do, not on that verdict.
+        #[tokio::test]
+        async fn a_refresh_that_fails_without_an_observation_does_not_keep_serving() {
+            let clock = TestClock::new();
+            let transport =
+                SourceRefreshTransport::new(first_derived_token(&clock), [ScriptedGrant::Unusable]);
+            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+            clock.set(SOURCE_DUE);
+            let events = session.turn().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("the turn fails once: {events:?}");
+            };
+            assert!(
+                matches!(
+                    error.failure_reason(),
+                    meerkat_core::error::LlmFailureReason::AuthError
+                ) && !retried(error),
+                "the turn fails as before: {error:?}"
+            );
+            assert_eq!(
+                account.source_phase(),
+                Some(meerkat_core::handles::AuthLeasePhase::Expiring)
+            );
+            assert_eq!(session.bearers(), ["Bearer derived-one"]);
+        }
+
+        /// Control. A refresh the host itself refused to send (its egress
+        /// profile) and a redirect from the endpoint say nothing about
+        /// whether the endpoint can be reached: neither keeps the derived
+        /// token serving. The first got no status, as an endpoint that
+        /// cannot be reached does; only its error tells the two apart.
+        #[tokio::test]
+        async fn a_refresh_the_host_refused_or_a_redirect_does_not_keep_serving() {
+            for (case, grant) in [
+                (
+                    "the egress profile refused it",
+                    ScriptedGrant::EgressRefused,
+                ),
+                ("a redirect", ScriptedGrant::Redirected),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(first_derived_token(&clock), [grant]);
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+
+                clock.set(SOURCE_DUE);
+                let events = session.turn().await;
+                let [Err(error)] = events.as_slice() else {
+                    panic!("{case}: the turn fails once: {events:?}");
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}: the turn fails as before: {error:?}"
+                );
+                assert_eq!(transport.grants_asked(), 1, "{case}");
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Expiring),
+                    "{case}"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one"],
+                    "{case}: the derived token is not served on it"
+                );
+            }
         }
     }
 

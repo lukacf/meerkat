@@ -4956,18 +4956,65 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     }
     // The closing bookend to the "run loop ended" line: if this one is
     // missing from a log that has the first, the shutdown sequence wedged.
-    tracing::info!(
-        reason = %exit_reason,
-        signal = exit_signal.map(tracing::field::display),
-        "meta_gateway shutdown complete; exiting"
-    );
+    // It says "complete" only when the runtime's report attests its cleanup;
+    // otherwise it says what the report does not attest. The exit status is
+    // the same in every case.
+    match shutdown.runtime.closing() {
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupCompleted => {
+            tracing::info!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown complete; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupRetainedUntilProcessExit => {
+            tracing::info!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown ran to its end; its durable child mobs are held until \
+                 this process exits; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupNotCompleted {
+            not_completed,
+        } => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                runtime_shutdown_report = "present",
+                not_completed = %not_completed.join(","),
+                "meta_gateway shutdown ran to its end, but the runtime's cleanup did not \
+                 complete; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::ReportAbsent => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                runtime_shutdown_report = "absent",
+                "meta_gateway shutdown ran to its end, but the runtime gave no report of its \
+                 own shutdown, so its cleanup is not attested; exiting"
+            );
+        }
+        // The enum may grow: an outcome this binary does not know attests
+        // nothing either.
+        _ => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown ran to its end, but the runtime's cleanup is not \
+                 attested; exiting"
+            );
+        }
+    }
     if exit_signal.is_some() {
         // Tokio's stdin adapter performs a blocking read that cannot be
         // cancelled by dropping its future; on the signal path stdin may still
         // be open (a terminal, or a parent holding the pipe), so the runtime
         // destructor would wait forever for that helper thread and the process
-        // would log "exiting" and then never exit. All Meta/runtime/registry
-        // cleanup is complete above; exit explicitly, as rpc_gateway does.
+        // would log "exiting" and then never exit. The shutdown sequence above
+        // has run to its end, and the closing line says what it attests; exit
+        // explicitly, as rpc_gateway does.
         std::process::exit(0);
     }
     Ok(())

@@ -51,14 +51,6 @@
     "mob-hosts-real-gateway.test.ts": {
       "class": "needs_more",
       "reason": "Twelve of its fifteen rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
-    },
-    "schedule-fire-gated-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its two rows pass as the gateway check runs them. Each row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its rows no longer depend on the clock."
-    },
-    "schedule-fire-restart-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its row passes as the gateway check runs it. The row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its row no longer depends on the clock."
     }
   }
 }

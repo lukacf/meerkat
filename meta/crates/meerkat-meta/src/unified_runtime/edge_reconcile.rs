@@ -113,6 +113,17 @@ impl UnifiedRuntime {
         &self,
         desired_specs: Vec<SpawnMemberSpec>,
     ) -> Result<UnifiedRuntimeReconcileReport, UnifiedRuntimeReconcileError> {
+        // A candidate launch certifies a composition without acting for it:
+        // a whole-mob reconcile spawns the members its list names and
+        // retires the stored ones it does not, so a candidate refuses it
+        // before the member step. `reconcile_edges` stays a dry run.
+        if !self.speaks_for_composition() {
+            return Err(UnifiedRuntimeReconcileError::Mob(
+                crate::mob_handle_runtime::MobRuntimeError::candidate_launch_refusal(
+                    crate::mob_handle_runtime::CANDIDATE_LAUNCH_RECONCILES_NO_MOB,
+                ),
+            ));
+        }
         if self.identity_runtime_ref().is_some() {
             return Err(UnifiedRuntimeReconcileError::Mob(
                 crate::mob_handle_runtime::MobRuntimeError::InvalidConfig(

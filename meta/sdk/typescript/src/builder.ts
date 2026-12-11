@@ -190,6 +190,8 @@ export interface MetaBuilderConfig {
   allowRemote: boolean | null;
   consoleRequireAppAuth: boolean | null;
   consoleReadOnly: boolean | null;
+  /** `runtime_options.console_allowed_origins`; absent, `null` or empty sends nothing. */
+  consoleAllowedOrigins?: readonly string[] | null;
   /** `runtime_options.console_list_nested_mobs`; `null` sends nothing. */
   consoleListNestedMobs: boolean | null;
   /** `runtime_options.console_log.retention_ms`; `null` sends nothing. */
@@ -271,6 +273,7 @@ function defaultConfig(): MetaBuilderConfig {
     allowRemote: null,
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
+    consoleAllowedOrigins: null,
     consoleListNestedMobs: null,
     consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
@@ -674,6 +677,39 @@ export class MetaBuilder {
 
   consoleReadOnly(readOnly = true): this {
     this._config.consoleReadOnly = readOnly;
+    return this;
+  }
+
+  /**
+   * List the origins whose pages this gateway's console answers.
+   *
+   * Emitted as `runtime_options.console_allowed_origins`. A browser page of
+   * a listed origin (another gateway's console that lists this gateway, for
+   * one) may ask this console's routes with the credentials the browser
+   * holds for this gateway. Listing an origin lets that origin's pages act
+   * at this gateway as whoever is signed in here, within its rules: the
+   * caller is whoever those credentials name here, and this gateway's
+   * access rules decide every read and every write. The answer is given
+   * only while access control is on; while it is off a request from a
+   * listed origin is refused (403 `remote_reach_refused`, reason
+   * `access_control_off`).
+   *
+   * Each origin is an `http` or `https` origin (scheme, host, optional
+   * port) with no path, at most 32 of them. The gateway is the one parser:
+   * this setter passes the strings on as they are, and the gateway refuses
+   * the launch for a value outside the form. Without this call, or with an
+   * empty list, nothing is sent and no origin is listed. A gateway older
+   * than the option refuses the launch as an unsupported runtime option.
+   * Mirrors the Python builder's `console_allowed_origins`.
+   */
+  consoleAllowedOrigins(origins: readonly string[]): this {
+    if (!Array.isArray(origins)) {
+      throw new Error("consoleAllowedOrigins must be a list of origin strings");
+    }
+    if (origins.some((origin) => typeof origin !== "string" || !origin)) {
+      throw new Error("consoleAllowedOrigins must hold non-empty origin strings");
+    }
+    this._config.consoleAllowedOrigins = [...origins];
     return this;
   }
 

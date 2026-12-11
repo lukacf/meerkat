@@ -206,6 +206,34 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- `MobMcpState::set_composition_authority` says whose launch a mob-tool
+  state serves. A state told `MobCompositionAuthority::NonAuthoritative` (a
+  launch that certifies a composition without acting for it, beside the
+  launch that speaks, over the same stores) schedules no temporary council
+  recovery sweep, no fork_off re-link, no local forked-participant sweeper
+  and no sweep over the dormant mob stores, and its scavenge of orphaned
+  child mobs does nothing. A load of a stored mob does none of a load's
+  duties on the store: an empty store's files stay, the child mob of an
+  archived owner is held (hold token
+  `teardown_left_to_the_launch_that_speaks`) and not torn down, and a mob
+  whose history leaves a destroy to finish is not resumed into it; its store
+  is kept as found, quarantined for that state. The set's own builder hands
+  the authority on, so a mob the set builds itself is built as that launch's
+  and its actor reconciles no identity intent. The mob tools were not told
+  whether their launch speaks, so until now a state did all of this for
+  every launch. A state nobody told behaves as before, and the first pass
+  that asks binds that answer: the authority is said once, before the
+  state's first verb, and a call after that is an error. Not gated: the
+  explicit verbs a host calls itself (`relink_detached_councils`,
+  `relink_restored_fork_children`, a council's `sweep_unfinished`), the
+  WorkGraph Flow reconciler that a `MobMcpDispatcher` starts, the restart
+  reconciler of a live delegation coordinator, and the WorkGraph pursuit of
+  a state that was given one (`with_workgraph_pursuit`,
+  `with_workgraph_host_start_pursuit`): before such a state creates or
+  loads a mob it still runs the attention ledger's host start step, once in
+  the process, and it binds the pursuit of every mob that becomes managed,
+  which makes that mob's start-time pass.
+
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
@@ -308,6 +336,27 @@ them.
   response status, or the status the endpoint answered. Both types are open
   (`#[non_exhaustive]`). The existing functions and `OAuthError` are
   unchanged.
+
+- A mob says which of its members' wakes ended retryable and have not come
+  up since. `IdentityEntryView` (`MobHandle::identity_entry`,
+  `MobHandle::identity_entries`) gains `wake_retrying`, an
+  `Option<MemberWakeRetryableKind>`: the kind of the retryable end of the
+  member's last wake (`ResumeGateUnavailable`, `HostingClaimHeld`,
+  `WakeTimedOut`, `BuildPreparationRefused`; no wake ends
+  `HostingClaimHeld` today, the kind is in the mob machine's vocabulary
+  and no step sends it), `None` once a wake of the
+  member ends live, the member is recorded broken or its seat ends. Such a
+  member was readable only as dormant, with the cause in a log line. The
+  kind is MobMachine's: one state field, `member_wake_retrying`, written
+  where a wake is resolved retryable and cleared where the member becomes
+  live, where its materialization ends and where a new incarnation is
+  seated, with no new input, signal, effect or transition and no guard
+  that reads it. It is kept in the process only: a mob built again starts
+  with none. For Rust hosts: `IdentityEntryView` is `#[non_exhaustive]` and
+  now has eight fields, and `MemberWakeRetryableKind` is a new public
+  `#[non_exhaustive]` enum of `meerkat-mob` (serialized in snake case). No
+  REST, JSON-RPC or MCP answer of Core carries an identity entry, so none
+  changes; Meerkat Meta shows the list (see its changelog).
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -1161,6 +1210,19 @@ them.
   once. The driver's other input writes that meet a busy begin fail as
   before; their reason text now carries `Store write did not begin:` before
   the store's answer.
+
+- A session whose executor stop could not be recorded can be reloaded. When
+  the runtime store failed the record of a stop, the stop answered the reload
+  refusal and the session's registration was marked as needing a durability
+  reload, as for any failed write. That reload was then refused every time
+  (`RecoveryRepairBlocked`, "still has an owned teardown coordinator"): a
+  registration keeps the record of its last stop after the stop has ended,
+  and the reload took any such record for a teardown still in flight. The
+  session stayed unusable in that process. A stop now refuses the reload only
+  while it has not ended, at every entry of the reload: one whose result is
+  in, a failure included, no longer stands in its way. The reload's other
+  refusals stand as they were. The same holds for a session whose stop was
+  recorded and whose registration needed a reload afterwards.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one

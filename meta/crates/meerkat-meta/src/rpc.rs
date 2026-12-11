@@ -3127,6 +3127,17 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // Members whose last wake ended for a cause that clears on its
+            // own and that have not become live, broken or retired since:
+            // not broken, serving nothing yet. Core wakes such a member
+            // again itself where it owes the member its start; its next
+            // caller wakes it otherwise. Each with MobMachine's kind of
+            // that end. Present only when there is one; a list Core refused
+            // is said to be unknown, never read as empty.
+            crate::unified_runtime::http::write_retrying_members(
+                &mut result,
+                &crate::mob_handle_runtime::retrying_members_of(&mob.mob_handle()),
+            );
             // The agents whose stored record this build cannot read: Core
             // holds each name reserved and nothing acts on it. Present only
             // when there is one; a list Core refused is said to be unknown,

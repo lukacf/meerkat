@@ -6,8 +6,8 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "c59aaf1f2608f8d4493bdf3ae63ea99760dbfdd9fe0f6b64ccd1dfad80c816bb",
-    "config_sha256": "bc3c97f4a614de32b4c714756008e23281beb28a210409ccb6f471be55faf769",
+    "model_sha256": "386660435edfb4513ef7404f5da77c29b817a0095ede7e0781d3f71934e21136",
+    "config_sha256": "20b287ace5485d516ca37015bb6d7eaa9700fbd612b77c8b619fc3031126dced",
     "incoming_companion_sha256": "f94c5c311a1ab80416bc7673c549a0f207f0a74d1fe7a17b0e70c5e43319fe3d",
     "output_companion_sha256": "bff97ee53f3579ea282bdc23f195846046ec02e5b72e403dc36f1652ad514069",
     "admitted_transitions": {
@@ -4399,8 +4399,8 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "c59aaf1f2608f8d4493bdf3ae63ea99760dbfdd9fe0f6b64ccd1dfad80c816bb",
-    "config_sha256": "3653fc0e1ee5d6766f44f8cfd05536d39c2c670eb2b376931ad7b94ec6023ec0",
+    "model_sha256": "386660435edfb4513ef7404f5da77c29b817a0095ede7e0781d3f71934e21136",
+    "config_sha256": "23a56386f05963612fe407592d409e8026b55362368784190bbd5d1556914b86",
     "incoming_companion_sha256": "f94c5c311a1ab80416bc7673c549a0f207f0a74d1fe7a17b0e70c5e43319fe3d",
     "output_companion_sha256": "1f0043a69a387fa01c10dca3b014a1c21ca6225efa2089124220746c1ec0837d",
     "admitted_transitions": {

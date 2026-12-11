@@ -350,6 +350,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `member_operation_owner_ended`: `Set<AgentIdentity>`
 - `member_released_from_owner`: `Set<AgentIdentity>`
 - `placed_retirement_quiesce`: `Map<AgentRuntimeId, PlacedRetirementQuiesce>`
+- `member_wake_retrying`: `Map<AgentIdentity, MemberWakeRetryableKind>`
 
 ## Inputs
 - `RunFlow`(run_id: RunId, step_ids: Set<StepId>, ordered_steps: Seq<StepId>, step_status: Map<StepId, Option<StepRunStatus>>, output_recorded: Map<StepId, Bool>, step_condition_results: Map<StepId, Option<Bool>>, step_has_conditions: Map<StepId, Bool>, step_dependencies: Map<StepId, Seq<StepId>>, step_dependency_modes: Map<StepId, DependencyMode>, step_branches: Map<StepId, Option<BranchId>>, step_collection_policies: Map<StepId, CollectionPolicyKind>, step_quorum_thresholds: Map<StepId, u32>, step_target_counts: Map<StepId, u64>, step_target_success_counts: Map<StepId, u64>, step_target_terminal_failure_counts: Map<StepId, u64>, escalation_threshold: u64, max_step_retries: u32, max_active_nodes: u64, max_active_frames: u64, max_frame_depth: u64)
@@ -1193,6 +1194,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `entry_custody_ladder_is_open`
 - `owed_edge_repairs_join_seated_members`
 - `destroyed_mob_holds_no_member_lifecycle`
+- `wake_retrying_members_are_dormant_or_waking`
 - `custody_unrestored_members_are_seated`
 - `operator_instruction_records_lockstep`
 - `operator_instruction_records_well_formed`

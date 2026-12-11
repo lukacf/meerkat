@@ -1195,14 +1195,16 @@ async def gateway_with_a_model(
     memory: bool = False,
     operator: bool = False,
     order_tools: bool | None = None,
+    workgraph: bool = True,
 ):
     """A gateway on the state directory under ``scratch`` whose agents run on
     the stand-in model at ``base_url``: with the host's agent customizer when
     one is given, with ``memory`` with agent memory on, for a profile whose
     memory switch is on, and with ``operator`` with the mob's ``operator``
-    profile. With ``order_tools`` stated, the gateway keeps a WorkGraph and
-    its mob is the one of the work order rows, whose ``keeper`` profile
-    gives its placed agents the order tools when ``order_tools`` is true."""
+    profile. With ``order_tools`` stated, the gateway's mob is the one of
+    the work order rows, whose ``keeper`` profile gives its placed agents the
+    order tools when ``order_tools`` is true, and the gateway keeps a
+    WorkGraph unless ``workgraph`` is false."""
     scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
     if order_tools is None:
@@ -1226,7 +1228,7 @@ async def gateway_with_a_model(
     if memory:
         builder = builder.agent_memory(True)
     if order_tools is not None:
-        builder = builder.workgraph(True)
+        builder = builder.workgraph(workgraph)
     runtime = await builder.build()
     try:
         await runtime.wait_identity_bootstrap(timeout=120)
@@ -1596,13 +1598,16 @@ def _workgraph_tools_of(turn) -> list[str]:
 
 
 @contextlib.asynccontextmanager
-async def a_keeper_declared_on_a_host(scratch: Path, *, given: bool, host_serves: bool):
-    """Bind a member host to a gateway that keeps a WorkGraph, and declare an
-    agent of the ``keeper`` profile on it. ``given`` says whether the profile
-    gives its placed agents the order tools, ``host_serves`` whether the
-    member host was started with ``--member-work-orders``. Yields the
-    runtime, the stand-in model, the member host, the bind's result and the
-    reconcile's outcome for the placed agent."""
+async def a_keeper_declared_on_a_host(
+    scratch: Path, *, given: bool, host_serves: bool, workgraph: bool = True
+):
+    """Bind a member host to a gateway, and declare an agent of the
+    ``keeper`` profile on it. ``given`` says whether the profile gives its
+    placed agents the order tools, ``host_serves`` whether the member host
+    was started with ``--member-work-orders``, ``workgraph`` whether the
+    gateway keeps its WorkGraph. Yields the runtime, the stand-in model, the
+    member host, the bind's result and the reconcile's outcome for the
+    placed agent."""
     with contextlib.closing(_ModelThatAcceptsOrders()) as fake:
         host = MemberHost(scratch / "member-host", member_work_orders=host_serves)
         host.set_config(_config_toml(fake.base_url))
@@ -1611,7 +1616,7 @@ async def a_keeper_declared_on_a_host(scratch: Path, *, given: bool, host_serves
             descriptor = await host.descriptor()
             roster = PlacedRoster(placed_profile=_KEEPER)
             async with gateway_with_a_model(
-                scratch, fake.base_url, roster, skill=True, order_tools=given
+                scratch, fake.base_url, roster, skill=True, order_tools=given, workgraph=workgraph
             ) as runtime:
                 bound = await runtime.mob_handle().bind_host(descriptor)
                 roster.placement = bound.host_id
@@ -1719,5 +1724,27 @@ async def test_a_member_host_started_without_its_work_order_option_is_given_no_s
         # The placement is refused before anything is sent to the host, in
         # the mob's own words, and the host holds no agent.
         assert "did not declare member work orders" in json.dumps(placed.get("error")), placed
+        (listed,) = await runtime.mob_handle().hosts()
+        assert listed.materialized_member_count == 0, listed
+
+
+@needs_a_member_host
+async def test_a_gateway_whose_workgraph_is_off_places_no_agent_with_the_order_tools(scratch):
+    async with a_keeper_declared_on_a_host(
+        scratch, given=True, host_serves=True, workgraph=False
+    ) as (
+        runtime,
+        _fake,
+        _host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        # The order tools run on the gateway's WorkGraph. A gateway whose
+        # WorkGraph is switched off refuses the placement before anything is
+        # sent to the host, in the words a local agent with WorkGraph tools
+        # is refused with there, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert "without a host-issued namespace grant" in json.dumps(placed.get("error")), placed
         (listed,) = await runtime.mob_handle().hosts()
         assert listed.materialized_member_count == 0, listed

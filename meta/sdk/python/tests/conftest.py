@@ -135,7 +135,7 @@ _GATEWAY_CASES = {
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",
     ),
-    # Three of this file's twenty-three rows. The other twenty need an rkat
+    # Three of this file's twenty-four rows. The other twenty-one need an rkat
     # built from the tree as well, which `make test-python` does not name.
     "test_mob_hosts_real_gateway.py": (
         "test_a_mob_without_hosts_lists_none",

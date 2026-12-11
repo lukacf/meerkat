@@ -427,8 +427,55 @@ async fn following(
     }
 }
 
-/// Lower `acceptor: {kind: "member", member}` to the member's owner key in
-/// this mob, in place. Any other form is Core's own and is left as it is.
+/// The acceptor `acceptor` with its member named by member id, where it is
+/// Core's local designation of a mob member: the member part of the key is
+/// read as a member's name or as a member id
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]) and the key
+/// is written again with the member id. `None` where nothing changes: an
+/// acceptor that is no such designation (a principal's key, the other side
+/// of an exchange, one this function cannot read), and one whose key
+/// holds the member id already.
+///
+/// A member is seated under a member id, and acts by the key that holds
+/// it. Core pins the acceptor of an order under the key the offer named,
+/// and tells an order's parties by that key: an offer whose key held a
+/// name that is no member id named no member, and was answered
+/// `authority_not_live`. The order door and a member's own offer tool both
+/// ask this before Core reads the acceptor, so the order is stored under
+/// the key the member acts by.
+///
+/// It reads the acceptor's own words and nothing else: no roster, no
+/// caller. What may be offered to the member the key then names is decided
+/// after it, by the same checks as for a key that held the member id.
+pub(crate) fn acceptor_by_member_id(acceptor: &Value) -> Option<Value> {
+    let designation = serde_json::from_value::<WorkOrderDesignation>(acceptor.clone()).ok()?;
+    let WorkOrderDesignation::Local { key, .. } = &designation else {
+        return None;
+    };
+    let owner = key.as_mob_agent()?;
+    let member = crate::member_comms_id::work_order_acceptor_member_id(owner.agent_identity);
+    if member == owner.agent_identity {
+        return None;
+    }
+    let key = WorkOwnerKey::mob_agent(owner.mob_id, member.as_ref()).ok()?;
+    serde_json::to_value(WorkOrderDesignation::local(key)).ok()
+}
+
+/// Name the acceptor of the offer `object` by member id, in place
+/// ([`acceptor_by_member_id`]): the member form lowered by
+/// [`lower_member_acceptor`] and Core's own designation alike.
+fn name_the_acceptor_by_member_id(object: &mut Map<String, Value>) {
+    if let Some(acceptor) = object.get("acceptor").and_then(acceptor_by_member_id) {
+        object.insert("acceptor".to_string(), acceptor);
+    }
+}
+
+/// Lower `acceptor: {kind: "member", member}` to an owner key of this mob
+/// that holds `member` as it was written, in place: a member's name or a
+/// member id, which [`name_the_acceptor_by_member_id`] reads next. Any
+/// other form is Core's own and is left as it is. A `member` that holds a
+/// slash forms no owner key and is refused as invalid params: no member's
+/// name holds one (an identity's name may not, and no member id does).
 fn lower_member_acceptor(
     mob_id: &meerkat_mob::MobId,
     object: &mut Map<String, Value>,
@@ -652,6 +699,9 @@ pub(crate) async fn handle_work_order_method(
                 return Err(invalid_params("counterpart_order is not accepted"));
             }
             lower_member_acceptor(&mob_id, &mut object)?;
+            // Before the door's own checks of the acceptor: they read the
+            // member the key names, as Core does.
+            name_the_acceptor_by_member_id(&mut object);
             offer_an_unseen_member_as_nobody(&mob_id, &surface, &mut object);
             refuse_a_private_acceptor(admission, &surface, &object).await?;
             let request: OfferWorkOrderRequest = serde_json::from_value(Value::Object(object))

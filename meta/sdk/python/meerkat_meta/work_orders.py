@@ -315,7 +315,16 @@ def work_order_member(member: str) -> dict[str, str]:
     """The acceptor of an offer, by the name of a member of the handle's mob.
 
     The gateway lowers the name to the member's owner key of that mob. It
-    does not look the member up: a name no member holds is answered with
+    reads the name by the mob's name rule: a name that is a member id names
+    that member, and a name that is none (``team:alice``: a colon, a dot,
+    another character a member id cannot hold, or a leading digit) names the
+    member seated under the id the rule gives the name
+    (``mk--team_calice``). A member id in that form (a string that begins
+    with ``mk--``) is read as it is written. A 0.9.21 or 0.9.22 gateway took
+    every name as it was written, so for such a member only the member id
+    was admitted.
+
+    It does not look the member up: a name no member holds is answered with
     the one refusal about an acceptor (``authority_not_live``), as every
     other failure on the acceptor's side of a new offer is.
     """
@@ -605,6 +614,12 @@ def work_order_filter_params(
     and nothing else. ``extra`` holds any further member of Core's filter.
     Raises ``ValueError`` for a filter that names ``realm_id``: the realm is
     the runtime's own, and the gateway refuses another.
+
+    ``acceptor`` and ``offerer`` take Core's designation, and its key is
+    compared as an order stores it: a mob member's key holds the member id,
+    as the order answers show it (``mk--team_calice`` for a member named
+    ``team:alice``). A name is not read in a filter in this release: a key
+    that holds one selects no order, and no error is answered.
     """
     params: dict[str, Any] = {}
     if namespace is not None:

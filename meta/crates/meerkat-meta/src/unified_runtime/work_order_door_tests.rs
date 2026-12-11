@@ -13770,3 +13770,75 @@ async fn the_host_door_reads_a_name_in_cores_own_designation_as_in_the_member_fo
     assert_eq!(result(&offered)["outcome"], "committed", "{offered}");
     the_member_takes_its_one_offer(&host, &mob_id, &model, SEATED_AS, "door").await;
 }
+
+// The rows below read the cure's own functions.
+
+/// The one reading of the member an acceptor names
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]): a name is
+/// read by the name rule, and a string in the reserved member id form is
+/// read as written, whether the rule writes it or not.
+#[test]
+fn the_acceptors_member_id_is_a_name_by_the_name_rule_and_a_member_id_as_written() {
+    use crate::member_comms_id::work_order_acceptor_member_id as read;
+    use meerkat_mob::ids::member_id_for_name;
+
+    // A name that is a member id names itself.
+    assert_eq!(read("clerk"), "clerk");
+    // A name that is no member id names the id the name rule seats it under.
+    assert_eq!(read(NAMED), SEATED_AS);
+    assert_eq!(read("team.alice"), member_id_for_name("team.alice"));
+    assert_ne!(read("team.alice"), "team.alice");
+    // A member id the rule writes is read as written: never encoded again.
+    assert_eq!(read(SEATED_AS), SEATED_AS);
+    // A member id in the reserved form that the rule does not write is read
+    // as written too: neither taken for the name it spells nor encoded.
+    assert_eq!(read("mk--desk-7"), "mk--desk-7");
+    assert_eq!(read("mk--desk_7"), "mk--desk_7");
+    // So is a name that begins with the marker: it is read as a member id,
+    // not as the name of the member the rule seats under another id.
+    assert_eq!(read("mk--night"), "mk--night");
+    assert_ne!(read("mk--night"), member_id_for_name("mk--night"));
+    // A generated runtime alias is a name, which no member is seated under:
+    // it is not read as the identity it was generated for.
+    assert_eq!(
+        read("rt:review:singleton:3"),
+        member_id_for_name("rt:review:singleton:3")
+    );
+    assert_ne!(
+        read("rt:review:singleton:3"),
+        member_id_for_name("review:singleton")
+    );
+}
+
+/// What the door and a member's offer tool do to an acceptor before Core
+/// reads it ([`crate::rpc::work_order_methods::acceptor_by_member_id`]):
+/// a local key of a mob member that carries a name is written with the
+/// member id, and nothing else is touched.
+#[test]
+fn the_acceptors_member_id_is_written_into_a_mob_members_local_key_and_nowhere_else() {
+    use crate::rpc::work_order_methods::acceptor_by_member_id as named;
+    let mob = MobId::from("orders");
+    let local = |key: WorkOwnerKey| {
+        serde_json::to_value(WorkOrderDesignation::local(key)).expect("the designation in JSON")
+    };
+
+    assert_eq!(
+        named(&local(member_key(&mob, NAMED))),
+        Some(local(member_key(&mob, SEATED_AS))),
+        "a key that carries the name is the member's own key"
+    );
+    // Nothing changes where the key holds a member id, a principal, or
+    // another kind of party, and where the acceptor is no designation.
+    for unchanged in [
+        local(member_key(&mob, SEATED_AS)),
+        local(member_key(&mob, "clerk")),
+        local(member_key(&mob, "mk--desk-7")),
+        local(WorkOwnerKey::principal("host").expect("a principal's key")),
+        json!({ "kind": "counterpart", "exchange": "pair-1", "party_ref": NAMED }),
+        json!({ "kind": "member", "member": NAMED }),
+        json!(NAMED),
+        Value::Null,
+    ] {
+        assert_eq!(named(&unchanged), None, "{unchanged}");
+    }
+}

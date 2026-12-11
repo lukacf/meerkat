@@ -284,9 +284,9 @@ that is killed leaves its runs as any crash does.
 | Situation | What recovery does |
 |-----------|--------------------|
 | A bound input was already settled, for example by a stop | Closes the run as interrupted, with its content kept |
-| An ordinary run failed and its inputs were queued for another attempt | Its round commits were discarded first, so its inputs run again as a new run; a tail left behind with requeued inputs is closed as interrupted, and the inputs its run cursor binds are consumed with it, so they do not run twice |
-| A resumed run's dispatch failed inside the session service's own start of the turn, for one a dispatch it refused before the run ran (the restart's actor cannot be proved to continue the run) | A resumed run's inputs are never queued for another attempt, because a call of its rounds may already have run: the session service answers a stop, the runtime stops with the run's round commits kept, and the next start repairs the run as interrupted, with its content kept, or resumes it if the stop had not yet ended the run's inputs |
-| A resumed run failed ahead of the session service, in a way the runtime would replay for an ordinary run (a step of the host's executor refused the dispatch before the session's turn started), or its request was refused with nothing applied | The runtime settles the run in the same process and does not stop: every input the run's cursor binds ends abandoned with the stored reason `resumed_run_failed` and the failed run's own receipt, none is queued or dispatched again by the runtime, the run is closed as interrupted, with its content kept, and work queued behind it runs. `session/input_status` reads such an input `abandoned`, without the reason; that does not say the input did not run, so do not send it again on that reading alone (see [Session contracts](/reference/session-contracts)). Where the run cannot be closed safely in the process, the session's registration is marked for a reload and takes no further work: with a steer kept in the run's session image nothing of the run is settled there, and a reload resumes the run from its tail; with an input of another run beside its tail the run's own input ends with the run and the tail is held for reconciliation (see [Storage Operations](/guides/storage-operations#resolve-a-durable-tail-held-for-recovery)). A parked consent whose notice input ended this way stays parked until it expires or is withdrawn by its own owner; it is not withdrawn because of this failure, and it is not granted by it |
+| An ordinary run failed before it committed work of its own (it asked for no tool and never re-based), in a way the runtime answers by queueing its inputs for another attempt | What the run saved is discarded first, so its inputs run again as a new run; a tail left behind with requeued inputs is closed as interrupted, and the inputs its run cursor binds are consumed with it, so they do not run twice |
+| A run failed in that way after it committed work of its own: a tool round, whose call may have run, or a re-base, which put its inputs into the committed transcript. Or the run that failed in that way was a resumed run, whatever it had committed, or a resumed run's request was refused with nothing applied | The run's inputs are never queued for another attempt. The runtime settles the run in the same process and does not stop, on every store: every input of the run ends abandoned with the stored reason `resumed_run_failed` and the failed run's own receipt, so a caller that waits for one is told the run's failure with its cause; none is queued or dispatched again by the runtime; the run is closed as interrupted, with its content kept; and work queued behind it runs. The stored reason keeps its name and ends the inputs of every run settled this way, resumed or not. `session/input_status` reads such an input `abandoned`, without the reason; that does not say the input did not run, so do not send it again on that reading alone (see [Session contracts](/reference/session-contracts)). Where the run cannot be closed safely in the process, the session's registration is marked for a reload and takes no further work: with a steer kept in the run's session image, or a store that cannot be asked what the run committed, nothing of the run is settled there, and a reload resumes the run from its tail or closes it; with an input of another run beside its tail the run's own input ends with the run and the tail is held for reconciliation (see [Storage Operations](/guides/storage-operations#resolve-a-durable-tail-held-for-recovery)). A parked consent whose notice input ended this way stays parked until it expires or is withdrawn by its own owner; it is not withdrawn because of this failure, and it is not granted by it |
+| A re-based run failed in that way with a failure that requires a reload of the session's runtime, after a re-base whose outcome the store could not settle, or with a tail that the store does not show as holding committed work or cannot be asked about | The session service answers a stop: the runtime stops with what the run committed kept, the run's inputs and the session's other unfinished inputs end as stopped (a caller that waits for one is told `runtime stopped`), and the next start closes the run as interrupted, with its content kept |
 | The runtime was retired | Closes the run as interrupted, with its content kept |
 | The run has no bound inputs (a direct or machine-service turn) | Closes the run as interrupted, with its content kept |
 | Every input of the run is ephemeral: an input a restart discards, such as a peer's response progress | The store never holds an ephemeral input as bound to its run (its stored row stays the queued row its admission wrote until its terminal row), so recovery finds the run's cursor naming no input that is bound: it closes the run as interrupted, with its content kept, discards the ephemeral inputs and runs the work queued behind it. A response progress that arrives while a run is running is not taken by that run, so it does not put the run here |
@@ -303,8 +303,9 @@ with an `outcome_uncertain` tool error for each of its calls, as for
 [calls answered as interrupted](#calls-answered-as-interrupted), because
 those calls may have run. A notice then tells the model that the run was
 interrupted, and the run's inputs do not run again. Only a run whose inputs
-are queued for another attempt (a failed run's replay, or a run released to
-ordinary requeue) drops its round commits.
+are queued for another attempt drops what it saved: an ordinary run that
+failed before it committed work of its own, or a run released to ordinary
+requeue.
 
 The run's inputs are the inputs its run cursor binds: every input the run
 wrote into its turn, its first batch and each steer or peer input that joined
@@ -317,7 +318,12 @@ interrupted as soon as its cancellation commits, so the session's next turn
 runs over it. A steer that a round commit of the cancelled run listed ends
 with the run although the cancel had put it back in its queue: its content
 is already in the transcript, and its waiter fails with
-`CompletionWaitError::ConsumedWithInterruptedRun`. An input beside the
+`CompletionWaitError::ConsumedWithInterruptedRun`. A failed run that is
+settled in the process is closed the same way, and it saves once more as it
+ends: a steer that is in what the run saved, by a round commit or by that
+last save, ends consumed with the run, its content in the transcript once,
+and its waiter fails with the same error; a steer that is not runs once
+after the run. An input beside the
 run that names another run keeps the run's tail held for reconciliation
 (see [Storage Operations](/guides/storage-operations#an-interrupted-tail-held-beside-a-stranded-input)).
 
@@ -748,9 +754,12 @@ A tool that starts no such process, an MCP tool for one, is not caught this
 way, and neither is any tool on a host without those records. A restart
 does not start a run that had committed a round again this way: that run
 continues, or it is closed as interrupted and its inputs do not run again
-(see [When A Run Does Not Continue](#when-a-run-does-not-continue)). The
-same holds for the new run of an ordinary run that failed and whose inputs
-were queued for another attempt: its calls carry new keys too.
+(see [When A Run Does Not Continue](#when-a-run-does-not-continue)). An
+ordinary run that failed before it committed work of its own, and whose
+inputs were queued for another attempt, runs again as a new run too, and
+its calls carry new keys. One that failed after it committed a tool round
+is not started again: it is closed as interrupted in the same process, and
+the call that ran is not asked for a second time.
 
 ## Durable Workers
 

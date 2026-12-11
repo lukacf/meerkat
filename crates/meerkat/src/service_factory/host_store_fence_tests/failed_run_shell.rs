@@ -13,6 +13,15 @@
 //! a model does that is asked the same prompt from a transcript without the
 //! call. So a run that began again from its prompt would show as a second
 //! line.
+//!
+//! One way is a failure that carries no terminal of the run's turn: a model
+//! call whose authorization cannot be obtained. The runtime answers such a
+//! failure by running the run's inputs again, and that stands for a run of
+//! which nothing is committed. A run of which a round is committed is not
+//! run again: the runtime settles it in the same process. The run's input
+//! ends with the run, the run is closed as interrupted, with the call and
+//! its result kept and a notice for the model, and the session keeps
+//! serving: an input queued behind the run runs next.
 
 use super::unsettled_restart::{Durable, Process};
 use super::*;
@@ -23,6 +32,10 @@ const SHELL_ROUND: &str = "shell-round-1";
 /// The call id of the call the model asks for when it is asked again after
 /// the failure.
 const ASKED_AGAIN: &str = "shell-round-asked-again";
+
+/// What every call id of these rows begins with: a request that carries it
+/// shows the model a call of the command.
+const ANY_CALL: &str = "shell-round-";
 
 /// Where the row's command keeps its files, under what outlives a process.
 fn command_dir(durable: &Durable) -> std::path::PathBuf {
@@ -57,12 +70,10 @@ fn release_the_command(durable: &Durable) {
     std::fs::write(command_dir(durable).join("release"), b"").expect("the release file");
 }
 
-/// Queue the row's prompt for a new session of `process` and wait, at most
-/// [`ANSWER_DEADLINE`], until its run's command has started: the session
-/// and the input's waiter.
-async fn start_the_command(
+/// Queue the row's prompt for a new session of `process`: the session and
+/// the input's waiter.
+async fn queue_the_prompt(
     process: &Process,
-    durable: &Durable,
 ) -> (
     meerkat_core::SessionId,
     meerkat_runtime::completion::CompletionHandle,
@@ -76,7 +87,20 @@ async fn start_the_command(
         )
         .await
         .expect("the runtime accepts the prompt");
-    let completion = completion.expect("a completion waiter");
+    (session_id, completion.expect("a completion waiter"))
+}
+
+/// Queue the row's prompt for a new session of `process` and wait, at most
+/// [`ANSWER_DEADLINE`], until its run's command has started and custody
+/// holds the record of its process: the session and the input's waiter.
+async fn start_the_command(
+    process: &Process,
+    durable: &Durable,
+) -> (
+    meerkat_core::SessionId,
+    meerkat_runtime::completion::CompletionHandle,
+) {
+    let (session_id, completion) = queue_the_prompt(process).await;
     let started_by = tokio::time::Instant::now() + ANSWER_DEADLINE;
     while lines(durable, "starts") == 0 && tokio::time::Instant::now() < started_by {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -85,6 +109,18 @@ async fn start_the_command(
         lines(durable, "starts"),
         1,
         "the run's first round started the command"
+    );
+    // The command waits for the row's word, so its process lives: custody
+    // holds its record, which is what a later release removes.
+    let held = vec![("spawned".to_string(), SHELL_ROUND.to_string())];
+    while custody_records(durable, &session_id) != held && tokio::time::Instant::now() < started_by
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        custody_records(durable, &session_id),
+        held,
+        "custody holds the record of the call's process while the command runs"
     );
     (session_id, completion)
 }
@@ -230,6 +266,14 @@ async fn assert_failed_without_a_second_start(
         Vec::new(),
         "custody keeps no record of the call's process past the run's terminal"
     );
+    // The counts above were read when the waiter was answered. Read once
+    // more, with the input consumed and custody released, they exclude a
+    // start that came after the answer.
+    assert_eq!(
+        (lines(durable, "starts"), lines(durable, "runs")),
+        (1, 1),
+        "the command is neither started nor run again after the run's terminal either"
+    );
 }
 
 /// The provider refuses the request that carries the command's result, with
@@ -352,5 +396,529 @@ async fn a_command_whose_result_cannot_be_saved_is_held_for_a_reload_with_its_cu
         custody_records(&durable, &session_id),
         kept,
         "custody keeps the record of the command's process: its run has no durable terminal"
+    );
+}
+
+/// One stored input of the session: its phase, how often it was staged for a
+/// run, and its terminal.
+type StoredInput = (InputLifecycleState, u32, Option<InputTerminalOutcome>);
+
+/// A stored input that was staged `attempts` times and ended with its failed
+/// run: abandoned under the reason that says neither that it ran nor that it
+/// did not.
+fn ended_with_the_run(attempts: u32) -> StoredInput {
+    (
+        InputLifecycleState::Abandoned,
+        attempts,
+        Some(InputTerminalOutcome::Abandoned {
+            reason: InputAbandonReason::ResumedRunFailed,
+        }),
+    )
+}
+
+/// A stored input that was staged `attempts` times and ran to its end.
+fn consumed(attempts: u32) -> StoredInput {
+    (
+        InputLifecycleState::Consumed,
+        attempts,
+        Some(InputTerminalOutcome::Consumed),
+    )
+}
+
+/// The session's stored inputs once each reads a terminal, waited for at
+/// most [`ANSWER_DEADLINE`]: the last reading either way. An input the
+/// runtime runs again reads no terminal until that run ends, so what a row
+/// reads after this wait, it reads after any such run.
+async fn settled_inputs(
+    process: &Process,
+    session_id: &meerkat_core::SessionId,
+) -> Vec<StoredInput> {
+    let settled_by = tokio::time::Instant::now() + ANSWER_DEADLINE;
+    loop {
+        let stored: Vec<StoredInput> = process
+            .runtime_store
+            .load_input_states(&LogicalRuntimeId::for_session(session_id))
+            .await
+            .expect("the store serves the runtime")
+            .iter()
+            .filter_map(|row| match row {
+                InputStateRow::Decoded(stored) => Some((
+                    stored.seed.phase,
+                    stored.seed.attempt_count,
+                    stored.seed.terminal_outcome.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let settled =
+            !stored.is_empty() && stored.iter().all(|(_, _, terminal)| terminal.is_some());
+        if settled || tokio::time::Instant::now() >= settled_by {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The bodies of the notices in the session's committed transcript, as
+/// `process` loads it.
+async fn committed_notices(process: &Process, session_id: &meerkat_core::SessionId) -> Vec<String> {
+    process
+        .service
+        .load_authoritative_session(session_id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed")
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            meerkat_core::Message::SystemNotice(notice) => notice.body.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The rows a run leaves that was closed as interrupted after its command
+/// ran: the prompt, the call, its result and the notice.
+fn closed_run_rows() -> Vec<String> {
+    vec![
+        "user run it once".to_string(),
+        "assistant tool use".to_string(),
+        "tool results".to_string(),
+        "notice Generic".to_string(),
+    ]
+}
+
+/// What a run must leave that failed, after its command ran, with a failure
+/// that carries no terminal of its turn: the runtime settles it in the same
+/// process. The command started once and ran once, read after everything the
+/// runtime does for the failure. The run's waiter is told once, terminally,
+/// that its run failed, with the cause. The run's input, staged once, ends
+/// with the run, and each of the `queued_behind` inputs behind it runs once
+/// and is consumed. The model was asked `requests` times, and never from a
+/// transcript without the call. The store holds no provisional tail: the
+/// committed transcript keeps the prompt, the call and its result, and one
+/// notice says that the run was closed. Custody holds no record of the
+/// call's process past the run's terminal. No reload is asked of the
+/// session's runtime.
+async fn assert_closed_in_the_process_with_its_round_kept(
+    process: &Process,
+    durable: &Durable,
+    session_id: &meerkat_core::SessionId,
+    answer: &Result<CompletionOutcome, CompletionWaitError>,
+    requests: usize,
+    queued_behind: usize,
+) {
+    use meerkat_runtime::SessionServiceRuntimeExt as _;
+    let stored = settled_inputs(process, session_id).await;
+    assert_eq!(
+        (lines(durable, "starts"), lines(durable, "runs")),
+        (1, 1),
+        "the command that ran is neither started nor run again"
+    );
+    assert!(
+        matches!(
+            answer,
+            Ok(CompletionOutcome::AbandonedWithError { reason, error })
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure
+                    && error.terminal
+                    && reason.contains("operation authorization unavailable")
+        ),
+        "the run's waiter is told once, terminally, that its run failed, with the cause: \
+         {answer:?}"
+    );
+    let mut ended = vec![ended_with_the_run(1)];
+    ended.extend(std::iter::repeat_n(consumed(1), queued_behind));
+    assert_eq!(
+        stored, ended,
+        "the run's input was staged once and ends with the run, and each input behind it ran \
+         once"
+    );
+    let received = durable.control.model_requests();
+    assert_eq!(
+        received.len(),
+        requests,
+        "the model is asked for the round, for what follows it, and once for each input behind \
+         the run"
+    );
+    assert!(
+        received
+            .iter()
+            .skip(1)
+            .all(|request| request.to_string().contains(SHELL_ROUND)),
+        "every request after the first carries the call that ran"
+    );
+    assert!(
+        received
+            .iter()
+            .all(|request| !request.to_string().contains(ASKED_AGAIN)),
+        "the model never answered with a second call of the command"
+    );
+    let runtime_id = LogicalRuntimeId::for_session(session_id);
+    let closed_by = tokio::time::Instant::now() + ANSWER_DEADLINE;
+    while process
+        .runtime_store
+        .load_whole_blob_provisional_tail(&runtime_id)
+        .await
+        .expect("the store serves the runtime")
+        .is_some()
+        && tokio::time::Instant::now() < closed_by
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        process
+            .runtime_store
+            .load_whole_blob_provisional_tail(&runtime_id)
+            .await
+            .expect("the store serves the runtime")
+            .is_none(),
+        "the run's tail is closed in this process"
+    );
+    let committed = committed_rows_of(&process.service, session_id).await;
+    assert_eq!(
+        committed[..closed_run_rows().len().min(committed.len())],
+        closed_run_rows()[..],
+        "the committed transcript keeps the prompt, the call and its result, and a notice \
+         closes the run: {committed:?}"
+    );
+    assert_eq!(
+        committed.len(),
+        closed_run_rows().len() + 2 * queued_behind,
+        "after the closed run the transcript holds each input behind it and its answer: \
+         {committed:?}"
+    );
+    let notices = committed_notices(process, session_id).await;
+    assert!(
+        matches!(notices.as_slice(), [notice]
+            if notice.contains("closed the run as InterruptedByRecovery")
+                && notice.contains("did not requeue its input")),
+        "one notice says that the run was closed as interrupted and its input not queued \
+         again: {notices:?}"
+    );
+    let released_by = tokio::time::Instant::now() + ANSWER_DEADLINE;
+    while !custody_records(durable, session_id).is_empty()
+        && tokio::time::Instant::now() < released_by
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        custody_records(durable, session_id),
+        Vec::new(),
+        "custody keeps no record of the call's process past the run's terminal"
+    );
+    let reload = process
+        .machine
+        .durability_reload_required(session_id)
+        .await
+        .map(|required| format!("{} / {}", required.operation, required.reason));
+    assert_eq!(reload, None, "no reload is asked of the session's runtime");
+    assert!(
+        matches!(
+            process.machine.runtime_state(session_id).await,
+            Ok(meerkat_runtime::RuntimeState::Attached | meerkat_runtime::RuntimeState::Idle)
+        ),
+        "the session's runtime keeps serving: {:?}",
+        process.machine.runtime_state(session_id).await
+    );
+    assert_eq!(
+        (lines(durable, "starts"), lines(durable, "runs")),
+        (1, 1),
+        "the command is neither started nor run again after the run's terminal either"
+    );
+}
+
+/// A prompt admitted to `process` after the failed run was closed is
+/// answered in the same process, and the model is shown the call that ran,
+/// its result and the notice.
+async fn assert_a_later_prompt_is_answered(
+    process: &Process,
+    durable: &Durable,
+    session_id: &meerkat_core::SessionId,
+) {
+    let (_, completion) = process
+        .machine
+        .accept_input_with_completion(
+            session_id,
+            Input::Prompt(PromptInput::new("what did you run", None)),
+        )
+        .await
+        .expect("the runtime accepts a prompt after the failed run");
+    let later = tokio::time::timeout(
+        TURN_DEADLINE,
+        completion.expect("a completion waiter").wait(),
+    )
+    .await
+    .expect("the later prompt's waiter is answered");
+    assert!(
+        matches!(later, Ok(CompletionOutcome::Completed(_))),
+        "a prompt after the failed run is answered: {later:?}"
+    );
+    let shown = durable
+        .control
+        .model_requests()
+        .last()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(
+        shown.contains(SHELL_ROUND) && shown.contains("InterruptedByRecovery"),
+        "the model is shown the call that ran, its result and the notice"
+    );
+    assert_eq!(
+        (lines(durable, "starts"), lines(durable, "runs")),
+        (1, 1),
+        "the command is neither started nor run again by the later prompt"
+    );
+}
+
+/// The request that carries the command's result cannot be authorized, and
+/// the run ends with that failure and no terminal of its turn. The round is
+/// committed, so the run's input is not run again: the runtime settles the
+/// run in the same process, with the round kept, and the session keeps
+/// serving. A prompt after it is answered there, with the model shown the
+/// call, its result and the notice, and the command still started once.
+///
+/// The next start, by another process that takes the store over, finds
+/// nothing to close: the committed transcript is as the first process left
+/// it, with its one notice, and a prompt is answered.
+#[tokio::test]
+async fn a_command_that_ran_is_not_started_again_when_the_next_request_cannot_be_authorized() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let mut script = vec![ModelStep::Shell(SHELL_ROUND), ModelStep::Unauthorized];
+    script.extend([ModelStep::ShellUnlessShown(ASKED_AGAIN, ANY_CALL); 4]);
+    let process = Process::open(&durable, AcquireMode::Exclusive, script).await;
+    let (session_id, completion) = start_the_command(&process, &durable).await;
+    let answer = finish_the_command(&durable, completion).await;
+    assert_closed_in_the_process_with_its_round_kept(
+        &process,
+        &durable,
+        &session_id,
+        &answer,
+        2,
+        0,
+    )
+    .await;
+    assert_a_later_prompt_is_answered(&process, &durable, &session_id).await;
+    let left = committed_rows_of(&process.service, &session_id).await;
+
+    let restarted = Process::open(
+        &durable,
+        AcquireMode::Takeover,
+        vec![ModelStep::ShellUnlessShown(ASKED_AGAIN, ANY_CALL); 4],
+    )
+    .await;
+    let session = restarted
+        .service
+        .load_authoritative_session(&session_id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed");
+    restarted.materialize(session).await;
+    let (_, completion) = restarted
+        .machine
+        .accept_input_with_completion(
+            &session_id,
+            Input::Prompt(PromptInput::new("and what then", None)),
+        )
+        .await
+        .expect("the restarted runtime accepts a prompt");
+    let later = tokio::time::timeout(
+        TURN_DEADLINE,
+        completion.expect("a completion waiter").wait(),
+    )
+    .await
+    .expect("the later prompt's waiter is answered");
+    assert!(
+        matches!(later, Ok(CompletionOutcome::Completed(_))),
+        "a prompt after the next start is answered: {later:?}"
+    );
+    let after = committed_rows_of(&restarted.service, &session_id).await;
+    assert_eq!(
+        after[..left.len().min(after.len())],
+        left[..],
+        "the next start changes nothing of what the first process committed: {after:?}"
+    );
+    assert_eq!(
+        after.len(),
+        left.len() + 2,
+        "the next start adds the new prompt and its answer, and no second close: {after:?}"
+    );
+    assert_eq!(
+        committed_notices(&restarted, &session_id).await.len(),
+        1,
+        "the run was closed once"
+    );
+    assert_eq!(
+        (lines(&durable, "starts"), lines(&durable, "runs")),
+        (1, 1),
+        "the command is neither started nor run again after the next start"
+    );
+}
+
+/// Every request after the command's round fails the same way, and the
+/// model would ask for the command again each time it is asked from a
+/// transcript without the call. The first failure ends the run, so no later
+/// request is made for it, and the command is started once.
+#[tokio::test]
+async fn a_command_that_ran_is_started_once_when_no_later_request_can_be_authorized() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let mut script = vec![ModelStep::Shell(SHELL_ROUND)];
+    for _ in 0..4 {
+        script.extend([ModelStep::Unauthorized, ModelStep::Shell(ASKED_AGAIN)]);
+    }
+    let process = Process::open(&durable, AcquireMode::Exclusive, script).await;
+    let (session_id, completion) = start_the_command(&process, &durable).await;
+    let answer = finish_the_command(&durable, completion).await;
+    assert_closed_in_the_process_with_its_round_kept(
+        &process,
+        &durable,
+        &session_id,
+        &answer,
+        2,
+        0,
+    )
+    .await;
+}
+
+/// Two more prompts are queued behind the run while its command runs: the
+/// caller of one waits for its answer, the caller of the other does not.
+/// When the run fails after its round, it is closed, and both run next, each
+/// once, with the model shown the call and its result: the caller that waits
+/// is answered, and the other input's end is in its stored row.
+#[tokio::test]
+async fn inputs_queued_behind_a_run_that_fails_after_its_command_ran_run_next() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let mut script = vec![ModelStep::Shell(SHELL_ROUND), ModelStep::Unauthorized];
+    script.extend([ModelStep::ShellUnlessShown(ASKED_AGAIN, ANY_CALL); 4]);
+    let process = Process::open(&durable, AcquireMode::Exclusive, script).await;
+    let (session_id, completion) = start_the_command(&process, &durable).await;
+    let (_, waited_for) = process
+        .machine
+        .accept_input_with_completion(
+            &session_id,
+            Input::Prompt(PromptInput::new("and then say so", None)),
+        )
+        .await
+        .expect("the runtime accepts a prompt behind the run");
+    let (_, not_waited_for) = process
+        .machine
+        .accept_input_with_completion(
+            &session_id,
+            Input::Prompt(PromptInput::new("and note it", None)),
+        )
+        .await
+        .expect("the runtime accepts a second prompt behind the run");
+    drop(not_waited_for);
+    let answer = finish_the_command(&durable, completion).await;
+    let told = tokio::time::timeout(
+        TURN_DEADLINE,
+        waited_for.expect("a completion waiter").wait(),
+    )
+    .await
+    .expect("the waiter of the input behind the run is answered");
+    assert!(
+        matches!(&told, Ok(CompletionOutcome::Completed(_))),
+        "the caller that waits is answered: its input ran after the failed run: {told:?}"
+    );
+    assert_closed_in_the_process_with_its_round_kept(
+        &process,
+        &durable,
+        &session_id,
+        &answer,
+        4,
+        2,
+    )
+    .await;
+    assert_a_later_prompt_is_answered(&process, &durable, &session_id).await;
+}
+
+/// The control: the same failure at the run's first request, when no round
+/// of the run is committed. The runtime runs the input again, as before,
+/// and it completes on its second attempt. What the input's waiter is told
+/// at its first attempt is not this row's subject.
+#[tokio::test]
+async fn a_run_with_no_round_committed_is_run_again_when_its_request_cannot_be_authorized() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let process = Process::open(
+        &durable,
+        AcquireMode::Exclusive,
+        vec![ModelStep::Unauthorized, ModelStep::Text],
+    )
+    .await;
+    let (session_id, completion) = queue_the_prompt(&process).await;
+    let _first_attempt = tokio::time::timeout(TURN_DEADLINE, completion.wait())
+        .await
+        .expect("the input's waiter is answered");
+    assert_eq!(
+        settled_inputs(&process, &session_id).await,
+        vec![consumed(2)],
+        "the input is run again and is consumed by its second attempt"
+    );
+    assert_eq!(
+        durable.control.model_requests().len(),
+        2,
+        "the model is asked once for each attempt"
+    );
+    assert_eq!(
+        committed_rows_of(&process.service, &session_id).await,
+        vec![
+            "user run it once".to_string(),
+            "assistant probed".to_string()
+        ],
+        "the committed transcript holds the prompt once and the second attempt's answer"
+    );
+    assert_eq!(
+        (lines(&durable, "starts"), lines(&durable, "runs")),
+        (0, 0),
+        "no command was asked for"
+    );
+}
+
+/// The same promise for a tool that is not a command: the row's `probe`
+/// tool, whose dispatches the fixture counts, stands for any call with an
+/// effect outside the session. Every request after its round fails, and the
+/// model asks for the tool again whenever it is asked again. The call is
+/// dispatched once, and the run's input ends with the run.
+#[tokio::test]
+async fn a_tool_call_that_ran_is_not_dispatched_again_when_the_next_request_cannot_be_authorized() {
+    let durable = Durable::new();
+    let mut script = Vec::new();
+    for _ in 0..4 {
+        script.extend([ModelStep::Tools, ModelStep::Unauthorized]);
+    }
+    let process = Process::open(&durable, AcquireMode::Exclusive, script).await;
+    let (session_id, completion) = queue_the_prompt(&process).await;
+    let answer = tokio::time::timeout(TURN_DEADLINE, completion.wait())
+        .await
+        .expect("the input's waiter is answered");
+    let stored = settled_inputs(&process, &session_id).await;
+    assert_eq!(
+        process.tools.dispatched.load(Ordering::SeqCst),
+        1,
+        "the call that ran is not dispatched again"
+    );
+    assert!(
+        matches!(
+            &answer,
+            Ok(CompletionOutcome::AbandonedWithError { reason, error })
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure
+                    && error.terminal
+                    && reason.contains("operation authorization unavailable")
+        ),
+        "the run's waiter is told once, terminally, that its run failed, with the cause: \
+         {answer:?}"
+    );
+    assert_eq!(
+        stored,
+        vec![ended_with_the_run(1)],
+        "the run's input was staged once and ends with the run"
+    );
+    assert_eq!(
+        process.client.requests.load(Ordering::SeqCst),
+        2,
+        "the model is asked for the round and for what follows it, and not again"
     );
 }

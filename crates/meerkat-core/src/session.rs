@@ -4159,10 +4159,11 @@ pub struct SessionRunCursor {
     /// transcript a compaction rewrote; see
     /// [`crate::SessionCheckpointer::rebase_run`]), with this commit or an
     /// earlier one: its inputs are already in the committed history, so a
-    /// failure of the run consumes them and never replays them. Set on the
-    /// re-base's own commit and on every later commit of the run, a resumed
-    /// run's included. A cursor without the field reads `false`, and a cursor
-    /// that is `false` is written without it.
+    /// failure of the run never replays them. They end with the run:
+    /// consumed where the run ends in a terminal of its own, abandoned
+    /// otherwise. Set on the re-base's own commit and on every later commit
+    /// of the run, a resumed run's included. A cursor without the field
+    /// reads `false`, and a cursor that is `false` is written without it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rebased: bool,
 }

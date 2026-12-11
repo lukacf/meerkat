@@ -440,10 +440,16 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   its `durable = true` workers) its open run continues under the same run id;
   no new input is needed. There is no boot sweep: a session nobody opens
   keeps its open run until its next open. A crash before the run's first
-  commit runs its input again as a new run. A run that fails and whose inputs
-  are requeued for another attempt discards its round commits and starts over,
-  as before 0.9.5; a WholeBlob run that has re-based instead consumes its
-  inputs on failure, since they are already committed.
+  commit runs its input again as a new run. A run that fails before it
+  committed work of its own (no tool round, no re-base), and whose inputs
+  are requeued for another attempt, discards what it saved and starts over,
+  as before 0.9.5. One that fails that way after a committed tool round or
+  a re-base, and a resumed run that fails that way, is not run again: on
+  every store the runtime closes it as interrupted in the same process, its
+  inputs end `abandoned` (stored reason `resumed_run_failed`), the call that
+  ran is kept with its result, and the session keeps serving. A run whose
+  failure is a terminal of its own (a provider error, for one) ends with
+  its inputs consumed, as before.
 - Event `run_resumed {run_id, round, resume_point}`: `tools_pending` (the
   saved response stands in for the model call and its calls are dispatched
   again under the same call ids, with no new assistant, tool-call request or

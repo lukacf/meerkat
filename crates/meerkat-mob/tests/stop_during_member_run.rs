@@ -9,6 +9,11 @@
 //!
 //! One row per runtime persistence profile: a Jsonl realm checkpoints
 //! WholeBlobV1, a Sqlite realm HeadCanonicalV1.
+//!
+//! The same member, without a Stop: its run fails after its command ran,
+//! at a model call whose authorization cannot be obtained. The member's
+//! caller is told the failure, the command is not run again, and the member
+//! keeps serving: its next turn is answered, on both profiles.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -39,7 +44,9 @@ const STEP: Duration = Duration::from_secs(30);
 ///   tool, which appends one line to the counter file; the first such
 ///   request waits for the test before it answers;
 /// - a request carrying a tool result ends the turn: one answer to the
-///   first prompt;
+///   first prompt; or, as often as a row arms it, fails as a model call
+///   whose authorization cannot be obtained, which ends the run with no
+///   terminal of its turn;
 /// - any other request ends the turn at once.
 struct ScriptedClient {
     counter: PathBuf,
@@ -48,6 +55,10 @@ struct ScriptedClient {
     release_first: tokio::sync::Notify,
     tool_call_requests: AtomicUsize,
     answers: AtomicUsize,
+    /// How many requests that carry a tool result still fail.
+    unauthorized_left: AtomicUsize,
+    /// How many requests failed that way.
+    unauthorized: AtomicUsize,
 }
 
 impl ScriptedClient {
@@ -59,6 +70,8 @@ impl ScriptedClient {
             release_first: tokio::sync::Notify::new(),
             tool_call_requests: AtomicUsize::new(0),
             answers: AtomicUsize::new(0),
+            unauthorized_left: AtomicUsize::new(0),
+            unauthorized: AtomicUsize::new(0),
         }
     }
 }
@@ -134,6 +147,18 @@ impl LlmClient for ScriptedClient {
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>>
     {
         if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+            if self
+                .unauthorized_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                self.unauthorized.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(futures::stream::once(async {
+                    Err(LlmError::OperationAuthorizationUnavailable)
+                }));
+            }
             self.answers.fetch_add(1, Ordering::SeqCst);
             return Box::pin(futures::stream::iter(
                 text_reply(request, "counted").into_iter().map(Ok),
@@ -448,4 +473,188 @@ async fn a_stop_during_a_member_run_lets_the_run_commit_whole_blob() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_a_member_run_lets_the_run_commit_head_canonical() {
     stop_during_a_member_run(meerkat_store::RealmBackend::Sqlite).await;
+}
+
+/// One stored input of a session: its phase, how often it was staged for a
+/// run, and its terminal.
+type StoredInput = (
+    meerkat_runtime::input_state::InputLifecycleState,
+    u32,
+    Option<meerkat_runtime::InputTerminalOutcome>,
+);
+
+/// What one failed-run scenario observed.
+#[derive(Debug, PartialEq, Eq)]
+struct FailedRunObserved {
+    first_turn_told_the_cause: bool,
+    registered_after_run: bool,
+    mob: Result<meerkat_mob::MobState, String>,
+    later_turn: Result<(), String>,
+    tool_executions: usize,
+    tool_call_requests: usize,
+    unauthorized_answers: usize,
+    first_prompt_answers: usize,
+    stored_inputs: Vec<StoredInput>,
+    committed_tool_results: usize,
+    committed_notices: usize,
+}
+
+/// A turn-driven member's run asks for one call of the shell tool, which
+/// appends a line to the counter file. The call runs and its round commits.
+/// The request that carries its result then fails as a model call whose
+/// authorization cannot be obtained, which ends the run with no terminal of
+/// its turn. The member's caller is told that failure. The run is not begun
+/// again from its prompt: the command ran once and the model was asked for
+/// it once. The run's input ends with the run, the transcript keeps the call
+/// and its result with one notice after them, the member stays registered,
+/// the mob keeps running, and the member's next turn is answered.
+async fn a_member_run_fails_after_its_command_ran(backend: meerkat_store::RealmBackend) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let counter = temp.path().join("project").join("tool-count.txt");
+    let client = Arc::new(ScriptedClient::new(counter.clone()));
+    client.unauthorized_left.store(1, Ordering::SeqCst);
+    // This scenario holds no request: the first one answers at once.
+    client.release_first.notify_one();
+    let (service, machine) = build_service(temp.path(), backend, Arc::clone(&client)).await;
+    let storage = MobStorage::persistent(temp.path().join("mob.db")).expect("mob storage");
+    let handle = MobBuilder::new(mob_definition(), storage)
+        .with_session_service(service.clone())
+        .with_default_llm_client(client.clone())
+        .create()
+        .await
+        .expect("create persistent mob");
+    let worker = AgentIdentity::from(WORKER);
+    handle
+        .spawn_spec(SpawnMemberSpec::new("worker", worker.clone()))
+        .await
+        .expect("spawn member");
+    let session_id = handle
+        .resolve_bridge_session_id(&worker)
+        .await
+        .expect("worker session");
+    let member = handle.member(&worker).await.expect("worker handle");
+
+    let first = member
+        .start_turn(
+            FIRST_PROMPT,
+            HandlingMode::Queue,
+            MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("start the first turn");
+    let first_turn = tokio::time::timeout(STEP, first.wait())
+        .await
+        .expect("the first turn ends")
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+
+    // A later turn runs after anything the failure left queued, so once it
+    // is answered a second run of the first input would have run too.
+    let later_turn = match member
+        .start_turn(
+            NEXT_PROMPT,
+            HandlingMode::Queue,
+            MemberTurnOptions::default(),
+            None,
+        )
+        .await
+    {
+        Ok(turn) => tokio::time::timeout(STEP, turn.wait())
+            .await
+            .expect("the later turn ends")
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+
+    let stored_inputs: Vec<StoredInput> = service
+        .runtime_store()
+        .load_input_states(&meerkat_runtime::LogicalRuntimeId::for_session(&session_id))
+        .await
+        .expect("the store serves the member's inputs")
+        .iter()
+        .filter_map(|row| match row {
+            meerkat_runtime::store::InputStateRow::Decoded(stored) => Some((
+                stored.seed.phase,
+                stored.seed.attempt_count,
+                stored.seed.terminal_outcome.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let committed = meerkat_core::service::SessionServiceHistoryExt::read_history(
+        service.as_ref(),
+        &session_id,
+        meerkat_core::SessionHistoryQuery::default(),
+    )
+    .await
+    .expect("read the member's history");
+    let observed = FailedRunObserved {
+        first_turn_told_the_cause: matches!(
+            &first_turn,
+            Err(told) if told.contains("operation authorization unavailable")
+        ),
+        registered_after_run: machine.contains_session(&session_id).await,
+        mob: handle.status().await.map_err(|error| error.to_string()),
+        later_turn,
+        tool_executions: std::fs::read_to_string(&counter)
+            .map(|text| text.lines().count())
+            .unwrap_or(0),
+        tool_call_requests: client.tool_call_requests.load(Ordering::SeqCst),
+        unauthorized_answers: client.unauthorized.load(Ordering::SeqCst),
+        first_prompt_answers: client.answers.load(Ordering::SeqCst),
+        stored_inputs,
+        committed_tool_results: committed
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::ToolResults { .. }))
+            .count(),
+        committed_notices: committed
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::SystemNotice(_)))
+            .count(),
+    };
+    assert_eq!(
+        observed,
+        FailedRunObserved {
+            first_turn_told_the_cause: true,
+            registered_after_run: true,
+            mob: Ok(meerkat_mob::MobState::Running),
+            later_turn: Ok(()),
+            tool_executions: 1,
+            tool_call_requests: 1,
+            unauthorized_answers: 1,
+            first_prompt_answers: 0,
+            stored_inputs: vec![
+                (
+                    meerkat_runtime::input_state::InputLifecycleState::Abandoned,
+                    1,
+                    Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
+                        reason: meerkat_runtime::InputAbandonReason::ResumedRunFailed,
+                    }),
+                ),
+                (
+                    meerkat_runtime::input_state::InputLifecycleState::Consumed,
+                    1,
+                    Some(meerkat_runtime::InputTerminalOutcome::Consumed),
+                ),
+            ],
+            committed_tool_results: 1,
+            committed_notices: 1,
+        },
+        "{backend:?}: the member's caller is told the failure ({first_turn:?}), the command \
+         ran once, the run's input ends with the run, and the member's next turn is answered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_run_that_fails_after_its_command_ran_is_not_begun_again_whole_blob() {
+    a_member_run_fails_after_its_command_ran(meerkat_store::RealmBackend::Jsonl).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_run_that_fails_after_its_command_ran_is_not_begun_again_head_canonical() {
+    a_member_run_fails_after_its_command_ran(meerkat_store::RealmBackend::Sqlite).await;
 }

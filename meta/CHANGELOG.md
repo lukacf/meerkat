@@ -126,6 +126,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
 
+- `meta/status` and the gateway's init result name the members whose last
+  wake ended for a cause that clears on its own and that have not come up
+  since: `retrying_members`, each entry with `member_id` and `kind`
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved). Such a member is not broken and was
+  listed nowhere: it read as dormant, and the cause was in Core's warning
+  in the log alone. The field is present only when there is such a member,
+  so a result that names none has the keys it had; when Core cannot list
+  its entries the result carries `retrying_members_error` and no list. The
+  entry goes when a wake of the member ends live, when the member is
+  recorded broken or when it is retired, and a new process starts without
+  it. The gateway also logs one warning at ready with the count and up to
+  eight names. An entry carries the kind and never the failure's text.
+  Python SDK: `StatusResult.retrying_members`, a list of the new
+  `RetryingMember` (`member_id`, `kind`), empty when the gateway names
+  none, and `retrying_members_error`, the gateway's text when it could not
+  list them (`None` otherwise). TypeScript SDK:
+  `StatusResult.retryingMembers`, optional, of the new `RetryingMember`
+  (`memberId`, `kind`), and `retryingMembersError`, optional. In both, an
+  error text beside an empty or absent list means the list is unknown. A
+  delivery refused for the
+  session limit (`-32052`) is the plainest case: the member is named until
+  its next wake ends live. Shown by rows over the real gateway for the
+  status read; the init result writes the list through the same function,
+  which a unit row holds, and no row holds a member retrying at ready. See
+  "`retrying_members`" under `meta/status` in `docs/api/rpc.mdx`.
+
+- Python and TypeScript SDKs: a member's four `model_fallback_*` events are
+  typed. Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the event union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did, as an
+  unknown event with the wire payload in `data`: code that reads `data`
+  itself is unchanged.
+
+- The Console says which models a model fallback is about. The frame of a
+  skipped target names the target and the reason ("openai:gpt-5.5: request
+  unsupported"), the frames of a staged and a committed switch name both
+  models ("anthropic:claude-sonnet-4-5 to openai:gpt-5.5"). The frames
+  showed their title alone.
+
 - **A host can switch Meerkat's near-compaction notice off for its
   members.** A member whose context nears a compaction is told once, by a
   system notice that names `memory_handover`. A host that asks its agents
@@ -475,6 +522,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a kind Core adds fails the Console's tests until the list has it.
   Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
   and are shown, as dividers.
+- A runtime follows its mob's events again after a read of the mob's event
+  journal fails. One task per mob of a runtime reads the mob's structural
+  events and does the runtime's part with each: it shows the event on the
+  runtime's own stream (`UnifiedRuntime::subscribe_mob_events`), releases
+  the idle-retire opt-in of a member that retired, asks for a pass of the
+  work orders between two mobs when a member's seat ends, does what follows
+  the end of a member private to a person, writes the record of a member's
+  kickoff into the Console events, and stores the cursor it has reached. It
+  reads through the mob's event subscription, which reads the journal by
+  cursor at its start when it begins after a cursor, whenever an event's
+  cursor is not the next one (a host's record takes a cursor too) and when
+  it falls behind the live feed, and which stops at its first failed read
+  (`mob structural event subscription stopped after catch-up failure`). The
+  task then ended without a line of its own. Where its first subscribe was
+  refused it ended with one warning (`mob_events subscription: initial
+  subscribe failed`, `... failed to resume from persisted cursor` or `...
+  failed to subscribe at latest after stale-cursor recovery`). For the rest
+  of the process none of the mob's later events was shown or acted on and
+  the stored cursor stood still, while the mob went on and wrote its events
+  to the journal; the next start read on from the stored cursor. By the
+  code this held from 0.9.9 to 0.9.22 (earlier releases were not read). The
+  task now subscribes again: after a pause of 250 ms, twice as long after
+  each further attempt in a row up to 5 seconds, and 250 ms again once an
+  event is shown. It reads on from the last event it was shown, and before
+  any from the cursor its subscription began after, so every later event is
+  shown once, in the journal's order, and the stored cursor follows. An
+  outage is logged once (`mob_events subscription: the subscription ended
+  under the reader; it subscribes again and reads on from the last event it
+  was shown`, or `... a subscribe was refused; the reader tries again until
+  the journal answers`), and so is its end (`... the reader is shown the
+  mob's events again`); the three warnings named above are gone. The mob's
+  own warning for a subscription that stopped is written again by every
+  attempt whose read fails, at the same pauses, for as long as the
+  journal's reads fail. The task ends, as before, when the mob's entry
+  closes or the runtime shuts down, and no longer by itself: while the
+  journal does not answer it asks again every 5 seconds. Two things are as
+  they were. A task that has no stored cursor and whose first subscribe was
+  refused is shown the events written after the first subscribe that
+  succeeds. And the stream of structural events over SSE has a subscription
+  of its own for each client and was never read through this task: it still
+  ends at a failed read of the journal, which its client sees as the end of
+  the stream.
 - The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
   the log still held at a clean stop was written only when the runtime was
   dropped, after `shutdown()` had returned. A host that closed its store's
@@ -555,6 +644,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   input queued, two kills in a row, a misspelt gate at the first build and
   at the start after a kill, the two builds that were refused) and by rows
   of the hook with Core's factory.
+- The Console shows the failure of a fallback target. The frame of a
+  `model_fallback_target_failed` event read the failure from keys this
+  event does not carry and showed none. It reads the event's own report
+  and names the target with it ("openai:gpt-5.5: Rate limited (429)").
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)
@@ -565,6 +658,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- The shutdown of a runtime whose root mob had completed did not attest its
+  cleanup. No gateway method or SDK call completes a mob; a Rust host does,
+  through `UnifiedRuntime::mob_handle()`. For such a runtime
+  `UnifiedRuntime::shutdown` reported `mob_stop` as an `InvalidTransition`
+  from Completed to Stopped and `cleanup_completed()` as false, and skipped
+  the mob's terminal teardown, which ends the mob's actor and releases what
+  it holds of the state directory, and the stand-down of its child mobs. A
+  gateway of such a host answered `meta/shutdown` with `shutdown: false` and
+  `runtime_cleanup_completed: false`, and the Python and TypeScript SDKs
+  then raised "persistent transport: gateway shutdown failed after bounded
+  cleanup" from their own shutdown, after reaping the gateway. A completed
+  mob has archived every member, so the shutdown now takes it as a mob that
+  needs no stop: the terminal teardown runs, the actor has exited when the
+  shutdown returns, and the cleanup is attested. With a drain window
+  (`shutdown_in_flight_drain_ms`) the drain before that shutdown reported
+  `stop_failed`, and now reports `drained` with no member: a completed mob
+  has no run in flight. Two things stay as they were:
+  `stop_mob_for_teardown` hands the refusal of a completed mob back as it
+  is, and a later start over the storage of a completed mob is refused,
+  because that storage holds a mob in a terminal state.
 - Reads of a member that is not materialized in the gateway's process no
   longer read its session from the store, and the tools read of such a
   member no longer fails. After a restart a member that holds no work is
@@ -643,6 +756,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the caller had ignored, as under `nohup`, stays ignored. Once an install
   is done, `.bin` holds what it installed and nothing else. Every check is
   as it was, and the receipts are unchanged.
+- The Console's log says a lag once. The log's live reader takes a runtime's
+  console events from a channel; when a burst makes them faster than the log
+  writes them, the reader falls behind the channel and events are lost to it.
+  Until now the reader then stood at the oldest event its channel held, so
+  while events kept arriving nearly every read lagged again and wrote another
+  gap marker: 11,012 markers in one 128-member run, while the log wrote 3
+  event frames a second, where the same run with this change wrote 6
+  markers, each more than 30 seconds after the one before. Each of the
+  default mob's markers also tells every open timeline stream that events
+  were lost, and a Console page that is told so more than five times without
+  30 seconds of live stream in between stops following until someone
+  retries. The reader now takes its place at the channel's newest event,
+  writes one gap marker, writes what the runtime's event store still holds
+  (its newest 4,096 events), and goes on from there.
+  What this gives up: the events that were still in the channel at the lag
+  and are older than the store keeps, up to 61,440 in a stock runtime, are
+  inside the declared gap instead of written late; their text still reaches
+  the timeline from the session history passes. A recovery that cannot write
+  an event keeps its old place in the channel, as before. A runtime whose
+  log has taken none of its events when it lags (its first write failed)
+  now says that loss in a gap marker too, as a mob beside the default mob
+  did; before, the events its channel had dropped were lost unsaid.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension
@@ -739,8 +874,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     are answered by the mob alone as well and were not run. A member spawned
     that way has its agent mob tools. Also not reached:
     `UnifiedRuntime::spawn_member`, which starts a configured module's
-    process; and a temporary council a host starts itself, which is refused
-    where it creates its mob and leaves its own record in the council store.
+    process.
+- A candidate launch's mob tools run none of the passes that take up what a
+  process that ended left in the stores. They were not told that their
+  launch does not speak, so they ran the passes that follow a restore as on
+  every launch. Over the state directory of an installation a candidate
+  launch
+  - sealed a temporary council that a process had left unfinished, as
+    interrupted;
+  - recorded the outcome of a sealed council for the job it was bound to,
+    settled it and queued its delivery to the member that convened it (the
+    authoritative launch that followed ran that delivery and delivered
+    nothing of its own);
+  - committed the end of a detached fork's job to the mob's journal and
+    queued the delivery of its outcome to the member that forked, over a mob
+    that a shutdown stopped and over a mob left running alike;
+  - built a mob that a member's session created, when it loaded one, as the
+    mob of a launch that speaks, whose actor reconciled an identity intent
+    left in the child's store and wrote a status row for it;
+  - removed the files of an empty mob store, over an opened store and over
+    a declared store (the store configuration of a gateway) alike;
+  - and started the forked-participant sweeper and the sweep over the
+    dormant mob stores, whose loads also tear down a child mob whose owner
+    session is archived and finish a destroy a mob's history left open
+    (each of the first five by a row over a candidate launch that fails
+    without the part of this change that holds it; these by the source and
+    by Core's rows of a state nobody told).
+
+  A candidate launch now tells its mob tools that it does not speak
+  (`MobMcpState::set_composition_authority`, new in Meerkat). They start
+  none of these passes, do none of a load's duties on a stored mob and build
+  a mob they build themselves as a candidate's, and one `candidate launch
+  census` warning says so. Each record stays as it was found, and the
+  authoritative launch seals, delivers, sweeps and tears down itself, once.
+  - The council store of a candidate launch answers every read and refuses
+    every write. A temporary council that a Rust host starts itself on a
+    candidate launch is therefore refused at its admission, in the candidate
+    launch's words, and leaves no record; it was refused where it creates
+    its mob, after its record was written. Where a launch installs no
+    council store (child mobs bound to the process), the mob tools keep
+    councils in memory, nothing is wrapped, and such a council is still
+    refused where it creates its mob.
+  - Not reached: the explicit verbs of the mob-tool state that a Rust host
+    calls itself (`relink_detached_councils`,
+    `relink_restored_fork_children`, a council's `sweep_unfinished`), and
+    the restart reconciler of the live delegation coordinator, which a
+    launch arms as before.
 - `meta/compact_member` no longer leaves its temporary threshold on a
   member without saying so. The call's first rebuild seats the member with
   the temporary threshold. Through 0.9.22 a call that failed after that

@@ -41985,7 +41985,17 @@ mod tests {
         assert_ne!(identity, next.session_metadata().unwrap().llm_identity());
     }
 
-    #[tokio::test]
+    /// The summary export of a HeadCanonical session answers the exact
+    /// committed head or a conflict, and never waits for a writer. The row
+    /// holds the session's turn boundary and its recovery gate to its end,
+    /// so an export that waited for either would not return. The clock is
+    /// paused. Each store read of the export is a blocking task of this
+    /// runtime, and a paused clock does not move while one runs: the second
+    /// around each of the two last exports passes only once the export is
+    /// parked with no read in flight, which is an export waiting on a gate
+    /// the row holds. However long its counted re-reads take on a loaded
+    /// machine, none of that second passes.
+    #[tokio::test(start_paused = true)]
     async fn live_context_summary_snapshot_head_canonical_is_exact_or_conflicts() {
         let directory = tempfile::Builder::new()
             .prefix(".summary-snapshot-")

@@ -1684,8 +1684,8 @@ A reader that has a stored place in its mob's journal reads on from it: a
 kickoff the mob recorded while no reader ran, and one the reader had not
 reached, have their frames after the restart. Two kinds of record have
 none. One is a record the reader had passed whose frame the Console log had
-not stored when the process ended: the reader hands a record on and then
-stores its place, and the log stores the frame after that. The other is a
+not stored when the process ended: the reader hands a record on and stores
+its place without waiting for the log to store the frame. The other is a
 kickoff the mob recorded before a stored place: a gateway that ran an
 earlier release writes frames for the kickoffs recorded from its first start
 on this one. A reader with no place

@@ -206,6 +206,34 @@ them.
   refused run is reported once and no remote turn outcome is owed. Tests
   only; no product line changes.
 
+- `MobMcpState::set_composition_authority` says whose launch a mob-tool
+  state serves. A state told `MobCompositionAuthority::NonAuthoritative` (a
+  launch that certifies a composition without acting for it, beside the
+  launch that speaks, over the same stores) schedules no temporary council
+  recovery sweep, no fork_off re-link, no local forked-participant sweeper
+  and no sweep over the dormant mob stores, and its scavenge of orphaned
+  child mobs does nothing. A load of a stored mob does none of a load's
+  duties on the store: an empty store's files stay, the child mob of an
+  archived owner is held (hold token
+  `teardown_left_to_the_launch_that_speaks`) and not torn down, and a mob
+  whose history leaves a destroy to finish is not resumed into it; its store
+  is kept as found, quarantined for that state. The set's own builder hands
+  the authority on, so a mob the set builds itself is built as that launch's
+  and its actor reconciles no identity intent. The mob tools were not told
+  whether their launch speaks, so until now a state did all of this for
+  every launch. A state nobody told behaves as before, and the first pass
+  that asks binds that answer: the authority is said once, before the
+  state's first verb, and a call after that is an error. Not gated: the
+  explicit verbs a host calls itself (`relink_detached_councils`,
+  `relink_restored_fork_children`, a council's `sweep_unfinished`), the
+  WorkGraph Flow reconciler that a `MobMcpDispatcher` starts, the restart
+  reconciler of a live delegation coordinator, and the WorkGraph pursuit of
+  a state that was given one (`with_workgraph_pursuit`,
+  `with_workgraph_host_start_pursuit`): before such a state creates or
+  loads a mob it still runs the attention ledger's host start step, once in
+  the process, and it binds the pursuit of every mob that becomes managed,
+  which makes that mob's start-time pass.
+
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
@@ -248,6 +276,29 @@ them.
   `GeminiResolvedThinkingLevel`, `GeminiThinkingLevel::from_effort_level`
   and `GoogleBackendKind::documents_extended_thinking_levels` are new in
   `meerkat-core` (see Breaking for the tag's new field).
+
+- Model fallback is visible on the command line. `rkat run -v` and
+  `rkat run --stream` print one line for each model-fallback event: a
+  skipped target with its reason, the staged switch, the committed switch
+  and a failure of the fallback target the session runs on. They printed
+  nothing for the four events, so a run that tried its chain and stayed on
+  the failing model showed its retries only. The providers page lists the
+  eleven skip reasons, the failures that consult the chain and the
+  failures that never fall back ("What a fallback reports").
+
+- Python and TypeScript SDKs: the four `model_fallback_*` events are typed.
+  Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the `AgentEvent` union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did: code that
+  reads one as an `UnknownEvent` (`type` and `data` in Python, the wire
+  fields on the object in TypeScript) is unchanged.
 
 - **A host can switch the near-compaction notice off and keep the handover
   tool.** A session whose context nears a compaction is told once, by a
@@ -308,6 +359,27 @@ them.
   response status, or the status the endpoint answered. Both types are open
   (`#[non_exhaustive]`). The existing functions and `OAuthError` are
   unchanged.
+
+- A mob says which of its members' wakes ended retryable and have not come
+  up since. `IdentityEntryView` (`MobHandle::identity_entry`,
+  `MobHandle::identity_entries`) gains `wake_retrying`, an
+  `Option<MemberWakeRetryableKind>`: the kind of the retryable end of the
+  member's last wake (`ResumeGateUnavailable`, `HostingClaimHeld`,
+  `WakeTimedOut`, `BuildPreparationRefused`; no wake ends
+  `HostingClaimHeld` today, the kind is in the mob machine's vocabulary
+  and no step sends it), `None` once a wake of the
+  member ends live, the member is recorded broken or its seat ends. Such a
+  member was readable only as dormant, with the cause in a log line. The
+  kind is MobMachine's: one state field, `member_wake_retrying`, written
+  where a wake is resolved retryable and cleared where the member becomes
+  live, where its materialization ends and where a new incarnation is
+  seated, with no new input, signal, effect or transition and no guard
+  that reads it. It is kept in the process only: a mob built again starts
+  with none. For Rust hosts: `IdentityEntryView` is `#[non_exhaustive]` and
+  now has eight fields, and `MemberWakeRetryableKind` is a new public
+  `#[non_exhaustive]` enum of `meerkat-mob` (serialized in snake case). No
+  REST, JSON-RPC or MCP answer of Core carries an identity entry, so none
+  changes; Meerkat Meta shows the list (see its changelog).
 
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
@@ -520,10 +592,7 @@ them.
   `Tool configuration changed at turn boundary: <status>`, was followed by
   the rendering of its typed block, `Tool configuration changed: <status>`,
   with the same status. Where the notice's own line already holds the
-  block's status, the block's line is left out. The same holds for a stored
-  `mcp` notice of an earlier session whose own line holds its block's
-  status word: `MCP server <name> is pending.` loses the line
-  `Tool configuration changed: pending`. This is the text every
+  block's status, the block's line is left out. This is the text every
   reader of a notice is given: the model in its next request, a stored
   transcript, the CLI, hooks and compaction see one line less. The typed
   block and its payload are unchanged, and a notice whose own line does not
@@ -600,6 +669,16 @@ them.
   on the route that client observes (see Fixed), and that is known only
   after the commit. `request_reasoning_effort_resolved` stays the record
   of what a request was sent with.
+
+- Rust embeddings: `model_fallback_committed` and a fallback attempt's
+  `request_reasoning_lowered` are published on the channel the run was
+  started with. An embedding that runs an agent with another channel than
+  the agent was built with (`run_with_events` on an agent built with a
+  default event channel) read these two on the build's channel and now
+  reads them on the run's channel, beside the run's other events. Stock
+  surfaces build and run an agent with one channel and see no difference.
+  A fallback whose run was interrupted before its commit was confirmed is
+  still published on the build's channel when it is settled.
 
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
@@ -843,8 +922,10 @@ them.
   where the session's model declares a context window: one for the
   compaction check and one for the budget of its request. The transcript
   now keeps the sums of the assistant rows it has measured, so each row is
-  serialized once while the session is in memory, and a later estimate
-  measures only the other rows and the rows added since. The estimates are
+  serialized once for as long as the transcript is only added to, and a
+  later estimate measures only the other rows and the rows added since; a
+  rewrite of the transcript, as a compaction makes one, has its rows
+  measured again. The estimates are
   the same, value for value, and so are the request sent to the model and
   the measures a `Compactor` is given; the kept sums are never stored or
   sent, and no public type or signature changes. The first model call after
@@ -1025,6 +1106,24 @@ them.
   checked for their required fields; a variant Core does not know inside them
   is accepted, as Core accepts it.
 
+- An agent writes no tool configuration notice before one of its model
+  requests has been answered. A session that is resumed, or whose agent is
+  built again, could find at its first boundary that its tool list had
+  changed (a tool that joined after the agent was built, for one) and wrote
+  `Tool configuration changed at turn boundary: ...` into the transcript
+  before its first request. That agent had offered the model no tool list
+  yet, and the request that followed carried the list as it stood: a
+  resumed session was told that a tool joined although the tool was in the
+  tool list of its first request. The boundary still takes the change in
+  and still reports it to the host (`tool_config_changed`); it writes the
+  notice only once a request of that agent has been answered, and a request
+  that fails without an answer does not count. What the model of such a
+  session is no longer told: that its tools changed between the build of
+  its agent and that agent's first answered request. It is sent the list as
+  it stands. The notice that a resumed session wrote after the answer of a
+  tool whose run had been cut goes with it. A change after an answered
+  request is told as before, once.
+
 - The Python and TypeScript SDKs read the history of a voice session that
   holds a snapshot of an assistant turn still speaking. Both history
   validators required a `stop_reason` on every assistant row and accepted only
@@ -1087,6 +1186,20 @@ them.
   target's client applies by default (see Changed for the order of the
   reports).
 
+- Model fallback: a target that was staged and then not switched to,
+  because the store refused the switch, is reported. The run went on with
+  the previous model, and the event stream showed `model_fallback_staged`
+  and nothing after it: the refusal was a log line. The staged event is
+  now followed by `model_fallback_skipped` for that target, with the
+  reason `admission_unavailable`.
+
+- Model fallback, Rust embeddings: a target that is skipped while its
+  switch is being made is reported on the channel the run was started
+  with. Those skips went to the channel the agent was built with, so an
+  embedding that runs an agent with another channel saw the skips of the
+  selection and missed these. Stock surfaces build and run an agent with
+  one channel and see no difference.
+
 - A Rust embedding that drives an agent itself (`Agent::run`, with no
   runtime in front of it) can run that agent again after a run that failed
   on a refused session effect. A tool call can ask the session to record
@@ -1144,6 +1257,19 @@ them.
   once. The driver's other input writes that meet a busy begin fail as
   before; their reason text now carries `Store write did not begin:` before
   the store's answer.
+
+- A session whose executor stop could not be recorded can be reloaded. When
+  the runtime store failed the record of a stop, the stop answered the reload
+  refusal and the session's registration was marked as needing a durability
+  reload, as for any failed write. That reload was then refused every time
+  (`RecoveryRepairBlocked`, "still has an owned teardown coordinator"): a
+  registration keeps the record of its last stop after the stop has ended,
+  and the reload took any such record for a teardown still in flight. The
+  session stayed unusable in that process. A stop now refuses the reload only
+  while it has not ended, at every entry of the reload: one whose result is
+  in, a failure included, no longer stands in its way. The reload's other
+  refusals stand as they were. The same holds for a session whose stop was
+  recorded and whose registration needed a reload afterwards.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -1345,6 +1471,35 @@ them.
   (authorization code and refresh) of every provider. Only the code is kept
   of such an answer.
 
+- A sign-in whose refresh token the token endpoint refuses asks for a new
+  sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
+  credential lifecycle lists as permanent, under an error status and under a
+  success status alike. It is the code GitHub documents for a refresh token
+  that is invalid or expired, with a new sign-in as the remedy; its token
+  endpoint is reported to answer it under a success status. Such a
+  refresh used to be held as temporary: the sign-in stayed due, the same
+  refresh token was sent again at every use, and every turn failed with
+  `llm_auth_error` without saying that a new sign-in was needed. The turn
+  that meets the refusal now fails with the reason `auth_reauth_required`,
+  which names the binding to sign in to, and the refused token is not sent
+  again. A refresh token serves once, so a host can also meet this refusal
+  when another process on the same stored sign-in, which does not share its
+  refresh lock, renewed it first. When the refusal arrives before that
+  process's renewed sign-in is in the credential store, the host takes that
+  sign-in the next time it resolves the stored one and nobody has to sign
+  in: the GitHub Copilot client resolves it at every request, so its next
+  request is served, where such a host used to fail every request as stale
+  until it was restarted. A client that is kept for the session (a ChatGPT,
+  Claude.ai or Google sign-in) asks its lease first and answers
+  `user_reauth_required` until a session is built, as it does for
+  `invalid_grant`. One case is unchanged: when the other process's sign-in
+  is in the store before the refusal arrives, the refusal is not applied
+  and the host's requests fail as stale until it is restarted or a person
+  signs in through it. An MCP server sign-in and a connector sign-in follow
+  the same list: a refresh refused with this code now ends their stored
+  credential, as `invalid_grant` does, where it was tried again at every
+  use.
+
 - Schedules that create a session: the keys a host keeps for itself and the
   realm of the created session are the host's to decide, and a create spec
   no longer decides them. What is refused, what answers at each door and
@@ -1511,6 +1666,32 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- JSON-RPC: an occurrence of a schedule under `skip_if_running` is skipped
+  while its session is in a turn. `skip_if_running` is the overlap policy
+  of a schedule whose create names none. On the JSON-RPC server the
+  schedule's probe of a session target reads the session's state, and
+  that state said that a session runs only while its first turn was
+  bringing the session up: for a stored session in a turn it said idle.
+  So the occurrence was delivered and queued behind the running turn,
+  where the policy skips it. The state now says that the session runs for
+  the whole of a turn (the entry "A stored session in a run is listed as
+  active" in this section), the probe answers busy, and the occurrence
+  ends `skipped` with failure class `target_busy` and nothing is
+  delivered, as it does on REST, the MCP server and the CLI, whose probes
+  ask the session's read. A skipped occurrence is not delivered later,
+  and a one-time schedule plans no other. The Python and TypeScript SDKs
+  run this server, so their schedules change with it. A schedule that is
+  to reach a session behind its running turn names
+  `"overlap_policy": "allow_concurrent"`: its occurrence is delivered
+  while the turn runs, as before. A redelivery of an occurrence the
+  target already admitted is not ended by a busy target under either
+  policy. The state says what this process runs: a session that another
+  process runs still probes ready here. Not changed: for a mob member
+  target and for an identity target no host's probe answers busy, so
+  `skip_if_running` skips nothing there. By source the probe and the
+  state it reads have had this form since 0.8.42; the defect was run on
+  the development tree only. No wire, schema or SDK type changes.
 
 - A stop and resume of a mob in one process no longer answers an internal
   error when the mob has an owner and an external member. An external

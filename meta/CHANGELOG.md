@@ -522,6 +522,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a kind Core adds fails the Console's tests until the list has it.
   Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
   and are shown, as dividers.
+- A runtime follows its mob's events again after a read of the mob's event
+  journal fails. One task per mob of a runtime reads the mob's structural
+  events and does the runtime's part with each: it shows the event on the
+  runtime's own stream (`UnifiedRuntime::subscribe_mob_events`), releases
+  the idle-retire opt-in of a member that retired, asks for a pass of the
+  work orders between two mobs when a member's seat ends, does what follows
+  the end of a member private to a person, writes the record of a member's
+  kickoff into the Console events, and stores the cursor it has reached. It
+  reads through the mob's event subscription, which reads the journal by
+  cursor at its start when it begins after a cursor, whenever an event's
+  cursor is not the next one (a host's record takes a cursor too) and when
+  it falls behind the live feed, and which stops at its first failed read
+  (`mob structural event subscription stopped after catch-up failure`). The
+  task then ended without a line of its own. Where its first subscribe was
+  refused it ended with one warning (`mob_events subscription: initial
+  subscribe failed`, `... failed to resume from persisted cursor` or `...
+  failed to subscribe at latest after stale-cursor recovery`). For the rest
+  of the process none of the mob's later events was shown or acted on and
+  the stored cursor stood still, while the mob went on and wrote its events
+  to the journal; the next start read on from the stored cursor. By the
+  code this held from 0.9.9 to 0.9.22 (earlier releases were not read). The
+  task now subscribes again: after a pause of 250 ms, twice as long after
+  each further attempt in a row up to 5 seconds, and 250 ms again once an
+  event is shown. It reads on from the last event it was shown, and before
+  any from the cursor its subscription began after, so every later event is
+  shown once, in the journal's order, and the stored cursor follows. An
+  outage is logged once (`mob_events subscription: the subscription ended
+  under the reader; it subscribes again and reads on from the last event it
+  was shown`, or `... a subscribe was refused; the reader tries again until
+  the journal answers`), and so is its end (`... the reader is shown the
+  mob's events again`); the three warnings named above are gone. The mob's
+  own warning for a subscription that stopped is written again by every
+  attempt whose read fails, at the same pauses, for as long as the
+  journal's reads fail. The task ends, as before, when the mob's entry
+  closes or the runtime shuts down, and no longer by itself: while the
+  journal does not answer it asks again every 5 seconds. Two things are as
+  they were. A task that has no stored cursor and whose first subscribe was
+  refused is shown the events written after the first subscribe that
+  succeeds. And the stream of structural events over SSE has a subscription
+  of its own for each client and was never read through this task: it still
+  ends at a failed read of the journal, which its client sees as the end of
+  the stream.
 - The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
   the log still held at a clean stop was written only when the runtime was
   dropped, after `shutdown()` had returned. A host that closed its store's
@@ -616,6 +658,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- The shutdown of a runtime whose root mob had completed did not attest its
+  cleanup. No gateway method or SDK call completes a mob; a Rust host does,
+  through `UnifiedRuntime::mob_handle()`. For such a runtime
+  `UnifiedRuntime::shutdown` reported `mob_stop` as an `InvalidTransition`
+  from Completed to Stopped and `cleanup_completed()` as false, and skipped
+  the mob's terminal teardown, which ends the mob's actor and releases what
+  it holds of the state directory, and the stand-down of its child mobs. A
+  gateway of such a host answered `meta/shutdown` with `shutdown: false` and
+  `runtime_cleanup_completed: false`, and the Python and TypeScript SDKs
+  then raised "persistent transport: gateway shutdown failed after bounded
+  cleanup" from their own shutdown, after reaping the gateway. A completed
+  mob has archived every member, so the shutdown now takes it as a mob that
+  needs no stop: the terminal teardown runs, the actor has exited when the
+  shutdown returns, and the cleanup is attested. With a drain window
+  (`shutdown_in_flight_drain_ms`) the drain before that shutdown reported
+  `stop_failed`, and now reports `drained` with no member: a completed mob
+  has no run in flight. Two things stay as they were:
+  `stop_mob_for_teardown` hands the refusal of a completed mob back as it
+  is, and a later start over the storage of a completed mob is refused,
+  because that storage holds a mob in a terminal state.
 - Console: a change of a chat transcript's height in a chat panel that keeps
   its own size (the queued messages' note appearing above the composer or
   going, and now a composer that gains or loses a line) no longer makes the
@@ -644,6 +706,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the caller had ignored, as under `nohup`, stays ignored. Once an install
   is done, `.bin` holds what it installed and nothing else. Every check is
   as it was, and the receipts are unchanged.
+- The Console's log says a lag once. The log's live reader takes a runtime's
+  console events from a channel; when a burst makes them faster than the log
+  writes them, the reader falls behind the channel and events are lost to it.
+  Until now the reader then stood at the oldest event its channel held, so
+  while events kept arriving nearly every read lagged again and wrote another
+  gap marker: 11,012 markers in one 128-member run, while the log wrote 3
+  event frames a second, where the same run with this change wrote 6
+  markers, each more than 30 seconds after the one before. Each of the
+  default mob's markers also tells every open timeline stream that events
+  were lost, and a Console page that is told so more than five times without
+  30 seconds of live stream in between stops following until someone
+  retries. The reader now takes its place at the channel's newest event,
+  writes one gap marker, writes what the runtime's event store still holds
+  (its newest 4,096 events), and goes on from there.
+  What this gives up: the events that were still in the channel at the lag
+  and are older than the store keeps, up to 61,440 in a stock runtime, are
+  inside the declared gap instead of written late; their text still reaches
+  the timeline from the session history passes. A recovery that cannot write
+  an event keeps its old place in the channel, as before. A runtime whose
+  log has taken none of its events when it lags (its first write failed)
+  now says that loss in a gap marker too, as a mob beside the default mob
+  did; before, the events its channel had dropped were lost unsaid.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension

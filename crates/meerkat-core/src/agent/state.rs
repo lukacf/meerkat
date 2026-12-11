@@ -9508,7 +9508,12 @@ where
                         // did. A base tool that joined or left behind a
                         // filter or the turn's overlay changes nothing the
                         // model can call; the event above still reports it.
-                        if applied.visible_changed() {
+                        // Nor does a change before a request of this agent
+                        // has been answered: the transcript holds no answer
+                        // made under a list this agent offered, one that was
+                        // built again included, and the model meets its
+                        // tools in the request itself.
+                        if applied.visible_changed() && self.model_request_answered {
                             self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::ToolScope,
                                 format!("Tool configuration changed at turn boundary: {status}"),
@@ -10377,6 +10382,11 @@ where
         {
             Ok(LlmRetryOutcome::Completed(result, responding)) => {
                 *ctx.responding_operation_id = responding;
+                // A request of this agent has been answered: from now on the
+                // transcript holds an answer made under the tool list this
+                // agent offered. A request that failed, or whose empty answer
+                // was thrown away and asked again, does not get here.
+                self.model_request_answered = true;
                 result
             }
             Ok(LlmRetryOutcome::RepollAfterCompaction) => {
@@ -32520,6 +32530,22 @@ mod tests {
             .collect()
     }
 
+    /// The status text of each tool-scope change a run reported to its host.
+    #[cfg(feature = "workspace-tests")]
+    fn tool_scope_change_events(
+        events: &mut mpsc::Receiver<crate::event::AgentEvent>,
+    ) -> Vec<String> {
+        let mut changes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::event::AgentEvent::ToolConfigChanged { payload } = event
+                && payload.target == "tool_scope"
+            {
+                changes.push(payload.status_text());
+            }
+        }
+        changes
+    }
+
     /// A base tool joins the dispatcher's list during a run whose turn is
     /// not offered it. The boundary takes the new base in and says so in its
     /// event; the model is offered what it was offered before, so nothing
@@ -32596,7 +32622,11 @@ mod tests {
             )
             .await;
 
-        let result = agent.run("prompt".to_string().into()).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
         assert_eq!(result.text, "done");
         assert_eq!(
             client.seen_tools.lock().unwrap().as_slice(),
@@ -32605,6 +32635,12 @@ mod tests {
                 vec!["kept".to_string(), "late".to_string()],
             ],
             "the second request is offered the tool that joined"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
         );
 
         let notices = tool_scope_boundary_notices(agent.session().messages());
@@ -32626,6 +32662,261 @@ mod tests {
             [Vec::new(), vec![notices[0].clone()]],
             "the request after the boundary states the change once"
         );
+    }
+
+    /// What a run whose tool joined before its first request shows: the tools
+    /// each request offered, the changes its host was told, the notices its
+    /// session holds, and what each request was sent of them.
+    #[cfg(feature = "workspace-tests")]
+    async fn run_after_a_tool_joined_before_the_first_request(
+        agent: &mut crate::Agent<CallsKeptThenEndsClient, LateToolDispatcher, NoopStore>,
+        client: &CallsKeptThenEndsClient,
+    ) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
+        assert_eq!(result.text, "done");
+        let both = vec!["kept".to_string(), "late".to_string()];
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [both.clone(), both],
+            "every request is offered both tools"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
+        );
+        assert_eq!(
+            tool_scope_boundary_notices(agent.session().messages()),
+            Vec::<String>::new(),
+            "a model that was offered no other list is not told its tools changed"
+        );
+        assert_eq!(
+            client.seen_tool_scope_texts.lock().unwrap().as_slice(),
+            [Vec::<String>::new(), Vec::new()],
+            "no request is sent such a notice"
+        );
+    }
+
+    /// The tool joins after the agent was built and before its first
+    /// request, as the tools of a server that is still connecting do. The
+    /// model has been offered no list yet, so nothing tells it that its
+    /// tools changed: its first request offers both. The boundary's event
+    /// still tells the host.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_tool_that_joins_before_the_first_request_pushes_no_tool_scope_notice() {
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut agent, &client).await;
+    }
+
+    /// The same when the session is resumed. An agent that is built again
+    /// has sent no request, whatever the session's earlier agent was
+    /// offered, so a tool that joins late again is not announced again. What
+    /// went away or arrived while the session was not running is met in the
+    /// tool list of the next request.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_whose_tool_joins_late_again_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(CallsKeptThenEndsClient::default()),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect("the first agent's run ends");
+        let stored = first.session().clone();
+        drop(first);
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
+    }
+
+    /// A model whose call number `failing_call` fails as an overloaded
+    /// provider does, and that otherwise answers as [`CallsKeptThenEndsClient`]
+    /// does. The failed call is not shown to the inner model.
+    #[cfg(feature = "workspace-tests")]
+    struct FailsOneCallClient {
+        inner: CallsKeptThenEndsClient,
+        failing_call: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl FailsOneCallClient {
+        fn new(failing_call: usize) -> Self {
+            Self {
+                inner: CallsKeptThenEndsClient::default(),
+                failing_call,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentLlmClient for FailsOneCallClient {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call == self.failing_call {
+                return Err(AgentError::llm(
+                    "openai",
+                    crate::error::LlmFailureReason::ProviderError(
+                        crate::error::LlmProviderError::retryable(
+                            crate::error::LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "overloaded"}),
+                        ),
+                    ),
+                    "overloaded",
+                ));
+            }
+            self.inner
+                .stream_response(messages, tools, max_tokens, temperature, provider_params)
+                .await
+        }
+
+        fn provider(&self) -> crate::provider::Provider {
+            self.inner.provider()
+        }
+
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+    }
+
+    /// The agent's first request leaves and is never answered: the run ends
+    /// with the provider's failure, and the transcript holds no answer made
+    /// under any tool list. A tool that joins before the same agent's next
+    /// run is therefore not announced; the model meets it in the tool list
+    /// of the request that follows.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_first_request_that_is_never_answered_pushes_no_tool_scope_notice() {
+        let client = Arc::new(FailsOneCallClient::new(1));
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy {
+                max_retries: 0,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+
+        let failed = agent.run("prompt".to_string().into()).await;
+        assert!(failed.is_err(), "the first request is never answered");
+        assert_eq!(
+            client.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first request left once"
+        );
+        assert!(
+            client.inner.seen_tools.lock().unwrap().is_empty(),
+            "no request was answered"
+        );
+
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = agent.run("again".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.inner.seen_tools.lock().unwrap().as_slice(),
+            [
+                vec!["kept".to_string(), "late".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
+            ],
+            "the next run's requests are offered the tool that joined"
+        );
+        let notices = tool_scope_boundary_notices(agent.session().messages());
+        assert!(
+            notices.is_empty(),
+            "no request was answered before the tool joined: {notices:?}"
+        );
+    }
+
+    /// The resumed session ends with a tool's answer: its earlier agent's run
+    /// was cut after the tool round, before the model saw the result. The
+    /// agent that is built again finds its tool list changed at its first
+    /// boundary, tells the host, and sends its first request without a
+    /// notice after the tool's answer.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_after_a_tool_answer_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy::no_retry())
+            .build_standalone(
+                Arc::new(FailsOneCallClient::new(2)),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect_err("the first agent's run is cut at its second request");
+        let stored = first.session().clone();
+        drop(first);
+        assert!(
+            matches!(stored.messages().last(), Some(Message::ToolResults { .. })),
+            "the stored session ends with the tool's answer"
+        );
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
     }
 
     /// The deferred catalog notice never offers a gated name its closed grant

@@ -69266,6 +69266,22 @@ function snippetOf(value) {
   if (!text18 || /^You have been spawned as\b/i.test(text18)) return void 0;
   return text18.length > SNIPPET_MAX ? "".concat(text18.slice(0, SNIPPET_MAX - 3).trimEnd(), "...") : text18;
 }
+function fallbackModelName(value) {
+  const identity = recordOf5(value);
+  const provider = textValue(identity.provider);
+  const model = textValue(identity.model);
+  return provider && model ? "".concat(provider, ":").concat(model) : model || provider;
+}
+function modelFallbackWords(event, data) {
+  if (event === "model_fallback_skipped") {
+    const target2 = recordOf5(data.target);
+    const reason = textValue(target2.reason);
+    return [fallbackModelName(target2.identity), reason ? humanizeEnum(reason).toLowerCase() : ""].filter(Boolean).join(": ");
+  }
+  const previous3 = fallbackModelName(data.previous);
+  const target = fallbackModelName(data.target);
+  return previous3 && target ? "".concat(previous3, " to ").concat(target) : target || previous3;
+}
 var PROVIDER_WORDS = {
   anthropic: "Anthropic",
   openai: "OpenAI",
@@ -70019,17 +70035,28 @@ function classifySystem(frame2, data, who) {
     };
   }
   if (event === "model_fallback_target_failed" || event === "operation_observation_failed") {
+    const targetFailed = event === "model_fallback_target_failed";
+    const report = targetFailed && data.error && typeof data.error === "object" ? { error_report: data.error } : data;
+    const failure2 = describeFailure(report, "") || textOf2(data.reason);
+    const model = targetFailed ? fallbackModelName(data.target) : "";
     return {
       family: "system",
       tone: "warn",
       title: humanizeEnum(event),
       verb: humanizeEnum(event).toLowerCase(),
       segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())],
-      snippet: snippetOf(describeFailure(data, "") || textOf2(data.reason))
+      snippet: snippetOf([model, failure2].filter(Boolean).join(": "))
     };
   }
   if (event.startsWith("model_fallback_")) {
-    return { family: "system", tone: "info", title: humanizeEnum(event), verb: humanizeEnum(event).toLowerCase(), segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())] };
+    return {
+      family: "system",
+      tone: "info",
+      title: humanizeEnum(event),
+      verb: humanizeEnum(event).toLowerCase(),
+      segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())],
+      snippet: snippetOf(modelFallbackWords(event, data))
+    };
   }
   if (event === "flow_started" || event === "flow_completed" || event === "flow_failed" || event === "flow_canceled" || event === "step_target_failed") {
     const failed2 = event === "flow_failed" || event === "step_target_failed";
@@ -102731,7 +102758,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e81289f9d87e".trim() : "";
+  const named = true ? "34397e1413e1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

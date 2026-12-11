@@ -2302,10 +2302,10 @@ them.
   declares nothing.
   Before a controller or a member host that used the
   option goes back to 0.9.22: retire the members that were admitted with
-  member work orders, start the member host without the option, and bind
-  the host again from the controller (a bind of a bound host takes its
-  capabilities anew and writes the stored record without the member; the
-  status poll of a running mob does the same). For the member host's own
+  member work orders, start the member host without the option, and wait
+  for the running mob's next status poll of the host: the poll takes the
+  host's capabilities anew and writes the stored record without the
+  member. For the member host's own
   binding record, bind the host anew (revoke, then bind) or rotate the
   supervisor. Do this before the downgrade. A 0.9.22 member host reads
   every stored binding record when it starts and stops on one it cannot

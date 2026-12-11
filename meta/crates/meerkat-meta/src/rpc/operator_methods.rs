@@ -4101,6 +4101,261 @@ comms = true
         harness.teardown().await;
     }
 
+    /// A member whose run has ended and that waits (an operation of its
+    /// session that is not terminal, as a wait bound for a job is; here a
+    /// background operation that runs) holds work. The removal is left
+    /// owed and the member's run ends as in the row above; then:
+    ///
+    /// - a delivery to the waiting member asks the host for nothing and
+    ///   leaves the removal owed; the delivery is admitted, its turn
+    ///   completes on the seat with the threshold, and the operation is
+    ///   still not terminal afterwards;
+    /// - once the wait has ended (the operation completes, and the runtime
+    ///   has applied the wake of that end), the next delivery takes the
+    ///   threshold off.
+    ///
+    /// RED before the bridge counted a session's operations that are not
+    /// terminal as work: the delivery to the waiting member took the
+    /// threshold off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_not_taken_off_at_a_delivery_while_the_member_waits() {
+        use meerkat_core::ops_lifecycle::{
+            CompletionCursorConsumer, OperationId, OperationKind, OperationResult, OperationSpec,
+            OpsLifecycleRegistry as _,
+        };
+
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-while-waiting").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // The member waits: the registry of operations the runtime holds
+        // for its session holds one that runs.
+        let session = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id
+            .expect("the member's session");
+        let operations = harness
+            .adapter
+            .ops_lifecycle_registry(&session)
+            .await
+            .expect("the runtime holds a registry for the member's session");
+        let wait = OperationSpec {
+            id: OperationId::new(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: session.clone(),
+            display_name: "a-wait-of-the-member".to_string(),
+            source_label: "operator-methods-rows".to_string(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        };
+        let wait_id = wait.id.clone();
+        operations
+            .register_operation(wait)
+            .expect("register the member's operation");
+        operations
+            .provisioning_succeeded(&wait_id)
+            .expect("the member's operation runs");
+        let waits = || {
+            operations
+                .list_operations()
+                .expect("the session's operations list")
+                .iter()
+                .any(|operation| operation.id == wait_id && !operation.terminal)
+        };
+        assert!(
+            waits(),
+            "the session's registry lists the member's operation as not terminal"
+        );
+
+        // A delivery while the member waits asks the host for nothing and
+        // leaves the owed removal as it is. Its turn runs on the seat with
+        // the threshold, and the operation runs on.
+        let while_waiting = deliver(&harness, "a delivery while the member waits").await;
+        let turn = harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                while_waiting.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await;
+        harness
+            .wait_for_runtime_settled("after the delivery to the waiting member")
+            .await;
+        assert_eq!(
+            (
+                host.asked.load(Ordering::SeqCst),
+                registry_and_seat(&harness).await,
+                turn.is_ok(),
+                waits(),
+            ),
+            (0, (Some(256), Some(256)), true, true),
+            "a delivery to a member that waits: (the builds the host was asked for, (the \
+             registry's floor, the seat's threshold), whether the delivery's turn completed, \
+             whether the member's operation is still not terminal): {turn:?}"
+        );
+
+        // The wait ends: the operation completes. The end of such an
+        // operation wakes its idle owner: the runtime injects that wake, and
+        // the row waits until it is applied and its run's end is recorded.
+        let injected_cursor = || {
+            operations
+                .completion_cursor(CompletionCursorConsumer::RuntimeInjected)
+                .expect("the runtime's injected cursor")
+                .unwrap_or(0)
+        };
+        let injected_before = injected_cursor();
+        operations
+            .complete_operation(
+                &wait_id,
+                OperationResult {
+                    id: wait_id.clone(),
+                    content: "done".to_string(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the member's operation completes");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if injected_cursor() > injected_before
+                    && !harness.adapter.session_has_active_inputs(&session).await
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the wake of the operation's end is injected and applied");
+        harness
+            .wait_for_runtime_settled("after the member's wait has ended")
+            .await;
+
+        // The first delivery after the wait has ended finds the member
+        // without work and takes the threshold off.
+        let admission = deliver(&harness, "the first delivery after the wait").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery after the member's wait has ended: ((the registry's floor, \
+             the seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        harness.teardown().await;
+    }
+
     /// An admission of the maintenance turn that admits nothing and answers
     /// a refusal that is certain: the turn was not admitted and will not
     /// run.

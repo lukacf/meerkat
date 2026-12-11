@@ -5013,3 +5013,56 @@ async fn the_default_mobs_position_a_recovery_could_not_hand_over_is_handed_over
          first event's, the one the log refused and that one again"
     );
 }
+
+/// A recovery that failed keeps the position the log refused, and the next
+/// recovery hands it over before it reads. One event of the replay is
+/// refused every time, so the recovery ends there, and the log refuses the
+/// position of the last event it wrote. One event arrived while it
+/// replayed, so the receiver that lagged, which a failed recovery keeps,
+/// lags again at its next read. The second recovery hands over the position
+/// the first one kept and reads it: the store still holds it, nothing was
+/// lost, and no second gap marker is written.
+///
+/// A registration that dropped the position when its recovery failed would
+/// leave the log with the one from before the lag, which the store no
+/// longer holds: the loss would be said a second time.
+///
+/// The log is handed six positions after the registration's replay: the
+/// event's that was made before the lag, the one it refuses, that one again
+/// before the second recovery reads and once more when its replay ends (it
+/// starts at the event its position names and ends at the refused event
+/// after it), the newest event's when the registration has caught up, and
+/// the later event's.
+///
+/// RED on the base by count: a position with every event.
+#[tokio::test]
+async fn the_default_mobs_failed_recovery_keeps_the_position_the_log_refused() {
+    let found = after_a_lag(
+        EventOf::TheDefaultMob,
+        "send-rows-position-refused-after-a-failed-replay-default-mob",
+        LagWith {
+            // In the middle of what the store holds after the lag.
+            never_written: Some("event-2100"),
+            // The marker's, the position of the event made before the lag,
+            // then the first recovery's when its replay ends.
+            fails_the_position_write: Some(3),
+            // The last event the first recovery writes.
+            arrives_at_the_event: Some("event-2099"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    assert!(
+        went_on_after_the_lag(&found),
+        "the registration's replay is over, it has a position, and after the lag it wrote the \
+         newest event its store holds, the one that arrived while its first recovery replayed, \
+         and one made later"
+    );
+    assert_eq!(
+        (found.gap_markers, found.position_writes),
+        (1, 6),
+        "one gap marker, and six positions: the event's that was made before the lag, the one \
+         the log refused when the first replay ended, that one before the second recovery read \
+         and again when its replay ended, the newest event's and the later event's"
+    );
+}

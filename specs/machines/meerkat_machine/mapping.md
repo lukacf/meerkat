@@ -15,6 +15,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
+- `meerkat_live_turn_start_over_a_held_turn` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -5177,13 +5178,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ObserveLiveProviderTurnStartedOverHeldTurnIdle`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
   - scenarios: (unclaimed)
 - `ObserveLiveProviderTurnStartedOverHeldTurnAttached`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
   - scenarios: (unclaimed)
 - `ObserveLiveProviderTurnStartedOverHeldTurnRunning`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
   - scenarios: (unclaimed)
 - `ObserveLiveAssistantTurnStartedIdle`
   - anchors: (unclaimed)
@@ -10693,7 +10694,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
 - `LiveHeldProviderTurnAbandoned`
-  - anchors: (unclaimed)
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
   - scenarios: (unclaimed)
 
 ### Invariants

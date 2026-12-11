@@ -2969,8 +2969,8 @@ fn assert_no_build_recorded(reply: &serde_json::Value, name: &str, session_id: &
     assert!(answered_tools(answer).is_empty(), "{answer}");
 }
 
-/// A live worker's tools read answers its live session's tools, on its
-/// session.
+/// A live worker's tools read asks Core for the worker's member status, as
+/// it always did, and answers its live session's tools, on its session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tools_read_of_a_live_worker_answers_its_live_tools() {
     const MOB_ID: &str = "customizer-tools-restart-read-live";
@@ -2979,7 +2979,21 @@ async fn a_tools_read_of_a_live_worker_answers_its_live_tools() {
     let state = temp.path().join("state");
     let (runtime, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
 
-    let reply = member_read(&runtime, "meta/identity/resolved_tools", WORKER).await;
+    let (mut reached, release) = hold_member_status_reads(WORKER);
+    let read = member_read(&runtime, "meta/identity/resolved_tools", WORKER);
+    tokio::pin!(read);
+    // The read sits at the gate until the row lets it go on: a read that
+    // answers first asked Core for no member status.
+    tokio::select! {
+        reply = &mut read => panic!(
+            "the tools read of a live worker answered without Core's member status: {reply}"
+        ),
+        arrived = tokio::time::timeout(CONSOLE_ROSTER_WALK_BOUND, &mut reached) => arrived
+            .expect("the tools read of a live worker asks Core for its member status")
+            .expect("the gate reports the read"),
+    }
+    drop(release);
+    let reply = read.await;
     assert!(
         answered_a_result(&reply),
         "the tools read answers a result: {reply}"

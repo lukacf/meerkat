@@ -1097,8 +1097,9 @@ const REFRESH_REFUSAL_WORDS: &str = "the endpoint's own words about the refused 
 
 /// The script of an account whose sign-in refresh is refused: one token and
 /// its listing for the build, then the answer to the sign-in's own refresh
-/// grant, a refusal with the status `refusal_status`.
-fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)> {
+/// grant, a refusal with the OAuth code `code` and the status
+/// `refusal_status`.
+fn an_account_whose_refresh_is_refused(code: &str, refusal_status: u16) -> Vec<(u16, Value)> {
     vec![
         (
             200,
@@ -1123,7 +1124,7 @@ fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)>
         (
             refusal_status,
             json!({
-                "error": "invalid_grant",
+                "error": code,
                 "error_description": REFRESH_REFUSAL_WORDS,
             }),
         ),
@@ -1140,9 +1141,26 @@ fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)>
 /// answer to the grant is read as the request reads it.
 #[tokio::test]
 async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_turn() {
-    for (case, refusal_status) in [("an error status", 400), ("a success status", 200)] {
+    a_turn_whose_refresh_is_refused_names_the_binding("invalid_grant").await;
+}
+
+/// The same holds for the token endpoint's refusal of the refresh token
+/// itself (`bad_refresh_token`), under either status: the turn that met it
+/// names the binding to sign in to.
+#[tokio::test]
+async fn copilot_door_a_turn_whose_refresh_token_is_refused_names_the_binding_in_that_turn() {
+    a_turn_whose_refresh_is_refused_names_the_binding("bad_refresh_token").await;
+}
+
+/// A live session's turn whose sign-in refresh the endpoint refuses with the
+/// OAuth code `code`, once under an error status and once under a success
+/// status.
+async fn a_turn_whose_refresh_is_refused_names_the_binding(code: &'static str) {
+    for (status, refusal_status) in [("an error status", 400), ("a success status", 200)] {
+        let case = format!("{code} under {status}");
         let door =
-            CopilotDoor::open_scripted(an_account_whose_refresh_is_refused(refusal_status)).await;
+            CopilotDoor::open_scripted(an_account_whose_refresh_is_refused(code, refusal_status))
+                .await;
         let session_id = door.live_session(None).await;
         door.sign_in_due_for_refresh().await;
 
@@ -1162,7 +1180,7 @@ async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_
         assert_eq!(
             door.phase(),
             Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
-            "{case}, control: the refused refresh leaves the lease requiring a new sign-in"
+            "{case}: the refused refresh leaves the lease requiring a new sign-in"
         );
         assert_eq!(
             answer["code"], -32603,

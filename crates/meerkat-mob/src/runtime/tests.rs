@@ -105291,6 +105291,55 @@ async fn test_reconcile_on_a_stopped_mob_does_not_carry_out_an_earlier_failed_re
     );
 }
 
+/// A completed mob refuses a reconcile as a stopped one does, and a
+/// destroyed mob's handle answers an error, not a report.
+#[tokio::test]
+async fn test_reconcile_on_a_completed_or_destroyed_mob_is_refused() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+    let options = ReconcileOptions { retire_stale: true };
+    let running = handle
+        .reconcile(vec![spec("ended-a"), spec("ended-b")], options.clone())
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "{}",
+        reconcile_report_line(&running)
+    );
+
+    handle.complete().await.expect("complete");
+    match handle
+        .reconcile(vec![spec("ended-c")], options.clone())
+        .await
+    {
+        Err(MobError::InvalidTransition {
+            from: MobState::Completed,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a completed mob was refused untyped: {other}"),
+        Ok(report) => panic!(
+            "a reconcile on a completed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        ),
+    }
+
+    handle.destroy().await.expect("destroy");
+    if let Ok(report) = handle.reconcile(vec![spec("ended-c")], options).await {
+        panic!(
+            "a reconcile on a destroyed mob answered Ok: {}",
+            reconcile_report_line(&report)
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_reconcile_treats_retired_history_as_missing_not_retained_or_stale() {
     use crate::runtime::reconcile::ReconcileOptions;

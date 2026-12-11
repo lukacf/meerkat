@@ -180,12 +180,18 @@ or test(=downstream_public_cargo_facade_agentbuilder_links_without_repo_cfg)
 or (binary(compile_fail_tests) and test(=compile_fail))
 or test(=live_workspace_rmat_audit_is_strictly_clean)
 or test(=renders_composition_witness_fairness_in_tlc_safe_chunks)
+or test(=drift_check_reports_missing_and_stale_generated_files_for_canonical_selection)
 '''
 # Sixteen periods: on a cold hosted 4-vCPU runner (a release version bump
 # leaves no reusable units) the nested Cargo builds took 441 s to over 480 s.
 # The composition witness fairness render test ran 151 s in its own
 # integration job and was killed at 240 s in the closure row beside 463 other
 # tests on a hosted 4-vCPU runner (2026-11-15).
+# xtask's drift check (it generates the meerkat_machine and meerkat_mob_seam
+# outputs and diffs them, fixed-size CPU work in the unoptimized build; ci-pr
+# gives it twelve periods) ran 220 s alone under this profile on a 192-core
+# build host, was killed at 240 s three times while that host was saturated,
+# and passed in 268 s there with no bound (2026-12-11).
 slow-timeout = { period = "60s", terminate-after = 16 }
 
 [profile.fast]

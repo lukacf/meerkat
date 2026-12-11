@@ -10195,18 +10195,18 @@ nothing does not.
   makes no removal: the try makes them first. They are that the member
   alias the delivery expects is the member's current one, and that the
   registered row carries the spec digest the delivery expects. Everything
-  else that can refuse or stop a delivery comes after the try, because it
-  needs the member the try may have replaced: the member's wake, a
-  governed delivery's bind, Meerkat's own admission, and the checks a
-  delivery makes with the member's binding in hand (a schedule's fire that
-  its reader stops, a sender from another mob that was retired meanwhile,
-  an operator notice the lane cannot carry, selected skills for an
-  externally bound identity, a Console message that expects another
-  session). A delivery refused or stopped at one of those has made the
-  removal, and the member is left seated and not awake. The two checks are
-  made again when the delivery itself takes the identity's lock: a change
-  between the try and that moment (an alias that moved) can refuse a
-  delivery whose try was already made.
+  else that can refuse or stop a delivery comes after the try: the
+  member's wake, a governed delivery's bind, Meerkat's own admission, and
+  the delivery's later checks (a schedule's fire that its reader stops, a
+  sender from another mob that was retired meanwhile, an operator notice
+  the lane cannot carry, selected skills for an externally bound identity,
+  a Console message that expects another session). The wake, the bind, the
+  admission, the schedule's reader and the Console message's session need
+  the member the try may have replaced. A delivery refused or stopped at
+  one of those can have made the removal; the member is then left seated
+  and not awake. The two checks are made again when the delivery itself
+  takes the identity's lock: a change between the try and that moment (an
+  alias that moved) can refuse a delivery whose try was already made.
 - One delivery tries once. A governed delivery whose bind is made again
   tries at its first bind alone.
 - The removal is the step every seat is asked through, with no threshold.

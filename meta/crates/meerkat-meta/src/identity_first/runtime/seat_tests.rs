@@ -13522,6 +13522,69 @@ async fn an_owed_floor_removal_is_tried_at_the_first_bind_of_a_delivery_alone() 
     );
 }
 
+/// A delivery that its door refuses makes no removal. The try first makes
+/// the two checks every door makes of a delivery: the alias the delivery
+/// expects is the member's current one, and the registered row carries the
+/// spec digest the delivery expects. For a delivery either refuses it tries
+/// nothing: the host is asked for no build and the removal stays owed. The
+/// door's caller makes the same checks for the delivery and answers the
+/// refusal.
+///
+/// RED before the try made those checks first: each such delivery asked
+/// the host for a build.
+#[tokio::test]
+async fn an_owed_floor_removal_is_not_tried_for_a_delivery_its_door_refuses() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // The host refuses every build from here on, so a try shows as a build
+    // asked for and the removal stays owed either way.
+    owed.customizer
+        .refuses_from
+        .store(owed.asked_before, Ordering::SeqCst);
+
+    // A delivery that expects another identity's alias.
+    owed.runtime
+        .seat_for_admission(
+            &alice,
+            Some("personal:bob"),
+            None,
+            super::DeliveryBind::First,
+        )
+        .await
+        .expect("the door seats nothing; its caller refuses the alias");
+    let another_alias = owed.facts(&core, &alice);
+    // A delivery that expects a spec digest the registered row does not
+    // carry.
+    owed.runtime
+        .seat_for_admission(
+            &alice,
+            None,
+            Some("not-the-registered-digest"),
+            super::DeliveryBind::First,
+        )
+        .await
+        .expect("the door seats nothing; its caller refuses the digest");
+    let another_digest = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (another_alias, another_digest),
+        (
+            (0, Some(rebuild_floor()), 0, 0, 0),
+            (0, Some(rebuild_floor()), 0, 0, 0)
+        ),
+        "(the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted) after a delivery \
+         that expects another alias and after one that expects another spec digest"
+    );
+}
+
 /// A maintenance rebuild that names a compaction floor, for a member no
 /// one-step successor serves, whose wake answers on another session than
 /// the one the rebuild captured (scripted: the declaration's seat binds a

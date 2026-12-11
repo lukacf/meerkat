@@ -1,13 +1,14 @@
 /**
- * A profile's `tools.placed_work_orders` key through the TypeScript SDK,
- * against a real `rkat-rpc`.
+ * A profile's `tools.placed_work_orders` key through the TypeScript SDK.
  *
  * A mob definition gives a profile's members that are placed on another host
  * the four work order tools with `tools.placed_work_orders`. The typed forms
- * are held by `placed-work-orders-types.test.ts`; these rows hold that a
- * server takes the key from this client: a realm profile that states it is
- * stored and read back whole, and a definition that states it is accepted.
- * No model is called and no key is read.
+ * are held by `placed-work-orders-types.test.ts`. The first row holds what
+ * the client writes for a spawn's own profile. The other rows start the
+ * built `rkat-rpc` and hold that a server takes the key from this client: a
+ * realm profile that states it is stored and read back whole, and a
+ * definition that states it is accepted. No model is called and no key is
+ * read.
  *
  * The binary is the caller's, built from this tree and named exactly. It is
  * the `rkat-rpc` the suite's skill resources rows drive, taken by the name
@@ -97,6 +98,38 @@ async function withRealm(realm, row) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+describe("a profile's placed_work_orders key, as the client writes it", () => {
+  it("a spawn's own profile carries the key as written", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      return {
+        mob_id: params.mob_id,
+        agent_identity: params.agent_identity,
+        member_ref: "ref-1",
+      };
+    };
+
+    await client.spawnMobMember("mob-1", {
+      profile: "keeper",
+      agentIdentity: "outpost",
+      overrideProfile: { model: MODEL, tools: { comms: true, placed_work_orders: true } },
+    });
+
+    assert.deepEqual(
+      calls.map((call) => call.method),
+      ["mob/spawn"],
+    );
+    // The key is carried as written. It gives a member nothing there: the
+    // role's profile in the definition decides.
+    assert.deepEqual(calls[0].params.override_profile, {
+      model: MODEL,
+      tools: { comms: true, placed_work_orders: true },
+    });
+  });
+});
 
 describe("a profile's placed_work_orders key, against a server", () => {
   it("a realm profile that states the key is stored and read back whole", options, async () => {

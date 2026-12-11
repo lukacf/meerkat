@@ -50,6 +50,29 @@
   state recorded, and a start that does not find the key pairs brings every
   restored member up broken. An empty path throws. The Python builder has
   the same method, `session_identity_config_root(path)`.
+- `AgentSpec.displayGroup` and `AgentSet.displayGroup`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clearDisplayGroup` takes it off,
+  and `AgentRecord.displayGroup` reads it back, absent where the agent has
+  none. `displayGroup` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character throws a `TypeError`.
+  - The member beside a `labels.group` that names another group throws a
+    `TypeError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labelsRemove` contradicts. The same group named twice
+    is fine.
+  - `labels: { group: ... }` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.displayGroup` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
+    members, `display_group` and `clear_display_group`, with the same rule.
 - `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
   handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
   `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,

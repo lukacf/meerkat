@@ -64,7 +64,12 @@ import type {
 import { Icon } from "../icon";
 import { isAgentPinned, operatorPanelPath, sidebarAgentPinId } from "../lib/adapters";
 import { agentDisplayTitle, agentKindLabel, responsePhaseWords } from "../lib/agents";
-import { AGENT_BUCKET_ORDER as SECTION_ORDER, bucketOf, type AgentBucket as Bucket } from "../lib/agent-buckets";
+import {
+  AGENT_BUCKET_ORDER as SECTION_ORDER,
+  agentSectionRuleFor,
+  agentSelectorValue,
+  spawnChain,
+} from "../lib/agent-buckets";
 import { agentHealth, isAgentWorking, type AgentHealth, type AgentStatusTone } from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import { classifyFrame } from "../lib/frame-classifier";
@@ -618,7 +623,6 @@ export const __sidebarTest = {
   findSpawnHost,
   groupSidebarAgents,
   orderedSectionNames,
-  configuredAgentGroup,
   configuredAgentSubgroup,
   configuredAgentBadges,
   sidebarAgentPinId,
@@ -741,27 +745,7 @@ function configuredSelectors(config: ConsoleAgentListConfig | undefined, key: "g
 }
 
 function configuredFieldValue(agent: ConsoleAgent, selector: string): string | null {
-  const normalized = selector.trim();
-  if (!normalized) return null;
-  if (normalized.startsWith("labels.")) {
-    const key = normalized.slice("labels.".length);
-    return agent.labels?.[key]?.trim() || null;
-  }
-  if (normalized.startsWith("label:")) {
-    const key = normalized.slice("label:".length);
-    return agent.labels?.[key]?.trim() || null;
-  }
-  switch (normalized) {
-    case "group": return agent.group?.trim() || null;
-    case "subgroup": return agent.subgroup?.trim() || null;
-    case "role": return agent.role?.trim() || null;
-    case "kind": return agent.kind?.trim() || null;
-    case "identity": return agent.identity?.trim() || null;
-    case "member_id": return agent.member_id?.trim() || null;
-    case "agent_id": return agent.agent_id?.trim() || null;
-    default:
-      return agent.labels?.[normalized]?.trim() || null;
-  }
+  return agentSelectorValue(agent, selector);
 }
 
 function firstConfiguredValue(agent: ConsoleAgent, selectors: string[]): string | null {
@@ -770,33 +754,6 @@ function firstConfiguredValue(agent: ConsoleAgent, selectors: string[]): string 
     if (value) return value;
   }
   return null;
-}
-
-function configuredAgentGroup(
-  agent: ConsoleAgent,
-  config: ConsoleAgentListConfig | undefined,
-  parentById?: Map<string, string>,
-  byId?: Map<string, ConsoleAgent>,
-): string | null {
-  const selectors = configuredSelectors(config, "group_by");
-  if (selectors.length === 0) return null;
-  const chain: ConsoleAgent[] = [];
-  let current: ConsoleAgent | undefined = agent;
-  const seen = new Set<string>();
-  while (current && !seen.has(current.member_id)) {
-    seen.add(current.member_id);
-    chain.push(current);
-    if (!parentById || !byId) break;
-    const parentId = parentById.get(current.member_id);
-    if (!parentId) break;
-    current = byId.get(parentId);
-  }
-  const searchOrder = chain.length > 1 ? [...chain].reverse() : chain;
-  for (const candidate of searchOrder) {
-    const value = firstConfiguredValue(candidate, selectors);
-    if (value) return value;
-  }
-  return config?.fallback_group?.trim() || "Agents";
 }
 
 function configuredAgentSubgroup(
@@ -844,19 +801,6 @@ function configuredAgentBadges(agent: ConsoleAgent, config: ConsoleAgentListConf
       };
     })
     .filter((badge): badge is { id: string; label: string; value: string; tone?: string } => Boolean(badge));
-}
-
-function bucketForAgent(a: ConsoleAgent, parentById: Map<string, string>, byId: Map<string, ConsoleAgent>): Bucket {
-  const seen = new Set<string>();
-  let current: ConsoleAgent | undefined = a;
-  while (current) {
-    if (seen.has(current.member_id)) break;
-    seen.add(current.member_id);
-    const parentId = parentById.get(current.member_id);
-    if (!parentId) break;
-    current = byId.get(parentId);
-  }
-  return bucketOf(current || a);
 }
 
 function depthForAgent(a: ConsoleAgent, parentById: Map<string, string>): number {
@@ -1240,9 +1184,14 @@ function classifySidebarAgents(
     const parent = findSpawnHost(a, filtered, host);
     if (parent) parentById.set(a.member_id, parent.member_id);
   }
+  const sections = agentSectionRuleFor(config);
   for (const a of filtered) {
     const childOfHost = parentById.has(a.member_id);
-    const key = configuredAgentGroup(a, config, parentById, byId) || bucketForAgent(a, parentById, byId);
+    const chain = spawnChain(a, (memberId) => {
+      const parentId = parentById.get(memberId);
+      return parentId ? byId.get(parentId) : undefined;
+    });
+    const key = sections.sectionOf(chain);
     const subgroup = configuredAgentSubgroup(a, config, parentById, byId);
     if (!rowsByBucket.has(key)) rowsByBucket.set(key, []);
     rowsByBucket.get(key)!.push({

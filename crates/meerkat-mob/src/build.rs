@@ -391,18 +391,8 @@ pub(crate) async fn build_agent_config_reading(
         None => {}
     }
 
-    // Mob comms and task/work coordination instructions are delivered as
-    // embedded skills via preload_skills. The `skills` feature is required on
-    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
-    // always available. Skills are appended as extra_sections in prompt
-    // assembly, which survives per-request system_prompt overrides.
-    let mut preload_skills = vec![builtin_skill_key("mob-communication")];
-    if profile.tools.workgraph {
-        preload_skills.push(builtin_skill_key("workgraph-workflow"));
-    } else if profile.tools.builtins {
-        preload_skills.push(builtin_skill_key("task-workflow"));
-    }
-    config.preload_skills = Some(preload_skills);
+    // The member's preloaded skills are chosen at the end of this build, from
+    // the tools it holds (see `MemberToolHolding`).
 
     // Mob lifecycle notifications are typed at peer ingress. Do not rely on
     // silent_comms_intents string matching for canonical routing.
@@ -628,7 +618,92 @@ pub(crate) async fn build_agent_config_reading(
     };
     config.declared_tool_restriction = (!restriction.is_unrestricted()).then_some(restriction);
 
+    // Mob comms and task/work coordination instructions are delivered as
+    // embedded skills via preload_skills. The `skills` feature is required on
+    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
+    // always available. Skills are appended as extra_sections in prompt
+    // assembly, which survives per-request system_prompt overrides.
+    //
+    // What a member is preloaded follows the tools it holds after its
+    // profile's switches and the allow and deny lists the factory gates on
+    // (read below, once the restriction above and the launch policy are
+    // set): a member that holds a WorkGraph tool is given the full mob
+    // communication text and the WorkGraph workflow; any other member the
+    // text without its WorkGraph passages and, when it holds a task tool,
+    // the task workflow.
+    let (holds_workgraph, holds_tasks) = {
+        let holds = MemberToolHolding::of(&config);
+        (
+            holds.family(profile.tools.workgraph, "workgraph"),
+            holds.family(profile.tools.builtins, "tasks"),
+        )
+    };
+    let mut preload_skills = vec![builtin_skill_key(if holds_workgraph {
+        "mob-communication"
+    } else {
+        "mob-communication-core"
+    })];
+    if holds_workgraph {
+        preload_skills.push(builtin_skill_key("workgraph-workflow"));
+    } else if holds_tasks {
+        preload_skills.push(builtin_skill_key("task-workflow"));
+    }
+    config.preload_skills = Some(preload_skills);
+
     Ok(config)
+}
+
+/// Which tools of a built-in tool family a member holds, as its build sees
+/// them: the names the access policy the factory gates on (the profile's
+/// declared restriction conjoined with the launch policy) and the inherited
+/// tool filter leave visible.
+///
+/// Read-only intent decides per call on each dispatcher's declaration, so it
+/// leaves every name visible here; a grant-gated tool is mounted closed and
+/// counts as held. Whether the host serves a family at all is decided later,
+/// in the factory, and is not seen here.
+struct MemberToolHolding<'a> {
+    policy: Option<meerkat_core::ToolFilter>,
+    inherited: Option<&'a meerkat_core::ToolFilter>,
+}
+
+impl<'a> MemberToolHolding<'a> {
+    fn of(config: &'a AgentBuildConfig) -> Self {
+        let launch = config.tool_access_policy.clone();
+        let effective = match &config.declared_tool_restriction {
+            Some(restriction) => restriction.conjoin_with_launch_policy(launch),
+            None => Ok(launch),
+        };
+        // A policy that does not compose or resolve fails the member's build
+        // in the factory with its own typed error; the preload choice then
+        // reads the switches alone.
+        let policy = effective
+            .ok()
+            .flatten()
+            .and_then(|policy| meerkat_core::ToolExecutionPolicy::resolve(policy).ok())
+            .map(|policy| policy.static_visibility_filter());
+        Self {
+            policy,
+            inherited: config
+                .initial_tool_visibility_state
+                .as_ref()
+                .map(|authority| authority.filter()),
+        }
+    }
+
+    /// Whether the family's switch is on and at least one name of the
+    /// family's own typed name list ([`meerkat::tool_family_switch_names`])
+    /// is visible to the member.
+    fn family(&self, switch_on: bool, family: &str) -> bool {
+        switch_on
+            && meerkat::tool_family_switch_names(family)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|name| {
+                    self.policy.as_ref().is_none_or(|filter| filter.allows(name))
+                        && self.inherited.is_none_or(|filter| filter.allows(name))
+                })
+    }
 }
 
 /// A member's tool discovery choice as its build takes it: the role's

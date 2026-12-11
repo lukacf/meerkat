@@ -1032,6 +1032,16 @@
         ]
       }
     ],
+    "crates/meerkat-comms/skills/mob-communication-core/SKILL.md": [
+      {
+        "package": "meerkat-comms",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/meerkat-comms/src/lib.rs"
+        ]
+      }
+    ],
     "crates/meerkat-comms/skills/mob-communication/SKILL.md": [
       {
         "package": "meerkat-comms",

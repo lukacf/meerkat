@@ -3868,7 +3868,7 @@ async fn a_workgraph_enable_the_definition_does_not_offer_does_not_refuse_the_fi
     mob.woken("beta").await;
     let peer_skills = mob.skills("beta").await;
     assert!(
-        peer_skills.contains("mob-communication") && peer_skills.contains("task-workflow"),
+        peer_skills.contains("mob-communication-core") && peer_skills.contains("task-workflow"),
         "skills are on: the peer's first build activates its profile's skills: {peer_skills:?}"
     );
     mob.woken("alpha").await;
@@ -3923,7 +3923,7 @@ async fn a_workgraph_enable_the_definition_does_not_offer_leaves_a_kickoff_build
     }
     let peer_skills = mob.skills("beta").await;
     assert!(
-        peer_skills.contains("mob-communication") && peer_skills.contains("task-workflow"),
+        peer_skills.contains("mob-communication-core") && peer_skills.contains("task-workflow"),
         "skills are on: the peer's first build activates its profile's skills: {peer_skills:?}"
     );
     assert_eq!(

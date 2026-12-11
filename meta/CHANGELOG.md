@@ -737,7 +737,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and no caller can act as that party: the member the name names found
   nothing pending, read `order_not_found` for the order's id, and could
   neither accept nor decline it. Only the offerer and an operator could read
-  the order, and only the offerer could end it. The order door
+  the order, and nothing ended it but its offerer (a withdrawal, or a later
+  offer that replaced it) or the time limit the offer stated. The order door
   (`meta/workgraph/orders/offer`) and a member's own `workgraph_order_offer`
   now read such a key as the member of their mob that its id names, before
   the offer is decided: a name by the name rule, and a string that begins
@@ -752,9 +753,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form `mob/<mob_id>/agent/<member_id>`, which names no member, and a key
   of any other kind (a person's key of kind `principal` is still an
   acceptor with no seat). An order offered to such a key before this
-  release stays `offered` until its offerer withdraws it: `orders/list`
-  with `all: true` shows it to an operator, as an order whose acceptor has
-  no `seat` and whose key is no member's.
+  release stays `offered` until its offerer withdraws or replaces it, or
+  the time limit the offer stated runs out: `orders/list` with `all: true`
+  shows it to an operator, as an order whose acceptor has no `seat` and
+  whose key is no member's.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's

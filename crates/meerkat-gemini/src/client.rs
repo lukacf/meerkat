@@ -1247,9 +1247,15 @@ impl GeminiClient {
         };
         let llm_request = LlmRequest::new(&request.model, messages);
         let mut body = self.build_request_body(&llm_request)?;
-        body["generationConfig"]["responseModalities"] =
-            Value::Array(vec![Value::String("IMAGE".into())]);
-        body["generationConfig"]["imageConfig"] = gemini_image_config(output);
+        // The generation config of an image request is its own: the image
+        // modality and the image config. What the shared builder writes for a
+        // text request is not carried over, an output token limit least of
+        // all: no image request chose one, and an image model need not take
+        // one.
+        body["generationConfig"] = serde_json::json!({
+            "responseModalities": ["IMAGE"],
+            "imageConfig": gemini_image_config(output),
+        });
         Ok(body)
     }
 

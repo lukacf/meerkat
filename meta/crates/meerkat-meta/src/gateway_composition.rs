@@ -4711,8 +4711,18 @@ default_binding = "local"
             "gateway-warning-terminal-outcome",
         )
         .await;
-        runtime.mob_handle().complete().await?;
-        // A completed mob refuses Stop, so the shutdown skips the teardown.
+        // A destroyed mob's actor has exited, so its Stop meets a closed
+        // channel and the shutdown skips the teardown. A mob that has
+        // completed does not come this way: its shutdown takes it as a mob
+        // that needs no stop.
+        let actor = runtime.mob_handle().actor_task_watch();
+        runtime.mob_handle().destroy().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !actor.has_ended() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         let report = runtime.shutdown().await;
         assert!(!report.cleanup_completed());
         assert_eq!(

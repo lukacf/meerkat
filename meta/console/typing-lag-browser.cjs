@@ -337,28 +337,67 @@ function analyzeTrace(trace) {
   };
 }
 
+// How long one click of the history fill may take. Short: a control the page
+// took away is not waited for; the fill reads the page again instead.
+const FILL_CLICK_MS = 2000;
+
+/// Clicks a control of the history fill. The page may take such a control
+/// away by itself: scrolled to its top, the transcript reveals earlier turns
+/// and loads older history on its own, and a click first scrolls its control
+/// into view, which is that scroll. Resolves false when the click could not be
+/// delivered within FILL_CLICK_MS (the control was detached, covered, or never
+/// came to rest); nothing was clicked then. Any other failure is thrown.
+async function clickedInFill(control) {
+  try {
+    await control.click({ timeout: FILL_CLICK_MS });
+    return true;
+  } catch (error) {
+    if (error?.name === "TimeoutError") return false;
+    throw error;
+  }
+}
+
 async function fillHistory(page) {
   // Page back like an operator scrolling up: reveal mounted-but-windowed turns
   // and load older pages until history is exhausted or the log is trimmed.
+  //
+  // The fact, not the click: the fill is done when the page offers neither
+  // control and loads nothing. A click that could not be delivered is followed
+  // by another reading of the page, because the page may have done by itself
+  // what the click was for. Only a control that the page offers at reading
+  // after reading, with no reading of a load in between, and that cannot be
+  // clicked for FACT_BOUND_MS ends the fill, as a failure that names it.
+  let undelivered = 0;
   for (let step = 0; step < 400; step += 1) {
     const reveal = page.locator('[data-testid^="chat-reveal-earlier"]');
-    if (await reveal.count()) {
-      await reveal.first().click();
-      await page.waitForTimeout(60);
-      continue;
-    }
     const older = page.locator("button.conv__history:not([disabled])", { hasText: "Load older history" });
-    if (!(await older.count())) {
+    let control;
+    if (await reveal.count()) control = { locator: reveal.first(), name: "the control that reveals earlier turns", pause: 60 };
+    else if (await older.count()) control = { locator: older.first(), name: '"Load older history"', pause: 120 };
+    else {
       const loading = page.locator("button.conv__history[disabled]");
       if (await loading.count()) {
+        undelivered = 0;
         await page.waitForTimeout(100);
         continue;
       }
       break;
     }
-    await older.first().click();
-    await page.waitForTimeout(120);
+    if (await clickedInFill(control.locator)) {
+      undelivered = 0;
+      await page.waitForTimeout(control.pause);
+      continue;
+    }
+    undelivered += FILL_CLICK_MS;
+    if (undelivered >= FACT_BOUND_MS) throw new Error(`the history fill could not click ${control.name} for ${undelivered} ms, although the page kept offering it`);
   }
+  // Every page leaves the fill with its pointer at one place. A delivered
+  // click leaves the pointer on the control it clicked, at the top of the
+  // transcript. A page that loaded its history by itself before any click
+  // was delivered would leave it where it was, and the turn under a pointer
+  // shows its hover controls: two pages that are compared would differ by
+  // those controls alone.
+  await page.mouse.move(0, 0);
 }
 
 // Deterministic work counters: renders by component, transcript
@@ -895,6 +934,20 @@ function notShownInView(reading) {
   return `${what}${measured}; shown in view on ${reading.framesShown} of ${reading.frames} frames read in ${reading.ms} ms${reading.framesStopped ? " (animation frames stopped before the bound)" : ""}; over time: ${reading.trail.length ? reading.trail.join(", ") : "nothing read"}${more}`;
 }
 
+/// Waits on a fact, not for a time: `fact` is evaluated in the page once per
+/// animation frame until it holds. Resolves true when it did and false when
+/// FACT_BOUND_MS passed first; the caller then reads the page and says what
+/// it showed. Any other failure of the evaluation is thrown.
+async function heldInPage(page, fact) {
+  try {
+    await page.waitForFunction(fact, null, { timeout: FACT_BOUND_MS });
+    return true;
+  } catch (error) {
+    if (error?.name === "TimeoutError") return false;
+    throw error;
+  }
+}
+
 function transcriptState(page) {
   return page.evaluate(() => {
     const body = document.querySelector(".conv__body");
@@ -1077,33 +1130,46 @@ async function findBand(windowed, oracle, turns) {
 
 /// Find in transcript reaches a turn beyond the find band from the live edge:
 /// it is mounted, brought into view and its match highlighted.
+///
+/// Each of its readings waits on its fact, not for a time: how long the
+/// window takes to park a turn, to mount one and to bring it into view depends
+/// on the runner. A reading that never comes ends its wait at FACT_BOUND_MS
+/// and says what the page showed then.
 async function inAppFind(page, turns) {
   const failures = [];
   await page.evaluate(() => { const body = document.querySelector(".conv__body"); body.scrollTop = body.scrollHeight; });
+  // A pause for the page to take the scroll in; nothing is judged on it.
   await settled(page);
   const needle = "(request 3)";
-  const before = await page.evaluate(() => Boolean(document.querySelector('.conv__body > [data-chat-turn-index="3"]:not([hidden])')));
-  if (before) failures.push(`turns=${turns}: turn 4 was already shown at the live edge, so the find check proves nothing`);
+  // The check proves something only when the match's turn is not shown before
+  // the find: with the transcript at its live edge the window keeps it parked
+  // or out of the DOM.
+  const parked = await heldInPage(page, () => {
+    const body = document.querySelector(".conv__body");
+    return body.scrollHeight - body.scrollTop - body.clientHeight < 2
+      && !document.querySelector('.conv__body > [data-chat-turn-index="3"]:not([hidden])');
+  });
+  if (!parked) failures.push(`turns=${turns}: ${FACT_BOUND_MS} ms after it was scrolled to its live edge the transcript was not at that edge with turn 4 out of the shown turns, so the find check proves nothing`);
   await page.click('[data-testid^="chat-find-open:"]');
   await page.fill('[data-testid^="chat-find:"]', needle);
-  await settled(page); await settled(page); await settled(page);
-  const state = await page.evaluate(() => {
-    const body = document.querySelector(".conv__body");
-    const turn = document.querySelector('.conv__body > [data-chat-turn-index="3"]');
-    const a = turn?.getBoundingClientRect(), b = body.getBoundingClientRect();
-    return {
+  const shown = await turnShownInView(page, 3);
+  if (process.env.EQUIVALENCE_DEBUG) process.stdout.write(`  find in transcript, turn 4: ${shown.held ? "held" : "not held"} after ${shown.frames} frames in ${shown.ms} ms; over time: ${shown.trail.join(", ")}${shown.trailMore > 0 ? `, and ${shown.trailMore} later changes not listed` : ""}\n`);
+  if (!shown.held) failures.push(`turns=${turns}: find in transcript did not bring the match's turn into view (the wait ended after ${shown.ms} ms; its bound is ${FACT_BOUND_MS} ms): ${notShownInView(shown)}`);
+  // The count and the highlight are waited for as well: the highlight is set
+  // after the match's turn is mounted.
+  const said = await heldInPage(page, () => document.querySelector('[data-testid^="chat-find-count:"]')?.textContent === "1 of 1"
+    && (globalThis.CSS?.highlights?.get("transcript-find")?.size ?? 0) >= 1);
+  if (!said) {
+    const state = await page.evaluate(() => ({
       count: document.querySelector('[data-testid^="chat-find-count:"]')?.textContent ?? "",
-      shown: Boolean(turn && !turn.hasAttribute("hidden")),
-      inView: Boolean(a && a.bottom > b.top && a.top < b.bottom),
       highlights: globalThis.CSS?.highlights?.get("transcript-find")?.size ?? 0,
-    };
-  });
-  if (state.count !== "1 of 1") failures.push(`turns=${turns}: find in transcript counted "${state.count}" for a unique string`);
-  if (!state.shown || !state.inView) failures.push(`turns=${turns}: find in transcript did not bring the match's turn into view`);
-  if (state.highlights < 1) failures.push(`turns=${turns}: find in transcript did not highlight the match`);
+    }));
+    if (state.count !== "1 of 1") failures.push(`turns=${turns}: find in transcript counted "${state.count}" for a unique string`);
+    if (state.highlights < 1) failures.push(`turns=${turns}: find in transcript did not highlight the match`);
+    if (state.count === "1 of 1" && state.highlights >= 1) failures.push(`turns=${turns}: find in transcript counted and highlighted the match only after its wait of ${FACT_BOUND_MS} ms had ended`);
+  }
   await page.keyboard.press("Escape");
-  await settled(page);
-  const closed = await page.evaluate(() => !document.querySelector('[data-testid^="chat-find:"]') && !(globalThis.CSS?.highlights?.has("transcript-find")));
+  const closed = await heldInPage(page, () => !document.querySelector('[data-testid^="chat-find:"]') && !(globalThis.CSS?.highlights?.has("transcript-find")));
   if (!closed) failures.push(`turns=${turns}: Escape did not close find and clear its highlight`);
   return failures;
 }

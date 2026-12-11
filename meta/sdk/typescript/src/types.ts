@@ -191,6 +191,31 @@ export interface StatusResult {
    * could not be read.
    */
   readonly mobAnnouncements?: MobAnnouncementsStatus | null;
+  /**
+   * The members whose last wake ended retryable and that have not come up
+   * since (`retrying_members`): absent when there is none, and for a
+   * gateway that predates the list.
+   */
+  readonly retryingMembers?: readonly RetryingMember[];
+  /**
+   * Present when the gateway could not list those members
+   * (`retrying_members_error`): the list is then unknown, not empty.
+   */
+  readonly retryingMembersError?: string;
+}
+
+/**
+ * A member whose last wake ended with a retryable failure and that has not
+ * come up since. Such a member is not broken: it serves nothing until a wake
+ * of it ends live. The runtime wakes it again itself where it owes the member
+ * its start; a member that is owed none is woken by its next delivery. `kind`
+ * is the kind of that failure, never its text: `resume_gate_unavailable`,
+ * `hosting_claim_held`, `wake_timed_out` or `build_preparation_refused`. A
+ * later gateway may name another kind.
+ */
+export interface RetryingMember {
+  readonly memberId: string;
+  readonly kind: string;
 }
 
 export function parseStatusResult(raw: unknown): StatusResult {
@@ -203,6 +228,17 @@ export function parseStatusResult(raw: unknown): StatusResult {
     ...(storage !== undefined ? { storage } : {}),
     ...(d.mob_announcements !== undefined
       ? { mobAnnouncements: parseOptionalMobAnnouncementsStatus(d.mob_announcements) }
+      : {}),
+    ...(Array.isArray(d.retrying_members)
+      ? {
+          retryingMembers: asRecordArray(d.retrying_members).map((entry) => ({
+            memberId: String(entry.member_id ?? ""),
+            kind: String(entry.kind ?? ""),
+          })),
+        }
+      : {}),
+    ...(typeof d.retrying_members_error === "string"
+      ? { retryingMembersError: d.retrying_members_error }
       : {}),
   };
 }

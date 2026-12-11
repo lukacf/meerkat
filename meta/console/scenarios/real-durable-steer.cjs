@@ -98,7 +98,9 @@ async function durableSteer(host, persistedBackgroundJob = false) {
   // record, and each is a kickoff card in the member's own conversation,
   // beside the cards of the kickoff notices its peers sent it. Read from the
   // gateway, not from the page. A phase the Console has no name for is no
-  // card.
+  // card. The fixture seats each member once, so the timeline holds each
+  // phase of its kickoff once; a scenario that spawns a member again would
+  // tell the records apart by the frame's id.
   const kickoffPhases = ["pending", "starting", "started", "callback_pending", "failed", "cancelled"];
   const ownKickoffPhases = async () => (await frames())
     .filter(frame => frame.kind === "member_kickoff_updated" && kickoffPhases.includes(frame.payload?.phase))

@@ -216,7 +216,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "session/create",
             "Create session + run first turn",
             "CreateSessionParams",
-            "WireRunResult | DeferredCreateResult",
+            "WireRunAnswer | DeferredCreateResult",
         )
         .with_request_lifecycle(RpcRequestLifecycleRule::SessionCreateInitialTurn),
         RpcMethodDescriptor::typed(
@@ -325,7 +325,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "turn/start",
             "Start a new turn on existing session",
             "StartTurnParams",
-            "WireRunResult",
+            "WireRunAnswer",
         )
         .with_request_lifecycle(RpcRequestLifecycleRule::LONG_RUNNING_PUBLISH_ON_SUCCESS),
         RpcMethodDescriptor::typed(

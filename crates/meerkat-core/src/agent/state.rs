@@ -9203,8 +9203,17 @@ where
                     crate::ops::SessionEffect::AppendAssistantBlocks { .. }
                 )
             });
-        if !other_effects.is_empty() {
-            self.apply_session_effects(&other_effects, Some(ctx.run_id))?;
+        // An effect the session refuses fails the run; the turn is ended
+        // first, as at the hook failure above. The attempt ran after its
+        // approval, so its notice is kept before the turn ends: it is the
+        // session's only record that the approved call ran.
+        if !other_effects.is_empty()
+            && let Err(error) = self.apply_session_effects(&other_effects, Some(ctx.run_id))
+        {
+            self.session.push(consent_attempt_notice(&decided, &result));
+            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                .await?;
+            return Err(error);
         }
         let produced_output = !result.is_error
             || assistant_effects.iter().any(|effect| {
@@ -9216,9 +9225,15 @@ where
             });
         self.session.push(consent_attempt_notice(&decided, &result));
         if !assistant_effects.is_empty() {
-            for (effect_message_id, image) in
-                self.apply_session_effects(&assistant_effects, Some(ctx.run_id))?
-            {
+            let appended = match self.apply_session_effects(&assistant_effects, Some(ctx.run_id)) {
+                Ok(appended) => appended,
+                Err(error) => {
+                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            for (effect_message_id, image) in appended {
                 emit_phase_event!(
                     self,
                     ctx,
@@ -12341,21 +12356,48 @@ where
 
         if !callback_batch_pending && !pre_tool_effects.is_empty() {
             // Pre-tool effects never append assistant messages (partitioned
-            // above), so there are no images to publish from them.
-            self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id))?;
+            // above), so there are no images to publish from them. An effect
+            // the session refuses fails the run, and the turn is ended first,
+            // as at every other fatal failure of a round: an agent that
+            // returned here with its turn still running would refuse its
+            // next run. The round's calls ran and were answered, so their
+            // results are kept with them: a later request does not send a
+            // call without a result.
+            if let Err(error) = self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id)) {
+                if !tool_results.is_empty() {
+                    self.session
+                        .push(Message::tool_results(tool_results.clone()));
+                    self.tool_application_observations.refresh(&self.session);
+                }
+                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                    .await?;
+                return Err(error);
+            }
         }
         if !callback_batch_pending && let Some(reason) = no_action_declared {
             // The turn's machine owns the declaration: it records the
             // reason and from here on refuses to continue the turn past its
-            // next boundary.
-            self.runtime_turn_authority()?
-                .declare_no_action(ctx.run_id.clone(), reason)
-                .map_err(|err| {
-                    AgentError::InternalError(format!(
-                        "runtime turn-state handle rejected the declaration of no action \
-                         ({reason}): {err}"
-                    ))
-                })?;
+            // next boundary. A declaration the machine refuses fails the run
+            // as a refused effect above does: the round's results are kept
+            // with their calls, and the turn is ended before the error
+            // returns.
+            let declared = self
+                .runtime_turn_authority()?
+                .declare_no_action(ctx.run_id.clone(), reason);
+            if let Err(err) = declared {
+                let error = AgentError::InternalError(format!(
+                    "runtime turn-state handle rejected the declaration of no action \
+                     ({reason}): {err}"
+                ));
+                if !tool_results.is_empty() {
+                    self.session
+                        .push(Message::tool_results(tool_results.clone()));
+                    self.tool_application_observations.refresh(&self.session);
+                }
+                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                    .await?;
+                return Err(error);
+            }
         }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
@@ -12379,7 +12421,14 @@ where
         // minted when it is committed; its images are published under that
         // id, never under the provider turn's.
         let assistant_image_events = if !callback_batch_pending && !post_tool_effects.is_empty() {
-            self.apply_session_effects(&post_tool_effects, Some(ctx.run_id))?
+            match self.apply_session_effects(&post_tool_effects, Some(ctx.run_id)) {
+                Ok(events) => events,
+                Err(error) => {
+                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                        .await?;
+                    return Err(error);
+                }
+            }
         } else {
             Vec::new()
         };
@@ -51100,6 +51149,164 @@ mod tests {
             let _: Vec<Message> =
                 serde_json::from_str(&written).expect("the transcript reads back");
             assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt whose body's outcome carries
+        /// a session effect the authority refuses fails the run, and the
+        /// failed run ends its turn. The body ran after its approval, so
+        /// the session keeps the attempt's notice: it is the session's only
+        /// record that the approved call ran, and a model that does not
+        /// find it can ask for the call again.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_whose_effect_is_refused_ends_the_turn_and_keeps_its_notice()
+         {
+            /// The R3 action; its outcome asks the session for a deferred
+            /// tool that no tool of the session carries.
+            #[derive(Default)]
+            struct RefusedEffectAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for RefusedEffectAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let mut outcome = crate::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.into(),
+                        "done".to_string(),
+                        false,
+                    ));
+                    outcome
+                        .session_effects
+                        .push(crate::ops::SessionEffect::RequestDeferredTools {
+                            authorities: vec![crate::DeferredToolLoadAuthority::new(
+                                "ghost",
+                                crate::ToolVisibilityWitness {
+                                    last_seen_provenance: Some(crate::types::ToolProvenance {
+                                        kind: crate::types::ToolSourceKind::Callback,
+                                        source_id: "nowhere".into(),
+                                        artifact: None,
+                                    }),
+                                },
+                            )],
+                        });
+                    Ok(outcome)
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(RefusedEffectAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "approver-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, _rx) = mpsc::channel(128);
+            let failed = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect_err("the authority refuses the attempt's effect and the run fails");
+            assert!(
+                failed
+                    .to_string()
+                    .contains("failed to record requested deferred tool authorities"),
+                "the run fails on the refused effect: {failed}"
+            );
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert!(
+                agent
+                    .turn_state_handle()
+                    .expect("the agent has a turn state")
+                    .snapshot()
+                    .turn_terminal,
+                "the failed run ended its turn"
+            );
+            let transcript =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            assert!(
+                transcript.contains("ran after its approval"),
+                "the session keeps the notice that the approved call ran: {transcript}"
+            );
         }
 
         /// A decided consent's retained attempt hands the blocks its body

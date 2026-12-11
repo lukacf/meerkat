@@ -85,6 +85,13 @@ pub struct ScheduleService {
     /// The host runnable names whose schedules are the host's own objects
     /// ([`Self::reserve_host_owned_runnable`]). Shared by every clone.
     host_owned_runnables: Arc<std::sync::Mutex<BTreeSet<crate::HostRunnableName>>>,
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]). Shared by every clone.
+    realm: Arc<std::sync::Mutex<Option<meerkat_core::RealmId>>>,
+    /// The session label keys the host keeps for itself
+    /// ([`Self::reserve_session_label`]), in lower case. Shared by every
+    /// clone.
+    reserved_session_labels: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// The refusal of a caller's schedule on a host runnable the host keeps for
@@ -640,6 +647,122 @@ impl ScheduleService {
                     .chain(kept(WORKGRAPH_WAIT_CARRIER_RUNNABLE))
                     .collect(),
             )),
+            realm: Arc::new(std::sync::Mutex::new(None)),
+            reserved_session_labels: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// Say which realm this service's schedules stand in: the realm of the
+    /// host that fires them. A host states it from its own persistence,
+    /// never from a request. A create spec that names another realm is
+    /// refused when it is written through this service or through the
+    /// schedule tools over it
+    /// ([`crate::SessionMaterializationSpec::realm_refusal`]), and one
+    /// stored before is not built at the fire
+    /// ([`crate::SessionMaterializationSpec::fire_refusal`]); where a host
+    /// states none, a spec that names any realm is refused and not built.
+    /// A spec that names no realm is not judged by it: the fire hands the
+    /// spec to the host's session host as it is stored, and that host
+    /// places the session.
+    pub fn stand_in_realm(&self, realm: Option<meerkat_core::RealmId>) {
+        *self
+            .realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = realm;
+    }
+
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]), when its host stated one.
+    pub fn realm(&self) -> Option<meerkat_core::RealmId> {
+        self.realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep the session label `key` for the host: a label the host itself
+    /// writes on a session and reads as a fact about it. From now on no
+    /// schedule of this service carries it in the create spec of a session
+    /// created on demand, as a label or as a label of the session's peer
+    /// metadata, in any letter case. A create and an update through this
+    /// service refuse such a target as an invalid schedule, the schedule
+    /// tools over it refuse it from a session's turn, and the fire of a
+    /// schedule that holds one builds no session
+    /// ([`Self::reserved_session_label_in`]). Every clone of this service
+    /// shares the list. It holds exactly the keys handed in, beside the
+    /// keys every host reserves
+    /// ([`crate::SessionMaterializationSpec::reserved_member`]).
+    pub fn reserve_session_label(&self, key: impl Into<String>) {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.into().to_ascii_lowercase());
+    }
+
+    /// The keys a host kept ([`Self::reserve_session_label`]), in lower
+    /// case and in order.
+    pub fn reserved_session_labels(&self) -> Vec<String> {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The refusal of `create` when it carries a label the host keeps for
+    /// itself ([`Self::reserve_session_label`]), among its labels or among
+    /// the labels of its peer metadata, in any letter case. It names the
+    /// key as the spec writes it.
+    pub fn reserved_session_label_in(
+        &self,
+        create: &crate::SessionMaterializationSpec,
+    ) -> Option<crate::SessionSpecRefusal> {
+        let kept = self
+            .reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.is_empty() {
+            return None;
+        }
+        let kept_key = |labels: &std::collections::BTreeMap<String, String>| {
+            labels
+                .keys()
+                .find(|key| kept.contains(&key.to_ascii_lowercase()))
+                .cloned()
+        };
+        if let Some(key) = kept_key(&create.labels) {
+            return Some(crate::SessionSpecRefusal::ReservedLabel { key });
+        }
+        create
+            .peer_meta
+            .as_ref()
+            .and_then(|peer_meta| kept_key(&peer_meta.labels))
+            .map(|key| crate::SessionSpecRefusal::ReservedPeerMetaLabel { key })
+    }
+
+    /// Refuse a target whose create spec this host builds no session from
+    /// for a reason of its own: a realm that is not the realm this service
+    /// stands in ([`crate::SessionMaterializationSpec::realm_refusal`]), so
+    /// that no schedule is stored whose fire could never build its session,
+    /// or a label the host keeps for itself
+    /// ([`Self::reserved_session_label_in`]). What every host refuses is
+    /// the request's own validation
+    /// ([`crate::TargetBinding::validate_public_api`]). A target that
+    /// creates no session, and an update that writes no target, pass.
+    fn refuse_create_spec_the_host_does_not_build(
+        &self,
+        target: Option<&TargetBinding>,
+    ) -> Result<(), ScheduleDomainError> {
+        let Some(create) = target.and_then(TargetBinding::session_creation_spec) else {
+            return Ok(());
+        };
+        match create
+            .realm_refusal(self.realm().as_ref())
+            .or_else(|| self.reserved_session_label_in(create))
+        {
+            Some(refusal) => Err(ScheduleDomainError::InvalidSchedule(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -1185,6 +1308,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(Some(&request.target))?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, None).await?;
@@ -1352,6 +1476,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, Some(schedule_id))
@@ -1449,6 +1574,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         if let Some(target) = &request.target {
             self.refuse_undeliverable_identity_target(target).await?;
         }
@@ -5207,6 +5333,349 @@ mod tests {
         };
 
         assert_eq!(spec.model, "claude-sonnet-4-6");
+    }
+
+    /// A target that creates a session from `write`'s create spec.
+    fn session_created_from(write: impl FnOnce(&mut SessionMaterializationSpec)) -> TargetBinding {
+        let mut target = materialize_on_demand_target("scheduled prompt");
+        if let TargetBinding::Session(binding) = &mut target
+            && let SessionTargetBinding::MaterializeOnDemandSession { create, .. } =
+                binding.as_mut()
+        {
+            write(create);
+        }
+        target
+    }
+
+    /// A LABEL THE HOST KEEPS IS NO MEMBER OF A CREATE SPEC. A service whose
+    /// host kept a session label takes no create and no update whose create
+    /// spec carries it, as a label or as a label of the peer metadata, in
+    /// any letter case: the write is refused as an invalid schedule that
+    /// names the key as the spec writes it, and nothing is stored or
+    /// changed. Another label is taken, and a service whose host kept none
+    /// takes the same spec.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_with_a_label_its_host_keeps() {
+        let with_target = |name: &str, target: TargetBinding| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = target;
+            request
+        };
+        let specs: [(&str, fn(&mut SessionMaterializationSpec)); 3] = [
+            ("desk.owner", |spec| {
+                spec.labels.insert("desk.owner".into(), "someone".into());
+            }),
+            ("Desk.Owner", |spec| {
+                spec.labels.insert("Desk.Owner".into(), "someone".into());
+            }),
+            ("desk.owner", |spec| {
+                spec.peer_meta =
+                    Some(meerkat_core::PeerMeta::default().with_label("desk.owner", "someone"));
+            }),
+        ];
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        service.reserve_session_label("Desk.Owner");
+        assert_eq!(
+            service.reserved_session_labels(),
+            vec!["desk.owner".to_string()]
+        );
+        let own = service
+            .create(with_target(
+                "another-label",
+                session_created_from(|spec| {
+                    spec.labels.insert("team".into(), "reports".into());
+                }),
+            ))
+            .await
+            .expect("another label is taken");
+
+        for (key, write) in specs {
+            let refused = service
+                .create(with_target("kept-label", session_created_from(write)))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "a create that carries {key} is refused naming it: {refused:?}"
+            );
+            let refused = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(session_created_from(write)),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "an update that carries {key} is refused naming it: {refused:?}"
+            );
+        }
+        assert_eq!(
+            service.list().await.expect("list"),
+            vec![own],
+            "nothing is stored and nothing is changed"
+        );
+
+        let keeps_none = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        for (index, (key, write)) in specs.into_iter().enumerate() {
+            let taken = keeps_none
+                .create(with_target(
+                    &format!("kept-by-no-host-{index}"),
+                    session_created_from(write),
+                ))
+                .await;
+            assert!(
+                taken.is_ok(),
+                "a host that kept no label takes {key}: {taken:?}"
+            );
+        }
+    }
+
+    /// A REALM IN A CREATE SPEC IS THE SCHEDULE'S OWN OR NONE, AT THE WRITE.
+    /// A service takes no create and no update whose create spec names a
+    /// realm that is not the realm the service stands in: the write is
+    /// refused as an invalid schedule that names the member, and nothing is
+    /// stored or changed, so no schedule is stored whose fire could never
+    /// build its session. A spec that names that realm, and one that names
+    /// none, are taken. Where the service states no realm, a spec that names
+    /// none is taken and one that names any realm is refused.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_that_names_a_realm_other_than_its_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        let request = |name: &str, named: Option<&str>| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+            request
+        };
+        let names_the_member = |answer: &Result<Schedule, ScheduleDomainError>| {
+            matches!(
+                answer,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            )
+        };
+        for (case, stated, named, taken) in [
+            ("none named, a realm stated", Some("home"), None, true),
+            (
+                "the service's own realm named",
+                Some("home"),
+                Some("home"),
+                true,
+            ),
+            ("another realm named", Some("home"), Some("another"), false),
+            ("none named, none stated", None, None, true),
+            ("a realm named, none stated", None, Some("home"), false),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+            service.stand_in_realm(stated.map(realm));
+            let own = service
+                .create(request("names-no-realm", None))
+                .await
+                .expect("a spec that names no realm is taken");
+
+            let created = service.create(request("names-a-realm", named)).await;
+            let updated = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(request("names-a-realm", named).target),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            if taken {
+                assert!(created.is_ok(), "{case}: a create is taken: {created:?}");
+                assert!(updated.is_ok(), "{case}: an update is taken: {updated:?}");
+            } else {
+                assert!(
+                    names_the_member(&created),
+                    "{case}: a create is refused naming the member: {created:?}"
+                );
+                assert!(
+                    names_the_member(&updated),
+                    "{case}: an update is refused naming the member: {updated:?}"
+                );
+                assert_eq!(
+                    service.list().await.expect("list"),
+                    vec![own],
+                    "{case}: nothing is stored and nothing is changed"
+                );
+            }
+        }
+    }
+
+    /// THE THIRD WRITE DOOR. An update that also resumes the schedule
+    /// ([`ScheduleService::update_and_resume`]) is held to the rule a create
+    /// and an update are held to: a target whose create spec names a realm
+    /// that is not the realm the service stands in is refused as an invalid
+    /// schedule that names the member, and the paused schedule is left as
+    /// it was, still paused. A target that names that realm, or none, is
+    /// taken, and the schedule runs again.
+    #[tokio::test]
+    async fn an_update_and_resume_takes_no_create_spec_that_names_a_realm_other_than_its_own() {
+        let naming = |named: Option<&str>| UpdateScheduleRequest {
+            target: Some(session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            })),
+            ..UpdateScheduleRequest::default()
+        };
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        service.stand_in_realm(Some(
+            meerkat_core::RealmId::parse("home").expect("realm id"),
+        ));
+        let mut request = interval_request("paused", Utc::now(), 3600, 1);
+        request.target = session_created_from(|_| {});
+        let created = service.create(request).await.expect("create");
+        let paused = service.pause(&created.schedule_id).await.expect("pause");
+
+        let refused = service
+            .update_and_resume(&created.schedule_id, naming(Some("another")))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "another realm named: refused naming the member: {refused:?}"
+        );
+        assert_eq!(
+            service.get(&created.schedule_id).await.expect("get"),
+            paused,
+            "the schedule is left as it was, still paused"
+        );
+
+        for named in [Some("home"), None] {
+            let resumed = service
+                .update_and_resume(&created.schedule_id, naming(named))
+                .await;
+            assert!(
+                matches!(&resumed, Ok(schedule) if schedule.phase == SchedulePhase::Active),
+                "{named:?} named: taken, and the schedule runs again: {resumed:?}"
+            );
+            service.pause(&created.schedule_id).await.expect("pause");
+        }
+    }
+
+    /// A SCHEDULE STORED BEFORE THE RULE STAYS ITS OWNER'S TO READ, REPAIR
+    /// AND DELETE. A schedule whose create spec names a realm that is not
+    /// the realm the service stands in was taken by an earlier release
+    /// (here it is written through a service over the same store that stood
+    /// in that realm). The rule at the write changes nothing of it: the
+    /// service reads it and lists it with its spec as stored, lists its
+    /// occurrences, pauses and resumes it, takes an update that writes no
+    /// target, and deletes it. Only a write that would store such a spec
+    /// again is refused, and the update that repairs the schedule, its
+    /// target again naming no realm, is taken.
+    #[tokio::test]
+    async fn a_schedule_stored_with_another_realm_is_still_read_repaired_and_deleted() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        let naming = |named: Option<&str>| {
+            session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            })
+        };
+        let stored_naming_another = |name: &str| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = naming(Some("another"));
+            request
+        };
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let earlier = ScheduleService::new(Arc::clone(&store));
+        earlier.stand_in_realm(Some(realm("another")));
+        let kept = earlier
+            .create(stored_naming_another("kept"))
+            .await
+            .expect("stored through the earlier service");
+        let dropped = earlier
+            .create(stored_naming_another("dropped"))
+            .await
+            .expect("stored through the earlier service");
+
+        let service = ScheduleService::new(store);
+        service.stand_in_realm(Some(realm("home")));
+        assert_eq!(
+            service.get(&kept.schedule_id).await.expect("get"),
+            kept,
+            "the schedule reads with its spec as stored"
+        );
+        let listed = service.list().await.expect("list");
+        assert!(
+            listed.len() == 2 && listed.contains(&kept) && listed.contains(&dropped),
+            "both are listed as stored: {listed:?}"
+        );
+        assert!(
+            !service
+                .list_occurrences(&kept.schedule_id)
+                .await
+                .expect("occurrences")
+                .is_empty(),
+            "its occurrences are read"
+        );
+        service.pause(&kept.schedule_id).await.expect("pause");
+        service.resume(&kept.schedule_id).await.expect("resume");
+        let renamed = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    name: Some("renamed".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("an update that writes no target is taken");
+        assert_eq!(
+            renamed.target, kept.target,
+            "and leaves the stored spec as it was"
+        );
+
+        let again = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(naming(Some("another"))),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &again,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "writing the same spec again is refused: {again:?}"
+        );
+        let repaired = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(naming(None)),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("the target written again, naming no realm, is taken");
+        assert_eq!(
+            repaired
+                .target
+                .session_creation_spec()
+                .and_then(|create| create.realm_id.clone()),
+            None,
+            "the repaired schedule names no realm"
+        );
+
+        service
+            .delete(&dropped.schedule_id)
+            .await
+            .expect("the schedule is deleted");
     }
 
     /// A create-time identity judgement a test fixes.

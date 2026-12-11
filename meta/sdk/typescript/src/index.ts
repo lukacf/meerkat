@@ -91,6 +91,7 @@ export {
 export {
   AGENT_SEATS,
   AGENT_TOOL_REASONS,
+  DISPLAY_GROUP_LABEL,
   IDENTITY_CHANGES,
   IDENTITY_OUTCOMES,
   INSTRUCTION_NEXT_SESSION_REASONS,
@@ -203,13 +204,14 @@ export { textBlock, imageBlock, imageBlobBlock, toolContent, ToolResultContent }
 export type { ContentBlock } from "./tool-content.js";
 export { parseToolCallRequester } from "./tool-requester.js";
 export type { RequesterPrincipal, ToolCallRequester } from "./tool-requester.js";
-// One call of a host tool: its time limit, and its cut.
+// One call of a host tool: its time limit, its cut, and its dedupe key.
 export {
   HOST_TOOL_CALL_CUT_REASONS,
   HostToolCallCutError,
   parseHostToolCallCut,
+  parseToolCallDedupeKey,
 } from "./host-tool-call.js";
-export type { HostToolCall, HostToolCallCut } from "./host-tool-call.js";
+export type { HostToolCall, HostToolCallCut, ToolCallDedupeKey } from "./host-tool-call.js";
 
 export {
   parseForkBuildSource,

@@ -717,7 +717,9 @@ impl AppState {
             )
             .await?;
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head
@@ -2897,6 +2899,12 @@ pub struct SessionHistoryQuery {
 
 /// Session response — canonical wire type from contracts.
 pub type SessionResponse = meerkat_contracts::WireRunResult;
+
+/// What `POST /sessions` and `POST /sessions/{id}/messages` answer: the
+/// [`SessionResponse`] and, beside it, the skills the session's build left
+/// out, on the answers of the first turn after that build. With nothing
+/// left out it is the [`SessionResponse`]'s own JSON.
+pub type SessionAnswer = meerkat_contracts::WireRunAnswer;
 
 /// Usage response — re-export from contracts.
 pub type UsageResponse = meerkat_contracts::WireUsage;
@@ -5470,6 +5478,43 @@ fn run_result_to_response(
     response
 }
 
+/// The answer of a session create or a continued session: the run result
+/// and, beside it, the skills the session's build left out.
+fn run_result_to_answer(
+    result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+    realm: &meerkat_core::RealmId,
+) -> SessionAnswer {
+    SessionAnswer::new(
+        run_result_to_response(result, realm),
+        skill_resolution_failures
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    )
+}
+
+/// The skills the session's build left out, for the answer of the request
+/// whose runtime input `outcome` names: the list when the first turn after
+/// that build applied the input, and none otherwise. It is read by the
+/// input, so every request a first turn applied reads it and a request a
+/// later turn applied reads none, whichever answer is written first.
+async fn build_skill_resolution_failures_for_outcome(
+    state: &AppState,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    state
+        .session_service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
+}
+
 fn callback_pending_api_error(
     session_id: &SessionId,
     realm: &meerkat_core::RealmId,
@@ -5858,6 +5903,41 @@ async fn completion_handle_to_api_result(
     completion_outcome_to_api_result(completion, session_id, realm, session_created)
 }
 
+/// [`completion_handle_to_api_result`] with, beside a run result, the skills
+/// the session's build left out, when the turn that applied this request's
+/// input was the first one after that build (see
+/// [`build_skill_resolution_failures_for_outcome`]). The answer is all a
+/// REST caller reads, so it names them.
+async fn completion_handle_to_api_answer(
+    request_kind: &'static str,
+    state: &AppState,
+    outcome: &meerkat_runtime::AcceptOutcome,
+    handle: Option<meerkat_runtime::completion::CompletionHandle>,
+    session_id: &SessionId,
+    realm: &meerkat_core::RealmId,
+    session_created: bool,
+) -> Result<
+    (
+        meerkat_core::types::RunResult,
+        Vec<meerkat_core::SkillResolutionFailure>,
+    ),
+    ApiError,
+> {
+    let result = completion_handle_to_api_result(
+        request_kind,
+        state,
+        outcome,
+        handle,
+        session_id,
+        realm,
+        session_created,
+    )
+    .await?;
+    let skill_resolution_failures =
+        build_skill_resolution_failures_for_outcome(state, session_id, outcome).await;
+    Ok((result, skill_resolution_failures))
+}
+
 fn resolve_session_id_for_state(input: &str, state: &AppState) -> Result<SessionId, ApiError> {
     let locator = SessionLocator::parse(input)
         .map_err(|e| ApiError::BadRequest(format!("Invalid session locator '{input}': {e}")))?;
@@ -6210,11 +6290,11 @@ async fn install_exact_rest_input_cancel(
 /// response is returned; if cancel arrived first, the cancellation response
 /// wins. `RespondWithoutPublish(val)` routes through `finish_unpublished` so
 /// any late cancel that arrived first still supersedes the response.
-async fn with_request_lifecycle(
+async fn with_request_lifecycle<T>(
     executor: &SurfaceRequestExecutor,
     ctx: Option<RequestContext>,
-    outcome: RequestTerminal<Result<Json<SessionResponse>, ApiError>>,
-) -> Result<Json<SessionResponse>, ApiError> {
+    outcome: RequestTerminal<Result<Json<T>, ApiError>>,
+) -> Result<Json<T>, ApiError> {
     let request_key = ctx.as_ref().map(|ctx| ctx.key().to_string());
     match executor
         .resolve_terminal(request_key.as_deref(), outcome)
@@ -6236,7 +6316,7 @@ async fn create_session(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<CreateSessionRequest>,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<SessionAnswer>, ApiError> {
     let req_ctx = extract_request_context(&headers, &state.request_executor)?;
     let executor = state.request_executor.clone();
     let outcome = Box::pin(create_session_inner(&state, req, req_ctx.clone(), None)).await;
@@ -6262,6 +6342,16 @@ async fn help(
         Some((help.tools, help.tool_access_policy)),
     ))
     .await;
+    // A help session preloads no skill, so its answer is the run result.
+    let run_result = |answer: Result<Json<SessionAnswer>, ApiError>| {
+        answer.map(|Json(answer)| Json(answer.result))
+    };
+    let outcome = match outcome {
+        RequestTerminal::Publish(answer) => RequestTerminal::Publish(run_result(answer)),
+        RequestTerminal::RespondWithoutPublish(answer) => {
+            RequestTerminal::RespondWithoutPublish(run_result(answer))
+        }
+    };
     with_request_lifecycle(&executor, req_ctx, outcome).await
 }
 
@@ -6367,7 +6457,7 @@ async fn create_session_inner(
         Arc<dyn meerkat_core::AgentToolDispatcher>,
         meerkat_core::ops::ToolAccessPolicy,
     )>,
-) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
     // --- Validation (pre-stateful work) ---
     if let Err(e) = validate_public_peer_meta(req.peer_meta.as_ref()) {
         return RequestTerminal::RespondWithoutPublish(Err(e));
@@ -6802,7 +6892,7 @@ async fn create_session_inner(
     let handle = handle.map(|handle| {
         wrap_rest_runtime_completion_cleanup(state.clone(), session_id.clone(), handle)
     });
-    let result = completion_handle_to_api_result(
+    let result = completion_handle_to_api_answer(
         "create",
         state,
         &outcome,
@@ -6818,9 +6908,9 @@ async fn create_session_inner(
     drain_event_forwarder(&session_id, forward_task).await;
 
     match result {
-        Ok(run_result) => {
-            RequestTerminal::Publish(Ok(Json(run_result_to_response(run_result, &state.realm))))
-        }
+        Ok((run_result, skill_resolution_failures)) => RequestTerminal::Publish(Ok(Json(
+            run_result_to_answer(run_result, skill_resolution_failures, &state.realm),
+        ))),
         Err(err) => {
             // SESSION_CREATED_WITH_TURN_FAILURE: session exists and is preserved
             // for resumption. Do NOT tear down MCP or comms sidecars — they belong
@@ -7644,7 +7734,7 @@ async fn continue_session(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(req): Json<ContinueSessionRequest>,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<SessionAnswer>, ApiError> {
     let req_ctx = extract_request_context(&headers, &state.request_executor)?;
     let executor = state.request_executor.clone();
     let outcome = Box::pin(continue_session_inner(&state, &id, req, req_ctx.clone())).await;
@@ -7657,7 +7747,7 @@ async fn continue_session_inner(
     id: &str,
     req: ContinueSessionRequest,
     req_ctx: Option<RequestContext>,
-) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
     if let Err(e) = validate_public_peer_meta(req.peer_meta.as_ref()) {
         return RequestTerminal::RespondWithoutPublish(Err(e));
     }
@@ -8365,7 +8455,7 @@ async fn continue_session_inner(
                 .map_err(|error| rest_completion_cleanup_error(&cleanup_session_id, error))
             })
         });
-        completion_handle_to_api_result(
+        completion_handle_to_api_answer(
             "continue_rebuild",
             state,
             &outcome,
@@ -8912,7 +9002,7 @@ async fn continue_session_inner(
         drop(runtime_registration_guard);
         drop(runtime_registration_lock);
 
-        completion_handle_to_api_result(
+        completion_handle_to_api_answer(
             "continue",
             state,
             &outcome,
@@ -8929,9 +9019,9 @@ async fn continue_session_inner(
     drain_event_forwarder(&session_id, forward_task).await;
 
     match final_result {
-        Ok(run_result) => {
-            RequestTerminal::Publish(Ok(Json(run_result_to_response(run_result, &state.realm))))
-        }
+        Ok((run_result, skill_resolution_failures)) => RequestTerminal::Publish(Ok(Json(
+            run_result_to_answer(run_result, skill_resolution_failures, &state.realm),
+        ))),
         Err(err) => {
             // Body-free: a failed run may keep its provisional tail, and a
             // body read would replace the run's error with the tail's
@@ -10164,6 +10254,7 @@ mod tests {
     mod config_set_body_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
+    mod preload_skill_left_out_tests;
     mod served_hosts_tests;
     mod skill_resources_config_tests;
     mod webhook_secret_order_tests;
@@ -14191,6 +14282,32 @@ mod tests {
                 .is_enabled()
         );
         // runtime_adapter is always present (non-optional)
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state was loaded for: the
+    /// schedule service states it, and it is the realm this host's schedule
+    /// session host builds a session in when a create spec names none
+    /// (`scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none`).
+    /// The service is the one the host's persistence gives. It commissions
+    /// its schedules for no agent: this host starts on no governed realm
+    /// (`rest_startup_refuses_a_governed_realm`), and every other realm's
+    /// service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_was_loaded_for() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm.clone()),
+            "the schedule service states the realm the state was loaded for"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
     }
 
     /// A pre-0.8.37 `[model_fallback] enabled = true` document (no chain)
@@ -19212,7 +19329,7 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         async fn continue_turn(
             &self,
             prompt: &str,
-        ) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+        ) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
             let session_id = self.session_id.to_string();
             Box::pin(continue_session_inner(
                 &self.state,
@@ -25167,7 +25284,7 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                 meerkat::surface::CancelOutcome::Cancelled
             );
 
-            let result = with_request_lifecycle(
+            let result = with_request_lifecycle::<SessionAnswer>(
                 &executor,
                 Some(ctx),
                 RequestTerminal::Publish(Err(ApiError::Internal(

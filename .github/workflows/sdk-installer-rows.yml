@@ -15,7 +15,8 @@ name: SDK installer rows
 # shared archives, the release's packing script or archive check, or this
 # file; and on manual dispatch:
 #   gh workflow run sdk-installer-rows.yml --ref <branch>
-# The paths below are what the rows read and nothing wider; a row of
+# The paths below are the files the two installers are written in and the
+# rows' own files, not every module the packages import; a row of
 # scripts/test_release_stamp_sdk_binary_digests.py holds the list.
 # GitHub-hosted runners only, a read-only token and no secret. No gate reads
 # its result.

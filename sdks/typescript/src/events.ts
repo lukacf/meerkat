@@ -30,7 +30,12 @@
  * ```
  */
 
-import type { ContentBlock, SchemaWarning, SkillKey } from "./types.js";
+import type {
+  ContentBlock,
+  SchemaWarning,
+  SkillKey,
+  SkillResolutionFailure,
+} from "./types.js";
 import { KNOWN_AGENT_EVENT_TYPES } from "./generated/events.js";
 import { MeerkatError } from "./generated/errors.js";
 import {
@@ -930,6 +935,12 @@ export function isRunFailed(event: StreamEvent): event is RunFailedEvent {
   return event.type === "run_failed";
 }
 
+export function isSkillResolutionFailed(
+  event: StreamEvent,
+): event is SkillResolutionFailedEvent {
+  return event.type === "skill_resolution_failed";
+}
+
 // ---------------------------------------------------------------------------
 // Wire → typed parser
 // ---------------------------------------------------------------------------
@@ -1652,6 +1663,24 @@ function parseSkillResolutionFailureReason(
   }
 }
 
+/**
+ * The skill and the reason of a skill that did not resolve, read from `raw`:
+ * a `skill_resolution_failed` event, or an entry of an answer's
+ * `skill_resolution_failures`. Both carry the same two members.
+ *
+ * @internal
+ */
+export function parseSkillResolutionFailure(
+  raw: Record<string, unknown>,
+): SkillResolutionFailure {
+  const skillKey = parseSkillKey(raw.skill_key);
+  const reason = parseSkillResolutionFailureReason(raw.reason);
+  return {
+    ...(skillKey ? { skillKey } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
 function parseInteractionFailureReason(raw: unknown): InteractionFailureReason {
   if (!isPlainRecord(raw)) {
     throw new Error("interaction_failed.reason must be object");
@@ -2076,15 +2105,8 @@ export function parseCoreEvent(raw: Record<string, unknown>): AgentEvent {
         skills: requireSkillKeyArray(raw.skills),
         injectionBytes: requireNumberField(raw, "injection_bytes"),
       };
-    case "skill_resolution_failed": {
-      const skillKey = parseSkillKey(raw.skill_key);
-      const reason = parseSkillResolutionFailureReason(raw.reason);
-      return {
-        type,
-        ...(skillKey ? { skillKey } : {}),
-        ...(reason ? { reason } : {}),
-      };
-    }
+    case "skill_resolution_failed":
+      return { type, ...parseSkillResolutionFailure(raw) };
 
     // Interaction (comms)
     case "interaction_complete":

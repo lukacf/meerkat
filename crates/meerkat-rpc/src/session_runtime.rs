@@ -372,9 +372,96 @@ fn push_session_event_sink(
     }
 }
 
+/// What a runtime-backed turn answers the request that waited on it: the
+/// run result, and the skills the session's build left out when the turn
+/// that applied the request's input was the first one after that build.
+///
+/// The list is not part of the run result and is stored nowhere. The build
+/// reports each skill with a `skill_resolution_failed` event; a request
+/// that took its turn's events has them there, and the handler writes the
+/// list only for a request that did not.
+pub(crate) struct RuntimeTurnAnswer {
+    pub(crate) result: RunResult,
+    pub(crate) skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+impl RuntimeTurnAnswer {
+    /// The answer on the wire: the run result with its session ref, and the
+    /// list beside it when `session_events` is false. With nothing left
+    /// out, or for a request that took its events, it is the run result's
+    /// own JSON.
+    pub(crate) fn into_wire(
+        self,
+        realm_id: Option<meerkat_core::connection::RealmId>,
+        session_events: bool,
+    ) -> meerkat_contracts::WireRunAnswer {
+        let mut result: meerkat_contracts::WireRunResult = self.result.into();
+        result.session_ref =
+            realm_id.map(|realm| meerkat_contracts::format_session_ref(&realm, &result.session_id));
+        let skill_resolution_failures = if session_events {
+            Vec::new()
+        } else {
+            self.skill_resolution_failures
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+        meerkat_contracts::WireRunAnswer::new(result, skill_resolution_failures)
+    }
+}
+
 /// Per session, the signal to the `keep_alive` create waiting for that
 /// session's first build (see [`SessionRuntime::first_build_wait`]).
 type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>;
+
+/// Per session, how many holds stand on the capacity of a session that is
+/// staged again after its first turn (see [`StagedTakeoverHold`]).
+type StagedTakeoverHolds = Arc<StdMutex<HashMap<SessionId, usize>>>;
+
+/// A hold on the capacity of a session that is staged again after a first
+/// turn that did not build it. While one stands, a request that waited for
+/// that turn's build does not take the session over
+/// ([`SessionRuntime::first_turn_still_building`]). Two holders:
+///
+/// - an admitted input, from before its completion is waited for until the
+///   cleanup its admitting request runs after it has returned. That cleanup
+///   retires the runtime of a turn whose build failed, with every input
+///   queued on it;
+/// - a `session/create` that runs the session's first turn itself, until it
+///   has answered. Refused before a build, it leaves no session.
+pub(crate) struct StagedTakeoverHold {
+    holds: StagedTakeoverHolds,
+    session_id: SessionId,
+}
+
+impl StagedTakeoverHold {
+    fn new(holds: &StagedTakeoverHolds, session_id: &SessionId) -> Self {
+        *holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.clone())
+            .or_insert(0) += 1;
+        Self {
+            holds: Arc::clone(holds),
+            session_id: session_id.clone(),
+        }
+    }
+}
+
+impl Drop for StagedTakeoverHold {
+    fn drop(&mut self) {
+        let mut holds = self
+            .holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = holds.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                holds.remove(&self.session_id);
+            }
+        }
+    }
+}
 
 /// A test's hold on one turn's input admission: the sender reports that the
 /// turn reached its admission, the receiver lets the admission go on.
@@ -667,7 +754,13 @@ struct PendingPromotionPreTurnHook {
 
 /// Test-only: holds a staged session's runtime-routed first turn after its
 /// input was admitted and before the staged promotion builds the session
-/// (see [`SessionRuntime::pause_first_turns_before_promotion`]).
+/// (see [`SessionRuntime::pause_first_turns_before_promotion`]), a
+/// request that waits for such a turn's build, before it asks again (see
+/// [`SessionRuntime::pause_waits_for_first_turn_build`]), a create whose
+/// first turn was refused for its level, before it removes its session
+/// (see [`SessionRuntime::pause_refused_creates_before_removal`]), or the
+/// cleanup after an admitted input's completion, before it starts (see
+/// [`SessionRuntime::pause_next_completion_cleanup`]).
 #[cfg(test)]
 pub(crate) struct PrePromotionPause {
     slot: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
@@ -676,7 +769,8 @@ pub(crate) struct PrePromotionPause {
 
 #[cfg(test)]
 impl PrePromotionPause {
-    /// Resolves once a first turn waits at the pause.
+    /// Resolves once a turn, a request, a create or a cleanup waits at the
+    /// pause.
     pub(crate) async fn reached(&self) {
         loop {
             // A `notify_waiters` after this future exists wakes it, polled
@@ -693,7 +787,8 @@ impl PrePromotionPause {
         }
     }
 
-    /// Lets the waiting turn go on; later turns pass without a pause.
+    /// Lets what waits at the pause go on; whatever comes later passes
+    /// without a pause.
     pub(crate) fn release(&self) {
         *self
             .slot
@@ -1257,6 +1352,13 @@ impl SessionService for RpcMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.service.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.service.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -3444,10 +3546,29 @@ pub struct SessionRuntime {
     /// The `keep_alive` create waiting for each staged session's first
     /// build, while that create waits (see [`FirstBuildWait`]).
     first_build_waiters: FirstBuildWaiters,
+    /// The holds that stand on sessions staged again after a first turn, by
+    /// session (see [`StagedTakeoverHold`]).
+    staged_takeover_holds: StagedTakeoverHolds,
     runtime_registration_locks: Arc<StdMutex<HashMap<SessionId, Weak<Mutex<()>>>>>,
     runtime_actor_witness_slots:
         Arc<StdRwLock<HashMap<SessionId, meerkat::LiveSessionActorWitnessSlot>>>,
     runtime_publication_handles: Arc<StdRwLock<HashMap<SessionId, RpcPublicationAttachment>>>,
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::first_turn_build_wait`]).
+    #[cfg(test)]
+    first_turn_build_wait_for_testing: StdMutex<Option<(std::time::Duration, std::time::Duration)>>,
+    /// Holds a request that waits for a first turn's build before it asks
+    /// again.
+    #[cfg(test)]
+    first_turn_build_wait_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds a create whose first turn was refused for its level before it
+    /// removes its session.
+    #[cfg(test)]
+    refused_create_removal_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds the next cleanup after an admitted input's completion before
+    /// it starts.
+    #[cfg(test)]
+    completion_cleanup_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
     pending_promotion_pre_turn_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
@@ -4740,10 +4861,19 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -4970,10 +5100,19 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -5313,6 +5452,119 @@ impl SessionRuntime {
         }
     }
 
+    /// How long a request that needs the capacity of a session created with
+    /// a deferred first turn waits while another request's first turn is
+    /// building that session, before it is answered that the session is busy
+    /// (`SESSION_BUSY`, retryable).
+    const FIRST_TURN_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How often such a request asks again. It asks at an interval and waits
+    /// on no signal: a build that fails stages the session again and gives
+    /// its capacity back from the promotion's own task, and the request that
+    /// sent the turn then retires the turn's runtime in its cleanup; nothing
+    /// signals the end of those steps. The one signal there is
+    /// ([`Self::materialized_session_callback`]) reports a successful build,
+    /// to one waiter.
+    const FIRST_TURN_BUILD_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The bound and the interval of [`Self::lock_registration_after_first_turn_build`].
+    fn first_turn_build_wait(&self) -> (std::time::Duration, std::time::Duration) {
+        #[cfg(test)]
+        if let Some(wait) = *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return wait;
+        }
+        (Self::FIRST_TURN_BUILD_WAIT, Self::FIRST_TURN_BUILD_RECHECK)
+    }
+
+    /// Take the registration lock of `session_id` for a request that reserves
+    /// the session's capacity under it, once no first turn is building the
+    /// session.
+    ///
+    /// A session created with a deferred first turn is staged with its
+    /// capacity. The first request that needs the capacity takes it, and its
+    /// turn builds the session. Until that build has made the session live
+    /// the session service does not know the session, so a second request
+    /// that reserved in that time was answered that the session does not
+    /// exist. Such a request waits here instead, and is then admitted as one
+    /// sent later is: behind the first turn once the session is built, or as
+    /// the session's first turn when the build failed.
+    ///
+    /// The lock is given back while the request waits. The request that sent
+    /// the first turn takes it for the cleanup after that turn
+    /// ([`Self::cleanup_runtime_after_completion_outcome`]), which retires
+    /// the runtime of a turn whose build failed, with every input queued on
+    /// it; a request that has waited therefore takes the session over only
+    /// after that cleanup ([`StagedTakeoverHold`]).
+    ///
+    /// A wait that outlasts [`Self::FIRST_TURN_BUILD_WAIT`] is answered the
+    /// typed, retryable `SESSION_BUSY`.
+    async fn lock_registration_after_first_turn_build<'a>(
+        &self,
+        registration_lock: &'a RuntimeRegistrationLockLease,
+        session_id: &SessionId,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, RpcError> {
+        let (bound, recheck) = self.first_turn_build_wait();
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut waited = false;
+        loop {
+            let guard = registration_lock.mutex().lock().await;
+            if !self.first_turn_still_building(session_id, waited).await {
+                return Ok(guard);
+            }
+            drop(guard);
+            waited = true;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(RpcError {
+                    code: error::SESSION_BUSY,
+                    message: format!("session {session_id} is already being materialized"),
+                    data: None,
+                });
+            }
+            #[cfg(test)]
+            Self::wait_pending_promotion_pre_turn_hook(&self.first_turn_build_wait_hook).await;
+            tokio::time::sleep(recheck.min(deadline - now)).await;
+            // A shutdown may have begun during the wait.
+            self.refuse_admission_after_shutdown(session_id)?;
+        }
+    }
+
+    /// Whether a request that reserves the capacity of `session_id` waits
+    /// for a first turn: the session is staged and its capacity is with a
+    /// turn that has not built it yet or, for a request that has `waited`
+    /// already, the session is staged again and a hold still stands on it
+    /// ([`StagedTakeoverHold`]). Asked under the session's registration
+    /// lock.
+    async fn first_turn_still_building(&self, session_id: &SessionId, waited: bool) -> bool {
+        if !self.staged_sessions.contains(session_id).await {
+            return false;
+        }
+        if self.has_staged_capacity_admission(session_id) {
+            // The session holds its capacity: no turn has taken it, or the
+            // turn that had has given it back.
+            return waited
+                && self
+                    .staged_takeover_holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(session_id);
+        }
+        // A first turn has the capacity. The session is built once the
+        // session service takes a turn for it. The admission asked for here
+        // is given back at once: the caller reserves its own under the same
+        // hold of the lock.
+        matches!(
+            self.service
+                .reserve_runtime_turn_admission(session_id)
+                .await,
+            Err(SessionError::NotFound { .. })
+        )
+    }
+
     async fn reserve_active_turn(
         &self,
         session_id: &SessionId,
@@ -5456,6 +5708,32 @@ impl SessionRuntime {
             session_id: session_id.clone(),
             built,
         }
+    }
+
+    /// Hold `session_id` for the `session/create` that runs its first turn,
+    /// for as long as the returned guard lasts. A create whose first turn is
+    /// refused before a build leaves no session; until the create has
+    /// answered, a request that waited for that turn's build does not take
+    /// the staged-again session over ([`StagedTakeoverHold`]).
+    pub(crate) fn hold_staged_session_for_create(
+        &self,
+        session_id: &SessionId,
+    ) -> StagedTakeoverHold {
+        StagedTakeoverHold::new(&self.staged_takeover_holds, session_id)
+    }
+
+    /// The skills the build of `session_id` left out, for an answer written
+    /// when the build is done and not for a turn: the `keep_alive` create's.
+    /// An answer that names a skill settles what the build owes, so no
+    /// turn's answer names it again. Call it only for an answer that writes
+    /// the list.
+    pub(crate) async fn settle_build_skill_resolution_failures(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.service
+            .settle_build_skill_resolution_failures(session_id)
+            .await
     }
 
     /// The connections the turn applying `input_ids` writes its
@@ -6170,8 +6448,14 @@ impl SessionRuntime {
     > {
         let runtime = Arc::clone(self);
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        // Held from before the input can complete until the cleanup below
+        // has run: a request that waits for a first turn's build takes the
+        // session over only then (see `first_turn_still_building`).
+        let takeover_hold = StagedTakeoverHold::new(&self.staged_takeover_holds, &session_id);
         tokio::spawn(async move {
             let completion = handle.try_wait_with_cleanup_observation().await;
+            #[cfg(test)]
+            runtime.wait_completion_cleanup_hook().await;
             match completion {
                 Ok((release, cleanup_observation)) => {
                     let cleanup_result = runtime
@@ -6185,6 +6469,9 @@ impl SessionRuntime {
                                     &input_id,
                                 );
                             }
+                            // The cleanup is done before the request is
+                            // answered, here and in the arms below.
+                            drop(takeover_hold);
                             // The result payload is released (or its
                             // disclosure refused) only after cleanup.
                             let _ = outcome_tx.send(release.release().await);
@@ -6202,6 +6489,7 @@ impl SessionRuntime {
                                 error = %cleanup_failure.error,
                                 "runtime completion outcome withheld because required cleanup failed"
                             );
+                            drop(takeover_hold);
                             let _ = outcome_tx.send(Err(cleanup_failure.error));
                         }
                     }
@@ -6220,6 +6508,7 @@ impl SessionRuntime {
                         error = %error,
                         "runtime completion waiter failed before RPC completion cleanup"
                     );
+                    drop(takeover_hold);
                     let _ = outcome_tx.send(Err(error));
                 }
             }
@@ -10601,6 +10890,7 @@ impl SessionRuntime {
             session_events,
         )
         .await
+        .map(|answer| answer.result)
     }
 
     /// [`Self::start_turn_via_runtime_with_request_context`] for a request
@@ -10609,6 +10899,10 @@ impl SessionRuntime {
     /// `session_events` is false), and once the input is admitted the
     /// connection takes the session's route when no open connection holds it
     /// (see `Self::turn_session_event_sinks`).
+    ///
+    /// The answer also carries the skills the session's build left out, when
+    /// the turn that applied this request's input was the first one after
+    /// that build.
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub(crate) async fn start_turn_via_runtime_on_connection(
         self: &Arc<Self>,
@@ -10623,7 +10917,7 @@ impl SessionRuntime {
         request_context: Option<RequestContext>,
         connection: Option<crate::router::NotificationSink>,
         session_events: bool,
-    ) -> Result<RunResult, RpcError> {
+    ) -> Result<RuntimeTurnAnswer, RpcError> {
         use meerkat_runtime::accept::AcceptOutcome;
         use meerkat_runtime::input::{Input, PromptInput};
         #[allow(unused_mut)]
@@ -10720,7 +11014,13 @@ impl SessionRuntime {
         help_session?;
 
         let runtime_registration_lock = self.runtime_registration_lock(session_id);
-        let runtime_registration_guard = runtime_registration_lock.mutex().lock().await;
+        // A turn start reserves the session's capacity under this lock. While
+        // the first turn of a session created with a deferred first turn is
+        // still building it, the lock is taken only once that build has
+        // ended.
+        let runtime_registration_guard = self
+            .lock_registration_after_first_turn_build(&runtime_registration_lock, session_id)
+            .await?;
         // AN ADMISSION RESTRICTION, NOT THE DESIGN. A level is judged before
         // admission and again when the turn starts. A level refused at a
         // turn's start ends that turn alone while the session is live, but
@@ -11200,7 +11500,20 @@ impl SessionRuntime {
                     .await);
             }
         };
-        self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())
+        let result =
+            self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())?;
+        // Read by the input this request waited on, so that every request
+        // the first turn after the build applied reads the build's report
+        // and a request a later turn applied reads none, whichever answer
+        // is written first.
+        let skill_resolution_failures = self
+            .service
+            .build_skill_resolution_failures_for_input(session_id, &waited_input_id)
+            .await;
+        Ok(RuntimeTurnAnswer {
+            result,
+            skill_resolution_failures,
+        })
     }
 
     /// Admit a canonical external event through the runtime-backed path.
@@ -15935,6 +16248,94 @@ impl SessionRuntime {
         }
     }
 
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::FIRST_TURN_BUILD_WAIT`],
+    /// [`Self::FIRST_TURN_BUILD_RECHECK`]).
+    #[cfg(test)]
+    pub(crate) fn set_first_turn_build_wait_for_testing(
+        &self,
+        bound: std::time::Duration,
+        recheck: std::time::Duration,
+    ) {
+        *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bound, recheck));
+    }
+
+    /// Holds every request that waits for a first turn's build, each time
+    /// before it asks again, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_waits_for_first_turn_build(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .first_turn_build_wait_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.first_turn_build_wait_hook),
+            hook,
+        }
+    }
+
+    /// Holds every create whose first turn was refused for its level,
+    /// before it removes its session, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_refused_creates_before_removal(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .refused_create_removal_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.refused_create_removal_hook),
+            hook,
+        }
+    }
+
+    /// Where a create whose first turn was refused for its level waits at
+    /// the pause of [`Self::pause_refused_creates_before_removal`].
+    #[cfg(test)]
+    pub(crate) async fn wait_refused_create_removal_hook(&self) {
+        Self::wait_pending_promotion_pre_turn_hook(&self.refused_create_removal_hook).await;
+    }
+
+    /// Holds the next cleanup after an admitted input's completion, before
+    /// it starts, until the returned pause is released. The first cleanup to
+    /// come takes the pause with it: cleanups that come while it is held,
+    /// and later, pass.
+    #[cfg(test)]
+    pub(crate) fn pause_next_completion_cleanup(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.completion_cleanup_hook),
+            hook,
+        }
+    }
+
+    /// Where the cleanup after an admitted input's completion waits at the
+    /// pause of [`Self::pause_next_completion_cleanup`].
+    #[cfg(test)]
+    async fn wait_completion_cleanup_hook(&self) {
+        let hook = self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(hook) = hook else {
+            return;
+        };
+        let released = hook.release.notified();
+        hook.reached_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        hook.reached.notify_waiters();
+        released.await;
+    }
+
     /// How many `keep_alive` creates wait for a session's first build.
     #[cfg(test)]
     pub(crate) fn first_build_waiter_count_for_testing(&self) -> usize {
@@ -18231,6 +18632,20 @@ mod tests {
     // The module-level import is `mcp`-gated; tests use Duration in every
     // feature set (the governed JSONL lane builds without `mcp`).
     use std::time::Duration;
+
+    /// A runtime whose test seam is not set waits 30 seconds for a first
+    /// turn's build and asks again every 20 milliseconds. The reference and
+    /// the changelog give the 30 seconds, and the rows of that wait set both
+    /// numbers through the seam, so this row holds what a deployment gets.
+    #[tokio::test]
+    async fn a_first_turns_build_is_waited_for_thirty_seconds_asking_every_twenty_milliseconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        assert_eq!(
+            runtime.first_turn_build_wait(),
+            (Duration::from_secs(30), Duration::from_millis(20)),
+        );
+    }
 
     /// A wait a graceful stop ended by keeping the input queued for the next
     /// start answers what the generated wait-failure authority resolves, the
@@ -28260,53 +28675,86 @@ mod tests {
         keep_alive: bool,
         comms_name: Option<&str>,
     ) -> meerkat::Occurrence {
-        let schedule = runtime
-            .schedule_service()
-            .create(meerkat::CreateScheduleRequest {
-                name: Some("scheduled-delivery".to_string()),
-                description: None,
-                trigger: meerkat::TriggerSpec::Once {
-                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
-                },
-                target: meerkat::TargetBinding::session(
-                    meerkat::SessionTargetBinding::materialize_on_demand(
-                        meerkat::SessionMaterializationSpec {
-                            model: "claude-sonnet-4-5".to_string(),
-                            system_prompt: None,
-                            max_tokens: None,
-                            provider: None,
-                            output_schema: None,
-                            structured_output_retries: None,
-                            provider_params: None,
-                            comms_name: comms_name.map(str::to_string),
-                            peer_meta: None,
-                            labels: Default::default(),
-                            preload_skills: Vec::new(),
-                            additional_instructions: Vec::new(),
-                            realm_id: None,
-                            instance_id: None,
-                            backend: None,
-                            config_generation: None,
-                            keep_alive,
-                            app_context: None,
-                        },
-                        action,
-                    ),
+        fire_a_schedule_written_through(
+            runtime,
+            &runtime.schedule_service(),
+            scheduled_delivery_request(action, keep_alive, comms_name, None),
+        )
+        .await
+    }
+
+    /// A due schedule whose fire builds a session and runs `action` on it:
+    /// the request of [`fire_scheduled_action_on_a_new_session`], with the
+    /// realm its create spec names, if it names one.
+    fn scheduled_delivery_request(
+        action: meerkat::ScheduledSessionAction,
+        keep_alive: bool,
+        comms_name: Option<&str>,
+        realm_id: Option<&str>,
+    ) -> meerkat::CreateScheduleRequest {
+        meerkat::CreateScheduleRequest {
+            name: Some("scheduled-delivery".to_string()),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+            },
+            target: meerkat::TargetBinding::session(
+                meerkat::SessionTargetBinding::materialize_on_demand(
+                    meerkat::SessionMaterializationSpec {
+                        model: "claude-sonnet-4-5".to_string(),
+                        system_prompt: None,
+                        max_tokens: None,
+                        provider: None,
+                        output_schema: None,
+                        structured_output_retries: None,
+                        provider_params: None,
+                        comms_name: comms_name.map(str::to_string),
+                        peer_meta: None,
+                        labels: Default::default(),
+                        preload_skills: Vec::new(),
+                        additional_instructions: Vec::new(),
+                        realm_id: realm_id.map(str::to_string),
+                        instance_id: None,
+                        backend: None,
+                        config_generation: None,
+                        keep_alive,
+                        app_context: None,
+                    },
+                    action,
                 ),
-                misfire_policy: meerkat::MisfirePolicy::Skip,
-                overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
-                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
-                labels: Default::default(),
-                planning_horizon_days: Some(1),
-                planning_horizon_occurrences: Some(1),
-            })
-            .await
-            .expect("create the schedule");
+            ),
+            misfire_policy: meerkat::MisfirePolicy::Skip,
+            overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+            missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+            labels: Default::default(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    /// Write `request` through `writer`, a schedule service over the
+    /// runtime's schedule store, and return the terminal occurrence the
+    /// runtime's schedule host leaves for it.
+    async fn fire_a_schedule_written_through(
+        runtime: &Arc<SessionRuntime>,
+        writer: &meerkat::ScheduleService,
+        request: meerkat::CreateScheduleRequest,
+    ) -> meerkat::Occurrence {
+        let schedule = writer.create(request).await.expect("create the schedule");
+        terminal_occurrence_of(runtime, &schedule.schedule_id).await
+    }
+
+    /// The terminal occurrence the runtime's schedule host leaves for the
+    /// one planned occurrence of `schedule_id`.
+    async fn terminal_occurrence_of(
+        runtime: &Arc<SessionRuntime>,
+        schedule_id: &meerkat::ScheduleId,
+    ) -> meerkat::Occurrence {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
         loop {
             let occurrence = runtime
                 .schedule_service()
-                .list_occurrences(&schedule.schedule_id)
+                .list_occurrences(schedule_id)
                 .await
                 .expect("occurrences")
                 .into_iter()
@@ -28404,6 +28852,110 @@ mod tests {
                 "the scheduled {kind} must complete on its new session: {occurrence:?}"
             );
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm, which on this host is the realm its persistence was opened
+    /// with. The runtime's schedule service states that realm; a create
+    /// spec that names no realm and one that names that realm each build a
+    /// session that stands in it. A spec that names another realm is
+    /// refused when it is written, and one stored earlier (here through a
+    /// service over the same store that stood in that realm) builds no
+    /// session: its occurrence fails naming the member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_fire_builds_its_session_in_the_schedules_own_realm() {
+        let (_temp, runtime) = scheduled_delivery_runtime().await;
+        let own = meerkat_core::RealmId::parse("scheduled-delivery").expect("realm id");
+        let service = runtime.schedule_service();
+        assert_eq!(
+            service.realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened with"
+        );
+
+        for named in [None, Some("scheduled-delivery")] {
+            let occurrence = fire_a_schedule_written_through(
+                &runtime,
+                &service,
+                scheduled_delivery_request(scheduled_prompt(), false, None, named),
+            )
+            .await;
+            assert_eq!(
+                occurrence.phase,
+                meerkat::OccurrencePhase::Completed,
+                "a spec that names {named:?} builds: {occurrence:?}"
+            );
+            let session = runtime
+                .load_persisted_session(&occurrence.materialized_session_id())
+                .await
+                .expect("load persisted session")
+                .expect("the fired session has a document");
+            assert_eq!(
+                session
+                    .session_metadata()
+                    .and_then(|metadata| metadata.realm_id),
+                Some(own.clone()),
+                "a spec that names {named:?} builds its session in the schedule's own realm"
+            );
+        }
+
+        let another =
+            || scheduled_delivery_request(scheduled_prompt(), false, None, Some("another"));
+        let refused = service.create(another()).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(meerkat::ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "a spec that names another realm is refused when it is written: {refused:?}"
+        );
+
+        let stood_in_another = meerkat::ScheduleService::new(service.store());
+        stood_in_another.stand_in_realm(Some(
+            meerkat_core::RealmId::parse("another").expect("realm id"),
+        ));
+        let stored = stood_in_another
+            .create(another())
+            .await
+            .expect("a service that stood in that realm stores the spec");
+        // The runtime's schedule host is woken by a write through its own
+        // service, and the stored schedule was written through another: a
+        // write of the runtime's own, due far ahead, wakes it now.
+        let mut wake = scheduled_delivery_request(scheduled_prompt(), false, None, None);
+        wake.trigger = meerkat::TriggerSpec::Once {
+            due_at_utc: chrono::Utc::now() + chrono::Duration::days(365),
+        };
+        service.create(wake).await.expect("the wake is written");
+        let occurrence = terminal_occurrence_of(&runtime, &stored.schedule_id).await;
+        assert_eq!(
+            (
+                occurrence.phase,
+                serde_json::to_value(occurrence.failure_class).expect("failure class"),
+            ),
+            (
+                meerkat::OccurrencePhase::DeliveryFailed,
+                serde_json::json!("target_materialization_failed"),
+            ),
+            "a stored spec that names another realm builds no session: {occurrence:?}"
+        );
+        assert!(
+            occurrence
+                .failure_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("realm_id")),
+            "the detail names the member: {:?}",
+            occurrence.failure_detail
+        );
+        let unbuilt = occurrence.materialized_session_id();
+        assert!(
+            !runtime.staged_sessions.contains(&unbuilt).await
+                && runtime
+                    .load_persisted_session(&unbuilt)
+                    .await
+                    .expect("load persisted session")
+                    .is_none(),
+            "no session is staged or stored for the refused fire"
+        );
     }
 
     /// A reasoning effort level in a schedule's session materialization spec

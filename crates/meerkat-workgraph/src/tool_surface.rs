@@ -209,6 +209,10 @@ pub struct WorkGraphToolSurface {
     /// tools. Set only by [`Self::with_register_tools`]; a surface without
     /// it neither lists nor dispatches one.
     register: Option<WorkRegisterService>,
+    /// The caller of every call this surface dispatches for a session, where
+    /// the host stated it. Set only by [`Self::with_caller`]; a surface
+    /// without it asks the service's resolver for each such call.
+    caller: Option<crate::WorkOwnerKey>,
 }
 
 impl WorkGraphToolSurface {
@@ -222,6 +226,7 @@ impl WorkGraphToolSurface {
             attention_projection: None,
             order_tools: false,
             register: None,
+            caller: None,
         }
     }
 
@@ -239,7 +244,34 @@ impl WorkGraphToolSurface {
             attention_projection: Some(projection),
             order_tools: false,
             register: None,
+            caller: None,
         }
+    }
+
+    /// The same surface with `caller` stated as the caller of every call it
+    /// dispatches for a session.
+    ///
+    /// Host code only: a host calls this where the surface is one agent's
+    /// own and the host built it knowing who that agent is, as a mob does
+    /// for each member it seats. `caller` is the host's own fact, never a
+    /// value read from a request or a session. A call dispatched in a
+    /// session is then bound to `caller`
+    /// ([`WorkGraphService::for_caller_in_session`]) and nothing is asked of
+    /// the service's resolver
+    /// ([`WorkGraphService::with_attention_realm_resolver`]), so the call
+    /// does not wait on a read of the session it is dispatched in. A surface
+    /// without a stated caller asks the resolver for each such call
+    /// ([`WorkGraphService::for_session_caller`]).
+    ///
+    /// Which calls are bound to a caller is the same with and without it: a
+    /// call whose answer depends on its caller, and every call once the
+    /// host said anything about audiences on the surface's service. A
+    /// dispatch with no session acts for no caller. Stated again, the later
+    /// caller is the one that holds.
+    #[must_use]
+    pub fn with_caller(mut self, caller: crate::WorkOwnerKey) -> Self {
+        self.caller = Some(caller);
+        self
     }
 
     /// The same surface with the work order tools (`workgraph_order_*`)
@@ -538,19 +570,28 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         // no session only: a bound caller takes nothing of it, so a
         // session's reads are answered from its bound copy as its writes
         // are, and one session is never judged by two grants.
+        //
+        // Where the host built this surface for one agent and stated its
+        // caller, that is the caller of every such call: nothing is asked
+        // of the resolver, so the call does not wait on a read of the
+        // session it is dispatched in.
         let bound;
         let service = match context.origin_session_id() {
             Some(session_id)
                 if call_depends_on_caller(call.name, &args)
                     || self.service.audiences_are_judged_per_caller() =>
             {
-                bound = self
-                    .service
-                    .for_session_caller(session_id)
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed {
-                        message: error.to_string(),
-                    })?;
+                bound = match self.caller.as_ref() {
+                    Some(caller) => {
+                        self.service
+                            .for_caller_in_session(caller.clone(), session_id)
+                            .await
+                    }
+                    None => self.service.for_session_caller(session_id).await,
+                }
+                .map_err(|error| ToolError::ExecutionFailed {
+                    message: error.to_string(),
+                })?;
                 &bound
             }
             _ => &self.service,

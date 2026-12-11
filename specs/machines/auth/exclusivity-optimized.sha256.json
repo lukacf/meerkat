@@ -1,14 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "AuthMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "22cd08a8ec9bacf7ae4463ee751f01e8480b2436ce9c9575d3a0e5f97aa29519",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
     "config_sha256": "6d02c3c3430240164b935a124b8131ebbce38a54732320b228b4d30dbc396229",
-    "incoming_companion_sha256": "554cee628e9ecdb4dfbc4997ca4e56e0a321d6390b520aa75707c9fb2c391c3a",
-    "output_companion_sha256": "9bf57573ff5d1a25af4f25e0bb522cbae5ae831159a89f0e435e5fd2c40b3797",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "9d3c549bd637c12f514febbeb0a8ef6a64ccbbedb758b63c4a61b5933ea69b1d",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",
@@ -1002,10 +1003,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "22cd08a8ec9bacf7ae4463ee751f01e8480b2436ce9c9575d3a0e5f97aa29519",
+    "model_sha256": "1fc4b28c6129ea991ebd103c85dd535640d134d225609cc9d77d9ee3ff56257a",
     "config_sha256": "731c10780c6c55c0e5bf4acca5781b557d4dd5585dab6b72467581f85e5a6b76",
-    "incoming_companion_sha256": "554cee628e9ecdb4dfbc4997ca4e56e0a321d6390b520aa75707c9fb2c391c3a",
-    "output_companion_sha256": "0dfcdfbad95dc6d8819c34b3f0451bbd85a7ed64520c688202497d492252a86f",
+    "incoming_companion_sha256": "45a36fbbc7bb006ea8e26d108fc68f99116a38f1f9a8667de855db1d7810654d",
+    "output_companion_sha256": "4dec265cca5c9ba238f26b382901206ea2f41be95ea775c92e22d4a03cbf8288",
     "admitted_transitions": {
       "Acquire": [
         "OptionU64Values",

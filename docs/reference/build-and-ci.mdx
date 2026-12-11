@@ -534,7 +534,8 @@ pinned digests, the module that defines the errors an install raises, the
 package manifest, the two test files and the helper they import), the shared
 archives, the release's packing script or archive check, or the workflow
 itself, and on manual dispatch; a row of the digest stamp test holds that
-list to what the rows read and nothing wider. It uses GitHub-hosted runners,
+list: the files the two installers are written in and the rows' own files,
+not every module the packages import. It uses GitHub-hosted runners,
 a read-only token and no secret. The
 SDK lane of `ci.yml` runs both suites on Linux only, and the zip archive, the
 rename into the cache and the removal of the staging directory differ on the

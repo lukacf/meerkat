@@ -30,6 +30,7 @@ from .runtime import (
 from .identities import (
     AGENT_SEATS,
     AGENT_TOOL_REASONS,
+    DISPLAY_GROUP_LABEL,
     IDENTITY_CHANGES,
     IDENTITY_OUTCOMES,
     INSTRUCTION_NEXT_SESSION_REASONS,
@@ -601,8 +602,8 @@ from .tool_content import (
 # The original requester a callback names.
 from .tool_requester import RequesterPrincipal, ToolCallRequester
 
-# One call of a host tool: its time limit, and its cut.
-from .host_tool_call import HostToolCall, HostToolCallCut
+# One call of a host tool: its time limit, its cut, and its dedupe key.
+from .host_tool_call import HostToolCall, HostToolCallCut, ToolCallDedupeKey
 
 __all__ = [
     # Builder + Runtime
@@ -616,6 +617,7 @@ __all__ = [
     "IdentitiesHandle",
     "AGENT_SEATS",
     "AGENT_TOOL_REASONS",
+    "DISPLAY_GROUP_LABEL",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
@@ -727,9 +729,10 @@ __all__ = [
     # The original requester a callback names
     "RequesterPrincipal",
     "ToolCallRequester",
-    # One call of a host tool: its time limit, and its cut
+    # One call of a host tool: its time limit, its cut, and its dedupe key
     "HostToolCall",
     "HostToolCallCut",
+    "ToolCallDedupeKey",
     # Data models
     "DiscoverySpec",
     "PreSpawnData",

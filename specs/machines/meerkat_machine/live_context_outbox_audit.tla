@@ -35,7 +35,10 @@ CONSTANT AuditMaxSteps
 
 AuditSession == "sessionid_1"
 AuditRuntime == "runtime_1"
-AuditIdentity == "identity_1"
+\* Use one generated structural identity without widening this audit's domain.
+ASSUME SessionLlmIdentityValuesDeep # {}
+AuditIdentity == CHOOSE identity \in SessionLlmIdentityValuesDeep : TRUE
+AuditIdentityValues == {AuditIdentity}
 AuditFirst == "channel_a"
 AuditSecond == "channel_b"
 \* A plain reopen, admitted after a recovery whose replacement was never

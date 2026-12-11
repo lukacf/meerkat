@@ -1135,6 +1135,10 @@ pub struct ToolDispatchContext {
     /// stated that the session's build mounts the mob tools
     /// ([`Self::with_mob_tools_held_stated`]).
     mob_tools_held_stated: bool,
+    /// The realm of the calling session, when the composition that built
+    /// its tools stated it from the build
+    /// ([`Self::with_session_realm_stated`]).
+    session_realm_stated: Option<crate::RealmId>,
     /// When the dispatcher of this call started the timer its deadline
     /// counts from, if it says so (the agent loop does, per call). A timing
     /// fact of one dispatch, not part of the context's identity: equality
@@ -2031,6 +2035,7 @@ impl ToolDispatchContext {
             live_tool_narrowing: None,
             host_default_build_stated: false,
             mob_tools_held_stated: false,
+            session_realm_stated: None,
             dispatch_started: None,
             outer_call_bound: None,
         }
@@ -3085,6 +3090,25 @@ impl ToolDispatchContext {
     #[must_use]
     pub const fn mob_tools_held_stated(&self) -> bool {
         self.mob_tools_held_stated
+    }
+
+    /// State the realm of the calling session: the realm its build stands
+    /// in. Only the composition that built the session's tools, from the
+    /// build itself, states it, and it sets the statement either way, so
+    /// one that arrives with a call is not kept. Never a value of the
+    /// call's arguments or of anything a model wrote.
+    #[must_use]
+    pub fn with_session_realm_stated(mut self, realm: Option<crate::RealmId>) -> Self {
+        self.session_realm_stated = realm;
+        self
+    }
+
+    /// The realm of the calling session, as the composition that built its
+    /// tools stated it ([`Self::with_session_realm_stated`]). Not stated is
+    /// unknown.
+    #[must_use]
+    pub fn session_realm_stated(&self) -> Option<&crate::RealmId> {
+        self.session_realm_stated.as_ref()
     }
 
     /// The deduplication key of one call of this dispatch's round.

@@ -131,15 +131,15 @@
 //! name only where the name has the shape of one. So where a row's
 //! ACCEPTOR meets the mob's members, its text is read as an offer's
 //! acceptor is ([`crate::member_comms_id::work_order_acceptor_member_id`]):
-//! a member's name by the name rule, a member id as written. The host's
-//! read of the member's seat for an apply reads it so, and a new offer,
-//! which knows its acceptor by the member id in its key, is answered under
-//! both texts that name that member ([`WorkOrderExchange::offer_answer`]).
-//! A row that names its acceptor by the member's name therefore holds the
-//! member as a row that names it by its member id does. The members a row
-//! lets offer, and the acceptor's key the carrier writes for an order from
-//! another mob, are read as written: there a name that is no member id
-//! names no member.
+//! a member's name by the name rule, a member id as written. The acceptor's
+//! seat is read so, for an apply and for the host's read
+//! ([`declared_seat_now`]), and a new offer, which knows its acceptor by
+//! the member id in its key, is answered under both texts that name that
+//! member ([`WorkOrderExchange::offer_answer`]). A row that names its
+//! acceptor by the member's name therefore holds the member as a row that
+//! names it by its member id does. The members a row lets offer, and the
+//! acceptor's key the carrier writes for an order from another mob, are
+//! read as written: there a name that is no member id names no member.
 //!
 //! # What this module does not do
 //!
@@ -2376,14 +2376,58 @@ struct SeatsRead {
     begins: BTreeMap<String, u64>,
 }
 
-/// The seat `mob` gives `member` now, read for an apply: a seat that could
-/// not be read refuses the apply.
+/// The side of a row that names a declared member. The two sides are read
+/// differently where the text a row holds for a member meets the members a
+/// mob seats ([`declared_seat_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredSide {
+    /// The member a row names as its acceptor.
+    Acceptor,
+    /// A member a row lets offer under it.
+    Offerer,
+}
+
+/// The seat `mob` gives a declared member now. `declared` is the text a row
+/// holds for the member, as its host wrote it, and `side` is the side of
+/// the row that names it.
+///
+/// A mob seats a member under a member id. A row's ACCEPTOR is read as an
+/// offer's acceptor is
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]): a name by
+/// the name rule, a member id as written. A row that names its acceptor by
+/// the member's name is then a row of the member seated under that name: an
+/// apply reaches its seat, and the host's read shows that seat. A member a
+/// row lets OFFER is read as written: its offers are admitted by the text
+/// the row holds for it, so its seat is read by that text and no other.
+///
+/// An apply and the host's read both read a declared member's seat here,
+/// so the two say one thing of a member.
+pub(crate) async fn declared_seat_now(
+    seats: &dyn SeatLookup,
+    side: DeclaredSide,
+    mob: &str,
+    declared: &str,
+) -> SeatNow {
+    match side {
+        DeclaredSide::Acceptor => {
+            let seated_as = crate::member_comms_id::work_order_acceptor_member_id(declared);
+            seats.seat_now(mob, &seated_as).await
+        }
+        DeclaredSide::Offerer => seats.seat_now(mob, declared).await,
+    }
+}
+
+/// The seat `mob` gives the declared member `member` now, read for an
+/// apply by the side of a row that names it ([`declared_seat_now`]): a seat
+/// that could not be read refuses the apply. The refusal names the member
+/// by the text its row holds.
 async fn seat_read_for_an_apply(
     seats: &dyn SeatLookup,
+    side: DeclaredSide,
     mob: &str,
     member: &str,
 ) -> Result<SeatNow, ExchangeApplyError> {
-    match seats.seat_now(mob, member).await {
+    match declared_seat_now(seats, side, mob, member).await {
         SeatNow::NotKnown => Err(ExchangeApplyError::SeatsNotKnown {
             mob: mob.to_string(),
             member: member.to_string(),
@@ -4341,12 +4385,14 @@ impl WorkOrderExchange {
         let begins = begin_numbers(&mobs, &reads);
         let mut members = Vec::with_capacity(named.len());
         for (mob, member) in named {
-            let now = seat_read_for_an_apply(seats, &mob, &member).await?;
+            let side = DeclaredSide::Acceptor;
+            let now = seat_read_for_an_apply(seats, side, &mob, &member).await?;
             members.push((mob, member, now));
         }
         let mut offerers = Vec::with_capacity(offering.len());
         for (mob, member) in offering {
-            let now = seat_read_for_an_apply(seats, &mob, &member).await?;
+            let side = DeclaredSide::Offerer;
+            let now = seat_read_for_an_apply(seats, side, &mob, &member).await?;
             offerers.push((mob, member, now));
         }
         // Under a row that admits every member of its offering mob: the

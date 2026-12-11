@@ -59,10 +59,10 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::unified_runtime::work_order_exchange_host::WorkOrderHost;
 use crate::work_order_exchange::{
-    AppliedExchangeDeclaration, AppliedExchangePair, DeclaredMember, ExchangeApplyError,
-    ExchangeApplyOutcome, ExchangeApplyRefusal, ExchangeDeclaration, ExchangeOfferers,
-    ExchangeRoute, ExchangeView, LaunchDeclaration, MemberSeat, MemberStanding, PairState,
-    SeatLookup, SeatNow,
+    AppliedExchangeDeclaration, AppliedExchangePair, DeclaredMember, DeclaredSide,
+    ExchangeApplyError, ExchangeApplyOutcome, ExchangeApplyRefusal, ExchangeDeclaration,
+    ExchangeOfferers, ExchangeRoute, ExchangeView, LaunchDeclaration, MemberSeat, MemberStanding,
+    PairState, SeatLookup, SeatNow, WorkOrderExchange, declared_seat_now,
 };
 
 /// The read of the applied declaration.
@@ -375,7 +375,7 @@ fn standing_as_read(
 /// the next apply or the next load of the member's mob. The read says
 /// "pinned" only where that seat is the seat the member's mob gives it
 /// for work orders at the read, by the read an apply makes
-/// ([`SeatLookup::seat_now`], which loads no mob). A member that was
+/// ([`declared_seat_now`], which loads no mob). A member that was
 /// retired or placed again since the apply, or whose mob is not loaded,
 /// reads not pinned, with the reason its seat gives now. A member its mob
 /// could not answer for at the read reads not known, marked or not: that
@@ -383,14 +383,16 @@ fn standing_as_read(
 /// the mark stays as the apply left it, and it admits no offer for another
 /// seat.
 ///
-/// `caller` is the access view the read's caller came with, where it came
-/// with one ([`seat_as_read`]).
+/// `side` is the side of a row that names the member, and `caller` is the
+/// access view the read's caller came with, where it came with one
+/// ([`seat_as_read`]).
 async fn member_json(
     member: &DeclaredMember,
+    side: DeclaredSide,
     seats: &dyn SeatLookup,
     caller: Option<&crate::access::AccessView>,
 ) -> Value {
-    let now = seat_as_read(member, seats, caller).await;
+    let now = seat_as_read(member, side, seats, caller).await;
     let (standing, seat, reason) = standing_as_read(member.standing, now);
     json!({
         "mob": member.mob,
@@ -403,8 +405,11 @@ async fn member_json(
 }
 
 /// What the mob of the declared member `member` says of its seat now, as
-/// the caller whose access view is `caller` reads it. A viewer reads a
-/// member's private state only where its view shows it the member
+/// the caller whose access view is `caller` reads it. The seat is read by
+/// the side of a row that names the member (`side`), as an apply reads it
+/// ([`declared_seat_now`]): a row's acceptor by the member id its text
+/// names, a member a row lets offer by its text as written. A viewer reads
+/// a member's private state only where its view shows it the member
 /// ([`super::work_order_methods::shown_the_member`], asked of the caller's
 /// view of the member's mob): every other viewer reads of a member that is
 /// private to a person what it reads of a name no member holds. It reads
@@ -412,10 +417,11 @@ async fn member_json(
 /// to a person: such a member may be one.
 async fn seat_as_read(
     member: &DeclaredMember,
+    side: DeclaredSide,
     seats: &dyn SeatLookup,
     caller: Option<&crate::access::AccessView>,
 ) -> SeatNow {
-    let now = seats.seat_now(&member.mob, &member.member).await;
+    let now = declared_seat_now(seats, side, &member.mob, &member.member).await;
     if !matches!(now, SeatNow::PrivateToAPerson | SeatNow::NotKnown) {
         return now;
     }
@@ -427,16 +433,42 @@ async fn seat_as_read(
     }
 }
 
+/// The declared members `members` for the host's read, each named by the
+/// side `side` of its rows.
 async fn members_json(
     members: &[DeclaredMember],
+    side: DeclaredSide,
     seats: &dyn SeatLookup,
     caller: Option<&crate::access::AccessView>,
 ) -> Value {
     let mut rows = Vec::with_capacity(members.len());
     for member in members {
-        rows.push(member_json(member, seats, caller).await);
+        rows.push(member_json(member, side, seats, caller).await);
     }
     Value::Array(rows)
+}
+
+/// The two lists of declared members in an answer of the exchange doors:
+/// `members`, the members rows name as their acceptors, and `offerers`,
+/// the members rows let offer. Each list reads its members' seats by its
+/// own side of a row ([`seat_as_read`]): this is the one place that says
+/// which side a list is of.
+async fn with_the_declared_members(
+    object: &mut Map<String, Value>,
+    exchange: &WorkOrderExchange,
+    seats: &dyn SeatLookup,
+    caller: Option<&crate::access::AccessView>,
+) {
+    let members = exchange.declared_members();
+    object.insert(
+        "members".to_string(),
+        members_json(&members, DeclaredSide::Acceptor, seats, caller).await,
+    );
+    let offerers = exchange.declared_offerers();
+    object.insert(
+        "offerers".to_string(),
+        members_json(&offerers, DeclaredSide::Offerer, seats, caller).await,
+    );
 }
 
 /// Handle one of the exchange doors on the host's part `host` for the
@@ -480,14 +512,7 @@ pub(crate) async fn handle_exchange_method_for(
             let seats = host.seats();
             let mut object = view_json(&exchange.view().await);
             with_what_is_not_carried(&mut object, host, caller);
-            object.insert(
-                "members".to_string(),
-                members_json(&exchange.declared_members(), seats.as_ref(), caller).await,
-            );
-            object.insert(
-                "offerers".to_string(),
-                members_json(&exchange.declared_offerers(), seats.as_ref(), caller).await,
-            );
+            with_the_declared_members(&mut object, &exchange, seats.as_ref(), caller).await;
             Ok(Value::Object(object))
         }
         EXCHANGES_APPLY_METHOD => {
@@ -553,14 +578,7 @@ pub(crate) async fn handle_exchange_method_for(
                     ExchangeApplyOutcome::Unchanged => "unchanged",
                 }),
             );
-            object.insert(
-                "members".to_string(),
-                members_json(&exchange.declared_members(), seats.as_ref(), caller).await,
-            );
-            object.insert(
-                "offerers".to_string(),
-                members_json(&exchange.declared_offerers(), seats.as_ref(), caller).await,
-            );
+            with_the_declared_members(&mut object, &exchange, seats.as_ref(), caller).await;
             Ok(Value::Object(object))
         }
         _ => Err(method_not_found()),

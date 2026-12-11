@@ -2506,14 +2506,23 @@ async fn test_session_labels_of_a_stored_document_are_answered_when_the_create_n
 }
 
 /// Labels a create names win over the labels of the stored document it
-/// builds from.
+/// builds from: they are the session's whole set, so a label the document
+/// held and the create does not name is gone, from the entry the build is
+/// handed and from the session's read.
 #[tokio::test]
 async fn test_session_labels_a_create_names_win_over_a_stored_documents() {
-    let service = make_service(MockAgentBuilder::new());
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = Arc::new(EphemeralSessionService::new(
+        EntryRecordingBuilder {
+            inner: MockAgentBuilder::new(),
+            builds: Arc::clone(&builds),
+        },
+        10,
+    ));
     let mut stored = Session::new();
     stored.set_metadata(
         meerkat_session::SESSION_LABELS_KEY,
-        json!({"env": "staging"}),
+        json!({"env": "staging", "team": "infra"}),
     );
     let id = stored.id().clone();
     let mut named = std::collections::BTreeMap::new();
@@ -2531,8 +2540,18 @@ async fn test_session_labels_a_create_names_win_over_a_stored_documents() {
         .await
         .unwrap();
 
+    assert_eq!(
+        builds.lock().unwrap().as_slice(),
+        [Some(
+            json!({(meerkat_session::SESSION_LABELS_KEY): {"env": "prod"}})
+        )],
+        "the build is handed the labels the create names and no label of the stored document"
+    );
     let view = service.read(&id).await.unwrap();
-    assert_eq!(view.state.labels, named);
+    assert_eq!(
+        view.state.labels, named,
+        "the read answers the labels the create names and no label of the stored document"
+    );
 }
 
 /// A build may carry an entry of its own under the labels key. The labels a

@@ -6306,6 +6306,59 @@ comms = true
         Ok(())
     }
 
+    /// `meta/identity/resolved_tools` of a registered identity whose Core
+    /// facts cannot be read is refused with the status read's own typed,
+    /// retryable error. Its roster member is live, so the member plane
+    /// would have answered the member's live tools in the identity's place;
+    /// the failed read must never stand for "not an identity". The
+    /// Console's read decides in the same function
+    /// (`registered_identity_status`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tools_read_refuses_typed_when_a_registered_identitys_status_cannot_be_read()
+    -> Result<(), String> {
+        let (runtime, identity_rt, bridge, _runtime_id) =
+            registered_identity_beside_its_roster_member(
+                "resolved-tools-status-unreadable-test",
+                "tools-desk",
+                crate::identity_first::AgentAddressability::InternalOnly,
+            )
+            .await?;
+        // Every read of Core's member history from here on fails.
+        bridge.fail_history_reads(0, u64::MAX);
+
+        let response = handle_identity_resolved_tools(
+            &default_mob(&runtime).await,
+            Some(&identity_rt),
+            serde_json::json!(1),
+            &serde_json::json!({ "identity": "tools-desk" }),
+        )
+        .await;
+
+        assert!(
+            response.result.is_none(),
+            "the member plane may not answer in the identity's place: {response:?}"
+        );
+        let error = response
+            .error
+            .ok_or("a tools read whose identity status cannot be read must be refused")?;
+        assert_eq!(
+            error.code,
+            crate::rpc::IDENTITY_HISTORY_UNAVAILABLE_CODE,
+            "the typed, retryable history refusal: {error:?}"
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({
+                "kind": "identity_history_unavailable",
+                "identity": "tools-desk",
+                "retryable": true,
+            }))
+        );
+
+        let _ = runtime.mob_handle().stop().await;
+        Ok(())
+    }
+
     /// The stdio guards on a generated runtime id fail closed on a read
     /// fault. When the binding the id is compared with cannot be read, a
     /// member method (`meta/send_message`), a flow run's role targets and the

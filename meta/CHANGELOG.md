@@ -779,6 +779,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its pause, unless the session has ended, which ends the wake as before. A
   waiter is woken as before, whoever it is.
 
+- A shutdown that skips the mob's terminal teardown now says so, and says
+  only what it saw. When the mob's stop does not complete,
+  `UnifiedRuntime::shutdown` logs one warning. It says how the stop routine
+  ended: the mob did not answer within the bound, flow runs were left
+  unsettled at the bound, the Stop was still refused at the bound, or the
+  routine ended with an error. It also gives the kind of the error, the state
+  transition the mob refused where there is one, what the routine was waiting
+  on when its bound ran out, the bound and the elapsed time, the mob's
+  lifecycle as its handles read it at that moment, and whether the mob's
+  actor had stopped with a failure on record. It says that the terminal
+  teardown is skipped, and with it the stand-down of child mobs where the
+  runtime owns a child root. The line holds kinds, ids and counts, and none
+  of the error's text. Before, the runtime logged nothing on this path.
+  The text of `MobRuntimeError::MobStopFlowRunsUnsettled` no longer speaks of
+  unsettled flow runs when no run was being settled and no refusal was
+  recorded: it says the mob did not answer in time. A Stop that was refused
+  before the bound ran out at the listing of the flow runs is now recorded as
+  the error's `last_refusal`, so that error names the refusal where it said
+  that none was recorded. A caller sees the changed text in two places: the
+  error's `Display`, and the `error` string of an in-flight drain report
+  whose outcome is `stop_failed`, which is that same text. The report's
+  fields and outcome values are unchanged. The gateways' warning for a
+  shutdown whose cleanup is not attested also names the terminal teardown's
+  outcome. The HTTP gateway (`meta_gateway`) no longer logs "shutdown
+  complete" when its runtime's report is absent or does not attest complete
+  cleanup: it logs a warning that names the phases that did not complete, or
+  says that there was no report. Where the only thing left is durable child
+  mobs held until the process exits, it says that. Its exit status is
+  unchanged. The choice of that line is new public Rust API:
+  `GatewayRuntimeShutdown::closing()` returns the non-exhaustive enum
+  `gateway_composition::GatewayRuntimeClosing`. Nothing else changes: the
+  same skip, the same error kinds and the same wire shape.
+
 - A host tool call carries its dedupe key. Meerkat makes a dedupe key for
   every tool call of a run's tool round (the run, the round, the call's id,
   and a digest of the tool's name and the call's arguments) and hands it to

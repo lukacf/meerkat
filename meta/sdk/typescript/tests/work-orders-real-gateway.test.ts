@@ -75,7 +75,9 @@
  * must equal. The tenth needs a gateway that reads a declared name as it
  * reads a name in an offer: a gateway that reads the declared name as a
  * member id never finds the member seated, and the member takes offers that
- * no apply admitted.
+ * no apply admitted. The twelfth and thirteenth rows are the same pair for a
+ * member of a mob the gateway hosts beside its launch mob (the host creates
+ * it with `mobs.create`), every call made through that mob's handle.
  *
  * Which gateway. The TypeScript SDK's rows read META_RPC_GATEWAY_BIN (the
  * Python SDK's rows read META_GATEWAY_BIN; neither SDK reads the other's
@@ -718,9 +720,9 @@ const A_DECLARED_MEMBER_IS_HELD: Json = {
  * same declaration is applied a second time. Each reading is taken whatever
  * the one before it was, so a run that differs shows every cell.
  *
- * The member's row is looked up under the text the host declared it by. An
- * offer names the member by its member id and by its name, from the host's
- * door.
+ * The member's row is looked up under the text the host declared it by, in
+ * the mob `mobId`, whose handle `handle` is. An offer names the member by
+ * its member id and by its name, from the host's door of that mob.
  */
 async function whatADeclaredMemberReadsAndAnswers(
   handle: MobHandle,
@@ -730,7 +732,7 @@ async function whatADeclaredMemberReadsAndAnswers(
   const text = declarationNaming(mobId, declaredAs);
   const readings: Json = {};
   const rowOf = (exchange: WorkOrderExchange) =>
-    exchange.members.find((one) => one.member === declaredAs);
+    exchange.members.find((one) => one.member === declaredAs && one.mob === mobId);
   const offer = async (
     when: string,
     spelling: string,
@@ -786,6 +788,16 @@ async function whatADeclaredMemberReadsAndAnswers(
   }
   readings["orders under the member's key after the apply"] = underTheKey;
   return readings;
+}
+
+/**
+ * The handle of a mob the gateway hosts beside its launch mob: the host
+ * creates it with the SDK's `mobs.create`.
+ */
+async function aHostedMob(runtime: MetaRuntime, mobId: string): Promise<MobHandle> {
+  const created = await runtime.mobs.create(mobToml(mobId));
+  assert.deepEqual([created.mobId, created.default], [mobId, false], JSON.stringify(created));
+  return runtime.mob(mobId);
 }
 
 describe("the work order calls against a real gateway", { skip }, () => {
@@ -1836,6 +1848,30 @@ describe("the work order calls against a real gateway", { skip }, () => {
     const mobId = "work-orders-by-id-typescript";
     await withAGateway(mobId, async (handle) => {
       const readings = await whatADeclaredMemberReadsAndAnswers(handle, mobId, NAMED_ID);
+      assert.deepEqual(readings, A_DECLARED_MEMBER_IS_HELD, JSON.stringify(readings));
+    });
+  });
+
+  it("a declaration by a member's name holds a member of a hosted mob", async () => {
+    // The same life for a member of a mob the gateway hosts beside its
+    // launch mob, the declaration written with the member's name: the
+    // readings are those of the launch mob's member. Every call is made
+    // through the hosted mob's handle.
+    const hostedMob = "work-orders-by-name-hosted-typescript";
+    await withAGateway("work-orders-by-name-launch-typescript", async (_launch, _fake, runtime) => {
+      const hosted = await aHostedMob(runtime, hostedMob);
+      const readings = await whatADeclaredMemberReadsAndAnswers(hosted, hostedMob, NAMED);
+      assert.deepEqual(readings, A_DECLARED_MEMBER_IS_HELD, JSON.stringify(readings));
+    });
+  });
+
+  it("a declaration by the member id holds a member of a hosted mob", async () => {
+    // The hosted mob's member with the declaration written with the member
+    // id: the readings a declaration by the name must equal there.
+    const hostedMob = "work-orders-by-id-hosted-typescript";
+    await withAGateway("work-orders-by-id-launch-typescript", async (_launch, _fake, runtime) => {
+      const hosted = await aHostedMob(runtime, hostedMob);
+      const readings = await whatADeclaredMemberReadsAndAnswers(hosted, hostedMob, NAMED_ID);
       assert.deepEqual(readings, A_DECLARED_MEMBER_IS_HELD, JSON.stringify(readings));
     });
   });

@@ -72,7 +72,10 @@ declaration with a name that is no member id; the eleventh writes it with
 the member id, and its readings are the ones the tenth must equal. The tenth
 needs a gateway that reads a declared name as it reads a name in an offer: a
 gateway that reads the declared name as a member id never finds the member
-seated, and the member takes offers that no apply admitted.
+seated, and the member takes offers that no apply admitted. The twelfth and
+thirteenth rows are the same pair for a member of a mob the gateway hosts
+beside its launch mob (the host creates it with ``mobs.create``), every call
+made through that mob's handle.
 
 Which gateway. The Python SDK's rows read ``META_GATEWAY_BIN`` (the
 TypeScript SDK's rows read ``META_RPC_GATEWAY_BIN``; neither SDK reads the
@@ -1552,9 +1555,9 @@ async def _what_a_declared_member_reads_and_answers(
     the same declaration is applied a second time. Each reading is taken
     whatever the one before it was, so a run that differs shows every cell.
 
-    The member's row is looked up under the text the host declared it by. An
-    offer names the member by its member id and by its name, from the host's
-    door."""
+    The member's row is looked up under the text the host declared it by, in
+    the mob ``mob_id``, whose handle ``handle`` is. An offer names the member
+    by its member id and by its name, from the host's door of that mob."""
     text = _declaration_naming(mob_id, declared_as)
     readings: dict[str, Any] = {}
 
@@ -1573,7 +1576,7 @@ async def _what_a_declared_member_reads_and_answers(
 
     # The first apply: the member is not seated yet.
     declared = await handle.workgraph_exchanges_apply(text)
-    row = declared.member(declared_as)
+    row = declared.member(declared_as, mob=mob_id)
     readings["apply 1"] = [
         declared.outcome,
         getattr(row, "pinned", None),
@@ -1582,7 +1585,7 @@ async def _what_a_declared_member_reads_and_answers(
 
     # The host seats the member under its name; no apply has reached the seat.
     await handle.ensure_member(_NAMED, "worker")
-    row = (await handle.workgraph_exchanges_get()).member(declared_as)
+    row = (await handle.workgraph_exchanges_get()).member(declared_as, mob=mob_id)
     readings["read after the seat"] = [getattr(row, "pinned", None), getattr(row, "reason", None)]
     await offer("before", _NAMED_ID, "by member id")
     await offer("before", _NAMED, "by name")
@@ -1592,7 +1595,7 @@ async def _what_a_declared_member_reads_and_answers(
 
     # The same declaration again is an apply to the seat the member has now.
     again = await handle.workgraph_exchanges_apply(text)
-    row = again.member(declared_as)
+    row = again.member(declared_as, mob=mob_id)
     readings["apply 2"] = [
         again.outcome,
         getattr(row, "pinned", None),
@@ -1645,4 +1648,40 @@ async def test_a_declaration_by_the_member_id_holds_the_member_until_an_apply_re
         readings = await _what_a_declared_member_reads_and_answers(
             runtime.mob_handle(), mob_id, _NAMED_ID
         )
+    assert readings == _A_DECLARED_MEMBER_IS_HELD, readings
+
+
+async def _a_hosted_mob(runtime, mob_id: str):
+    """The handle of a mob the gateway hosts beside its launch mob: the host
+    creates it with the SDK's ``mobs.create``."""
+    created = await runtime.mobs.create(_mob_toml(mob_id))
+    assert (created.mob_id, created.default) == (mob_id, False), created
+    return runtime.mob(mob_id)
+
+
+async def test_a_declaration_by_a_members_name_holds_a_member_of_a_hosted_mob(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """The same life for a member of a mob the gateway hosts beside its
+    launch mob, the declaration written with the member's name: the readings
+    are those of the launch mob's member. Every call is made through the
+    hosted mob's handle."""
+    _the_gateway_is_an_executable_file()
+    launch_mob, hosted_mob = "work-orders-by-name-launch-python", "work-orders-by-name-hosted-python"
+    async with _gateway(tmp_path, launch_mob, _OfferingModel, keyless_gateway_transport) as (runtime, _fake):
+        hosted = await _a_hosted_mob(runtime, hosted_mob)
+        readings = await _what_a_declared_member_reads_and_answers(hosted, hosted_mob, _NAMED)
+    assert readings == _A_DECLARED_MEMBER_IS_HELD, readings
+
+
+async def test_a_declaration_by_the_member_id_holds_a_member_of_a_hosted_mob(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """The hosted mob's member with the declaration written with the member
+    id: the readings a declaration by the name must equal there."""
+    _the_gateway_is_an_executable_file()
+    launch_mob, hosted_mob = "work-orders-by-id-launch-python", "work-orders-by-id-hosted-python"
+    async with _gateway(tmp_path, launch_mob, _OfferingModel, keyless_gateway_transport) as (runtime, _fake):
+        hosted = await _a_hosted_mob(runtime, hosted_mob)
+        readings = await _what_a_declared_member_reads_and_answers(hosted, hosted_mob, _NAMED_ID)
     assert readings == _A_DECLARED_MEMBER_IS_HELD, readings

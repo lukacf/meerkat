@@ -50,6 +50,7 @@ from meerkat_meta.types import (
     ReconcileResult,
     RichMemberSnapshot,
     RediscoverReport,
+    RetryingMember,
     RoutingResolution,
     RuntimeRouteResult,
     SendMessageResult,
@@ -78,6 +79,48 @@ class TestStatusResult:
         assert r.contract_version == "1.0"
         assert r.running is True
         assert r.loaded_modules == ["a", "b"]
+
+    def test_carries_the_members_whose_wake_is_being_retried(self):
+        r = StatusResult.from_dict(
+            {
+                "contract_version": "0.9.23",
+                "running": True,
+                "loaded_modules": [],
+                "retrying_members": [
+                    {"member_id": "team:a", "kind": "resume_gate_unavailable"},
+                    {"member_id": "team:b", "kind": "a_kind_of_a_later_gateway"},
+                ],
+            }
+        )
+        assert r.retrying_members == [
+            RetryingMember(member_id="team:a", kind="resume_gate_unavailable"),
+            RetryingMember(member_id="team:b", kind="a_kind_of_a_later_gateway"),
+        ]
+
+    def test_names_no_retrying_members_where_the_gateway_names_none(self):
+        base = {"contract_version": "0.9.22", "running": True}
+        assert StatusResult.from_dict(base).retrying_members == []
+        assert StatusResult.from_dict(base).retrying_members_error is None
+        assert (
+            StatusResult.from_dict({**base, "retrying_members": "team:a"}).retrying_members
+            == []
+        )
+
+    def test_a_list_the_gateway_could_not_read_is_unknown_and_not_empty(self):
+        base = {"contract_version": "0.9.23", "running": True}
+        unknown = StatusResult.from_dict(
+            {**base, "retrying_members_error": "the entries were not listed"}
+        )
+        assert unknown.retrying_members == []
+        assert unknown.retrying_members_error == "the entries were not listed"
+        # A status that says the list is unknown is not the status that names
+        # none.
+        assert unknown != StatusResult.from_dict(base)
+        # A value that is no text is not an error text.
+        assert (
+            StatusResult.from_dict({**base, "retrying_members_error": 7}).retrying_members_error
+            is None
+        )
 
 
 class TestCapabilitiesResult:

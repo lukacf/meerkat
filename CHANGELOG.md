@@ -332,6 +332,27 @@ them.
   (`#[non_exhaustive]`). The existing functions and `OAuthError` are
   unchanged.
 
+- A mob says which of its members' wakes ended retryable and have not come
+  up since. `IdentityEntryView` (`MobHandle::identity_entry`,
+  `MobHandle::identity_entries`) gains `wake_retrying`, an
+  `Option<MemberWakeRetryableKind>`: the kind of the retryable end of the
+  member's last wake (`ResumeGateUnavailable`, `HostingClaimHeld`,
+  `WakeTimedOut`, `BuildPreparationRefused`; no wake ends
+  `HostingClaimHeld` today, the kind is in the mob machine's vocabulary
+  and no step sends it), `None` once a wake of the
+  member ends live, the member is recorded broken or its seat ends. Such a
+  member was readable only as dormant, with the cause in a log line. The
+  kind is MobMachine's: one state field, `member_wake_retrying`, written
+  where a wake is resolved retryable and cleared where the member becomes
+  live, where its materialization ends and where a new incarnation is
+  seated, with no new input, signal, effect or transition and no guard
+  that reads it. It is kept in the process only: a mob built again starts
+  with none. For Rust hosts: `IdentityEntryView` is `#[non_exhaustive]` and
+  now has eight fields, and `MemberWakeRetryableKind` is a new public
+  `#[non_exhaustive]` enum of `meerkat-mob` (serialized in snake case). No
+  REST, JSON-RPC or MCP answer of Core carries an identity entry, so none
+  changes; Meerkat Meta shows the list (see its changelog).
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.

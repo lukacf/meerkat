@@ -539,6 +539,7 @@ from .types import (
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
+    RetryingMember,
     MemberProgressSnapshot,
     RichMemberSnapshot,
     RoutingResolution,
@@ -917,6 +918,7 @@ __all__ = [
     "TurnWaitTimeoutError",
     # Typed return models
     "StatusResult",
+    "RetryingMember",
     "CapabilitiesResult",
     "LIVE_EXECUTION_IDENTITY_V1",
     "LIVE_EXECUTION_FUNCTION_BRIDGE_V1",

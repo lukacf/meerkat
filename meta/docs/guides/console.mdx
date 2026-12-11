@@ -840,6 +840,12 @@ The center area is a multi-panel tabbed workspace. Each panel contains a `Conver
 
 **Composer** at the bottom of each panel:
 - Textarea with `Message {agent}...` placeholder
+- The textarea is two lines tall, and one line taller for each further line
+  of the draft, up to ten lines; a longer draft scrolls inside it. A line that
+  wraps at the textarea's width counts as one that a line break starts. The
+  height follows the draft as it is typed, pasted and deleted, and is two
+  lines again once a send has emptied it. Every chat panel has this composer:
+  a docked chat, each panel of a split and a side chat.
 - Send button (↑) — also supports Enter to send, Shift+Enter for newline
 - Footer shows: target agent, member ID, profile, and status
 

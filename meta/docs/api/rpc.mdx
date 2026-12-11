@@ -10059,10 +10059,11 @@ pending record the earlier call left:
 
 `meta/respawn` and `meta/reset` do not touch the record. A record that owes
 the removal is still settled by the next `meta/compact_member` for the
-identity, by one more seat, also where the respawn or the reset already left
-the member without the threshold. In 0.9.23 nothing but that next call tries
-an owed removal: the member's next delivery does not, and a restart drops
-the record and clears only the busy refusal, not the threshold.
+identity, or by the member's next delivery that finds it without work (see
+"An owed removal at a delivery" below), by one more seat, also where the
+respawn or the reset already left the member without the threshold. A
+restart drops the record and clears only the busy refusal, not the
+threshold, and nothing tries the removal after it.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.
@@ -10221,11 +10222,85 @@ While the removal is owed the member keeps the temporary threshold: it
 compacts every third model request, and a turn on a short conversation can
 fail with "compaction is irreducible at the configured retention" (see
 [A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
-In 0.9.23 only the next `meta/compact_member` for the identity tries the
-removal again: nothing tries it at the member's next delivery, and a gateway
-restart forgets that it is owed while the threshold stays on the seat. A
-`meta/compact_member` that completes clears the threshold, and for an agent
-the host's configuration declares so does `meta/respawn`.
+The removal is tried again by the next `meta/compact_member` for the
+identity and, from 0.9.23, at the member's deliveries. A gateway restart
+forgets that it is owed while the threshold stays on the seat, and nothing
+tries it after that. A `meta/compact_member` that completes clears the
+threshold, and for an agent the host's configuration declares so does
+`meta/respawn`.
+
+**An owed removal at a delivery.** A delivery to a member whose removal is
+owed tries the removal before the delivery is admitted, and the delivery
+goes on whatever becomes of the try. Every delivery through the gateway's
+identity door is one: `meta/send`, `meta/dispatch`, a schedule's fire and a
+message typed in the Console. Only deliveries try: a wake that delivers
+nothing does not.
+
+- The removal is tried only while the member holds no work: the gateway's
+  runtime holds no accepted input for the member's session that is queued,
+  held or running, records no run as current, and holds no operation for
+  the session that has not ended, the member's own seat aside. A member
+  whose run has ended and that waits, for a job it bound a wait for or for
+  a background operation, holds work: the removal's step would end its
+  wait. A member under whose session another member is seated (a delegate,
+  a helper, a member it spawned) holds work until that member has ended. A
+  delivery that finds the member at work asks for nothing, and the removal
+  waits for a later delivery: a maintenance removal ends no run and no wait
+  that nobody chose to end. A member that keeps another member seated under
+  its session therefore keeps the threshold until the next
+  `meta/compact_member` for the identity. The runtime records a run's end
+  shortly after the run's reply, so a delivery sent the moment a reply
+  arrives can still find the member at work.
+- A delivery that fails one of the two checks every delivery is held to
+  makes no removal: the try makes them first. They are that the member
+  alias the delivery expects is the member's current one, and that the
+  registered row carries the spec digest the delivery expects. Everything
+  else that can refuse or stop a delivery comes after the try: the
+  member's wake, a governed delivery's bind, Meerkat's own admission, and
+  the delivery's later checks (a schedule's fire that its reader stops, a
+  sender from another mob that was retired meanwhile, an operator notice
+  the lane cannot carry, selected skills for an externally bound identity,
+  a Console message that expects another session). The wake, the bind, the
+  admission, the schedule's reader and the Console message's session need
+  the member the try may have replaced. A delivery refused or stopped at
+  one of those can have made the removal; the member is then left seated
+  and not awake. The two checks are made again when the delivery itself
+  takes the identity's lock: a change between the try and that moment (an
+  alias that moved) can refuse a delivery whose try was already made.
+- One delivery tries once. A governed delivery whose bind is made again
+  tries at its first bind alone.
+- The removal is the step every seat is asked through, with no threshold.
+  For an agent the host's configuration declares, the host composes the
+  seat's build first, and a build it refuses refuses the try before
+  anything changes: the member keeps its seat with the threshold, the
+  gateway logs a warning, and the next delivery tries again.
+- The delivery that makes the removal is admitted to the member's
+  successor, which is seated and not awake: the delivery wakes it and pays
+  that start, and a wake that fails refuses the delivery.
+- Only a removal that leaves the member seated throughout is made at a
+  delivery, where Meerkat seats the member's successor on its session in
+  one step. A member that step does not serve, and a member that is
+  retired with no build composed for a successor (the four kinds named
+  below), would have to be retired before its next seat is made, and a
+  seat that is then refused would refuse the delivery itself. Such a
+  member keeps the threshold until the next `meta/compact_member` for the
+  identity takes it off: the gateway logs one warning, and no later
+  delivery tries. The same holds for a member of a composition whose
+  session bridge does not say whether the member's session holds work.
+- Deliveries through the gateway to the same identity wait while a try
+  runs and find the removal settled. A `meta/compact_member` for the
+  identity that arrives during a try answers `compact_member_busy`
+  ("compaction already owns this member"); call again.
+
+A message a peer sends reaches the member without passing the gateway. It
+never tries the removal, so a member that only receives its peers' messages
+keeps the threshold until the next `meta/compact_member` for the identity.
+A run such a message starts between the try's last read of the member's
+work and Meerkat's step is ended by the step, as `meta/respawn` ends a run
+in flight. The peer that sent the message is told once, by a notice of its
+own runtime, with the typed outcome `ended_unfinished`: the member may have
+processed the message in part and will not take it up again, so whether to
+send it again is the sender's to judge.
 
 Two cases leave a member without a seat. The first is a member that was
 retired to take the threshold off and whose seat after the retire is not

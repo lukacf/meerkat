@@ -676,6 +676,14 @@ the exact merged main commit only after the release PR and push-to-main CI on
 that exact commit are green, and the candidate has been accepted as described
 below.
 
+In the repository that holds Meta beside the other products, the hook also
+runs the in-repo pin check on the bumped tree before it stages. When that check
+does not pass, or the version bump itself ends with an error, the hook stages
+nothing and ends with that status; the other products' manifests it had moved
+are named in `meta/.release-hook-moved-pins`, and the same command, run again
+for the same version after the repair, stages them and removes that file (see
+"In-repo products" in the top-level `docs/guides/cd-and-distribution.md`).
+
 When updating Meerkat dependencies, update the family's exact requirements in
 both `crates/meerkat-meta/Cargo.toml` and `crates/meta-store-conformance/Cargo.toml`,
 including applicable dev-dependencies, before running

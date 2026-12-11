@@ -40,7 +40,12 @@ import type {
   ReasoningEffortReport,
   ReasoningEffortTurnOverride,
 } from "./reasoning-effort.js";
-import type { RealtimeMessageOrigin, TurnTerminalCauseKind, Usage } from "./events.js";
+import type {
+  RealtimeMessageOrigin,
+  SkillResolutionFailureReason,
+  TurnTerminalCauseKind,
+  Usage,
+} from "./events.js";
 
 export type { ProviderTokenAccounting, TurnTerminalCauseKind, Usage } from "./events.js";
 export type {
@@ -113,6 +118,15 @@ export interface SkillKey {
 
 /** A structured skill reference. */
 export type SkillRef = SkillKey;
+
+/**
+ * A skill that a session's build asked for and left out: the skill and why.
+ * These are the two members of the `skill_resolution_failed` event.
+ */
+export interface SkillResolutionFailure {
+  readonly skillKey?: SkillKey;
+  readonly reason?: SkillResolutionFailureReason;
+}
 
 /** Inline image content accepted by input-bearing APIs. */
 export interface InlineImageBlock {
@@ -250,6 +264,12 @@ export interface RunResult {
   readonly extractionError?: ExtractionError;
   readonly schemaWarnings?: readonly SchemaWarning[];
   readonly skillDiagnostics?: SkillRuntimeDiagnostics;
+  /**
+   * The skills the session's build asked for and left out. The run went on
+   * without them. Absent when nothing was reported; a server before 0.9.23
+   * never reports on a call that does not stream.
+   */
+  readonly skillResolutionFailures?: readonly SkillResolutionFailure[];
 }
 
 export interface ExtractionError {

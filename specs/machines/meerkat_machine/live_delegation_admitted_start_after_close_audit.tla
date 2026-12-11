@@ -43,6 +43,13 @@
 \*     unbound channel leaves the operation Cancelled;
 \*   AuditNoAdmissionAfterIntakeClose: no delegation is admitted on the
 \*     channel once its delegation intake closed.
+\*   AuditAbandonedQueuedNeverStarts: an abandoned interaction cannot
+\*     authorize its queued delegation's worker, while the channel is bound
+\*     or after its close. Abandonment is distinct from closing a channel.
+\* The body also abandons an admitted, transcript-confirmed delegation before
+\* any worker is bound. The abandonment and subsequent channel close must be
+\* reachable; this covers the queued abandonment cut without weakening the
+\* existing positive goals for non-abandoned delegations after close.
 \* Goals (each required violated): after the close, the transcript reconciles
 \* confirmed; it reconciles as a conflict or missing; the worker start is
 \* authorized; the consequential effect is authorized; a start that failed
@@ -183,6 +190,23 @@ AuthorizeStart(channel, binding) ==
     \/ AuthorizeLiveDelegationWorkerStartAttached(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditTurn, AuditWorker, "ExistingMember")
     \/ AuthorizeLiveDelegationWorkerStartRunning(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditTurn, AuditWorker, "ExistingMember")
 
+\* Task 210: this predicate describes the invariant-valid queued state. The
+\* generated AbandonLiveInteraction action alone records abandonment; this
+\* audit does not copy or strengthen the generated worker-start guard.
+AuditQueuedConfirmed ==
+    /\ AuditOperation \in DOMAIN live_delegation_schedule_state_by_operation
+    /\ live_delegation_schedule_state_by_operation[AuditOperation] = "Created"
+    /\ AuditOperation \in DOMAIN live_delegation_reconciliation_by_operation
+    /\ live_delegation_reconciliation_by_operation[AuditOperation] = "Confirmed"
+    /\ AuditOperation \notin DOMAIN live_delegation_worker_identity_by_operation
+    /\ AuditOperation \notin DOMAIN live_delegation_worker_phase_by_operation
+
+AbandonQueued ==
+    /\ AuditQueuedConfirmed
+    /\ (AbandonLiveInteractionIdle(AuditChannel, AuditRuntime, 1, 1, AuditInteraction)
+        \/ AbandonLiveInteractionAttached(AuditChannel, AuditRuntime, 1, 1, AuditInteraction)
+        \/ AbandonLiveInteractionRunning(AuditChannel, AuditRuntime, 1, 1, AuditInteraction))
+
 AuthorizeConsequential(channel, binding) ==
     \/ AuthorizeLiveConsequentialEffectIdle(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditAuthority)
     \/ AuthorizeLiveConsequentialEffectAttached(channel, AuditRuntime, binding, binding, AuditInteraction, AuditOperation, AuditAuthority)
@@ -287,6 +311,7 @@ AuditBody ==
     \/ AdmitJoined /\ Mark("admitted_after_intake_close", audit.intake_closed)
     \/ TurnStart /\ UNCHANGED audit
     \/ AdmitAfterTurnStart /\ Mark("admitted_after_intake_close", audit.intake_closed)
+    \/ AbandonQueued /\ UNCHANGED audit
     \/ IntakeClose /\ Mark("intake_closed", TRUE)
     \/ Close /\ Mark("closed", TRUE)
     \/ CloseSettlement /\ UNCHANGED audit
@@ -364,7 +389,18 @@ AuditRevokedBlockedIsCancelled ==
 \* Safety: a closed delegation intake admits nothing.
 AuditNoAdmissionAfterIntakeClose == ~audit.admitted_after_intake_close
 
+\* Safety: abandonment revokes new worker-start authority. The three
+\* generated phase variants are inspected through the existing wrapper;
+\* only genuinely reachable phases are claimed by the Init/AuditNext trace.
+AuditAbandonedQueuedNeverStarts ==
+    AuditInteraction \in live_abandoned_interactions
+        => ~ENABLED AuthorizeStart(AuditChannel, 1)
+
 \* Goals (expected violated).
+\* Abandonment can occur before close and remains recorded after the
+\* channel is unbound, where non-abandoned worker starts remain legitimate.
+AuditNeverAbandonedQueuedAfterClose ==
+    ~(AuditQueuedConfirmed /\ AuditInteraction \in live_abandoned_interactions /\ AuditAfterClose)
 AuditNeverConfirmedAfterClose == ~audit.confirmed
 AuditNeverUnconfirmedAfterClose == ~audit.unconfirmed
 AuditNeverAuthorizedAfterClose == ~audit.authorized

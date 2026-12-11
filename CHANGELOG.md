@@ -827,6 +827,8 @@ them.
 
 ### Fixed
 
+- Reject live delegation worker starts for abandoned interactions.
+
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
   checked a notice's kind and its blocks' types against lists written by hand

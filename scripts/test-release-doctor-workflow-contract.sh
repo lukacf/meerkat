@@ -1685,6 +1685,40 @@ elif name == "archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-cont
         '          #then; scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n'
         + HOSTED_READ,
     )
+elif name == "archive-shape-hosted-repack-on-a-hash-line-that-is-no-comment":
+    # What writes an archive is read on every line, as a name is: this line
+    # starts with `#` and ends in a command that packs the archive again.
+    replace_once(
+        HOSTED_READ,
+        HOSTED_READ
+        + '            note="\n'
+        + '            # "; .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n',
+    )
+elif name == "archive-shape-later-step-packs-on-a-hash-line-that-is-no-comment":
+    # The same for the count of a job's packing steps.
+    replace_once(
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+        "      - name: Note the archives\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        '          note="\n'
+        '          # "; tar -czf "dist/again.tar.gz" -C dist .\n'
+        "\n"
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+    )
+elif name == "archive-shape-hosted-comment-after-the-read-names-the-pack-script":
+    # The price, as for a name: a comment after the read that names the
+    # packing script counts as a line that packs, and is reworded.
+    replace_once(
+        HOSTED_READ,
+        HOSTED_READ + "            # release-pack-archive wrote the archive this read has passed\n",
+    )
 elif name == "archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment":
     # A name is read on every line. A line that starts with `#` is not
     # always a comment, and the rule need not know when: this one ends in a
@@ -3635,6 +3669,17 @@ expect_tree_fail_named archive-shape-windows-check-reassigned-on-a-hash-line-tha
 mutate archive-shape-publisher-comment-names-github-env "${TEST_ROOT}/archive-shape-publisher-comment-names-github-env.yml"
 expect_fail_named archive-shape-publisher-comment-names-github-env "${TEST_ROOT}/archive-shape-publisher-comment-names-github-env.yml" \
   "job \`publish_critical_release_assets\` names \`GITHUB_ENV\`" archive-shape
+# The two rules that count what writes an archive read every line too: the
+# writers after a read, and a job's packing steps.
+mutate archive-shape-hosted-repack-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-hosted-repack-on-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-hosted-repack-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-hosted-repack-on-a-hash-line-that-is-no-comment.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
+mutate archive-shape-later-step-packs-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-later-step-packs-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-that-is-no-comment.yml" \
+  "job \`build_binaries\` packs release archives in 2 steps; expected exactly one" archive-shape
+mutate archive-shape-hosted-comment-after-the-read-names-the-pack-script "${TEST_ROOT}/archive-shape-hosted-comment-after-the-read-names-the-pack-script.yml"
+expect_fail_named archive-shape-hosted-comment-after-the-read-names-the-pack-script "${TEST_ROOT}/archive-shape-hosted-comment-after-the-read-names-the-pack-script.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

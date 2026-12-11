@@ -1280,6 +1280,9 @@ impl CompactOperation {
             true
         } else {
             self.floors.clear_owned(&self.identity, &self.operation_id);
+            runtime
+                .settle_compaction_floor_record(&self.floors, &self.identity)
+                .await;
             false
         }
     }
@@ -1342,6 +1345,10 @@ impl CompactOperation {
             );
         };
         let runtime = self.ctx.runtime.runtime();
+        // What a stopped process left: a compaction floor it recorded and
+        // did not take off again is owed in the registry before this call
+        // reads it.
+        runtime.owe_recorded_compaction_floors(&self.floors).await;
         // An earlier call for the identity ended with its temporary
         // threshold possibly still on the member, and was entitled to take
         // it off: that removal comes first. It is a step of its own and is
@@ -1362,6 +1369,9 @@ impl CompactOperation {
                 );
             }
             self.floors.settle_owed_removal(&self.identity);
+            runtime
+                .settle_compaction_floor_record(&self.floors, &self.identity)
+                .await;
         }
         // An entry that owes nothing belongs to a call that ended with no
         // right to rebuild the member: its maintenance turn may still run,

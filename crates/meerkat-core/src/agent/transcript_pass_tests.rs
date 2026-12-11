@@ -98,9 +98,27 @@ struct ScriptedClient {
     request_cap: AtomicU64,
     /// Whether it answers as [`DECLARED_MODEL`].
     declared: bool,
+    /// How many of its next calls fail with a provider failure the agent
+    /// retries.
+    failing_calls: AtomicUsize,
+    /// The size no request body may pass from its first failed call on, as
+    /// it declares it then; 0 to keep what it declares.
+    cap_after_a_failure: AtomicU64,
 }
 
 impl ScriptedClient {
+    /// Fail the next `calls` calls with a provider failure the agent
+    /// retries.
+    fn fail_calls(&self, calls: usize) {
+        self.failing_calls.store(calls, Ordering::SeqCst);
+    }
+
+    /// From its first failed call on, declare that no request body may pass
+    /// `bytes`.
+    fn cap_requests_after_a_failure(&self, bytes: u64) {
+        self.cap_after_a_failure.store(bytes, Ordering::SeqCst);
+    }
+
     fn call_tools(&self, rounds: usize) {
         self.tool_calls.store(rounds, Ordering::SeqCst);
     }
@@ -156,6 +174,23 @@ impl AgentLlmClient for ScriptedClient {
             .unwrap()
             .push(Seen::Request(messages.to_vec()));
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.failing_calls.load(Ordering::SeqCst) > 0 {
+            self.failing_calls.fetch_sub(1, Ordering::SeqCst);
+            match self.cap_after_a_failure.load(Ordering::SeqCst) {
+                0 => {}
+                cap => self.request_cap.store(cap, Ordering::SeqCst),
+            }
+            return Err(AgentError::llm(
+                "mock",
+                meerkat_core::error::LlmFailureReason::ProviderError(
+                    meerkat_core::error::LlmProviderError::retryable(
+                        meerkat_core::error::LlmProviderErrorKind::Unknown,
+                        serde_json::json!({ "message": "a failure the agent retries" }),
+                    ),
+                ),
+                "a failure the agent retries",
+            ));
+        }
         if self.tool_calls.load(Ordering::SeqCst) > 0 {
             self.tool_calls.fetch_sub(1, Ordering::SeqCst);
             return Ok(LlmStreamResult::new(
@@ -513,6 +548,8 @@ impl Rig {
             answer: Mutex::new("done".to_string()),
             request_cap: AtomicU64::new(0),
             declared,
+            failing_calls: AtomicUsize::new(0),
+            cap_after_a_failure: AtomicU64::new(0),
         });
         let tool = Arc::new(ProbeTool::new());
         let compactor = Arc::new(RecordingCompactor {
@@ -2120,5 +2157,112 @@ async fn the_transcript_estimates_of_a_run_serialize_each_assistant_row_once() {
         26 + 2,
         "the run's estimates serialized each of the 26 assistant rows once for the transcript, \
          and the two rows its tool rounds appended once more for a check's input projection"
+    );
+}
+
+/// One retry, at once: the policy of a rig whose client fails a call.
+fn one_quick_retry() -> meerkat_core::retry::RetryPolicy {
+    meerkat_core::retry::RetryPolicy {
+        max_retries: 1,
+        initial_delay: std::time::Duration::from_millis(1),
+        max_delay: std::time::Duration::from_millis(1),
+        multiplier: 1.0,
+        call_timeout: None,
+        stream_inactivity_timeout: None,
+    }
+}
+
+/// What a run showed, by kind.
+fn kinds(seen: &[Seen]) -> Vec<&'static str> {
+    seen.iter()
+        .map(|entry| match entry {
+            Seen::Check(_) => "check",
+            Seen::Window(_) => "window",
+            Seen::Request(_) => "request",
+        })
+        .collect()
+}
+
+/// A request that is sent again after a provider failure is classified
+/// again before it goes out. The budget of the retried request takes the
+/// kept sums as the first request's did: the retry serializes no assistant
+/// row again.
+#[tokio::test]
+async fn a_retried_request_serializes_no_assistant_row_again() {
+    let mut rig = Rig::declared_with(session_with_varied_answers(12), |builder| {
+        builder.retry_policy(one_quick_retry())
+    })
+    .await;
+    rig.client.fail_calls(1);
+    let before = assistant_row_serializations();
+    rig.agent
+        .run("next".into())
+        .await
+        .expect("the run completes after one retry");
+    let serialized = assistant_row_serializations() - before;
+
+    let requests = rig.requests();
+    assert_eq!(requests.len(), 2, "the failed call and its retry");
+    assert_eq!(
+        requests[0], requests[1],
+        "the retry sends the request again"
+    );
+    assert_eq!(assistant_rows(&requests[1]).len(), 24);
+    assert_eq!(
+        serialized, 24,
+        "the run's estimates serialized each of the 24 assistant rows once: the budget of the \
+         retried request serialized none again"
+    );
+}
+
+/// A compaction check that finds no measures of a composition projects for
+/// itself. Here it is the check a retried request is put to when it passes
+/// the size its client declares by then: the boundary's own check took the
+/// composition's measures before the first call. That check's estimate
+/// takes the kept sums too, so it serializes no assistant row again, and it
+/// reads the measures the boundary's check read.
+#[tokio::test]
+async fn a_check_that_projects_for_itself_serializes_no_assistant_row_again() {
+    let mut rig = Rig::declared_with(session_with_varied_answers(12), |builder| {
+        builder.retry_policy(one_quick_retry())
+    })
+    .await;
+    rig.client.fail_calls(1);
+    rig.client.cap_requests_after_a_failure(1);
+    let before = assistant_row_serializations();
+    let error = rig
+        .agent
+        .run("next".into())
+        .await
+        .expect_err("the retried request passes the size its client declares by then");
+    let serialized = assistant_row_serializations() - before;
+
+    let seen = rig.seen();
+    assert_eq!(
+        kinds(&seen),
+        ["check", "request", "check"],
+        "the boundary's check, the failed call, and the check the retried request is put to \
+         (the run ended on: {error})"
+    );
+    let [Seen::Check(at_the_boundary), _, Seen::Check(at_the_retry)] = seen.as_slice() else {
+        panic!("three entries of those kinds");
+    };
+    assert_eq!(
+        (
+            at_the_retry.message_count,
+            at_the_retry.estimated_history_tokens,
+            at_the_retry.estimated_request_bytes
+        ),
+        (
+            at_the_boundary.message_count,
+            at_the_boundary.estimated_history_tokens,
+            at_the_boundary.estimated_request_bytes
+        ),
+        "the check that projects for itself reads the measures the boundary's check read"
+    );
+    assert_eq!(
+        serialized, 24,
+        "the run's estimates serialized each of the 24 assistant rows once: neither the \
+         retried request's budget nor the check that projects for itself serialized one again"
     );
 }

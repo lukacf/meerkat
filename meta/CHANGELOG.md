@@ -1011,9 +1011,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `invalid state transition:` and names the mob's state
   (`Stopped -> Running` for a stopped mob), as Meerkat's `mob/bind_host`
   does. The code is unchanged (`-32602`, no data), and nothing of the bind
-  is recorded, as before: the host is not listed and no revoke is owed. The
-  method came with 0.9.22, which has this defect. Held by a row of the
-  gateway's own suite.
+  is recorded, as before: the host is not listed, no revoke is owed, and a
+  mob without an owner is given none. The method came with 0.9.22, which
+  has this defect. Held by a row of the gateway's own suite.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime

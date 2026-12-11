@@ -329,6 +329,26 @@ fn owner_bindings(gateway: &mut Gateway) -> Vec<u64> {
         .collect()
 }
 
+/// The number of owner bindings in the journal of the mob `mob_id`: the read
+/// of [`owner_bindings`], of a mob the request names.
+fn owner_bindings_of(gateway: &mut Gateway, mob_id: &str) -> usize {
+    let read = gateway.rpc(
+        JOURNAL,
+        json!({"mob_id": mob_id, "event_types": [OWNER_BOUND], "after_seq": 0}),
+    );
+    assert!(
+        read["error"].is_null(),
+        "the journal read answers: {read:#}"
+    );
+    let events = read["result"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("events: {read:#}"));
+    for event in events {
+        assert_eq!(event["kind"], json!(OWNER_BOUND), "{event:#}");
+    }
+    events.len()
+}
+
 /// Have the roster's identity seated and its member built, so that the mob
 /// holds a live member before a row acts on its hosts. The demo model
 /// builds it; no row asks it for a turn.
@@ -734,9 +754,11 @@ fn a_revoke_of_no_host_and_params_no_method_takes_are_refused() {
 /// it: invalid params, no data, and a message that names the transition and
 /// nothing of the mob's state machine, of the host's address or of the
 /// token. Nothing of the bind is recorded: the mob lists no host, so there is
-/// nothing for a revoke to clear. Once the mob is resumed the same request is
-/// taken as a bind: nothing listens at its address, so it is refused in
-/// another way, and the mob then tracks the host as `requested`. The launch
+/// nothing for a revoke to clear, and the mob, which has no owner of its
+/// placed members' operations, is given none. Once the mob is resumed the
+/// same request is taken as a bind: it gives the mob its owner, nothing
+/// listens at its address, so it is refused as a host that cannot be
+/// reached, and the mob then tracks the host as `requested`. The launch
 /// mob's hosts are untouched.
 #[test]
 fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
@@ -786,10 +808,16 @@ fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
         json!({"hosts": []}),
         "nothing of the bind is recorded, so no revoke is owed: {listed:#}"
     );
+    assert_eq!(
+        owner_bindings_of(&mut gateway, SECOND_MOB),
+        0,
+        "a mob that is not running is given no owner"
+    );
 
-    // The same request is taken as a bind once the mob runs: nothing listens
-    // at its address, so it is refused, in another way than a stopped mob
-    // refuses it, and the mob tracks the host as `requested`.
+    // The same request is taken as a bind once the mob runs: it gives the
+    // mob its owner, nothing listens at its address, so it is refused as a
+    // host that cannot be reached, and the mob tracks the host as
+    // `requested`.
     let resumed = gateway.rpc(
         "meta/mobs/lifecycle",
         json!({"mob_id": SECOND_MOB, "action": "resume"}),
@@ -800,13 +828,15 @@ fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
         "the second mob runs again: {resumed:#}"
     );
     let unreachable = gateway.rpc(BIND, bind);
-    assert!(
-        unreachable["result"].is_null() && unreachable["error"]["code"].is_i64(),
-        "a bind that reaches no host is refused: {unreachable:#}"
+    assert_eq!(
+        unreachable["error"]["code"],
+        json!(-32026),
+        "a bind that reaches no host is refused as that: {unreachable:#}"
     );
-    assert_ne!(
-        unreachable["error"]["message"], refused["error"]["message"],
-        "a running mob does not refuse the bind for its state: {unreachable:#}"
+    assert_eq!(
+        owner_bindings_of(&mut gateway, SECOND_MOB),
+        1,
+        "the running mob's first bind gave it its owner: the read sees one"
     );
     let answer = gateway.rpc(LIST, json!({"mob_id": SECOND_MOB}));
     let tracked = answer["result"]["hosts"]

@@ -10134,8 +10134,13 @@ the journal; a store without the three methods; a record that cannot be
 written; and kept records that cannot be read, or that owe a removal, when
 a call comes to its first rebuild. On the stock bridge, a threshold a
 stopped process left, with its records in a SQLite file that the next
-process opens again, and the answer's ending over each kind of store. Not
-run on a gateway: no test stops a gateway process and starts it again.
+process opens again, and the answer's ending over each kind of store. On
+the shipped `rpc_gateway` over a state directory, a gateway process that is
+killed inside a call's maintenance turn, with the threshold on the seat:
+the metadata store lists the record, the gateway started next runs that
+maintenance turn with its compaction, the member's first delivery after it
+takes the threshold off with one more seat, the turns after that run
+without a compaction, and no record is left.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.

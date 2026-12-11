@@ -1150,20 +1150,21 @@ them.
   during the turn as it did after it.
 
 - A run that is still executing one hour after it was staged no longer writes
-  an error line. In 0.9.22 any run that lasted longer than an hour, however
-  healthy, wrote `ERROR meerkat_runtime::run_progress: staged run passed its
-  execution-start bound but non-progress is unproven; leaving the run in
-  flight` once, at that hour, and nothing followed it. The bound measures
-  whether a run began, not how long it takes: the run was left in flight, as
-  it should be, and the line said that its progress was unproven where the
-  runtime had seen its turn begin. A run that began executing, or that the
-  runtime no longer holds as its session's current run, now writes the same
-  fields (`run_id`, `observed`, `staged_secs`, `bound_secs`) at DEBUG, as
-  `staged run passed its execution-start bound with its start window closed;
-  leaving the run in flight`. The error line is unchanged where the runtime
-  could not read the run's state at the bound (`observed="Unreadable"`). The
-  warning for a run whose start cannot be observed, and the teardown of a run
-  that never began, are unchanged too.
+  an error line. In every release from 0.8.23 through 0.9.22, any run that
+  lasted longer than an hour, however healthy, wrote `ERROR
+  meerkat_runtime::run_progress: staged run passed its execution-start bound
+  but non-progress is unproven; leaving the run in flight` once, at that
+  hour, and nothing followed it. The bound measures whether a run began, not
+  how long it takes: the run was left in flight, as it should be, and the
+  line said that its progress was unproven where the runtime had seen its
+  turn begin. A run that began executing, or that the runtime no longer holds
+  as its session's current run, now writes the same fields (`run_id`,
+  `observed`, `staged_secs`, `bound_secs`) at DEBUG, as `staged run passed
+  its execution-start bound with its start window closed; leaving the run in
+  flight`. The error line is unchanged where the runtime could not read the
+  run's state at the bound (`observed="Unreadable"`). The warning for a run
+  whose start cannot be observed, and the teardown of a run that never began,
+  are unchanged too.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

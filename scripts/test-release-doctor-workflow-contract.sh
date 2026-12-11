@@ -1798,6 +1798,32 @@ elif name == "archive-shape-publisher-comment-names-github-env":
         '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
         '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
     )
+elif name == "archive-shape-gh-upload-on-a-hash-line-that-is-no-comment":
+    # The rule that names a `gh release` subcommand reads every line of a
+    # step's script, as a name is read: this line starts with `#` and ends
+    # in an upload.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        '          note="\n'
+        '          # "; gh release upload "${RELEASE_TAG}" critical-release-artifacts/*.tar.gz\n'
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
+elif name == "archive-shape-publisher-comment-names-gh-release-upload":
+    # The price there too: a comment that names the command is refused with
+    # the rest, and is reworded.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        "          # the archives go up through the release action, never with gh release upload\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
 elif name == "archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command":
     # Such a line in a later step of the matrix build job writes an archive
     # after the packing step has read its own.
@@ -3773,6 +3799,15 @@ expect_fail_named archive-shape-hosted-pack-line-is-a-comment "${TEST_ROOT}/arch
 mutate_tree archive-shape-windows-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-windows-pack-line-is-a-comment"
 expect_tree_fail_named archive-shape-windows-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-windows-pack-line-is-a-comment" \
   "\`.github/actions/build-windows-cross/action.yml\` packs no archive" archive-shape
+# The rule that names a `gh release` subcommand reads every line of a step's
+# script too, in every job: a line that starts with `#` is not always a
+# comment, and a comment that names the command is refused with the rest.
+mutate archive-shape-gh-upload-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-gh-upload-on-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-gh-upload-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-gh-upload-on-a-hash-line-that-is-no-comment.yml" \
+  "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
+mutate archive-shape-publisher-comment-names-gh-release-upload "${TEST_ROOT}/archive-shape-publisher-comment-names-gh-release-upload.yml"
+expect_fail_named archive-shape-publisher-comment-names-gh-release-upload "${TEST_ROOT}/archive-shape-publisher-comment-names-gh-release-upload.yml" \
+  "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

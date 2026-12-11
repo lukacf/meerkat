@@ -636,6 +636,43 @@ describe("Mob console wrappers (phase 7)", () => {
   });
 });
 
+describe("reconcile on a mob that does not run", () => {
+  it("mobReconcile rejects with the server's refusal and returns no report", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      throw new MeerkatError(
+        "-32602",
+        "invalid state transition: Stopped -> Running",
+      );
+    };
+    const refused = await client
+      .mobReconcile(
+        "mob-1",
+        [{ profile: "worker", agent_identity: "worker-1" }],
+        { retire_stale: true },
+      )
+      .then(
+        () => assert.fail("mob/reconcile answered a report on a stopped mob"),
+        (error) => error,
+      );
+    assert.deepEqual(calls, [
+      {
+        method: "mob/reconcile",
+        params: {
+          mob_id: "mob-1",
+          desired: [{ profile: "worker", agent_identity: "worker-1" }],
+          options: { retire_stale: true },
+        },
+      },
+    ]);
+    assert.ok(refused instanceof MeerkatError);
+    assert.equal(refused.code, "-32602");
+    assert.match(refused.message, /Stopped -> Running/);
+  });
+});
+
 describe("member fork at a message boundary", () => {
   it("issues mob/fork_member with the boundary and validates the fork", async () => {
     const client = new MeerkatClient();

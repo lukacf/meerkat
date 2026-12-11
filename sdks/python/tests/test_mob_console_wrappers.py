@@ -1065,3 +1065,35 @@ async def test_member_live_control_correlates_response_to_requested_verb() -> No
             {"verb": "interrupt"},
         )
     assert exc_info.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.asyncio
+async def test_mob_reconcile_on_a_stopped_mob_raises_the_servers_refusal() -> None:
+    """A mob that does not run refuses `mob/reconcile`; the wrapper raises
+    the server's refusal and returns no report."""
+    client = MeerkatClient()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append((method, params))
+        raise MeerkatError("-32602", "invalid state transition: Stopped -> Running")
+
+    client._request = fake_request  # type: ignore[assignment]
+    with pytest.raises(MeerkatError) as exc_info:
+        await client.mob_reconcile(
+            "mob-1",
+            [{"profile": "worker", "agent_identity": "worker-1"}],
+            {"retire_stale": True},
+        )
+    assert calls == [
+        (
+            "mob/reconcile",
+            {
+                "mob_id": "mob-1",
+                "desired": [{"profile": "worker", "agent_identity": "worker-1"}],
+                "options": {"retire_stale": True},
+            },
+        )
+    ]
+    assert exc_info.value.code == "-32602"
+    assert "Stopped -> Running" in str(exc_info.value)

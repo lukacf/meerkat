@@ -105128,7 +105128,11 @@ async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_r
         )
         .await
     {
-        Err(_) => {}
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
         Ok(report) => panic!(
             "a reconcile on a stopped mob answered Ok: {}",
             reconcile_report_line(&report)
@@ -105185,7 +105189,11 @@ async fn test_reconcile_on_a_stopped_mob_does_not_report_an_earlier_retire_again
         .reconcile(vec![spec("again-a"), spec("again-b")], options)
         .await
     {
-        Err(_) => {}
+        Err(MobError::InvalidTransition {
+            from: MobState::Stopped,
+            to: MobState::Running,
+        }) => {}
+        Err(other) => panic!("a reconcile on a stopped mob was refused untyped: {other}"),
         Ok(report) => panic!(
             "a reconcile on a stopped mob answered Ok: {}",
             reconcile_report_line(&report)
@@ -105272,7 +105280,13 @@ async fn test_reconcile_on_a_stopped_mob_does_not_carry_out_an_earlier_failed_re
         Ok(report) => format!("Ok: {}", reconcile_report_line(report)),
     };
     assert!(
-        stopped.is_err() && listed.contains(&kept),
+        matches!(
+            stopped,
+            Err(MobError::InvalidTransition {
+                from: MobState::Stopped,
+                to: MobState::Running,
+            })
+        ) && listed.contains(&kept),
         "a reconcile on a stopped mob that names {kept}: {told}; roster after it: {listed:?}"
     );
 }

@@ -504,6 +504,24 @@ them.
 
 ### Changed
 
+- A reconcile of a mob that does not run is refused. `MobHandle::reconcile`
+  and `mob/reconcile` on a stopped, completed or destroyed mob answered Ok;
+  they now answer `MobError::InvalidTransition` (to `Running`), as a spawn on
+  such a mob is answered: on JSON-RPC an error with code -32602 and the
+  message `invalid state transition: Stopped -> Running` for a stopped mob,
+  raised as `MeerkatError` by the Python and TypeScript clients, and nothing
+  is spawned or retired. The Ok was not a reconcile of the list it was
+  given: the mob machine took the input in those phases without computing
+  which members to spawn and retire, so the answer reported the lists of
+  the last reconcile made while the mob ran. A member named again by the
+  new list could be retired by it, when its retire in that earlier
+  reconcile had failed, with no failure reported. A caller that reconciles
+  a stopped mob resumes it first (`mob/lifecycle` with `resume`) and then
+  reconciles; a completed or destroyed mob is not reconciled. In Meta,
+  `UnifiedRuntime::reconcile` records the desired members as its baseline
+  only once the mob has taken the reconcile, so a refused reconcile leaves
+  the last baseline as it was.
+
 - The private TLC exclusivity renderer now selects one in-domain representative
   for each payload binding proved unused by the complete generated transition
   and competing guards. Unproved domains retain full enumeration. Distinct states,

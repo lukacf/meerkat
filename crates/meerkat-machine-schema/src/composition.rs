@@ -4,6 +4,7 @@ use crate::identity::{
     ProtocolId, RouteId, SignalVariantId, StorePrimitiveId, TransactionPlanId,
     TransactionTriggerId, TransitionId,
 };
+use crate::typed::TypedRecordMetadata;
 use crate::{Expr, MachineSchema, RustTypeAtom, TypeRef, machine::MachineSchemaError};
 use indexmap::IndexSet;
 use std::collections::BTreeMap;
@@ -1431,7 +1432,22 @@ impl CompositionSchema {
         &self,
         schemas: &[&MachineSchema],
     ) -> Result<(), CompositionSchemaError> {
+        self.validate_against_with_record_metadata(schemas, &BTreeMap::new())
+    }
+
+    pub(crate) fn validate_against_with_record_metadata(
+        &self,
+        schemas: &[&MachineSchema],
+        records: &BTreeMap<&MachineId, &TypedRecordMetadata>,
+    ) -> Result<(), CompositionSchemaError> {
         self.validate()?;
+        let empty_records = TypedRecordMetadata::new();
+        let records_for = |schema: &MachineSchema| {
+            records
+                .get(&&schema.machine)
+                .copied()
+                .unwrap_or(&empty_records)
+        };
 
         let schema_names = unique_names(
             schemas.iter().map(|schema| schema.machine.as_str()),
@@ -1445,7 +1461,7 @@ impl CompositionSchema {
                 });
             }
         }
-        self.validate_named_type_bindings_across_machines(schemas)?;
+        self.validate_named_type_bindings_across_machines(schemas, records)?;
 
         for route in &self.routes {
             let from_schema = schemas
@@ -1564,7 +1580,12 @@ impl CompositionSchema {
                             });
                         }
 
-                        if !literal_matches_type(to_schema, expr, &to_field.ty) {
+                        if !literal_matches_type_with_records(
+                            to_schema,
+                            records_for(to_schema),
+                            expr,
+                            &to_field.ty,
+                        ) {
                             return Err(CompositionSchemaError::RouteLiteralTypeMismatch {
                                 route: route.name.as_str().to_owned(),
                                 to_machine: route.to.machine.as_str().to_owned(),
@@ -1942,7 +1963,12 @@ impl CompositionSchema {
                             field: field.field.as_str().to_owned(),
                         });
                     }
-                    if !literal_matches_type(machine_schema, &field.expr, &target_field.ty) {
+                    if !literal_matches_type_with_records(
+                        machine_schema,
+                        records_for(machine_schema),
+                        &field.expr,
+                        &target_field.ty,
+                    ) {
                         return Err(CompositionSchemaError::WitnessLiteralTypeMismatch {
                             witness: witness.name.to_string(),
                             machine: preload.machine.as_str().to_owned(),
@@ -2019,7 +2045,12 @@ impl CompositionSchema {
                             field: field.field.as_str().to_owned(),
                         });
                     }
-                    if !literal_matches_type(machine_schema, &field.expr, &target_field.ty) {
+                    if !literal_matches_type_with_records(
+                        machine_schema,
+                        records_for(machine_schema),
+                        &field.expr,
+                        &target_field.ty,
+                    ) {
                         return Err(CompositionSchemaError::WitnessStateLiteralTypeMismatch {
                             witness: witness.name.to_string(),
                             machine: state.machine.as_str().to_owned(),
@@ -2394,6 +2425,7 @@ impl CompositionSchema {
     fn validate_named_type_bindings_across_machines(
         &self,
         schemas: &[&MachineSchema],
+        records: &BTreeMap<&MachineId, &TypedRecordMetadata>,
     ) -> Result<(), CompositionSchemaError> {
         let referenced_schema_names = self
             .machines
@@ -2407,6 +2439,15 @@ impl CompositionSchema {
                 continue;
             }
             for binding in &schema.named_types {
+                // The opaque typed catalog has already compared the resolved
+                // record shapes, including typed/legacy collisions. Do not
+                // compare their intentionally erased legacy backing atoms.
+                if records
+                    .get(&&schema.machine)
+                    .is_some_and(|records| records.contains_key(&binding.name))
+                {
+                    continue;
+                }
                 let name = binding.name.as_str();
                 if let Some((first_machine, first_rust)) = bindings_by_name.get(name) {
                     if !first_rust.has_same_composition_domain_shape(&binding.rust) {
@@ -3620,7 +3661,37 @@ fn route_literal_expr_allowed(expr: &Expr) -> bool {
     }
 }
 
+#[cfg(test)]
 fn literal_matches_type(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bool {
+    literal_matches_type_with_records(schema, &TypedRecordMetadata::new(), expr, ty)
+}
+
+fn literal_matches_type_with_records(
+    schema: &MachineSchema,
+    records: &TypedRecordMetadata,
+    expr: &Expr,
+    ty: &TypeRef,
+) -> bool {
+    if !records.is_empty() && !typed_literal_integer_in_range(schema, expr, ty) {
+        return false;
+    }
+    if let TypeRef::Named(name) = ty
+        && let Some(record) = records.get(name)
+    {
+        let Expr::MapLiteral(entries) = expr else {
+            return record.fields.is_empty() && matches!(expr, Expr::EmptyMap);
+        };
+        return entries.len() == record.fields.len()
+            && record.fields.iter().all(|field| {
+                let mut values = entries.iter().filter_map(|(key, value)| {
+                    matches!(key, Expr::String(key) if key == field.name.as_str()).then_some(value)
+                });
+                let (Some(value), None) = (values.next(), values.next()) else {
+                    return false;
+                };
+                literal_matches_type_with_records(schema, records, value, &field.ty)
+            });
+    }
     match (expr, ty) {
         (Expr::Bool(_), TypeRef::Bool) => true,
         (Expr::Bool(_), TypeRef::Named(name)) => bool_literal_matches_named_type(schema, name),
@@ -3640,14 +3711,14 @@ fn literal_matches_type(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bo
         }
         (Expr::None, TypeRef::Option(_)) => true,
         (Expr::Some(inner), TypeRef::Option(inner_ty)) => {
-            literal_matches_type(schema, inner, inner_ty)
+            literal_matches_type_with_records(schema, records, inner, inner_ty)
         }
         (Expr::EmptySet, TypeRef::Set(_)) => true,
         (Expr::EmptyMap, TypeRef::Map(_, _)) => true,
         (Expr::MapLiteral(entries), TypeRef::Map(key_ty, value_ty)) => {
             entries.iter().all(|(key, value)| {
-                literal_matches_type(schema, key, key_ty)
-                    && literal_matches_type(schema, value, value_ty)
+                literal_matches_type_with_records(schema, records, key, key_ty)
+                    && literal_matches_type_with_records(schema, records, value, value_ty)
             })
         }
         // A structural record (a named type bound as a struct of typed
@@ -3657,12 +3728,30 @@ fn literal_matches_type(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bo
         // generated model renders it as the TLC function
         // `"field" :> value @@ ...`, which TLC reads as that record.
         (Expr::MapLiteral(entries), TypeRef::Named(name)) => {
-            record_literal_matches_named_type(schema, name, entries)
+            record_literal_matches_named_type(schema, records, name, entries)
         }
         (Expr::SeqLiteral(items), TypeRef::Seq(inner)) => items
             .iter()
-            .all(|item| literal_matches_type(schema, item, inner)),
+            .all(|item| literal_matches_type_with_records(schema, records, item, inner)),
         _ => false,
+    }
+}
+
+fn typed_literal_integer_in_range(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bool {
+    let Expr::U64(value) = expr else {
+        return true;
+    };
+    match ty {
+        TypeRef::U32 => u32::try_from(*value).is_ok(),
+        TypeRef::Named(name) => {
+            match schema.named_type_binding(name).map(|binding| &binding.rust) {
+                Some(RustTypeAtom::U8) => u8::try_from(*value).is_ok(),
+                Some(RustTypeAtom::U16) => u16::try_from(*value).is_ok(),
+                Some(RustTypeAtom::U32) => u32::try_from(*value).is_ok(),
+                _ => true,
+            }
+        }
+        _ => true,
     }
 }
 
@@ -3674,6 +3763,7 @@ fn literal_matches_type(schema: &MachineSchema, expr: &Expr, ty: &TypeRef) -> bo
 /// match.
 fn record_literal_matches_named_type(
     schema: &MachineSchema,
+    records: &TypedRecordMetadata,
     name: &NamedTypeId,
     entries: &[(Expr, Expr)],
 ) -> bool {
@@ -3694,13 +3784,23 @@ fn record_literal_matches_named_type(
             match (&field.atom, value) {
                 (crate::identity::TypePathStructFieldAtom::String, Expr::String(_)) => true,
                 (crate::identity::TypePathStructFieldAtom::Named(inner), value) => {
-                    literal_matches_type(schema, value, &TypeRef::Named(inner.clone()))
+                    literal_matches_type_with_records(
+                        schema,
+                        records,
+                        value,
+                        &TypeRef::Named(inner.clone()),
+                    )
                 }
                 (crate::identity::TypePathStructFieldAtom::OptionalNamed(_), Expr::None) => true,
                 (
                     crate::identity::TypePathStructFieldAtom::OptionalNamed(inner),
                     Expr::Some(value),
-                ) => literal_matches_type(schema, value, &TypeRef::Named(inner.clone())),
+                ) => literal_matches_type_with_records(
+                    schema,
+                    records,
+                    value,
+                    &TypeRef::Named(inner.clone()),
+                ),
                 _ => false,
             }
         })
@@ -4134,5 +4234,112 @@ mod map_literal_tests {
             crate::identity::NamedTypeId::parse("WorkOwnerKind").expect("a named type slug"),
         );
         assert!(!literal_matches_type(&schema, &key, &owner_kind));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod typed_record_literal_tests {
+    use super::{literal_matches_type, literal_matches_type_with_records};
+    use crate::identity::NamedTypeId;
+    use crate::{
+        Expr, NamedTypeBinding, TypeRef, TypedRecordBinding, TypedRecordField, TypedRecordMetadata,
+    };
+
+    fn name(value: &str) -> NamedTypeId {
+        NamedTypeId::parse(value).expect("test name")
+    }
+    fn text(value: &str) -> Expr {
+        Expr::String(value.to_owned())
+    }
+
+    #[test]
+    fn record_literals_keep_metadata_through_every_container_and_nested_record() {
+        let mut schema = crate::catalog::dsl::dsl_meerkat_machine();
+        schema.named_types.extend([
+            NamedTypeBinding::string("OuterProbe"),
+            NamedTypeBinding::string("InnerProbe"),
+        ]);
+        let optional_inner = TypeRef::Option(Box::new(TypeRef::Named(name("InnerProbe"))));
+        let entries = TypeRef::Map(
+            Box::new(TypeRef::String),
+            Box::new(TypeRef::Seq(Box::new(optional_inner))),
+        );
+        let records = TypedRecordMetadata::from([
+            (
+                name("OuterProbe"),
+                TypedRecordBinding::new(
+                    "crate::OuterProbe",
+                    vec![TypedRecordField::new("entries", entries)],
+                ),
+            ),
+            (
+                name("InnerProbe"),
+                TypedRecordBinding::new(
+                    "crate::InnerProbe",
+                    vec![TypedRecordField::new("flag", TypeRef::Bool)],
+                ),
+            ),
+        ]);
+        let literal = |flag| {
+            let inner = Expr::MapLiteral(vec![(text("flag"), flag)]);
+            let row = Expr::SeqLiteral(vec![Expr::Some(Box::new(inner))]);
+            let entries = Expr::MapLiteral(vec![(text("row"), row)]);
+            Expr::MapLiteral(vec![(text("entries"), entries)])
+        };
+        let ty = TypeRef::Named(name("OuterProbe"));
+        assert!(literal_matches_type_with_records(
+            &schema,
+            &records,
+            &literal(Expr::Bool(true)),
+            &ty
+        ));
+        assert!(!literal_matches_type_with_records(
+            &schema,
+            &records,
+            &literal(text("true")),
+            &ty
+        ));
+        assert!(!literal_matches_type(
+            &schema,
+            &literal(Expr::Bool(true)),
+            &ty
+        ));
+        assert!(literal_matches_type(&schema, &text("legacy"), &ty));
+        assert!(!literal_matches_type_with_records(
+            &schema,
+            &records,
+            &text("legacy"),
+            &ty
+        ));
+    }
+
+    #[test]
+    fn typed_record_integer_literals_fit_the_declared_width() {
+        let mut schema = crate::catalog::dsl::dsl_meerkat_machine();
+        schema
+            .named_types
+            .push(NamedTypeBinding::string("NumberProbe"));
+        let records = TypedRecordMetadata::from([(
+            name("NumberProbe"),
+            TypedRecordBinding::new(
+                "crate::NumberProbe",
+                vec![TypedRecordField::new("value", TypeRef::U32)],
+            ),
+        )]);
+        let literal = |value| Expr::MapLiteral(vec![(text("value"), Expr::U64(value))]);
+        let ty = TypeRef::Named(name("NumberProbe"));
+        assert!(literal_matches_type_with_records(
+            &schema,
+            &records,
+            &literal(u64::from(u32::MAX)),
+            &ty
+        ));
+        assert!(!literal_matches_type_with_records(
+            &schema,
+            &records,
+            &literal(u64::MAX),
+            &ty
+        ));
     }
 }

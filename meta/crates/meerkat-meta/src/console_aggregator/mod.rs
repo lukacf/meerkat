@@ -31,6 +31,9 @@ mod member_cut_tests;
 mod member_frame_access_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod member_kickoff_frame_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_lookup_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -15684,6 +15687,10 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
+        /// The gate the held lookups of a session's interaction event
+        /// injector wait at, and which lookups are held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        held_injector_lookups: Arc<std::sync::Mutex<Option<HeldInjectorLookups>>>,
     }
 
     #[derive(Clone)]
@@ -15728,6 +15735,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Says whether the lookup of one session's interaction event injector is
+    /// held.
+    type HeldInjectorLookup =
+        Arc<dyn Fn(SessionId) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+    /// The lookups of interaction event injectors a row holds, and the gate
+    /// they wait at.
+    #[derive(Clone)]
+    struct HeldInjectorLookups {
+        gate: Arc<HistoryReadGate>,
+        held: HeldInjectorLookup,
+    }
+
     impl DelayedHistorySessionService {
         pub(crate) fn new(inner: Arc<dyn MobSessionService>, delay: Duration) -> Self {
             Self {
@@ -15745,6 +15765,61 @@ pub(crate) mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refused_event_sessions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                held_injector_lookups: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        /// Hold the lookups of a session's interaction event injector that
+        /// `held` says to hold, until the returned gate is released. A mob
+        /// looks a member's injector up more than once in a spawn, before it
+        /// admits the spawn and again while it readies the seated member for
+        /// its kickoff, and it looks other members' injectors up meanwhile:
+        /// `held` is asked at each lookup, with the session whose injector
+        /// is wanted. A lookup held after the member is on the roster keeps
+        /// the spawn in flight in the mob, admitted and with its first
+        /// records in the journal, until the lookup answers. One release
+        /// lets every held lookup go on, and every later one.
+        pub(super) fn hold_event_injector_lookups_when(
+            &self,
+            held: impl Fn(SessionId) -> futures::future::BoxFuture<'static, bool>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<HistoryReadGate> {
+            let gate = HistoryReadGate::new();
+            *self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock") = Some(HeldInjectorLookups {
+                gate: gate.clone(),
+                held: Arc::new(held),
+            });
+            gate
+        }
+
+        /// Wait where the lookup of `session_id`'s event injector is held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        async fn injector_lookup_allowed(&self, session_id: &SessionId) {
+            let lookups = self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock")
+                .clone();
+            let Some(lookups) = lookups else {
+                return;
+            };
+            if (lookups.held)(session_id.clone()).await {
+                lookups.gate.entered.add_permits(1);
+                // The permit goes back: the one release opens the gate for
+                // every lookup that waits and every one that follows.
+                drop(
+                    lookups
+                        .gate
+                        .release
+                        .acquire()
+                        .await
+                        .expect("release gate open"),
+                );
             }
         }
 
@@ -16039,6 +16114,7 @@ pub(crate) mod tests {
             &self,
             session_id: &SessionId,
         ) -> Option<Arc<dyn meerkat_core::event_injector::SubscribableInjector>> {
+            self.injector_lookup_allowed(session_id).await;
             self.inner.interaction_event_injector(session_id).await
         }
     }
@@ -24274,8 +24350,9 @@ comms = true
             identity_namespace: "stress".to_string(),
             visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
         });
-        // Registration replays the (empty) event log, then backfills every
-        // member's session history; its first read now waits on the gate.
+        // Registration replays the event log, which holds the members'
+        // kickoff records and nothing else, then backfills every member's
+        // session history; its first read now waits on the gate.
         held_read.wait_until_entered().await;
 
         let console_events = runtime.console_events();
@@ -24297,7 +24374,7 @@ comms = true
         let mut observed = 0;
         while observed < LIVE_EVENT_COUNT && Instant::now() < hang_guard {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            observed = count_console_event_frames(&aggregator, "stress/agent-0").await;
+            observed = count_burst_frames(&aggregator, "stress/agent-0").await;
         }
         assert_eq!(
             observed, LIVE_EVENT_COUNT,
@@ -24321,16 +24398,17 @@ comms = true
             "the released read finishes"
         );
         assert_eq!(
-            count_console_event_frames(&aggregator, "stress/agent-0").await,
+            count_burst_frames(&aggregator, "stress/agent-0").await,
             LIVE_EVENT_COUNT
         );
         let _ = runtime.mob_handle().stop().await;
     }
 
-    async fn count_console_event_frames(
-        aggregator: &MetaConsoleAggregator,
-        identity: &str,
-    ) -> usize {
+    /// The frames of the burst the log holds under `identity`: its
+    /// `text_delta` Console events. The member's kickoff records are
+    /// Console events of the same member too (three for its spawn) and
+    /// no part of the burst, so the count is of the burst's own kind.
+    async fn count_burst_frames(aggregator: &MetaConsoleAggregator, identity: &str) -> usize {
         let mut after = None;
         let mut count = 0;
         loop {
@@ -24349,7 +24427,10 @@ comms = true
             count += page
                 .frames
                 .iter()
-                .filter(|frame| frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent)
+                .filter(|frame| {
+                    frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent
+                        && frame.kind == "text_delta"
+                })
                 .count();
             after = page.next_cursor;
             if after.is_none() {

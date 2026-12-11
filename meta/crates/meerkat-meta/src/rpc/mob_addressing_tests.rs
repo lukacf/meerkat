@@ -5435,7 +5435,11 @@ enum DeskBridge {
 
 /// What a mob's console events hold of the identity `desk`: its pending
 /// interactions, its response phase, and its events by type and by the
-/// interaction each names.
+/// interaction each names. The records of the desk's own kickoff are left
+/// out: they are events of its mob's console events too (one for each phase
+/// the mob records, a respawn's among them), written when the mob records
+/// them and not by the request a row makes, so a row that compares what a
+/// request did to a desk compares the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeskConsoleState {
     pending: Vec<String>,
@@ -5455,6 +5459,7 @@ async fn desk_console_state(
             .unwrap_or_default()
             .into_iter()
             .filter(|event| event.identity == "desk")
+            .filter(|event| event.event_type != "member_kickoff_updated")
             .map(|event| (event.event_type, event.interaction_id))
             .collect(),
     }

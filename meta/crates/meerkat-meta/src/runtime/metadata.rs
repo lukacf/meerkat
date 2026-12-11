@@ -3130,22 +3130,26 @@ mod tests {
 
     /// An identity's compaction floor record round trips per mob on the
     /// SQLite and the in-memory store. Each store says how long it keeps
-    /// the record (the SQLite store across restarts, the in-memory store
-    /// for the life of the process), a later record replaces the earlier
-    /// one, and a store opened again on the SQLite file reads the record. A
-    /// cleared record is gone, clearing an absent one is no error, and a
-    /// mob's release removes its records.
+    /// the record (the SQLite store on a file across restarts; the SQLite
+    /// store opened in memory and the in-memory store for the life of the
+    /// process), a later record replaces the earlier one, and a store
+    /// opened again on the SQLite file reads the record. A cleared record
+    /// is gone, clearing an absent one is no error, and a mob's release
+    /// removes its records.
     ///
     /// RED before the two stores kept the record: each answered that it
-    /// keeps none, and listed none.
+    /// keeps none, and listed none. RED for the SQLite store opened in
+    /// memory while it answered as the store on a file does.
     #[tokio::test]
     async fn compaction_floor_records_round_trip_per_mob() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("meta.sqlite");
         let sqlite = SqliteMetadataStore::open(&path).unwrap();
+        let sqlite_in_memory = SqliteMetadataStore::in_memory().unwrap();
         let memory = InMemoryMetadataStore::new();
-        let stores: [(&dyn PersistentMetadataStore, RecordRetention); 2] = [
+        let stores: [(&dyn PersistentMetadataStore, RecordRetention); 3] = [
             (&sqlite, RecordRetention::Durable),
+            (&sqlite_in_memory, RecordRetention::Process),
             (&memory, RecordRetention::Process),
         ];
         let earlier = floor_record("mob-a", "personal:alice", 256, "operation-1");

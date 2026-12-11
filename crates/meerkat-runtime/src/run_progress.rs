@@ -1696,6 +1696,59 @@ mod tests {
         }
     }
 
+    /// The second control: a run whose start cannot be observed keeps its
+    /// warning at the bound, with its fields, and writes neither the error
+    /// line nor the DEBUG line of a closed window.
+    #[tokio::test(start_paused = true)]
+    async fn an_unobservable_start_at_the_bound_keeps_its_warning() {
+        for observed in [
+            RunExecutionProgress::RuntimeUnbound,
+            RunExecutionProgress::ExecutionStartUnobservable,
+        ] {
+            let (lines, _anchor, _guard) = capture_lines(tracing::Level::DEBUG);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut executor = ScriptedExecutor::slow(TEST_BOUND * 2, Arc::clone(&cancelled));
+            let progress = ScriptedProgress::new(vec![observed]);
+            let run = run_id();
+
+            let result = apply_with_execution_start_bound(
+                &mut executor,
+                progress.as_ref(),
+                run.clone(),
+                staged_primitive(),
+                Instant::now(),
+                TEST_BOUND,
+            )
+            .await;
+
+            let log = lines.text();
+            assert!(
+                matches!(result, Err(CoreExecutorError::Internal(message)) if message == "scripted completion"),
+                "{}: the run returns its own outcome",
+                observed.as_str()
+            );
+            assert!(
+                !log.contains("ERROR") && !log.contains("DEBUG"),
+                "{}: an unobservable start writes its warning and no other line: {log}",
+                observed.as_str()
+            );
+            for expected in [
+                "WARN".to_string(),
+                "with its start unobservable".to_string(),
+                format!("run_id={run}"),
+                format!("observed=\"{}\"", observed.as_str()),
+                "staged_secs=900".to_string(),
+                "bound_secs=900".to_string(),
+            ] {
+                assert!(
+                    log.contains(&expected),
+                    "{}: the warning must carry `{expected}`: {log}",
+                    observed.as_str()
+                );
+            }
+        }
+    }
+
     /// The defect this classification closes: with the turn start unsignalled,
     /// `turn_phase` belongs to whatever ran last (or a fresh session's
     /// default), so reading "not ApplyingPrimitive" as `Executing` would hand

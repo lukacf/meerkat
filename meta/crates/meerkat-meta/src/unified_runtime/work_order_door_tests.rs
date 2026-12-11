@@ -11477,6 +11477,18 @@ fn body_in<'a>(source: &'a str, opening: &str, closing: &str) -> &'a str {
     after.split_once(closing).map_or(after, |(body, _)| body)
 }
 
+/// The body of the host's method `name`, where its work stands: in the
+/// helper `name_boxed` that a method written out by hand hands on to, or,
+/// under the attribute, in the `async fn` itself.
+fn method_body_in<'a>(source: &'a str, name: &str) -> &'a str {
+    let helper = format!("fn {name}_boxed");
+    if source.contains(&helper) {
+        body_in(source, &helper, "\n    }\n")
+    } else {
+        body_in(source, &format!("async fn {name}("), "\n    }\n")
+    }
+}
+
 /// Which seat an apply marks is the mob's own answer, by typed state, and
 /// it is ONE read for both kinds of row: for a member a row names (as its
 /// acceptor, or as one that may offer) and for each member under a row of
@@ -11497,12 +11509,12 @@ fn body_in<'a>(source: &'a str, opening: &str, closing: &str) -> &'a str {
 #[test]
 fn an_apply_marks_the_seat_the_mob_itself_answers_for_a_named_member_and_for_every_member() {
     let source = include_str!("work_order_exchange_host.rs");
-    let named = body_in(source, "async fn seat_now(", "\n    }\n");
+    let named = method_body_in(source, "seat_now");
     assert!(
         named.contains("active_seat("),
         "a named member's seat is the mob's own answer: {named}"
     );
-    let every = body_in(source, "async fn seats_of(", "\n    }\n");
+    let every = method_body_in(source, "seats_of");
     assert!(
         every.contains("active_seat("),
         "each member's seat under a row of every member is the same answer: {every}"

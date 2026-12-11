@@ -1480,18 +1480,50 @@ async fn attention_binding_resolves_to_session(
     });
     // A session not yet visible in the listing is mid-creation: it is
     // definitionally the newest session carrying these labels, so the
-    // attention overlay may bind to it. Otherwise the newest listed live
-    // session wins, so overlapping respawn generations resolve
-    // deterministically instead of both receiving the attention overlay.
+    // attention overlay may bind to it.
     if !summaries
         .iter()
         .any(|summary| summary.session_id == *session_id)
     {
         return Ok(true);
     }
-    Ok(summaries
-        .first()
-        .is_none_or(|summary| summary.session_id == *session_id))
+    // Otherwise the newest listed session of the member wins, so overlapping
+    // respawn generations resolve deterministically instead of both
+    // receiving the attention overlay. A listed session is the member's by
+    // what it was built as, the typed member binding its service reads for
+    // it, never by the labels that listed it: a session that only carries
+    // the labels neither receives the overlay nor takes it from the member.
+    // The listing is walked from the newest down to this session, so in the
+    // ordinary case of one session per member this session's binding is the
+    // one read.
+    for summary in &summaries {
+        let built_as = match session_service
+            .read_mob_member_binding(&summary.session_id)
+            .await
+        {
+            Ok(built_as) => built_as,
+            // Gone since the listing: no session of the member any more.
+            Err(meerkat_core::SessionError::NotFound { .. }) => None,
+            // A service that cannot say what a session was built as (one
+            // that does not answer the read included) fails the preparation:
+            // nothing here falls back to the labels.
+            Err(source) => {
+                return Err(WorkGraphAttentionTurnOverlayError::SessionRead {
+                    session_id: summary.session_id.clone(),
+                    source,
+                });
+            }
+        };
+        let is_the_members = built_as
+            .is_some_and(|built_as| built_as.mob_id == mob_id && built_as.member == agent_identity);
+        if summary.session_id == *session_id {
+            return Ok(is_the_members);
+        }
+        if is_the_members {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 fn attention_target_matches_session(
@@ -3463,7 +3495,9 @@ mod tests {
     /// Minimal SessionService fake for owner-key attention arbitration: `read`
     /// serves the configured labels for any known session and `list` applies
     /// the label filter over the configured summaries, mirroring the real
-    /// live-session listing the arbitration guard consults.
+    /// live-session listing the arbitration guard consults. Every session it
+    /// lists was built as the member its two labels name, and a listed
+    /// session whose labels name none as no member.
     struct RespawnOverlapSessionService {
         summaries: Vec<meerkat_core::service::SessionSummary>,
         labels: BTreeMap<String, String>,
@@ -3471,6 +3505,33 @@ mod tests {
 
     #[async_trait::async_trait]
     impl meerkat_core::SessionService for RespawnOverlapSessionService {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            let Some(summary) = self
+                .summaries
+                .iter()
+                .find(|summary| summary.session_id == *id)
+            else {
+                return Err(meerkat_core::service::SessionError::NotFound { id: id.clone() });
+            };
+            Ok(
+                match (
+                    summary.labels.get("mob_id"),
+                    summary.labels.get("agent_identity"),
+                ) {
+                    (Some(mob_id), Some(member)) => Some(meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: "member".to_string(),
+                        member: member.clone(),
+                    }),
+                    _ => None,
+                },
+            )
+        }
+
         async fn create_session(
             &self,
             _req: meerkat_core::service::CreateSessionRequest,
@@ -4518,6 +4579,201 @@ mod tests {
                 .dispatch_context
                 .contains_key("workgraph.attention_projection"),
             "attention overlay must carry the projection dispatch context"
+        );
+    }
+
+    /// What a fake session service answers when it is asked which mob member
+    /// a session was built as.
+    enum BuiltAs {
+        /// The sessions named here were built as no member; every other
+        /// session the service lists was built as the member its labels name.
+        NoMember(Vec<meerkat_core::SessionId>),
+        /// The service cannot say.
+        CannotSay,
+    }
+
+    /// [`RespawnOverlapSessionService`] with a stated answer to that
+    /// question. Everything else is the inner service's.
+    struct SessionsBuiltAs {
+        inner: RespawnOverlapSessionService,
+        built_as: BuiltAs,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::SessionService for SessionsBuiltAs {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            match &self.built_as {
+                BuiltAs::NoMember(sessions) if sessions.contains(id) => Ok(None),
+                BuiltAs::NoMember(_) => self.inner.read_mob_member_binding(id).await,
+                // What a service that does not answer the read says.
+                BuiltAs::CannotSay => Err(meerkat_core::service::SessionError::Unsupported(
+                    "read_mob_member_binding".to_string(),
+                )),
+            }
+        }
+
+        async fn create_session(
+            &self,
+            req: meerkat_core::service::CreateSessionRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            self.inner.create_session(req).await
+        }
+
+        async fn start_turn(
+            &self,
+            id: &meerkat_core::SessionId,
+            req: meerkat_core::StartTurnRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            self.inner.start_turn(id, req).await
+        }
+
+        async fn interrupt(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            self.inner.interrupt(id).await
+        }
+
+        async fn read(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<meerkat_core::service::SessionView, meerkat_core::service::SessionError>
+        {
+            self.inner.read(id).await
+        }
+
+        async fn list(
+            &self,
+            query: meerkat_core::service::SessionQuery,
+        ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
+        {
+            self.inner.list(query).await
+        }
+
+        async fn archive(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            self.inner.archive(id).await
+        }
+    }
+
+    /// A member's session and a later session that carries the member's two
+    /// labels, both listed by one service: the later one is `labelled`.
+    fn a_members_session_and_a_later_labelled_one(
+        built_as: impl FnOnce(&meerkat_core::SessionId) -> BuiltAs,
+    ) -> (
+        SessionsBuiltAs,
+        meerkat_core::SessionId,
+        meerkat_core::SessionId,
+    ) {
+        let labels = mob_owner_labels();
+        let members = meerkat_core::SessionId::new();
+        let labelled = meerkat_core::SessionId::new();
+        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let service = SessionsBuiltAs {
+            inner: RespawnOverlapSessionService {
+                summaries: vec![
+                    respawn_summary(members.clone(), base, &labels),
+                    respawn_summary(
+                        labelled.clone(),
+                        base + std::time::Duration::from_mins(1),
+                        &labels,
+                    ),
+                ],
+                labels,
+            },
+            built_as: built_as(&labelled),
+        };
+        (service, members, labelled)
+    }
+
+    /// A session that carries a member's two labels and was built as no
+    /// member is not the member's. The member's own session keeps the
+    /// attention overlay though the other one is the later of the two the
+    /// service lists under those labels, and the other one receives none.
+    #[tokio::test]
+    async fn a_labelled_session_built_as_no_member_is_not_counted_as_the_members() {
+        let (session_service, members, labelled) =
+            a_members_session_and_a_later_labelled_one(|labelled| {
+                BuiltAs::NoMember(vec![labelled.clone()])
+            });
+        let workgraph_service = owner_scoped_workgraph_service().await;
+
+        let mut members_request = empty_start_turn_request();
+        let _turn_end = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &members,
+            &mut members_request,
+        )
+        .await
+        .expect("prepare the member's turn");
+        assert!(
+            members_request
+                .runtime
+                .turn_tool_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay
+                    .dispatch_context
+                    .contains_key("workgraph.attention_projection")),
+            "the member's session keeps the attention overlay: a later session that carries \
+             its labels and was built as no member does not count"
+        );
+
+        let mut labelled_request = empty_start_turn_request();
+        let _turn_end = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &labelled,
+            &mut labelled_request,
+        )
+        .await
+        .expect("prepare the labelled session's turn");
+        assert!(
+            labelled_request.runtime.turn_tool_overlay.is_none(),
+            "a session built as no member receives no member's attention overlay, whatever \
+             its labels say"
+        );
+    }
+
+    /// A session service that cannot say which member a session was built as
+    /// fails the preparation of a turn its labels would bind: the labels
+    /// alone bind nothing, and the failure names the session.
+    #[tokio::test]
+    async fn a_service_that_cannot_say_what_a_session_was_built_as_fails_the_preparation() {
+        let (session_service, members, _labelled) =
+            a_members_session_and_a_later_labelled_one(|_| BuiltAs::CannotSay);
+        let workgraph_service = owner_scoped_workgraph_service().await;
+
+        let mut request = empty_start_turn_request();
+        let prepared = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &members,
+            &mut request,
+        )
+        .await;
+        match prepared {
+            Err(WorkGraphAttentionTurnPreparationError::Overlay(
+                WorkGraphAttentionTurnOverlayError::SessionRead { source, .. },
+            )) => assert!(
+                matches!(source, meerkat_core::SessionError::Unsupported(_)),
+                "the failure carries the service's own answer: {source}"
+            ),
+            Err(other) => panic!("the preparation fails as a session read: {other}"),
+            Ok(_) => panic!(
+                "the preparation went through on the labels alone: overlay {:?}",
+                request.runtime.turn_tool_overlay
+            ),
+        }
+        assert!(
+            request.runtime.turn_tool_overlay.is_none(),
+            "a failed preparation leaves the request as it was"
         );
     }
 

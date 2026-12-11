@@ -5460,6 +5460,13 @@ macro_rules! delegate_mob_session_service {
                 self.inner.read_no_action_record(id).await
             }
 
+            async fn read_mob_member_binding(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+                self.inner.read_mob_member_binding(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -7153,6 +7160,13 @@ impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -24239,6 +24253,18 @@ comms = true
             Ok(None)
         }
 
+        async fn read_mob_member_binding(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+            self.record("read_mob_member_binding");
+            Ok(Some(meerkat_core::MobMemberBinding {
+                mob_id: "probe-mob".to_string(),
+                role: "probe-role".to_string(),
+                member: "probe-member".to_string(),
+            }))
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -25737,6 +25763,37 @@ comms = true
             assert_eq!(
                 probe.calls(),
                 vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
+            );
+        }
+    }
+
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward the read of the mob member a session was built as to
+    /// the service they wrap. Without the forward the trait default answers
+    /// that the read is unavailable, and the preparation of a member's turn
+    /// under a WorkGraph attention binding would fail on a Meta-hosted
+    /// session service.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_member_binding_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_mob_member_binding(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert_eq!(
+                read.map(|binding| binding.member),
+                Some("probe-member".to_string()),
+                "{shape}: the inner service's answer comes back"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_mob_member_binding"],
                 "{shape}: the inner service is asked once"
             );
         }

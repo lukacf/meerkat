@@ -8028,6 +8028,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         <RosterPanel
           agents={agents}
           lineage={topologyLineage(topologyQueryResult)}
+          agentListConfig={experience?.console_config?.agent_list}
           selectedMemberId={selectedRosterMemberId}
           onSelect={(a) => setSelectedRosterMemberId(a.member_id)}
           onChat={(a) => openAgentChat(a)}

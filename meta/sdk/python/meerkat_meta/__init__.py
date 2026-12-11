@@ -30,6 +30,7 @@ from .runtime import (
 from .identities import (
     AGENT_SEATS,
     AGENT_TOOL_REASONS,
+    DISPLAY_GROUP_LABEL,
     IDENTITY_CHANGES,
     IDENTITY_OUTCOMES,
     INSTRUCTION_NEXT_SESSION_REASONS,
@@ -617,6 +618,7 @@ __all__ = [
     "IdentitiesHandle",
     "AGENT_SEATS",
     "AGENT_TOOL_REASONS",
+    "DISPLAY_GROUP_LABEL",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",

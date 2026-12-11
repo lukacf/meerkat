@@ -34,6 +34,11 @@ use crate::work_order_exchange::{
     WorkOrderExchange,
 };
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The host's
+/// answers and its seat lookup below name it where they write such a method
+/// out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// The host's exchange, once it was opened. Shared by the launch's
 /// [`WorkOrderHost`], which opens it, and the table of the mobs the host
 /// loads, which tells it of a load.
@@ -330,72 +335,56 @@ impl MemberOrderFacts {
     }
 }
 
-#[async_trait::async_trait]
 impl WorkOrderHostFacts for MemberOrderFacts {
-    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkMemberSeatFact {
-        match self.now() {
-            AnswersNow::Loaded(facts) => facts.member_seat(key).await,
-            // The launch read its table of loaded mobs: a mob that is not
-            // loaded seats nobody.
-            AnswersNow::NotLoaded => WorkMemberSeatFact::NoSeat,
-            // A mob that is being loaded seats its members, and it was not
-            // asked: never "no seat".
-            AnswersNow::BeingLoaded => WorkMemberSeatFact::NotKnown,
-            // Nothing was read: never "no seat".
-            AnswersNow::NotRead | AnswersNow::NotBound => WorkMemberSeatFact::NotKnown,
-            // No host stands behind a mob runtime that stands alone: no
-            // member of it has a seat a work order can stand on.
-            AnswersNow::StandsAlone => WorkMemberSeatFact::NoSeat,
-        }
+    fn member_seat<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+    ) -> BoxedSend<'async_trait, WorkMemberSeatFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_seat_boxed(key)
     }
 
-    async fn seat_end(&self, key: &WorkOwnerKey, seat: WorkMemberSeat) -> WorkSeatEndFact {
-        match self.now() {
-            AnswersNow::Loaded(facts) => facts.seat_end(key, seat).await,
-            // No record of the mob was read, which is "not known" and
-            // never "cannot tell".
-            AnswersNow::NotLoaded
-            | AnswersNow::BeingLoaded
-            | AnswersNow::NotRead
-            | AnswersNow::NotBound => WorkSeatEndFact::NotKnown,
-            // A mob runtime that stands alone has no host that keeps a
-            // record of a seat's end: it cannot tell, and that is final.
-            AnswersNow::StandsAlone => WorkSeatEndFact::CannotTell,
-        }
+    fn seat_end<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+        seat: WorkMemberSeat,
+    ) -> BoxedSend<'async_trait, WorkSeatEndFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seat_end_boxed(key, seat)
     }
 
-    async fn offer_apply(&self, key: &WorkOwnerKey) -> WorkOfferApplyFact {
-        match self.now() {
-            AnswersNow::Loaded(facts) => facts.offer_apply(key).await,
-            // The launch read its table of loaded mobs: no apply reached a
-            // seat in a load of a mob that is not loaded.
-            AnswersNow::NotLoaded => WorkOfferApplyFact::NotApplied,
-            // A load begins with no member of the mob marked, and a mark
-            // comes only from an apply made once the mob is loaded.
-            AnswersNow::BeingLoaded => WorkOfferApplyFact::NotApplied,
-            // Nothing was read: never "not applied".
-            AnswersNow::NotRead | AnswersNow::NotBound => WorkOfferApplyFact::NotKnown,
-            // No host, so no declaration and no apply.
-            AnswersNow::StandsAlone => WorkOfferApplyFact::NotApplied,
-        }
+    fn offer_apply<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+    ) -> BoxedSend<'async_trait, WorkOfferApplyFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.offer_apply_boxed(key)
     }
 
-    async fn exchange_generation(
-        &self,
-        exchange: &WorkExchangeId,
-        usage: WorkExchangeUse<'_>,
-    ) -> WorkExchangeAnswer {
-        match self.now() {
-            AnswersNow::Loaded(facts) => facts.exchange_generation(exchange, usage).await,
-            // Nothing was read of the exchange for a mob the launch has no
-            // handle of.
-            AnswersNow::NotLoaded
-            | AnswersNow::BeingLoaded
-            | AnswersNow::NotRead
-            | AnswersNow::NotBound => WorkExchangeAnswer::NotKnown,
-            // No host, so no exchange is declared.
-            AnswersNow::StandsAlone => WorkExchangeAnswer::NotDeclared,
-        }
+    fn exchange_generation<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        exchange: &'life1 WorkExchangeId,
+        usage: WorkExchangeUse<'life2>,
+    ) -> BoxedSend<'async_trait, WorkExchangeAnswer>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.exchange_generation_boxed(exchange, usage)
     }
 
     fn commit_while_current(
@@ -437,16 +426,122 @@ impl WorkOrderHostFacts for MemberOrderFacts {
     /// its part nothing was read, which is "not known". Core's default for
     /// this question is "not known" too, so answers that stand around other
     /// answers and do not hand it on say nothing: this type hands it on.
-    async fn sending_half_carried(
-        &self,
-        exchange: &WorkExchangeId,
+    fn sending_half_carried<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        exchange: &'life1 WorkExchangeId,
         _generation: u64,
-        order: &WorkOrderId,
-    ) -> WorkOrderCarried {
-        match self.slot.get() {
-            Some(host) => host.offer_as_last_passed(exchange.as_str(), order.as_str()),
-            None => WorkOrderCarried::NotKnown,
-        }
+        order: &'life2 WorkOrderId,
+    ) -> BoxedSend<'async_trait, WorkOrderCarried>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.sending_half_carried_boxed(exchange, _generation, order)
+    }
+}
+
+/// The bodies of [`MemberOrderFacts`]'s work order host methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl MemberOrderFacts {
+    fn member_seat_boxed<'a>(&'a self, key: &'a WorkOwnerKey) -> BoxedSend<'a, WorkMemberSeatFact> {
+        Box::pin(async move {
+            match self.now() {
+                AnswersNow::Loaded(facts) => facts.member_seat(key).await,
+                // The launch read its table of loaded mobs: a mob that is not
+                // loaded seats nobody.
+                AnswersNow::NotLoaded => WorkMemberSeatFact::NoSeat,
+                // A mob that is being loaded seats its members, and it was not
+                // asked: never "no seat".
+                AnswersNow::BeingLoaded => WorkMemberSeatFact::NotKnown,
+                // Nothing was read: never "no seat".
+                AnswersNow::NotRead | AnswersNow::NotBound => WorkMemberSeatFact::NotKnown,
+                // No host stands behind a mob runtime that stands alone: no
+                // member of it has a seat a work order can stand on.
+                AnswersNow::StandsAlone => WorkMemberSeatFact::NoSeat,
+            }
+        })
+    }
+
+    fn seat_end_boxed<'a>(
+        &'a self,
+        key: &'a WorkOwnerKey,
+        seat: WorkMemberSeat,
+    ) -> BoxedSend<'a, WorkSeatEndFact> {
+        Box::pin(async move {
+            match self.now() {
+                AnswersNow::Loaded(facts) => facts.seat_end(key, seat).await,
+                // No record of the mob was read, which is "not known" and
+                // never "cannot tell".
+                AnswersNow::NotLoaded
+                | AnswersNow::BeingLoaded
+                | AnswersNow::NotRead
+                | AnswersNow::NotBound => WorkSeatEndFact::NotKnown,
+                // A mob runtime that stands alone has no host that keeps a
+                // record of a seat's end: it cannot tell, and that is final.
+                AnswersNow::StandsAlone => WorkSeatEndFact::CannotTell,
+            }
+        })
+    }
+
+    fn offer_apply_boxed<'a>(&'a self, key: &'a WorkOwnerKey) -> BoxedSend<'a, WorkOfferApplyFact> {
+        Box::pin(async move {
+            match self.now() {
+                AnswersNow::Loaded(facts) => facts.offer_apply(key).await,
+                // The launch read its table of loaded mobs: no apply reached a
+                // seat in a load of a mob that is not loaded.
+                AnswersNow::NotLoaded => WorkOfferApplyFact::NotApplied,
+                // A load begins with no member of the mob marked, and a mark
+                // comes only from an apply made once the mob is loaded.
+                AnswersNow::BeingLoaded => WorkOfferApplyFact::NotApplied,
+                // Nothing was read: never "not applied".
+                AnswersNow::NotRead | AnswersNow::NotBound => WorkOfferApplyFact::NotKnown,
+                // No host, so no declaration and no apply.
+                AnswersNow::StandsAlone => WorkOfferApplyFact::NotApplied,
+            }
+        })
+    }
+
+    fn exchange_generation_boxed<'a>(
+        &'a self,
+        exchange: &'a WorkExchangeId,
+        usage: WorkExchangeUse<'a>,
+    ) -> BoxedSend<'a, WorkExchangeAnswer> {
+        Box::pin(async move {
+            match self.now() {
+                AnswersNow::Loaded(facts) => facts.exchange_generation(exchange, usage).await,
+                // Nothing was read of the exchange for a mob the launch has no
+                // handle of.
+                AnswersNow::NotLoaded
+                | AnswersNow::BeingLoaded
+                | AnswersNow::NotRead
+                | AnswersNow::NotBound => WorkExchangeAnswer::NotKnown,
+                // No host, so no exchange is declared.
+                AnswersNow::StandsAlone => WorkExchangeAnswer::NotDeclared,
+            }
+        })
+    }
+
+    fn sending_half_carried_boxed<'a>(
+        &'a self,
+        exchange: &'a WorkExchangeId,
+        _generation: u64,
+        order: &'a WorkOrderId,
+    ) -> BoxedSend<'a, WorkOrderCarried> {
+        Box::pin(async move {
+            match self.slot.get() {
+                Some(host) => host.offer_as_last_passed(exchange.as_str(), order.as_str()),
+                None => WorkOrderCarried::NotKnown,
+            }
+        })
     }
 }
 
@@ -764,71 +859,31 @@ impl RuntimeSeats {
     }
 }
 
-#[async_trait::async_trait]
 impl SeatLookup for RuntimeSeats {
-    async fn seat_now(&self, mob: &str, member: &str) -> SeatNow {
-        let Some(handle) = self.loaded(&MobId::from(mob)) else {
-            return SeatNow::MobNotLoaded;
-        };
-        // The same read as for each member under a row of every member:
-        // a member the mob still holds and seats as active no more (its
-        // retirement is under way) has no live seat.
-        let Some(seat) = active_seat(&handle, &AgentIdentity::from(member)).await else {
-            return SeatNow::NoLiveSeat;
-        };
-        // A member private to a person is no party of an exchange, as it
-        // is no target of WorkGraph work: the same read of the mob's
-        // roster says so. Where the mob could not answer for the member,
-        // that read was not made: the answer is "not known", never "no
-        // live seat".
-        match crate::workgraph_admission::member_private_to_a_person(&handle, member).await {
-            Ok(false) => SeatNow::Seated(seat),
-            Ok(true) => SeatNow::PrivateToAPerson,
-            Err(_) => SeatNow::NotKnown,
-        }
+    fn seat_now<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob: &'life1 str,
+        member: &'life2 str,
+    ) -> BoxedSend<'async_trait, SeatNow>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seat_now_boxed(mob, member)
     }
 
-    async fn seats_of(&self, mob: &str) -> Result<Vec<(String, MemberSeat)>, SeatReadFailed> {
-        let mob_id = MobId::from(mob);
-        let Some(handle) = self.loaded(&mob_id) else {
-            return Ok(Vec::new());
-        };
-        // The roster names the mob's members. Which of them holds an
-        // active seat is the mob's own answer for work orders, read from
-        // the state its machine publishes: a member whose retirement is
-        // under way has none, nor has one whose runtime is not live or
-        // that this host cannot bind, and a temporary helper the mob seats
-        // has one like any other member. The seat marked is the one that
-        // answer gives, which is the seat the member acts from.
-        let members: Vec<AgentIdentity> = handle
-            .roster()
-            .await
-            .list()
-            .map(|entry| entry.agent_identity.clone())
-            .collect();
-        let mut seated = Vec::with_capacity(members.len());
-        for member in members {
-            let Some(seat) = active_seat(&handle, &member).await else {
-                continue;
-            };
-            // A member private to a person is not among them. Where the
-            // mob could not answer for a member it seats, the read of its
-            // members was not made ([`SeatLookup::seat_now`]): it fails
-            // with that member and names none of them.
-            let private =
-                crate::workgraph_admission::member_private_to_a_person(&handle, member.as_str())
-                    .await;
-            match private {
-                Ok(false) => seated.push((member.as_str().to_string(), seat)),
-                Ok(true) => {}
-                Err(_) => {
-                    return Err(SeatReadFailed {
-                        member: member.as_str().to_string(),
-                    });
-                }
-            }
-        }
-        Ok(seated)
+    fn seats_of<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob: &'life1 str,
+    ) -> BoxedSend<'async_trait, Result<Vec<(String, MemberSeat)>, SeatReadFailed>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seats_of_boxed(mob)
     }
 
     fn while_begins_held(&self, mobs: &[String], under: &mut dyn FnMut(&[BeginRead])) {
@@ -867,6 +922,91 @@ impl SeatLookup for RuntimeSeats {
         }
         under(&reads);
         drop(held);
+    }
+}
+
+/// The bodies of [`RuntimeSeats`]'s seat lookup methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl RuntimeSeats {
+    fn seat_now_boxed<'a>(&'a self, mob: &'a str, member: &'a str) -> BoxedSend<'a, SeatNow> {
+        Box::pin(async move {
+            let Some(handle) = self.loaded(&MobId::from(mob)) else {
+                return SeatNow::MobNotLoaded;
+            };
+            // The same read as for each member under a row of every member:
+            // a member the mob still holds and seats as active no more (its
+            // retirement is under way) has no live seat.
+            let Some(seat) = active_seat(&handle, &AgentIdentity::from(member)).await else {
+                return SeatNow::NoLiveSeat;
+            };
+            // A member private to a person is no party of an exchange, as it
+            // is no target of WorkGraph work: the same read of the mob's
+            // roster says so. Where the mob could not answer for the member,
+            // that read was not made: the answer is "not known", never "no
+            // live seat".
+            match crate::workgraph_admission::member_private_to_a_person(&handle, member).await {
+                Ok(false) => SeatNow::Seated(seat),
+                Ok(true) => SeatNow::PrivateToAPerson,
+                Err(_) => SeatNow::NotKnown,
+            }
+        })
+    }
+
+    fn seats_of_boxed<'a>(
+        &'a self,
+        mob: &'a str,
+    ) -> BoxedSend<'a, Result<Vec<(String, MemberSeat)>, SeatReadFailed>> {
+        Box::pin(async move {
+            let mob_id = MobId::from(mob);
+            let Some(handle) = self.loaded(&mob_id) else {
+                return Ok(Vec::new());
+            };
+            // The roster names the mob's members. Which of them holds an
+            // active seat is the mob's own answer for work orders, read from
+            // the state its machine publishes: a member whose retirement is
+            // under way has none, nor has one whose runtime is not live or
+            // that this host cannot bind, and a temporary helper the mob seats
+            // has one like any other member. The seat marked is the one that
+            // answer gives, which is the seat the member acts from.
+            let members: Vec<AgentIdentity> = handle
+                .roster()
+                .await
+                .list()
+                .map(|entry| entry.agent_identity.clone())
+                .collect();
+            let mut seated = Vec::with_capacity(members.len());
+            for member in members {
+                let Some(seat) = active_seat(&handle, &member).await else {
+                    continue;
+                };
+                // A member private to a person is not among them. Where the
+                // mob could not answer for a member it seats, the read of its
+                // members was not made ([`SeatLookup::seat_now`]): it fails
+                // with that member and names none of them.
+                let private = crate::workgraph_admission::member_private_to_a_person(
+                    &handle,
+                    member.as_str(),
+                )
+                .await;
+                match private {
+                    Ok(false) => seated.push((member.as_str().to_string(), seat)),
+                    Ok(true) => {}
+                    Err(_) => {
+                        return Err(SeatReadFailed {
+                            member: member.as_str().to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(seated)
+        })
     }
 }
 
@@ -1636,7 +1776,6 @@ impl RuntimeOrderFacts {
     }
 }
 
-#[async_trait::async_trait]
 impl WorkOrderHostFacts for RuntimeOrderFacts {
     /// Which members of the mob can act, or be offered work, from a seat on
     /// this host is the mob's to say: this answer is the mob's own
@@ -1665,30 +1804,29 @@ impl WorkOrderHostFacts for RuntimeOrderFacts {
     /// seat the mob answered, and never "no seat". Core then answers the
     /// input `authority_not_known` and writes nothing, so the same input
     /// can be made again.
-    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkMemberSeatFact {
-        let Some(member) = self.member_of(key) else {
-            return WorkMemberSeatFact::NoSeat;
-        };
-        let seat = self.mob.work_order_host_facts().member_seat(key).await;
-        match self.may_be_a_party(&member).await {
-            Some(true) => seat,
-            Some(false) => WorkMemberSeatFact::NoSeat,
-            None => WorkMemberSeatFact::NotKnown,
-        }
+    fn member_seat<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+    ) -> BoxedSend<'async_trait, WorkMemberSeatFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_seat_boxed(key)
     }
 
-    async fn seat_end(&self, key: &WorkOwnerKey, seat: WorkMemberSeat) -> WorkSeatEndFact {
-        // A key that names no member of the mob these answers are for: a
-        // principal's key, which holds no seat, or a member key of another
-        // mob, of which this object read nothing. Core asks this of the
-        // seated party of an order in this mob's graph, and a party is
-        // seated there only on this host's `member_seat`, which answers
-        // for the members of this mob only. So this arm answers a caller
-        // that names such a key itself, and "cannot tell" ends nothing.
-        match self.member_of(key) {
-            Some(member) => self.seat_end_now(&member, seat),
-            None => WorkSeatEndFact::CannotTell,
-        }
+    fn seat_end<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+        seat: WorkMemberSeat,
+    ) -> BoxedSend<'async_trait, WorkSeatEndFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.seat_end_boxed(key, seat)
     }
 
     /// How a member of this mob stands under the host's exchange
@@ -1723,33 +1861,16 @@ impl WorkOrderHostFacts for RuntimeOrderFacts {
     /// declare stands so until an operator applies.
     /// Where the stored declaration could not be read, the answer is "not
     /// applied": that state stands until an operator acts.
-    async fn offer_apply(&self, key: &WorkOwnerKey) -> WorkOfferApplyFact {
-        // A key that names no member of this mob is no member a declaration
-        // can name here: nothing is read for it.
-        let Some(member) = self.member_of(key) else {
-            return WorkOfferApplyFact::NotApplied;
-        };
-        // An exchange that cannot be opened was not read.
-        let Ok(exchange) = self.host.exchange().await else {
-            return WorkOfferApplyFact::NotKnown;
-        };
-        // The operator's apply in this load of the mob, and nothing else:
-        // a declaration the launch carried marks no member.
-        let answer = exchange.offer_answer(self.mob.mob_id().as_str(), &member);
-        // The roster is read for every name alike, whatever an apply
-        // marked: the reads this answer makes for a member private to a
-        // person are the reads it makes for a name no member holds.
-        match self.may_be_a_party(&member).await {
-            // The mob could not answer for the member: nothing was read.
-            None => WorkOfferApplyFact::NotKnown,
-            // No apply stands for a member private to a person, whatever
-            // seat of it an apply marked: the answer is the one for a
-            // declared name no member holds.
-            Some(false) if matches!(answer, OfferAnswer::AppliedInThisLoad(_)) => {
-                WorkOfferApplyFact::NotApplied
-            }
-            Some(_) => apply_fact(answer),
-        }
+    fn offer_apply<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 WorkOwnerKey,
+    ) -> BoxedSend<'async_trait, WorkOfferApplyFact>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.offer_apply_boxed(key)
     }
 
     /// The generation at which the row `exchange` names admits THIS use of
@@ -1767,78 +1888,18 @@ impl WorkOrderHostFacts for RuntimeOrderFacts {
     /// name a request or a model gave is read. The same question is asked
     /// again, for the same asker, under the hold of the commit
     /// ([`Self::commit_while_current`]).
-    async fn exchange_generation(
-        &self,
-        exchange: &WorkExchangeId,
-        usage: WorkExchangeUse<'_>,
-    ) -> WorkExchangeAnswer {
-        let Some(asker) = self.asker(usage.local) else {
-            return WorkExchangeAnswer::NotDeclared;
-        };
-        // An exchange that cannot be opened was not read.
-        let Ok(owner) = self.host.exchange().await else {
-            return WorkExchangeAnswer::NotKnown;
-        };
-        // One reading of the exchange answers the use: no apply's mark and
-        // no swap lies between the question whether the row admits it and
-        // the question whether an apply is changing the row. A row an
-        // apply marked and has not swapped is one the host has not
-        // decided, which is "not known"; every other case is a reading:
-        // the use is not declared.
-        let used = owner.while_reading(|reading| {
-            self.generation_as(
-                exchange.as_str(),
-                &asker,
-                usage.local_side,
-                usage.counterpart.as_str(),
-                |mob, pair, usage| reading.use_of(mob, pair, usage),
-            )
-        });
-        let generation = match used {
-            RowUse::Admitted(generation) => generation,
-            RowUse::Undecided(_) => return WorkExchangeAnswer::NotKnown,
-            // The exchange's lifecycle did not answer, or it did not admit
-            // the use while an apply of this run is owed (the table the
-            // use was judged by is about to be declared or replaced):
-            // nothing was read that stands, which is "not known" and never
-            // "not declared". Core tells the caller to ask again.
-            RowUse::NotAnswered => return WorkExchangeAnswer::NotKnown,
-            RowUse::No => return WorkExchangeAnswer::NotDeclared,
-        };
-        // A member's act on a half it received stands on the seat that
-        // half's sending half was written for: the offering mob must hold
-        // the offering member at that seat now, loaded or not. Work a
-        // member offered before it was placed again or retired cannot be
-        // accepted, whatever seat holds its name now; and a question that
-        // names no order of the other side admits nothing. What could not
-        // be read is answered "not known", which decides nothing and
-        // writes nothing: the same input is admitted once the host can
-        // read it (see `holding` for the cases, and which of them do not
-        // end by themselves).
-        if let Some(member) = self.holding_member(&asker, usage.local_side) {
-            let Some(theirs) = usage.counterpart_order else {
-                return WorkExchangeAnswer::NotDeclared;
-            };
-            // The seat the sending half was written for is answered with
-            // the generation: Core hands it back to the hold of this input,
-            // so the host keeps nothing between the two.
-            return match self
-                .holding(
-                    &owner,
-                    exchange,
-                    generation,
-                    member,
-                    usage.counterpart.as_str(),
-                    theirs,
-                )
-                .await
-            {
-                Holding::Stands(seat) => WorkExchangeAnswer::DeclaredFrom(generation, seat),
-                Holding::No => WorkExchangeAnswer::NotDeclared,
-                Holding::NotKnown => WorkExchangeAnswer::NotKnown,
-            };
-        }
-        WorkExchangeAnswer::Declared(generation)
+    fn exchange_generation<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        exchange: &'life1 WorkExchangeId,
+        usage: WorkExchangeUse<'life2>,
+    ) -> BoxedSend<'async_trait, WorkExchangeAnswer>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.exchange_generation_boxed(exchange, usage)
     }
 
     /// Core's store calls this inside its write boundary, with every answer
@@ -1945,13 +2006,182 @@ impl WorkOrderHostFacts for RuntimeOrderFacts {
     /// Core's default for this question is "not known". A type that stands
     /// around these answers has to hand the question on, or every read
     /// through it says "not known" and nothing fails.
-    async fn sending_half_carried(
-        &self,
-        exchange: &WorkExchangeId,
+    fn sending_half_carried<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        exchange: &'life1 WorkExchangeId,
         _generation: u64,
-        order: &WorkOrderId,
-    ) -> WorkOrderCarried {
-        self.host
-            .offer_as_last_passed(exchange.as_str(), order.as_str())
+        order: &'life2 WorkOrderId,
+    ) -> BoxedSend<'async_trait, WorkOrderCarried>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.sending_half_carried_boxed(exchange, _generation, order)
+    }
+}
+
+/// The bodies of [`RuntimeOrderFacts`]'s work order host methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl RuntimeOrderFacts {
+    fn member_seat_boxed<'a>(&'a self, key: &'a WorkOwnerKey) -> BoxedSend<'a, WorkMemberSeatFact> {
+        Box::pin(async move {
+            let Some(member) = self.member_of(key) else {
+                return WorkMemberSeatFact::NoSeat;
+            };
+            let seat = self.mob.work_order_host_facts().member_seat(key).await;
+            match self.may_be_a_party(&member).await {
+                Some(true) => seat,
+                Some(false) => WorkMemberSeatFact::NoSeat,
+                None => WorkMemberSeatFact::NotKnown,
+            }
+        })
+    }
+
+    fn seat_end_boxed<'a>(
+        &'a self,
+        key: &'a WorkOwnerKey,
+        seat: WorkMemberSeat,
+    ) -> BoxedSend<'a, WorkSeatEndFact> {
+        Box::pin(async move {
+            // A key that names no member of the mob these answers are for: a
+            // principal's key, which holds no seat, or a member key of another
+            // mob, of which this object read nothing. Core asks this of the
+            // seated party of an order in this mob's graph, and a party is
+            // seated there only on this host's `member_seat`, which answers
+            // for the members of this mob only. So this arm answers a caller
+            // that names such a key itself, and "cannot tell" ends nothing.
+            match self.member_of(key) {
+                Some(member) => self.seat_end_now(&member, seat),
+                None => WorkSeatEndFact::CannotTell,
+            }
+        })
+    }
+
+    fn offer_apply_boxed<'a>(&'a self, key: &'a WorkOwnerKey) -> BoxedSend<'a, WorkOfferApplyFact> {
+        Box::pin(async move {
+            // A key that names no member of this mob is no member a declaration
+            // can name here: nothing is read for it.
+            let Some(member) = self.member_of(key) else {
+                return WorkOfferApplyFact::NotApplied;
+            };
+            // An exchange that cannot be opened was not read.
+            let Ok(exchange) = self.host.exchange().await else {
+                return WorkOfferApplyFact::NotKnown;
+            };
+            // The operator's apply in this load of the mob, and nothing else:
+            // a declaration the launch carried marks no member.
+            let answer = exchange.offer_answer(self.mob.mob_id().as_str(), &member);
+            // The roster is read for every name alike, whatever an apply
+            // marked: the reads this answer makes for a member private to a
+            // person are the reads it makes for a name no member holds.
+            match self.may_be_a_party(&member).await {
+                // The mob could not answer for the member: nothing was read.
+                None => WorkOfferApplyFact::NotKnown,
+                // No apply stands for a member private to a person, whatever
+                // seat of it an apply marked: the answer is the one for a
+                // declared name no member holds.
+                Some(false) if matches!(answer, OfferAnswer::AppliedInThisLoad(_)) => {
+                    WorkOfferApplyFact::NotApplied
+                }
+                Some(_) => apply_fact(answer),
+            }
+        })
+    }
+
+    fn exchange_generation_boxed<'a>(
+        &'a self,
+        exchange: &'a WorkExchangeId,
+        usage: WorkExchangeUse<'a>,
+    ) -> BoxedSend<'a, WorkExchangeAnswer> {
+        Box::pin(async move {
+            let Some(asker) = self.asker(usage.local) else {
+                return WorkExchangeAnswer::NotDeclared;
+            };
+            // An exchange that cannot be opened was not read.
+            let Ok(owner) = self.host.exchange().await else {
+                return WorkExchangeAnswer::NotKnown;
+            };
+            // One reading of the exchange answers the use: no apply's mark and
+            // no swap lies between the question whether the row admits it and
+            // the question whether an apply is changing the row. A row an
+            // apply marked and has not swapped is one the host has not
+            // decided, which is "not known"; every other case is a reading:
+            // the use is not declared.
+            let used = owner.while_reading(|reading| {
+                self.generation_as(
+                    exchange.as_str(),
+                    &asker,
+                    usage.local_side,
+                    usage.counterpart.as_str(),
+                    |mob, pair, usage| reading.use_of(mob, pair, usage),
+                )
+            });
+            let generation = match used {
+                RowUse::Admitted(generation) => generation,
+                RowUse::Undecided(_) => return WorkExchangeAnswer::NotKnown,
+                // The exchange's lifecycle did not answer, or it did not admit
+                // the use while an apply of this run is owed (the table the
+                // use was judged by is about to be declared or replaced):
+                // nothing was read that stands, which is "not known" and never
+                // "not declared". Core tells the caller to ask again.
+                RowUse::NotAnswered => return WorkExchangeAnswer::NotKnown,
+                RowUse::No => return WorkExchangeAnswer::NotDeclared,
+            };
+            // A member's act on a half it received stands on the seat that
+            // half's sending half was written for: the offering mob must hold
+            // the offering member at that seat now, loaded or not. Work a
+            // member offered before it was placed again or retired cannot be
+            // accepted, whatever seat holds its name now; and a question that
+            // names no order of the other side admits nothing. What could not
+            // be read is answered "not known", which decides nothing and
+            // writes nothing: the same input is admitted once the host can
+            // read it (see `holding` for the cases, and which of them do not
+            // end by themselves).
+            if let Some(member) = self.holding_member(&asker, usage.local_side) {
+                let Some(theirs) = usage.counterpart_order else {
+                    return WorkExchangeAnswer::NotDeclared;
+                };
+                // The seat the sending half was written for is answered with
+                // the generation: Core hands it back to the hold of this input,
+                // so the host keeps nothing between the two.
+                return match self
+                    .holding(
+                        &owner,
+                        exchange,
+                        generation,
+                        member,
+                        usage.counterpart.as_str(),
+                        theirs,
+                    )
+                    .await
+                {
+                    Holding::Stands(seat) => WorkExchangeAnswer::DeclaredFrom(generation, seat),
+                    Holding::No => WorkExchangeAnswer::NotDeclared,
+                    Holding::NotKnown => WorkExchangeAnswer::NotKnown,
+                };
+            }
+            WorkExchangeAnswer::Declared(generation)
+        })
+    }
+
+    fn sending_half_carried_boxed<'a>(
+        &'a self,
+        exchange: &'a WorkExchangeId,
+        _generation: u64,
+        order: &'a WorkOrderId,
+    ) -> BoxedSend<'a, WorkOrderCarried> {
+        Box::pin(async move {
+            self.host
+                .offer_as_last_passed(exchange.as_str(), order.as_str())
+        })
     }
 }

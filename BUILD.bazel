@@ -1399,6 +1399,7 @@ test_suite(
         "//crates/meerkat-rpc:shell_limit_variables_test",
         "//crates/meerkat-rpc:stdio_operator_decisions_test",
         "//crates/meerkat-rpc:tool_process_custody_rpc_attach_test",
+        "//crates/meerkat-rpc:tool_scope_notice_contract_test",
         "//crates/meerkat-rpc:workgraph_pursuit_host_start_test",
         "//crates/meerkat-runtime:auth_reauth_notice_test",
         "//crates/meerkat-runtime:bounded_submit_contract_test",

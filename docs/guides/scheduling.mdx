@@ -697,6 +697,16 @@ What happens when the next occurrence fires while previous work is still active:
 - `skip_if_running` (recommended)
 - `allow_concurrent`
 
+Under `skip_if_running` every stock host (the CLI, REST, JSON-RPC and the MCP
+server) skips an occurrence whose session target is in a turn that the host's
+own process runs, whatever started that turn: the occurrence ends `skipped`
+with failure class `target_busy`, nothing is delivered, and a skipped
+occurrence is not delivered later. A session whose turn another process runs
+does not count as busy. Neither does a mob member target or an identity
+target: no host skips an occurrence for one. A schedule that is to reach its
+session behind a running turn names `allow_concurrent`: its occurrence is
+delivered while the turn runs.
+
 ### Missing target policy
 
 What happens when the target is missing at fire time:

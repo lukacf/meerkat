@@ -20,6 +20,9 @@
 //! before anything is sent, and the mob keeps the host as `requested` until
 //! a revoke clears it. The bind that completes needs a member host process
 //! and is a row of the SDK suites.
+//!
+//! One row asks a bind of a mob that is not running: a second mob of the
+//! host, created and stopped. The mob refuses it and records nothing.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -63,6 +66,10 @@ const HOST_PUBLIC_KEY: &str = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHU
 const LIST: &str = "meta/mob_hosts/list";
 const BIND: &str = "meta/mob_hosts/bind";
 const REVOKE: &str = "meta/mob_hosts/revoke";
+
+/// The id of the second mob of the host that a row creates beside the launch
+/// mob.
+const SECOND_MOB: &str = "gateway-mob-hosts-second";
 
 /// One `rpc_gateway` process on a pipe. Requests go to its stdin; a reader
 /// thread hands every stdout line to the test, which keeps them all, and the
@@ -273,6 +280,11 @@ fn descriptor(address: &str) -> Value {
         "identity": {"kind": "ed25519_public_key", "public_key": HOST_PUBLIC_KEY},
         "bootstrap_token": TOKEN,
     })
+}
+
+/// The launch mob's definition under [`SECOND_MOB`]'s id.
+fn second_mob_config() -> String {
+    MOB_CONFIG.replace("gateway-mob-hosts-test", SECOND_MOB)
 }
 
 /// The hosts a listing answers.
@@ -593,4 +605,97 @@ fn a_revoke_of_no_host_and_params_no_method_takes_are_refused() {
         );
     }
     assert_eq!(hosts(&mut gateway), Vec::<Value>::new());
+}
+
+/// A mob that is not running takes no new bind. A second mob of the host is
+/// created and stopped; a bind that names it is refused with the mob's own
+/// answer for a command a stopped mob does not take, as Meerkat's RPC gives
+/// it: invalid params, no data, and a message that names the transition and
+/// nothing of the mob's state machine, of the host's address or of the
+/// token. Nothing of the bind is recorded: the mob lists no host, so there is
+/// nothing for a revoke to clear. Once the mob is resumed the same request is
+/// a bind again: it reaches the address nothing listens on, and the mob then
+/// tracks the host as `requested`. The launch mob's hosts are untouched.
+#[test]
+fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::start(scratch.path(), "info");
+    gateway.init(&scratch.path().join("state"), false);
+
+    let created = gateway.rpc(
+        "meta/mobs/create",
+        json!({"mob_config": second_mob_config()}),
+    );
+    assert!(
+        created["error"].is_null(),
+        "the second mob is created: {created:#}"
+    );
+    let stopped = gateway.rpc(
+        "meta/mobs/lifecycle",
+        json!({"mob_id": SECOND_MOB, "action": "stop"}),
+    );
+    assert_eq!(
+        stopped["result"]["mob"]["state"],
+        json!("stopped"),
+        "the second mob is stopped: {stopped:#}"
+    );
+
+    let address = closed_loopback_address();
+    let bind = json!({"mob_id": SECOND_MOB, "descriptor": descriptor(&address)});
+    let refused = gateway.rpc(BIND, bind.clone());
+    assert_eq!(refused["error"]["code"], json!(-32602), "{refused:#}");
+    assert_eq!(
+        refused["error"]["message"],
+        json!("invalid state transition: Stopped -> Running"),
+        "the mob's answer for a command a stopped mob does not take: {refused:#}"
+    );
+    assert!(
+        refused["error"]["data"].is_null(),
+        "the refusal carries no data: {refused:#}"
+    );
+    let text = refused.to_string();
+    assert!(
+        !text.contains("DSL authority") && !text.contains(&address) && !text.contains(TOKEN),
+        "nothing of the state machine, the address or the token: {refused:#}"
+    );
+    let listed = gateway.rpc(LIST, json!({"mob_id": SECOND_MOB}));
+    assert_eq!(
+        listed["result"],
+        json!({"hosts": []}),
+        "nothing of the bind is recorded, so no revoke is owed: {listed:#}"
+    );
+
+    // The same request is a bind once the mob runs: it reaches the address
+    // nothing listens on, and the mob tracks the host as `requested`.
+    let resumed = gateway.rpc(
+        "meta/mobs/lifecycle",
+        json!({"mob_id": SECOND_MOB, "action": "resume"}),
+    );
+    assert_eq!(
+        resumed["result"]["mob"]["state"],
+        json!("running"),
+        "the second mob runs again: {resumed:#}"
+    );
+    let unreachable = gateway.rpc(BIND, bind);
+    assert_eq!(
+        unreachable["error"]["code"],
+        json!(-32026),
+        "{unreachable:#}"
+    );
+    let answer = gateway.rpc(LIST, json!({"mob_id": SECOND_MOB}));
+    let tracked = answer["result"]["hosts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hosts: {answer:#}"));
+    assert_eq!(
+        tracked.len(),
+        1,
+        "the running mob tracks the host: {answer:#}"
+    );
+    assert_eq!(tracked[0]["bind_phase"], json!("requested"), "{answer:#}");
+
+    assert_eq!(
+        hosts(&mut gateway),
+        Vec::<Value>::new(),
+        "the launch mob's hosts are untouched"
+    );
 }

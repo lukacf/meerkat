@@ -413,7 +413,10 @@ them.
   `Tool configuration changed at turn boundary: <status>`, was followed by
   the rendering of its typed block, `Tool configuration changed: <status>`,
   with the same status. Where the notice's own line already holds the
-  block's status, the block's line is left out. This is the text every
+  block's status, the block's line is left out. The same holds for a stored
+  `mcp` notice of an earlier session whose own line holds its block's
+  status word: `MCP server <name> is pending.` loses the line
+  `Tool configuration changed: pending`. This is the text every
   reader of a notice is given: the model in its next request, a stored
   transcript, the CLI, hooks and compaction see one line less. The typed
   block and its payload are unchanged, and a notice whose own line does not

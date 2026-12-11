@@ -1910,7 +1910,7 @@ def reviewed_original_catalog_policy(proposal, catalog, session_id, prior_raw, *
 def original_tool_notice(content, operation):
     """Recognize only the selected Core's complete display forms.
 
-    A boundary notice states its change once; a Core before 0.9.23 adds a
+    A boundary notice states its change once; an earlier Core adds a
     second line that repeats the status of the first. Both are complete
     forms, and nothing between them is.
 

@@ -7,7 +7,7 @@
 // record, the agent's details, Routing). Pure module (no React): the rail's
 // node test bundle loads it.
 
-import { memberKickoffNotice, memberKickoffPhaseLabel, type MemberKickoffNotice } from "../../../../packages/console-core/src/member-kickoff";
+import { MEMBER_KICKOFF_FRAME_KIND, memberKickoffNotice, memberKickoffPhaseLabel, memberKickoffRecord, type MemberKickoffNotice } from "../../../../packages/console-core/src/member-kickoff";
 import {
   EMPTY_AGENT_DIRECTORY,
   agentDisplayName,
@@ -372,6 +372,23 @@ function signalFromFrame(
         target: chatTarget(frame),
       };
     }
+    case MEMBER_KICKOFF_FRAME_KIND: {
+      // The member's own record of its kickoff, whoever was told of it: the
+      // words of a peer's notice, and why a failed one failed.
+      const kickoff = memberKickoffRecord(data);
+      if (!kickoff) break;
+      const member = base.agent;
+      const failed = kickoff.phase === "failed";
+      const name = displayName(member);
+      return {
+        ...base,
+        id: `kickoff:${frame.id || frame.timestampMs || member}`,
+        severity: failed ? "warning" : base.severity,
+        label: `Kickoff ${memberKickoffPhaseLabel(kickoff.phase).toLowerCase()}`,
+        detail: truncate(failed && kickoff.error ? `${name} · ${kickoff.error}` : kickoff.role ? `${name} (${kickoff.role})` : name),
+        target: { kind: "agent", identity: member },
+      };
+    }
     case "interaction_complete": {
       const reply = sessionHistoryAssistantReply(frame, data);
       if (!isMeaningfulReply(reply)) return null;
@@ -675,13 +692,17 @@ export function buildSignalGroups(
   const seenSemantic = new Set<string>();
   const next: Signal[] = [];
   const window = frames.slice(0, 260);
-  // One logical event lists once: a live frame and its saved copy share the
-  // classifier's event key, and the live copy speaks (it names the sender).
+  // One logical event lists once: the copies of it share the classifier's
+  // event key. A first-hand copy speaks before a second-hand one (a member's
+  // own kickoff record before a peer's notice of it), and a live copy before
+  // its saved one (it names the sender); among equals, the window's first.
+  const copyRank = (frame: ConsoleFrame) =>
+    (classifyFrame(frame, directory).secondHand ? 1 : 0) + (frame.sourceKind === "session_history" ? 2 : 0);
   const shown = new Map<string, ConsoleFrame>();
   for (const frame of window) {
     const key = classifyFrame(frame, directory).eventKey;
     const held = shown.get(key);
-    if (!held || (held.sourceKind === "session_history" && frame.sourceKind !== "session_history")) shown.set(key, frame);
+    if (!held || copyRank(frame) < copyRank(held)) shown.set(key, frame);
   }
   // Each turn's sender line, from its user_input frame.
   const turnLabels = new Map<string, string>();

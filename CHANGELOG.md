@@ -76,6 +76,37 @@ them.
   delivery for an unregistered session go on (see Fixed). No signature
   changes, and `JobCompositionError` is `#[non_exhaustive]`.
 
+- Behaviour-only (not measured by the gate): a failed turn says in its typed
+  reason when a sign-in has to be made again. When a turn's provider request
+  fails on authentication and Meerkat's own record of the session's sign-in
+  says that a new one is required, the turn error's `reason` is
+  `auth_reauth_required`, with `binding_key` (the session's binding as
+  `<realm>/<binding>`) and `message`. For such a turn the reason was
+  `llm_auth_error` and is the new reason now: a caller that matched
+  `llm_auth_error` to learn of this case no longer finds it there. No type,
+  wire shape or schema changes, and the reason with its members was already
+  released. Nothing else of the answer changes: the kind stays
+  `llm_failure`, `retryable` stays `false`, and JSON-RPC answers `-32010`,
+  REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
+  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
+  text, as before. The MCP server's answer now also carries the turn error
+  as `data.error`, and `rkat run` prints one more line on stderr that names
+  the binding and the command to sign in. The reason names the binding
+  alone: it holds no provider text, no auth profile and no account. A
+  credential the provider refuses while that record still holds it as
+  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
+  session whose host keeps no such record. A session that runs on a model
+  fallback target answers the reason for the target's binding; a turn that
+  starts on such a target while its credential is not usable is held with
+  `model_fallback_resume_held`, as before. The run's failed event is
+  unchanged and does not carry the requirement: its report names the turn's
+  terminal cause, a failed turn whose cause is an LLM failure, as for every
+  LLM failure, and no LLM reason, neither `llm_auth_error` nor the new one.
+  A host that watches only events therefore does not see that a sign-in is
+  needed; the turn's error says it. New readers: `sign_in_required(error)`
+  in the Python SDK and `signInRequired(error)` in the TypeScript and Web
+  SDKs.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -124,6 +155,14 @@ them.
   about 3 KiB a turn, and nothing in a stock host reads it.
 
 ### Added
+
+- `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
+  `TypeRef`, adds `Serialize` and `Deserialize` to the catalog types
+  `Provider`, `AuthBindingRef`, `SessionLlmIdentity`,
+  `SessionToolVisibilityState`, `SessionLlmCapabilitySurface`, and
+  `SessionToolVisibilityDelta`, moves `serde_json` into normal dependencies
+  and adds `sha2`, and lets `MachineSchema::validate` accept a type-checked
+  set-valued CI sample for a set-typed input.
 
 - One controller restart is exercised with two recoveries at once: a turn
   pending on a member host that lost its outcome record, and an agent record
@@ -229,9 +268,47 @@ them.
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
 
+- `meerkat-auth-core` can say how far a failed refresh request got.
+  `exchange_refresh_token_with_progress` sends the same request as
+  `exchange_refresh_token` and returns the same error inside a
+  `TokenRequestFailure`, beside a `TokenRequestProgress`: no connection, no
+  response status, or the status the endpoint answered. Both types are open
+  (`#[non_exhaustive]`). The existing functions and `OAuthError` are
+  unchanged.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
+
+- `meerkat_machine_kernels::generated::meerkat_typed` adds an explicit typed
+  projection of MeerkatMachine behind the `typed-records` Cargo feature, off
+  by default. Its `SessionLlmIdentity`, `SessionLlmCapabilitySurface`,
+  `SessionToolVisibilityState` and `SessionToolVisibilityDelta` use complete
+  records and object-shaped serde. The existing `generated::meerkat` types
+  keep their String tuple constructors, `.0`, `From<String>`, `From<&str>`,
+  `Display` and string-shaped serde; their 33 affected carrier APIs remain
+  intact. Both projections use the same transition definitions. Opting in
+  requires constructing the record fields: no opaque-string conversion or
+  automatic stored-data migration is provided. The feature avoids compiling
+  the typed module when off; the module's source still ships in the crate.
+
+- `meerkat-machine-schema` adds opaque `TypedMachineSchema` and
+  `TypedMachineCatalog` APIs with validated recursive record metadata and
+  explicit typed factories. Their rich views retain record field types
+  without exposing a raw-schema extraction API. Typed generation records
+  the metadata digest. Existing `MachineSchema`, `NamedTypeBinding` and
+  `TypePathStructFieldAtom` layouts remain unchanged, including the latter's
+  three `String`, `Named` and `OptionalNamed` variants.
+
+- With `test-oracle`, the new opt-in
+  `GeneratedMachineKernel::new_typed` constructor retains typed record
+  metadata and compares a canonically bound `ToolName` string payload with
+  a plain `String` symmetrically in `Expr::Eq` and `Expr::Neq`, matching the
+  production `ToolName` comparison. This applies only to the exact
+  `meerkat_core::types::ToolName` binding. The existing
+  `GeneratedMachineKernel::new` comparison and string-binding behavior stay
+  unchanged; `KernelValue` equality/order and map/set key identity remain
+  nominal in both modes.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -715,6 +792,20 @@ them.
   points, and the host store reference (Reads While A Save Is In Flight)
   says what Core keeps to answer this way.
 
+- Turns on a GitHub Copilot device sign-in keep running while the sign-in's
+  own renewal gets no answer. When the renewal request timed out or failed
+  on the network before any answer, or GitHub's token endpoint answered
+  408, 429 or a 5xx, the Copilot token already minted from the sign-in
+  keeps serving until it expires, and the renewal is tried again 30 seconds
+  later. Such a turn used to fail on authentication and was not retried.
+  Once no valid token is left, the turn fails with a retryable error
+  (network timeout, connection reset, rate limited or server error), which
+  the agent loop retries. A refused renewal still requires a new sign-in
+  and keeps no token serving, and a session build during the outage still
+  fails as `source_unavailable`. This is for a session whose own binding is
+  the sign-in: a session that runs on it as a model fallback target is
+  still held before a request while the renewal is pending.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
@@ -914,6 +1005,17 @@ them.
     the session is not woken in a member's place: the wake stays owed and
     the host asks again, unless the session has ended, which ends the wake
     as before.
+
+- A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as the refusal it carries. Such an answer
+  used to count as one that could not be decoded, so a refused refresh was
+  tried again at every use and never asked for a new sign-in. It is now a
+  token endpoint error with its status and code: a code the credential
+  lifecycle lists as permanent (`invalid_grant`, for one) requires a new
+  sign-in, and any other code is held as temporary, as the same code under
+  an error status is. This holds for every OAuth token request
+  (authorization code and refresh) of every provider. Only the code is kept
+  of such an answer.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing

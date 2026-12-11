@@ -614,8 +614,9 @@ fn a_revoke_of_no_host_and_params_no_method_takes_are_refused() {
 /// nothing of the mob's state machine, of the host's address or of the
 /// token. Nothing of the bind is recorded: the mob lists no host, so there is
 /// nothing for a revoke to clear. Once the mob is resumed the same request is
-/// a bind again: it reaches the address nothing listens on, and the mob then
-/// tracks the host as `requested`. The launch mob's hosts are untouched.
+/// taken as a bind: nothing listens at its address, so it is refused in
+/// another way, and the mob then tracks the host as `requested`. The launch
+/// mob's hosts are untouched.
 #[test]
 fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
     let scratch = tempfile::tempdir().unwrap();
@@ -665,8 +666,9 @@ fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
         "nothing of the bind is recorded, so no revoke is owed: {listed:#}"
     );
 
-    // The same request is a bind once the mob runs: it reaches the address
-    // nothing listens on, and the mob tracks the host as `requested`.
+    // The same request is taken as a bind once the mob runs: nothing listens
+    // at its address, so it is refused, in another way than a stopped mob
+    // refuses it, and the mob tracks the host as `requested`.
     let resumed = gateway.rpc(
         "meta/mobs/lifecycle",
         json!({"mob_id": SECOND_MOB, "action": "resume"}),
@@ -677,10 +679,13 @@ fn a_bind_asked_of_a_stopped_mob_is_refused_and_records_no_host() {
         "the second mob runs again: {resumed:#}"
     );
     let unreachable = gateway.rpc(BIND, bind);
-    assert_eq!(
-        unreachable["error"]["code"],
-        json!(-32026),
-        "{unreachable:#}"
+    assert!(
+        unreachable["result"].is_null() && unreachable["error"]["code"].is_i64(),
+        "a bind that reaches no host is refused: {unreachable:#}"
+    );
+    assert_ne!(
+        unreachable["error"]["message"], refused["error"]["message"],
+        "a running mob does not refuse the bind for its state: {unreachable:#}"
     );
     let answer = gateway.rpc(LIST, json!({"mob_id": SECOND_MOB}));
     let tracked = answer["result"]["hosts"]

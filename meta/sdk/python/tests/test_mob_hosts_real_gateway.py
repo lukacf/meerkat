@@ -1752,6 +1752,8 @@ async def test_a_member_host_started_without_its_work_order_option_is_given_no_s
         assert bound.capabilities.member_work_orders is False, bound
         # The placement is refused before anything is sent to the host, in
         # the mob's own words, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
         assert "did not declare member work orders" in json.dumps(placed.get("error")), placed
         (listed,) = await runtime.mob_handle().hosts()
         assert listed.materialized_member_count == 0, listed
@@ -1774,6 +1776,7 @@ async def test_a_gateway_whose_workgraph_is_off_places_no_agent_with_the_order_t
         # sent to the host, in the words a local agent with WorkGraph tools
         # is refused with there, and the host holds no agent.
         assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
         assert "without a host-issued namespace grant" in json.dumps(placed.get("error")), placed
         (listed,) = await runtime.mob_handle().hosts()
         assert listed.materialized_member_count == 0, listed

@@ -2214,6 +2214,12 @@ describe("a work order for an agent placed on a bound member host", () => {
           assert.equal(hostServesOrders, false);
           // The placement is refused before anything is sent to the host, in
           // the mob's own words, and the host holds no agent.
+          assert.equal(placed.outcome, "refused", JSON.stringify(placed));
+          assert.equal(
+            (placed.error as { code?: unknown } | undefined)?.code,
+            -32603,
+            JSON.stringify(placed),
+          );
           assert.match(
             JSON.stringify(placed.error ?? null),
             /did not declare member work orders/,
@@ -2240,6 +2246,11 @@ describe("a work order for an agent placed on a bound member host", () => {
           // is sent to the host, in the words a local agent with WorkGraph
           // tools is refused with there, and the host holds no agent.
           assert.equal(placed.outcome, "refused", JSON.stringify(placed));
+          assert.equal(
+            (placed.error as { code?: unknown } | undefined)?.code,
+            -32603,
+            JSON.stringify(placed),
+          );
           assert.match(
             JSON.stringify(placed.error ?? null),
             /without a host-issued namespace grant/,

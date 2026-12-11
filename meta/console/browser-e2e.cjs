@@ -6394,7 +6394,6 @@ const allScenarios = [
     { id: "sidebar-mobs-and-mob-choice", family: "console", backend: "mock", run: runSidebarMobsProof },
     ...require("./scenarios/hosted-mobs.cjs").scenarios,
     { id: "question-set-answered-placement", family: "console", backend: "mock", run: runQuestionSetAnsweredPlacementProof },
-    ...require("./scenarios/listed-gateways.cjs").scenarios,
   ];
 
 module.exports = { scenarios: allScenarios };

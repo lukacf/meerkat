@@ -17,6 +17,10 @@
 // cookie goes to which front, and what the page makes of each answer. The
 // real gateways' own answers are the subject of real-listed-gateways.cjs,
 // which runs from its own file.
+//
+// This scenario runs from its own file too, with the tree's built console;
+// the browser runner's default list does not hold it:
+//   node scenarios/listed-gateways.cjs
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

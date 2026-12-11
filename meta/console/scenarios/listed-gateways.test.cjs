@@ -3,7 +3,7 @@
 // The harness parts of the listed-gateways browser scenario, without a
 // browser: the door a scripted gateway stands behind answers a listed origin
 // as contract v0.6.0 #/listed_gateways says a gateway does, and the scenario
-// is one the browser runner runs by default.
+// is one that runs from its own file.
 
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
@@ -36,12 +36,12 @@ async function withDoor(options, body) {
 
 const signedIn = { authorization: `Bearer ${tokenFor("ada@example.test")}` };
 
-test("the scenario is one mock-backend console scenario of the browser runner's default list", () => {
+test("the scenario is one mock-backend console scenario, run from its own file: the default list does not hold it", () => {
   assert.deepEqual(scenarios.map(({ id, family, backend }) => ({ id, family, backend })),
     [{ id: "listed-gateways-one-page", family: "console", backend: "mock" }]);
-  const listed = require("../browser-e2e.cjs").scenarios.filter((scenario) => scenario.id === "listed-gateways-one-page");
-  assert.equal(listed.length, 1);
-  assert.equal(listed[0].backend, "mock");
+  assert.equal(typeof scenarios[0].run, "function");
+  const listed = require("../browser-e2e.cjs").scenarios.map((scenario) => scenario.id);
+  assert(!listed.includes("listed-gateways-one-page"), "the default list does not hold the scenario");
 });
 
 test("the door answers a listed origin's preflight with the six headers beside the route's Allow, and runs nothing", async () => {

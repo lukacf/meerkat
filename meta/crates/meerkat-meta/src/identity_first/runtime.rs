@@ -9308,7 +9308,12 @@ impl IdentityRuntime {
         // whatever becomes of that. One delivery tries once, at its first
         // bind: a later bind of it asks the host for nothing more.
         if bind == DeliveryBind::First && self.owes_floor_removal_at_delivery(identity) {
-            Box::pin(self.try_owed_floor_removal_at_delivery(identity)).await;
+            Box::pin(self.try_owed_floor_removal_at_delivery(
+                identity,
+                expected_alias,
+                expected_spec_digest,
+            ))
+            .await;
         }
         if self.core_live_member(identity).await?.is_some()
             && !self.has_pending_first_boot_row(identity)
@@ -16212,6 +16217,32 @@ impl IdentityRuntime {
             .is_some_and(|floors| floors.owed_removal_at_delivery(identity).is_some())
     }
 
+    /// Whether the two checks every delivery door makes of a delivery under
+    /// the identity's lifecycle lock pass now: the alias the delivery
+    /// expects is the member's current one, and the identity's registered
+    /// row carries the spec digest the delivery expects. The caller holds
+    /// that lock. The door makes both again for the delivery itself, and
+    /// answers what they refuse.
+    async fn delivery_passes_its_doors_checks(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) -> bool {
+        if let Some(expected_alias) = expected_alias
+            && self
+                .ensure_expected_member_alias_current(identity, expected_alias)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let entries = self.entries.read().await;
+        entries.get(identity).is_some_and(|entry| {
+            refuse_unless_registered_row(identity, &entry.spec, expected_spec_digest).is_ok()
+        })
+    }
+
     /// At a delivery door ([`Self::seat_for_admission`]): take the
     /// compaction floor an earlier maintenance call left on `identity`'s
     /// seat off again, when the verb's registry still owes that removal
@@ -16243,12 +16274,32 @@ impl IdentityRuntime {
     /// cannot be read. No later delivery tries either again. A try the
     /// host or Core refuses changes nothing, is logged once, and is made
     /// again at the next delivery.
-    async fn try_owed_floor_removal_at_delivery(&self, identity: &AgentIdentity) {
+    ///
+    /// A delivery that its door refuses changes nothing, so it makes no
+    /// removal: the two checks every door makes of a delivery under this
+    /// lock (the expected alias is the member's current one, and the
+    /// identity's registered row with the spec digest the delivery
+    /// expects) are made here first, and a delivery either of them refuses
+    /// tries nothing. What can still refuse or stop a delivery after the
+    /// try needs the member the try may have replaced: its wake, a governed
+    /// binder's answer, Core's admission.
+    async fn try_owed_floor_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) {
         let Some(floors) = self.compaction_floors.as_ref() else {
             return;
         };
         let lock = self.lifecycle_lock_for(identity).await;
         let _guard = lock.lock().await;
+        if !self
+            .delivery_passes_its_doors_checks(identity, expected_alias, expected_spec_digest)
+            .await
+        {
+            return;
+        }
         // Another delivery's try, or the verb's next call, may have settled
         // the removal while this delivery waited for the lock.
         if floors.owed_removal_at_delivery(identity).is_none() {

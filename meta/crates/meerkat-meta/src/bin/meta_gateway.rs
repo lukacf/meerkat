@@ -3979,14 +3979,20 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // gateway's Console page reads. A list outside its form, or one that
     // names this gateway itself (a loopback name with the listener's port,
     // the address it is bound to, or its public base URL), refuses the
-    // launch, as an invalid console configuration does.
+    // launch on the request id, with the file and the reason.
     let console_listed_gateways = match &paths.console_toml {
         Some(path) => meerkat_meta::ConsoleListedGateways::from_console_config_path(path)
             .and_then(|gateways| {
                 gateways
                     .refusing_own_origin(http_binding.local_addr(), http_public_base_url.as_deref())
             })
-            .with_context(|| format!("failed to load {}", path.display()))?,
+            .map_err(|refusal| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("{} is invalid: {refusal}", path.display()),
+                )
+            })?,
         None => meerkat_meta::ConsoleListedGateways::none(),
     };
     let escalation_routes = match &paths.gating_toml {

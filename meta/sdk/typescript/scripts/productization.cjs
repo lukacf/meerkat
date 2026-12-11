@@ -130,6 +130,7 @@ function runGatewayCases() {
     "operation reads a change by either name",
     "create commits a dormant agent",
     "update changes an agent and says when instructions apply",
+    "a display group is the label group wherever the agent is read",
     "archive and unarchive keep the agent",
     "remove retires the name for good",
     "changesHold refuses every change until released",

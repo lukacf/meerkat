@@ -170,7 +170,15 @@ class Roster:
 
 
 @contextlib.asynccontextmanager
-async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS):
+async def started(
+    tmp_path: Path,
+    policy: dict | None = _HOST_MAY_CHANGE_AGENTS,
+    *,
+    open_console: bool = False,
+):
+    """The runtime of a gateway on the row's own state. ``open_console``
+    lets the row read the gateway's Console listing without a signed
+    token."""
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = tmp_path / "state"
@@ -184,11 +192,19 @@ async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS)
     )
     if policy is not None:
         builder = builder.identity_creation(policy)
+    if open_console:
+        builder = builder.console_auth_required(False)
     runtime = await builder.build()
     try:
-        yield runtime.identities
+        yield runtime
     finally:
         await runtime.shutdown()
+
+
+@contextlib.asynccontextmanager
+async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS):
+    async with started(tmp_path, policy) as runtime:
+        yield runtime.identities
 
 
 async def _created(identities, name: str = "editor") -> str:
@@ -397,6 +413,81 @@ async def test_update_changes_an_agent_and_says_when_instructions_apply(tmp_path
             )
         assert refused.value.kind == "stale_spec"
         assert refused.value.details.get("current_digest") == agent.spec_digest
+
+
+async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp_path):
+    """``display_group`` writes the label ``group``, and no request member
+    of its own: the agent's record, its member in the mob and the Console's
+    listing all read it, after a create, an update and a clear."""
+    async with started(tmp_path, open_console=True) as runtime:
+        identities = runtime.identities
+
+        async def read() -> dict:
+            record = await identities.get("editor")
+            member = next(
+                member for member in await runtime.mob_handle().list_members()
+                if member.agent_identity == "editor"
+            )
+            listed = next(
+                listed for listed in await runtime.list_identities() if listed.identity == "editor"
+            )
+            return {
+                "display_group": record.display_group,
+                "record": record.labels.get("group"),
+                "member": member.labels.get("group"),
+                "console": listed.labels.get("group"),
+                "area": (record.labels.get("area"), member.labels.get("area"), listed.labels.get("area")),
+            }
+
+        def everywhere(group: str | None) -> dict:
+            return {
+                "display_group": group, "record": group, "member": group, "console": group,
+                # The agent's other label is kept through every change.
+                "area": ("features",) * 3,
+            }
+
+        created = await identities.create(
+            [
+                AgentSpec(
+                    name="editor",
+                    profile="writer",
+                    labels={"area": "features"},
+                    display_group=" Review ",
+                )
+            ],
+            request_id="create-editor",
+        )
+        assert isinstance(created, IdentityDone), created
+        assert await read() == everywhere("Review")
+
+        updated = await identities.update(
+            "editor",
+            expected_spec_digest=created.agents[0].spec_digest,
+            request_id="group-set",
+            set=AgentSet(display_group="Desk"),
+        )
+        assert isinstance(updated, IdentityDone), updated
+        assert await read() == everywhere("Desk")
+
+        cleared = await identities.update(
+            "editor",
+            expected_spec_digest=updated.agents[0].spec_digest,
+            request_id="group-cleared",
+            set=AgentSet(clear_display_group=True),
+        )
+        assert isinstance(cleared, IdentityDone), cleared
+        assert await read() == everywhere(None)
+
+        # Written as a label, the group goes as it is given: the gateway
+        # takes an empty value, which the record reads as no display group.
+        raw = await identities.update(
+            "editor",
+            expected_spec_digest=cleared.agents[0].spec_digest,
+            request_id="group-raw-empty",
+            set=AgentSet(labels={"group": ""}),
+        )
+        assert isinstance(raw, IdentityDone), raw
+        assert await read() == dict(everywhere(""), display_group=None)
 
 
 async def test_archive_and_unarchive_keep_the_agent(tmp_path):

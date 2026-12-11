@@ -4058,6 +4058,10 @@ where
             // measured on `DeadlineInstant`, the clock those timers run on, so
             // a timer that fires always finds its deadline reached (a paused
             // test clock cannot leave the loop re-arming forever).
+            // The request leaves here, on its first attempt and on every
+            // retry: from now on the model has been offered this agent's
+            // tool list.
+            self.model_request_sent = true;
             let model_call_started = crate::time_compat::Instant::now();
             let wait_outcome = 'wait: {
                 let call_fut = match self.run_model_request_counter.as_ref() {
@@ -9405,7 +9409,11 @@ where
                         // did. A base tool that joined or left behind a
                         // filter or the turn's overlay changes nothing the
                         // model can call; the event above still reports it.
-                        if applied.visible_changed() {
+                        // Nor does a change before this agent's first
+                        // request: the model has been offered no list by
+                        // this agent, one that was built again included, and
+                        // meets its tools in the request itself.
+                        if applied.visible_changed() && self.model_request_sent {
                             self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::ToolScope,
                                 format!("Tool configuration changed at turn boundary: {status}"),

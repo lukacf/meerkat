@@ -805,6 +805,7 @@ impl AgentBuilder {
             post_commit_hooks,
             compactor: self.compactor,
             tells_compaction_is_near: self.compaction_near_notice.unwrap_or(true),
+            model_request_sent: false,
             compaction_curator: self.compaction_curator,
             last_input_tokens: 0,
             run_usage_baseline: crate::types::Usage::default(),

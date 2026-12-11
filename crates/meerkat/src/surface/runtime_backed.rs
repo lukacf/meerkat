@@ -4462,6 +4462,135 @@ mod tests {
             .expect("clean actor B fixture");
     }
 
+    /// A session of the shipped runtime-backed service whose executor stop
+    /// the store could not record. The stop answers the reload refusal and
+    /// the registration requires a reload. That reload is taken: it replaces
+    /// the registration, removes the session actor the discarded registration
+    /// served, and the session is materialized again and runs a prompt in the
+    /// same process.
+    #[tokio::test]
+    async fn a_session_whose_stop_record_failed_is_reloaded_and_serves_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let jsonl_store = Arc::new(JsonlStore::new(temp.path().join("sessions")));
+        jsonl_store
+            .init()
+            .await
+            .expect("initialize the session projection");
+        let runtime_store = Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let persistence = PersistenceBundle::new(
+            jsonl_store as Arc<dyn SessionStore>,
+            Arc::clone(&runtime_store) as Arc<dyn meerkat_runtime::RuntimeStore>,
+            Arc::new(MemoryBlobStore::new()),
+        )
+        .expect("construct runtime authority");
+        let factory = crate::AgentFactory::new(temp.path().join("sessions"));
+        let mut builder = FactoryAgentBuilder::new(factory, crate::Config::default());
+        builder.default_llm_client = Some(Arc::new(TestClient::for_provider(
+            meerkat_core::Provider::OpenAI,
+        )));
+        let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
+            .expect("compose the runtime-backed service");
+        let service = Arc::new(service);
+
+        let initial = Box::pin(materialize_session(
+            &service,
+            &adapter,
+            Session::new(),
+            make_request(SessionBuildOptions::default()),
+            {
+                let service = Arc::clone(&service);
+                let adapter = Arc::clone(&adapter);
+                move |session_id| default_persistent_executor(service, adapter, session_id)
+            },
+        ))
+        .await
+        .expect("materialize the runtime-backed session");
+        let session_id = initial.session_id;
+        expect_prompt_completion(&adapter, &session_id, "a prompt before the stop").await;
+        let registration = adapter
+            .current_session_registration_witness(&session_id)
+            .await
+            .expect("the session is registered");
+
+        runtime_store.fail_next_machine_lifecycle_commit();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.stop_runtime_executor(&session_id, "a stop whose record the store fails"),
+        )
+        .await
+        .expect("the stop answers");
+        assert!(
+            matches!(
+                stopped,
+                Err(RuntimeDriverError::RecoveryRepairBlocked { .. })
+            ),
+            "premise: a stop whose record fails answers the reload refusal, not {stopped:?}"
+        );
+        assert!(
+            adapter
+                .durability_reload_required(&session_id)
+                .await
+                .is_some(),
+            "premise: the failed record leaves the registration requiring a reload"
+        );
+
+        let reloaded = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.recover_or_discard_reload_required_registration_if_current(&registration),
+        )
+        .await
+        .expect("the reload answers");
+        assert!(
+            matches!(
+                reloaded,
+                Ok(meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded)
+            ),
+            "the reload the failed stop asks for is taken: {reloaded:?}"
+        );
+        assert!(
+            adapter
+                .durability_reload_required(&session_id)
+                .await
+                .is_none(),
+            "the registration the reload put in place requires no reload"
+        );
+        assert!(
+            service
+                .live_session_actor_witness(&session_id)
+                .await
+                .is_none(),
+            "the reload removed the session actor the discarded registration served"
+        );
+
+        let persisted = service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load authoritative session")
+            .expect("authoritative session should exist");
+        let recovered = build_recovered_session(
+            persisted.clone(),
+            &SurfaceSessionRecoveryOverrides::default(),
+            SurfaceSessionRecoveryContext::default(),
+        )
+        .expect("build recovered actor request");
+        let again = Box::pin(materialize_session(
+            &service,
+            &adapter,
+            persisted,
+            recovered.into_deferred_create_request(),
+            {
+                let service = Arc::clone(&service);
+                let adapter = Arc::clone(&adapter);
+                move |session_id| default_persistent_executor(service, adapter, session_id)
+            },
+        ))
+        .await
+        .expect("the session materializes again after the reload");
+        assert_eq!(again.session_id, session_id);
+        expect_prompt_completion(&adapter, &session_id, "a prompt after the reload").await;
+        expect_unregister_completion(&adapter, &session_id).await;
+    }
+
     #[tokio::test]
     async fn materialize_session_reconstructs_actor_without_replacing_existing_attachment() {
         let temp = tempfile::tempdir().expect("tempdir");

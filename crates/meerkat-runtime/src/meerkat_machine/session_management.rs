@@ -7147,8 +7147,21 @@ impl MeerkatMachine {
                         ),
                     });
                 }
+                // An executor stop keeps its cleanup coordinator on the entry
+                // after it has ended, as the record of its result. That
+                // result is published only once the stop's worker has ended,
+                // so a coordinator with a published result is no teardown in
+                // flight: what the stop left (after a failure, the executor
+                // handoff it put back) is what this discard claims. A stop
+                // whose record the store failed is what made the registration
+                // require this reload; refusing the reload for it would leave
+                // the session unusable in this process.
+                let stop_cleanup_in_flight = entry
+                    .runtime_stop_cleanup_coordinator
+                    .as_ref()
+                    .is_some_and(|coordinator| coordinator.result_rx.borrow().is_none());
                 if entry.unregister_coordinator.is_some()
-                    || entry.runtime_stop_cleanup_coordinator.is_some()
+                    || stop_cleanup_in_flight
                     || entry.pending_unregister_finalization.is_some()
                 {
                     return Err(RuntimeDriverError::RecoveryRepairBlocked {

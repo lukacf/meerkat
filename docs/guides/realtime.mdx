@@ -732,6 +732,15 @@ frozen to the transcript prefix observed before the delegation offset; the
 resulting delegated transcript is a Meerkat-derived fact. Transcript
 boundaries never prove playback completed.
 
+A channel records one user turn as open at a time, and it stays open across a
+stop of the member's runtime. The end of a turn that arrives while the runtime
+is stopped is refused and is not sent again. When a new user turn then starts
+on a channel that still records an earlier turn as open, the new turn takes
+its place: the earlier turn is abandoned, its end is refused if it still
+arrives, and one warning in the log names the channel. An earlier turn that
+had already handed off a request is not replaced: the new turn's start is
+refused instead.
+
 The voice model can delegate at a pause in the middle of the user's sentence.
 The rest of that sentence then joins the delegated request: it is passed to
 the request's work while that runs, or held for work that has not started.

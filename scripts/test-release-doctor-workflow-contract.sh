@@ -1523,6 +1523,15 @@ elif name == "archive-shape-publisher-runner-unclosed-quote":
         "      needs.build_binaries_critical_gate.result == 'success'\n"
         "    runs-on: 'ubuntu-24.04\n",
     )
+elif name == "archive-shape-publisher-runner-quoted-with-a-space-inside":
+    # What stands between the quotes is the label, to the character: YAML
+    # keeps the space, and the label is another one.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        '    runs-on: " ubuntu-24.04"\n',
+    )
 elif name == "archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote":
     # A comment starts after white space: `#x` right after the closing quote
     # is none, and the line is no YAML.
@@ -3537,6 +3546,9 @@ expect_fail_named archive-shape-publisher-runner-quotes-inside-quotes "${TEST_RO
 mutate archive-shape-publisher-runner-unclosed-quote "${TEST_ROOT}/archive-shape-publisher-runner-unclosed-quote.yml"
 expect_fail_named archive-shape-publisher-runner-unclosed-quote "${TEST_ROOT}/archive-shape-publisher-runner-unclosed-quote.yml" \
   "job \`publish_critical_release_assets\` runs on \`'ubuntu-24.04\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-quoted-with-a-space-inside "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-space-inside.yml"
+expect_fail_named archive-shape-publisher-runner-quoted-with-a-space-inside "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-space-inside.yml" \
+  "job \`publish_critical_release_assets\` runs on \` ubuntu-24.04\`; ${RUNNER_READ}" archive-shape
 mutate archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote.yml"
 expect_fail_named archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote.yml" \
   "ubuntu-24.04\"#x\`; ${RUNNER_READ}" archive-shape

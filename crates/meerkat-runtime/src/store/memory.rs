@@ -79,6 +79,16 @@ type InputStateBatchCasTestBlock = (
     Arc<crate::tokio::sync::Notify>,
 );
 
+/// The attempts of one atomic input write, counted for a test. Counting
+/// starts when the test asks for it and ends with the first attempt that no
+/// scripted refusal answers: the attempt the store takes.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct CountedAtomicInputWrite {
+    counting: bool,
+    attempts: usize,
+}
+
 /// Inner state protected by the mutex.
 ///
 /// Every map is [`Tracked`]: it reports the journal entries a mutation
@@ -848,9 +858,10 @@ pub struct InMemoryRuntimeStore {
     #[cfg(test)]
     atomic_input_persist_refusals:
         Arc<StdMutex<std::collections::VecDeque<(std::time::Duration, RuntimeStoreError)>>>,
-    /// How many atomic input persists this store was asked for.
+    /// The attempts of the one atomic input write a test asked to have
+    /// counted.
     #[cfg(test)]
-    atomic_input_persist_attempts: Arc<AtomicUsize>,
+    counted_atomic_input_write: Arc<StdMutex<CountedAtomicInputWrite>>,
     #[cfg(test)]
     unregister_finalization_outcome_unknown: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -889,6 +900,10 @@ pub struct InMemoryRuntimeStore {
     /// Observability seam for the length-gate regression tests only.
     #[cfg(test)]
     snapshot_byte_probe_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// While set, a read of a WholeBlob provisional tail fails, as a store
+    /// that cannot be read answers it.
+    #[cfg(any(test, feature = "test-support"))]
+    whole_blob_provisional_tail_reads_refused: Arc<std::sync::atomic::AtomicBool>,
     /// The self-fence a row set for the store to report.
     #[cfg(any(test, feature = "test-support"))]
     self_fence_for_test: SelfFenceForTest,
@@ -1173,11 +1188,32 @@ impl InMemoryRuntimeStore {
             .clear();
     }
 
-    /// How many atomic input persists this store was asked for, refused
-    /// ones included.
+    /// Count the attempts of the next atomic input write, and of that write
+    /// only: every atomic input persist from this call up to and including
+    /// the first one that no scripted refusal answers. A write is over with
+    /// the attempt the store takes. What the store is asked for after it
+    /// belongs to another write, such as a runtime loop's staging of the
+    /// input an admission has just written, and is not counted.
     #[cfg(test)]
-    pub(crate) fn atomic_input_persist_attempts(&self) -> usize {
-        self.atomic_input_persist_attempts.load(Ordering::Acquire)
+    pub(crate) fn count_next_atomic_input_write(&self) {
+        *self
+            .counted_atomic_input_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CountedAtomicInputWrite {
+            counting: true,
+            attempts: 0,
+        };
+    }
+
+    /// How many attempts the write counted since
+    /// [`Self::count_next_atomic_input_write`] has made, refused ones
+    /// included.
+    #[cfg(test)]
+    pub(crate) fn counted_atomic_input_write_attempts(&self) -> usize {
+        self.counted_atomic_input_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempts
     }
 
     /// Answer the next unregister finalization with an unknown outcome,
@@ -1291,7 +1327,7 @@ impl InMemoryRuntimeStore {
                 std::collections::VecDeque::new(),
             )),
             #[cfg(test)]
-            atomic_input_persist_attempts: Arc::new(AtomicUsize::new(0)),
+            counted_atomic_input_write: Arc::new(StdMutex::new(CountedAtomicInputWrite::default())),
             #[cfg(test)]
             unregister_finalization_outcome_unknown: Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -1331,8 +1367,21 @@ impl InMemoryRuntimeStore {
             #[cfg(test)]
             snapshot_byte_probe_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-support"))]
+            whole_blob_provisional_tail_reads_refused: Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
+            #[cfg(any(test, feature = "test-support"))]
             self_fence_for_test: SelfFenceForTest::default(),
         }
+    }
+
+    /// Test support: while `refused`, every read of a WholeBlob provisional
+    /// tail fails as a store that cannot be read answers it (`ReadFailed`);
+    /// the tail itself is untouched, and `false` ends the failure.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_whole_blob_provisional_tail_reads_for_test(&self, refused: bool) {
+        self.whole_blob_provisional_tail_reads_refused
+            .store(refused, Ordering::SeqCst);
     }
 
     /// Total candidate bytes this store has shipped into the snapshot
@@ -3210,6 +3259,15 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<CommittedWholeBlobProvisionalTail>, RuntimeStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .whole_blob_provisional_tail_reads_refused
+            .load(Ordering::SeqCst)
+        {
+            return Err(RuntimeStoreError::ReadFailed(
+                "a row refused the read of the WholeBlob provisional tail".to_string(),
+            ));
+        }
         let inner = self.inner.lock().await;
         let Some(stored) = inner.whole_blob_provisional_tails.get(&runtime_id.0) else {
             return Ok(None);
@@ -4357,13 +4415,22 @@ impl RuntimeStore for InMemoryRuntimeStore {
     ) -> Result<(), RuntimeStoreError> {
         #[cfg(test)]
         {
-            self.atomic_input_persist_attempts
-                .fetch_add(1, Ordering::AcqRel);
             let refusal = self
                 .atomic_input_persist_refusals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front();
+            {
+                let mut counted = self
+                    .counted_atomic_input_write
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if counted.counting {
+                    counted.attempts += 1;
+                    // The attempt the store takes ends the counted write.
+                    counted.counting = refusal.is_some();
+                }
+            }
             if let Some((wait, refusal)) = refusal {
                 if !wait.is_zero() {
                     crate::tokio::time::sleep(wait).await;

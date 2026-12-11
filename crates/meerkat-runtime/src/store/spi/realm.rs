@@ -3046,7 +3046,8 @@ impl SpiRealm {
     /// A wait that lasts is reported with what the record says of the scope
     /// then: the store call that holds it, when that call gave its name
     /// (`Self::lock_scopes_for`), or that it was let go and is not taken
-    /// yet.
+    /// yet; and with the call that waits, or that it gave no name, as a
+    /// call through this function does.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         self.lock_scopes_as(None, ids).await
     }
@@ -3085,7 +3086,7 @@ impl SpiRealm {
             let guard = match self.handoff.try_or_queue_scope(id, &cell, call) {
                 Ok(guard) => guard,
                 Err(queued) => {
-                    let wait = ScopeWait::new(&self.handoff, id, &cell);
+                    let wait = ScopeWait::new(&self.handoff, id, &cell, call);
                     meerkat_core::slow_await::warn_if_slow(
                         &wait,
                         "host store: wait for a scope",

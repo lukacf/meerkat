@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -825,6 +827,164 @@ async def test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_ag
         digest = await _created(identities)
         assert await read("editor") == [False, False, False]
         assert await planned_rename("editor", digest) is False
+
+
+class LabelledRoster:
+    """``scout`` as the host's configuration declares it, with the labels
+    that configuration gives it. :meth:`declare` stands for an edit of a
+    running host's configuration: the next read of the roster answers the
+    new labels."""
+
+    def __init__(self, labels: dict[str, str]) -> None:
+        self._labels = dict(labels)
+
+    def declare(self, labels: dict[str, str]) -> None:
+        self._labels = dict(labels)
+
+    async def roster(self, context: dict) -> list[DurableAgentSpec]:
+        return [
+            DurableAgentSpec(
+                identity="scout",
+                profile="researcher",
+                addressability="addressable",
+                display_name="Scout",
+                labels=dict(self._labels),
+                runtime_mode_override="turn_driven",
+            )
+        ]
+
+
+@contextlib.asynccontextmanager
+async def declaring(tmp_path: Path, roster: LabelledRoster):
+    """A gateway over ``tmp_path``'s state whose configuration is
+    ``roster``. Its console takes this process's reads, so a row reads what
+    a console is sent."""
+    mob_toml = tmp_path / "mob.toml"
+    mob_toml.write_text(_MOB_TOML)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(exist_ok=True)
+    runtime = await (
+        Meta.builder()
+        .gateway(_GATEWAY_BIN)
+        .mob(str(mob_toml))
+        .persistent_state(str(state_dir))
+        .roster(roster)
+        .identity_creation(_HOST_MAY_CHANGE_AGENTS)
+        .console_auth_required(False)
+        .build()
+    )
+    try:
+        yield runtime
+    finally:
+        await runtime.shutdown()
+
+
+def _console_experience(base: str) -> dict:
+    """The snapshot a console loads first, as the gateway serves it."""
+    with urllib.request.urlopen(f"{base}/console/experience", timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _of(labels, keys) -> dict[str, str | None]:
+    """``labels`` under ``keys``; a key the labels do not hold reads ``None``."""
+    return {key: (labels or {}).get(key) for key in keys}
+
+
+async def _labels_by_read(runtime, name: str, keys) -> dict[str, dict | None]:
+    """``name``'s labels under ``keys`` as each stock read answers them: its
+    record, the mob's member, the console's identity list and the row a
+    console's sidebar is sent, and with them the group that row files the
+    agent under. A member also carries labels the gateway sets itself (its
+    profile's name, for one), so only ``keys`` are read. A read that does
+    not list the agent answers ``None``."""
+    record = await runtime.identities.get(name)
+    members = [
+        member
+        for member in await runtime.mob_handle().list_members()
+        if member.agent_identity == name
+    ]
+    listed = [entry for entry in await runtime.list_identities() if entry.identity == name]
+    experience = await asyncio.to_thread(_console_experience, runtime.rust_http_base_url)
+    rows = [
+        row
+        for row in experience["agent_sidebar"]["live_snapshot"]["agents"]
+        if row.get("identity") == name
+    ]
+    return {
+        "record": _of(record.labels, keys),
+        "member": _of(members[0].labels, keys) if members else None,
+        "console identity list": _of(listed[0].labels, keys) if listed else None,
+        "sidebar row": _of(rows[0].get("labels"), keys) if rows else None,
+        "sidebar group": {"group": rows[0].get("group")} if rows else None,
+    }
+
+
+def _every_read(declared: dict[str, str]) -> dict[str, dict]:
+    """What :func:`_labels_by_read` answers of an agent every read knows
+    under the labels ``declared``."""
+    return {
+        "record": dict(declared),
+        "member": dict(declared),
+        "console identity list": dict(declared),
+        "sidebar row": dict(declared),
+        "sidebar group": {"group": declared["group"]},
+    }
+
+
+async def _settled(runtime, name: str, declared: dict[str, str], within: float = 20.0):
+    """What each read answers of ``name`` once all of them answer
+    ``declared``, or what they answer when ``within`` seconds have passed:
+    a console's rows follow the mob's members a moment behind."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within
+    while True:
+        reads = await _labels_by_read(runtime, name, declared)
+        if reads == _every_read(declared) or loop.time() >= deadline:
+            return reads
+        await asyncio.sleep(0.5)
+
+
+async def _seat_of(runtime, name: str) -> tuple[str | None, str] | None:
+    """The seat ``name``'s member holds, as the console lists it: the
+    session it is bound to and its runtime member id. A member that is
+    seated again on its session keeps the session and takes the next id, so
+    the pair tells a kept seat from a new one."""
+    for entry in await runtime.list_identities():
+        if entry.identity == name:
+            return (entry.session_id, entry.runtime_member_id)
+    return None
+
+
+async def test_a_declared_agents_changed_labels_are_read_the_same_everywhere_after_a_restart(
+    tmp_path,
+):
+    """The host's configuration declares ``scout`` under one group. The
+    gateway stops, the configuration moves the agent to another group, and
+    the gateway starts again over the same state. The agent's record, the
+    mob's member and what a console is sent then name one group, the one
+    the configuration declares now, and the member still holds the seat it
+    had, on the same session and under the same runtime member id: nothing
+    is seated again for a label. Every read names that group at the first
+    read after the start. A roster refresh of the running gateway follows a
+    further edit the same way; a console's snapshot carries it from its
+    second load, so the reads after the refresh are repeated until they
+    agree."""
+    before = {"group": "Research", "team": "Research"}
+    after = {"group": "Field", "team": "Field"}
+    later = {"group": "Review", "team": "Review"}
+    async with declaring(tmp_path, LabelledRoster(before)) as runtime:
+        assert await _settled(runtime, "scout", before) == _every_read(before)
+        seat = await _seat_of(runtime, "scout")
+        assert seat and seat[0] and seat[1], seat
+    configuration = LabelledRoster(after)
+    async with declaring(tmp_path, configuration) as runtime:
+        first = await _labels_by_read(runtime, "scout", after)
+        assert first == _every_read(after), first
+        assert await _seat_of(runtime, "scout") == seat
+        configuration.declare(later)
+        await runtime.reconcile()
+        assert await _settled(runtime, "scout", later) == _every_read(later)
+        assert await _seat_of(runtime, "scout") == seat
 
 
 async def test_an_agent_that_waits_for_its_host_says_so_and_names_its_create(tmp_path):

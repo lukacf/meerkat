@@ -208,6 +208,21 @@ impl RosterAuthority {
         changed
     }
 
+    /// Set the labels `identity`'s host declares for it on its entry
+    /// ([`Roster::follow_declared_labels`]). Counted as a mutation when the
+    /// entry changed, which the answer says.
+    pub(crate) fn follow_declared_labels(
+        &mut self,
+        identity: &AgentIdentity,
+        declared: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        let changed = self.roster.follow_declared_labels(identity, declared);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// The continuity intent the current incarnation of `identity` was
     /// spawned with ([`Roster::spawn_continuity_intent`]).
     pub(crate) fn spawn_continuity_intent(

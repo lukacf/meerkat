@@ -701,9 +701,10 @@ pub use factory::{
     CreateSessionModelResolutionRequest, DynAgent, GrantGateBuildError, LlmIdentityPreflightError,
     PreparedAgent, PreparedCatalogEntry, PreparedToolCatalog, PreparedToolSurface,
     decode_llm_client_override_from_service, encode_llm_client_override_for_service,
-    member_tool_grant_applies, provider_key, resolve_create_session_default_model,
-    resolve_create_session_model, resolve_grant_target, resolve_provider_catalog_default_model,
-    tool_family_names, tool_family_switch_names, wire_member_tool_grant_gate,
+    judge_held_member_grant_gate, member_tool_grant_applies, provider_key,
+    resolve_create_session_default_model, resolve_create_session_model, resolve_grant_target,
+    resolve_provider_catalog_default_model, tool_family_names, tool_family_switch_names,
+    wire_member_tool_grant_gate,
 };
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
 pub use factory::{

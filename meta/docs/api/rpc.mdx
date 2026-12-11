@@ -715,6 +715,7 @@ holds none, the refusal is the `-32602` with
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
+| `-32063` | From 0.9.23. `meta/query_events` refused the request's cursor instead of answering it short (see [`meta/query_events`](#meta%2Fquery_events)). `event_log_history_trimmed`: rows the request could have selected were dropped after its `after_seq`, or, for a request with `require_complete` and no cursor, before the first row the log holds. `event_log_cursor_ahead`: `after_seq` is past the newest row, so the cursor is not of this log. Either way `resume_after_seq` is the cursor the next request is answered with (`null`: send none). `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in both SDKs, each an `EventLogCursorRefusedError` (`EVENT_LOG_CURSOR_REFUSED_CODE`). | `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}` |
 
 A send to an identity whose host governs its input answers its host's refusal
 as `-32603` with
@@ -4472,7 +4473,10 @@ carry `session_id`, and they carry the SAME `interaction_id` and `run_id` the
 live frames carried: meerkat persists the message identity onto committed
 transcript messages and the backfill stamps it back (null only for messages
 that predate that persistence). Identity queries and every session-bearing
-live frame can trigger backfill, and a history twin of a tool-only assistant
+live frame can trigger backfill (an identity query triggers none for a member
+that is not materialized in the gateway's process: its history is read when
+its timeline is asked for, and after its next run), and a history twin of a
+tool-only assistant
 step arrives as an `interaction_complete` with empty text, so matching by
 `interaction_id` alone does NOT separate live completions from history. Any
 consumer correlating completions MUST exclude `source.kind ==
@@ -6603,7 +6607,7 @@ recorded answer also `record_revision` and `published_at_ms`:
 |----------------|---------|
 | `live` | The member is live in this process: `tools` are its live session's visible tools, as its next model request carries them. |
 | `recorded` | The member is not materialized in this process: `tools` are those its last build on this session had, from the identity's tool record. `record_revision` increases with every record written (it counts record writes and is not the identity's `generation`), and `published_at_ms` is when this one was. The read woke nothing. |
-| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. |
+| `no_build_recorded` | The member is not materialized and no build of it on this session is recorded yet (it has not been built since the release that records builds: the first start after an upgrade, an import, a new identity, a fresh life after a reset or delete). `tools` is empty and `session_id` is still the identity's session. The read woke nothing. A seat publishes the identity's customizer tools and records its customized spawn spec, nothing more: `resolved_tools` reports the tools a build actually resolved, so it answers `no_build_recorded` until the member's first build. A member that is no registered identity (one spawned at runtime) keeps no tool record: while it is not materialized it answers `no_build_recorded` too, with its session. |
 
 The vocabulary may grow: treat an unknown value like `no_build_recorded`
 read as "not a live list", and keep it. Every build of the member writes its
@@ -6611,6 +6615,17 @@ record, so after the member's first delivery the answer is the full list,
 also across restarts. `meta/identity/warm` builds a member and writes its
 record without a turn. An answer from a gateway that predates the field has
 no `tools_source`, and is a live read.
+
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer names the session
+the member holds and is no sign that the member is live or takes work.
+
+A registered identity whose status read fails is refused with that read's
+own error, such as `-32052` (`identity_history_unavailable`), on the Console
+and over stdio: the read never answers from the member's session in its
+place.
 
 A `live` answer is read through the member's session, which answers between
 two of its commands, and a run is one command. A member that is inside a
@@ -6734,6 +6749,12 @@ expected state after a restart, not a defect. A fleet sweep should address an
 identity before reading, and label its coverage post-address rather than
 post-restart.
 
+For a member that is no registered identity and is not materialized, the
+read takes the member's session from the mob's own record of its members
+and asks the member for nothing. Such a member is therefore answered the
+same way while the mob's shutdown is draining: the answer is about the
+session the member holds and is no sign that the member is live.
+
 Failures carry a machine-readable discriminator so a sweep can classify an
 identity rather than only fail it:
 
@@ -6741,7 +6762,7 @@ identity rather than only fail it:
 |----------|---------|
 | `runtime_unsupported` | The session service exposes no runtime adapter. Configuration, not state. |
 | `no_current_session` | The roster reports no current session. **Covers two cases this surface cannot distinguish:** an identity materialized but never addressed (the normal state at boot), and an identity that does not exist at all. A caller must not read this as proof the identity exists. |
-| `member_lookup_failed` | The mob could not resolve the member at all. A roster failure, not a session claim. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). A roster failure, not a session claim. |
 | `session_not_held` | A session resolved **and** meerkat answered `NotFound` for it. A real defect. |
 | `upstream_read_failed` | A session resolved and the upstream read failed some other way. Diagnoses nothing. |
 | `invalid_identity` | No usable identity was supplied. |
@@ -6768,7 +6789,11 @@ Where the current session of an identity stands with each guidance the
 product gives it, such as the guidance on work orders: whether the session
 was given the text, at which version, and how; or why it has not been yet.
 The read is of the session's committed document. It wakes nothing: a member
-Core holds Dormant is answered from its stored session.
+Core holds Dormant is answered from its stored session. For a member that
+is no registered identity and is not materialized, the session is the one
+the mob's own record of its members binds it to, and such a member is
+answered the same way while the mob's shutdown is draining: the answer is no
+sign that the member is live.
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
@@ -6813,7 +6838,7 @@ Failures carry the same discriminator shape as
 |----------|---------|
 | `runtime_unsupported` | The mob's runtime has no session service. Configuration, not state. |
 | `no_current_session` | The roster reports no current session: an identity never addressed, or one that does not exist (this surface cannot tell those apart). A session that does not exist has been told nothing; its first build decides. |
-| `member_lookup_failed` | The mob could not resolve the member at all. |
+| `member_lookup_failed` | The mob could not resolve the member at all: it refused the lookup (its actor has ended, or the caller may not list its members, for example). |
 | `durability_unavailable` | The sessions of this runtime are not durable, so there is no committed document to read. |
 | `malformed_state` | The stored guidance state does not parse. It is never read as empty. |
 | `status_not_on_wire` | The stored guidance state parses and holds a status this build has no wire form for. The whole read is refused: the record is never answered as another status and never left out. |
@@ -11692,9 +11717,10 @@ The method answers rows only on a host that was started with an event log.
 The SDK gateway ingests events when it is launched with
 `runtime_options.event_log` (see
 [Configuration](/reference/configuration)): `storage: "memory"` keeps the
-rows in the gateway process, with no size limit; `storage: "null"` ingests
-and drops them, so every query is answered no row. Without the option
-nothing is ingested, and the method answers the result
+newest rows in the gateway process, within a number of rows and a number of
+bytes (see **What the log keeps** below); `storage: "null"` ingests and
+drops them, so every query is answered no row. Without the option nothing is
+ingested, and the method answers the result
 `{"status": "no_event_log_configured", "events": []}`, which is not an
 error.
 
@@ -11703,7 +11729,8 @@ error.
 |-------|------|----------|-------------|
 | `mob_id` | `string` | no | The addressing id (see [Addressing a mob](#addressing-a-mob)): the mob whose rows are selected. Without it, the launch mob's rows and those of the mobs its members created. |
 | `member_id` | `string` | no | Rows of one agent. It is matched exactly against a row's `member_id`, the projected agent id, which can end in a generation suffix (for example `desk:0`). Unlike the `agent_id` of `meta/events/subscribe`, a bare alias does not match a suffixed id. |
-| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. |
+| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. A cursor of 1 or more that the log cannot serve is refused, not answered short (see **A reader behind the rows kept** and **A cursor that is not of this log** below). No cursor, and the cursor 0, are answered the rows the log holds. |
+| `require_complete` | `boolean` | no | From 0.9.23. Refuse the request, instead of answering the rows that are left, when rows of its selection were dropped before the first row the log holds (see **From the first row on** below). A gateway that does not know the key ignores it. |
 | `limit` | `integer` | no | At most this many rows, lowest `seq` first. The mob is selected before the limit cuts the answer. |
 | `since_ms` | `integer` | no | Only rows whose `timestamp_ms` is this or later. |
 | `until_ms` | `integer` | no | Only rows whose `timestamp_ms` is earlier than this. |
@@ -11752,6 +11779,79 @@ of one `session_id` between a `run_started` and the next `run_completed` or
 stream it writes one row of `event_type` `stream_truncated`; the events of
 the gap are not in the log.
 
+**What the log keeps.** From 0.9.23 the `memory` log keeps its newest rows
+within two limits: `max_events` rows (50,000 unless the launch names another
+number) and `max_bytes` bytes (67,108,864, which is 64 MiB, unless it names
+another). An append that takes the log over a limit drops its oldest rows
+until it is within both; the newest row is always kept. The bytes are
+counted as the gateway holds a row in memory, which is several times the
+row's JSON: a short text delta row of about 430 bytes of JSON counts about
+1,400. A launch with `unbounded: true` keeps every row until the gateway
+stops, as every gateway before 0.9.23 did. A request reads the rows after
+its cursor until `limit` rows match, and copies only the rows it answers:
+one that selects few rows still reads every row after its cursor, and an
+append waits while it reads. The limits bound that; `unbounded: true` does
+not. A gateway that bounds its log
+lists the feature capability `event_log_retention` in `meta/capabilities`;
+one that does not list it keeps every row, ignores `max_events`,
+`max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.
+
+**A reader behind the rows kept.** A reader that pages with `after_seq` can
+fall behind a busy log. It is told, not answered short: a request whose
+`after_seq` is 1 or more is refused with JSON-RPC `-32063` when a row it
+could have selected was dropped after its cursor. The error's `data` is
+`{"kind": "event_log_history_trimmed", "after_seq", "earliest_retained_seq",
+"latest_seq", "resume_after_seq"}`: the request's cursor, the `seq` of the
+oldest and of the newest row the log holds, and the cursor to read on with.
+The reader has lost rows. It reads on with `after_seq` set to
+`resume_after_seq`, which is one below the oldest row kept, so the answer
+starts at that row. That request is not refused again unless further rows
+were dropped in the meantime.
+
+What a request could have selected is judged by its mob, its `member_id` and
+its `event_types`: the reader of one agent is not refused because another
+agent's rows were dropped. Two judgements err towards the refusal. A request
+that names both `member_id` and `event_types` is judged by each alone, so it
+can be refused although no row of both was dropped. And the gateway
+remembers the newest dropped row of a bounded number of agents and event
+types; a request for one it no longer remembers is judged by a row at or
+after that one. A refusal can therefore come without a loss; an answer never
+hides one. A request whose `since_ms` is later than the time of every
+dropped row lost nothing and is answered.
+
+**From the first row on.** A request with no `after_seq`, or with 0, claims
+to have seen nothing: it is answered the rows the log holds, whether or not
+older rows were dropped. A reader that needs its selection whole sends
+`require_complete: true`; the request is then refused with the same `-32063`
+(`after_seq` is 0 in `data`) when rows of its selection were dropped, and
+`resume_after_seq` names where the rows kept start. Complete means every
+row this log took, the log of this gateway process: it holds no row of an
+earlier process (see **Across a restart**). A gateway from before
+0.9.23 ignores the key and keeps every row, so its answer is complete.
+
+**A cursor that is not of this log.** A request whose `after_seq` is greater
+than the `seq` of the newest row is refused with `-32063` and `data.kind`
+`event_log_cursor_ahead` (the same fields). Such a cursor was kept from
+another log, usually that of a gateway process that has since stopped. The
+reader does what it does when rows were trimmed: it reads on with
+`after_seq` set to `resume_after_seq`, which reads every row this log holds.
+While the log holds no row, `earliest_retained_seq` and `latest_seq` are 0
+and `resume_after_seq` is `null`: send no `after_seq`.
+This catches a restart only while the new log is shorter than the old
+cursor. Once the new process has logged more rows than the old cursor
+counts, the old cursor is a cursor of the new log too and is answered from
+there. To notice a restart whatever the cursor, compare `source_epoch`.
+
+**Reading usage.** A `run_completed` row's `usage` is the session's total to
+date, not the run's share (see
+[Token usage payload](/concepts/events#token-usage-payload)): read a
+session's total from its newest `run_completed` row, and do not add such
+rows up. One call's usage, with its provider and model, is on a
+`turn_completed` row. A sum over those rows needs every one of them: page
+from the first row with `require_complete: true`, keep the last `seq` as the
+cursor, and treat `-32063`, like a `stream_truncated` row of that agent, as
+rows missing from the sum.
+
 **Across a restart.** No stock gateway keeps this log durably, on
 persistent state either: after a restart the log is empty, and `seq` starts
 at 1 again. Events of before the restart cannot be read; events after it
@@ -11762,8 +11862,9 @@ process, not by `seq`.
 [Addressing a mob](#addressing-a-mob)): a request that names a mob that is
 not loaded is answered the rows kept of it and the mob stays not loaded.
 
-Invalid params are refused with JSON-RPC `-32602`; a store that fails
-answers `-32603` (`query_events failed: ...`).
+Invalid params are refused with JSON-RPC `-32602`, a `require_complete` that
+is not a boolean among them; a cursor the log cannot serve answers `-32063`;
+a store that fails answers `-32603` (`query_events failed: ...`).
 
 ---
 

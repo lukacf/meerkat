@@ -86,6 +86,7 @@ impl MemberRotation {
                 effective_profile_override: candidate.effective_profile_override.clone(),
                 effective_model_override: candidate.effective_model_override.clone(),
                 definition_wiring: candidate.definition_wiring,
+                kickoff_notices: candidate.kickoff_notices,
                 kickoff_prompt: candidate.kickoff_prompt.clone(),
                 objective_id: candidate
                     .kickoff_owed
@@ -251,6 +252,17 @@ impl MobActor {
             // from the machine state before the seat's step).
             DormantSeatPlanEntry::Seat(mut candidate) => {
                 candidate.fresh_life = !seated;
+                if seated {
+                    // The next incarnation of a seated identity is the same
+                    // member's runtime successor, as a respawn's is: it
+                    // keeps the host's choice for the member's kickoff
+                    // notices (its current incarnation's spawn row's), and
+                    // the rotation spec's own value is not read. The
+                    // rotation of an identity no member holds is a new
+                    // seating and takes its spec's.
+                    candidate.kickoff_notices =
+                        self.roster.read().await.kickoff_notices(&agent_identity);
+                }
                 Ok(MemberRotationPlan::Seat {
                     candidate,
                     seated,
@@ -720,6 +732,7 @@ impl MobActor {
             effective_profile_override,
             effective_model_override,
             definition_wiring: spec.definition_wiring,
+            kickoff_notices: spec.kickoff_notices,
             entry_custody: spec.entry_custody,
             created_custody: spec.created_custody,
             authorize_input,
@@ -1687,6 +1700,9 @@ impl MobActor {
             }
         }
         spec.definition_wiring = entry.definition_wiring;
+        // The next incarnation keeps the host's choice for the member's
+        // kickoff notices (its current incarnation's spawn row's).
+        spec.kickoff_notices = self.roster.read().await.kickoff_notices(agent_identity);
         // The continuity the current incarnation was spawned with (its spawn
         // row's). An incarnation no spawn row records (a legacy reset) has
         // none to keep: refused, never defaulted.
@@ -1799,6 +1815,7 @@ impl MobActor {
         spec.override_profile = successor.effective_profile_override.clone();
         spec.model_override = successor.effective_model_override.clone();
         spec.definition_wiring = successor.definition_wiring;
+        spec.kickoff_notices = successor.kickoff_notices;
         spec.continuity_intent = successor.continuity_intent.clone();
         spec.initial_message = successor.kickoff_prompt.clone();
         spec.objective_id = successor.objective_id;
@@ -2240,6 +2257,7 @@ impl MobActor {
         spawned.effective_profile_override = candidate.effective_profile_override.clone();
         spawned.effective_model_override = candidate.effective_model_override.clone();
         spawned.definition_wiring = candidate.definition_wiring;
+        spawned.kickoff_notices = candidate.kickoff_notices;
         // The successor keeps its spawner; a fresh life names none.
         spawned.spawned_by = rotation.spawned_by.clone();
         // A lineage that runs under a host's tool dispatch admission belongs
@@ -2554,6 +2572,9 @@ impl StagedSeat {
         event.effective_profile_override = candidate.effective_profile_override.clone();
         event.effective_model_override = candidate.effective_model_override.clone();
         event.definition_wiring = candidate.definition_wiring;
+        // Durable: the host's choice for the seated member's kickoff
+        // notices, which the roster reads from the row.
+        event.kickoff_notices = candidate.kickoff_notices;
         Ok(event)
     }
 }

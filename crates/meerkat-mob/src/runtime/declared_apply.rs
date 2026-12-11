@@ -237,8 +237,11 @@ pub struct DeclaredEntry {
     /// which are no lifecycle fact: a change of them alone is no new life
     /// and no restamp (a store-owned identity's label change excepted: its
     /// update restamps its member with its row's labels, see
-    /// [`super::MobHandle::update_store_owned_identity`]). The spec's launch
-    /// mode is not read: the apply decides the session.
+    /// [`super::MobHandle::update_store_owned_identity`]; and the labels a
+    /// roster-owned identity's declaration names are the declaration's
+    /// wherever the apply seats its member or leaves it on its seat, see
+    /// [`Self::declared_labels`]). The spec's launch mode is not read: the
+    /// apply decides the session.
     pub spec: SpawnMemberSpec,
     /// Whether the host holds the identity's creation for its held protocol
     /// ([`super::MobHandle::spawn_held_until`]): an identity never created
@@ -257,6 +260,33 @@ pub struct DeclaredEntry {
     /// host composed, or the identity's lifecycle facts only. No member is
     /// built from facts only ([`DeclaredBuild::FactsOnly`]).
     pub build: DeclaredBuild,
+    /// The labels the host's declaration of a roster-owned identity names,
+    /// as the host states them, whatever the declaration carries of the
+    /// member build ([`Self::with_declared_labels`]). The declaration is
+    /// the authority for the keys it names, at every step of the apply that
+    /// seats the identity's member or leaves it on its seat:
+    ///
+    /// - A member the apply seats from the spec (an owed seat, a rotation, a
+    ///   fresh life) is seated with them: they are set over the labels of
+    ///   the build the spec carries, so a label the host's build step gave
+    ///   another value reads as declared from the seat on.
+    /// - A member the apply keeps ([`DeclaredEntryOutcome::Kept`]) takes
+    ///   them on its roster entry: a key the entry lacks is added and a key
+    ///   it holds under another value takes the declared one. Nothing else
+    ///   changes: no seat row, no successor, nothing built or woken, and a
+    ///   live member's own session keeps the labels it was built with until
+    ///   its next build. The journal keeps the labels of the member's last
+    ///   seat row, so every start's declaration is followed again.
+    /// - A member the apply restamps ([`DeclaredEntryOutcome::Restamped`],
+    ///   [`DeclaredEntryOutcome::RoleMigrated`]) takes them on its roster
+    ///   entry in the same step, and its successor's seat row carries them.
+    ///
+    /// Every other key of the member is left as its seat has it: a label
+    /// only the host's build step sets, and a label the declaration stops
+    /// naming, which stays until the member's next seat. `None` declares
+    /// nothing about labels; a candidate composition follows none; and a
+    /// store-owned identity's labels are its row's.
+    pub declared_labels: Option<BTreeMap<String, String>>,
 }
 
 impl DeclaredEntry {
@@ -269,6 +299,37 @@ impl DeclaredEntry {
             held_creation: false,
             preparation: crate::identity::IdentityPreparationMode::None,
             build: DeclaredBuild::Composed,
+            declared_labels: None,
+        }
+    }
+
+    /// The labels the host's declaration names for the identity
+    /// ([`Self::declared_labels`]).
+    #[must_use]
+    pub fn with_declared_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.declared_labels = Some(labels);
+        self
+    }
+
+    /// Set the labels a roster-owned identity's declaration names over the
+    /// labels of the member build its spec carries
+    /// ([`Self::declared_labels`]): every member the apply builds from the
+    /// spec is then seated with them. A declaration of lifecycle facts only
+    /// builds no member, and a store-owned identity's labels are its row's.
+    fn seat_declared_labels(&mut self) {
+        if self.spec.created_custody || !self.build.carries_member_build() {
+            return;
+        }
+        let Some(named) = self
+            .declared_labels
+            .as_ref()
+            .filter(|named| !named.is_empty())
+        else {
+            return;
+        };
+        let labels = self.spec.labels.get_or_insert_with(BTreeMap::new);
+        for (key, value) in named {
+            labels.insert(key.clone(), value.clone());
         }
     }
 
@@ -480,7 +541,9 @@ pub enum DeclaredEntryOutcome {
         history_unavailable: Option<HistoryUnavailable>,
     },
     /// The identity's member keeps its seat: nothing was written. A change
-    /// of descriptive facets alone answers this, and so does a change of
+    /// of descriptive facets alone answers this (the labels a roster-owned
+    /// declaration states are set on the member's roster entry,
+    /// [`DeclaredEntry::declared_labels`]), and so does a change of
     /// placement alone (placement is read only for an identity no member
     /// holds). A store-owned identity's label change answers this too: no
     /// successor is seated for a label, and its idle member is released so
@@ -735,6 +798,11 @@ pub(in crate::runtime) struct IdentityDeclaration {
     /// an authoritative composition would give on the basis that
     /// composition's adoption of the member gives.
     pub(in crate::runtime) legacy: Option<super::identity_entry::ObservedLegacyMember>,
+    /// The labels the host's declaration names
+    /// ([`DeclaredEntry::declared_labels`]). No machine input carries them
+    /// and no verdict reads them: the step that decided the declaration
+    /// follows them on the roster entry of a roster-owned identity it kept.
+    pub(in crate::runtime) declared_labels: Option<BTreeMap<String, String>>,
 }
 
 impl IdentityDeclaration {
@@ -820,6 +888,7 @@ impl DeclarationObservations<'_> {
             preparation_required: !entry.spec.created_custody
                 && super::identity_preparation::preparation_required(entry.preparation),
             legacy: self.legacy_observed.get(identity).copied(),
+            declared_labels: entry.declared_labels.clone(),
         }
     }
 }
@@ -1147,8 +1216,11 @@ impl super::MobHandle {
     ///   the host's, and the apply stores none of them. The member's next
     ///   build applies the host's current ones only through the host's build
     ///   preparer or spawn customizer; the build inputs a seat recorded stay
-    ///   as it recorded them. A change of placement alone keeps the seat too:
-    ///   placement is read only for an identity no member holds.
+    ///   as it recorded them. The labels a roster-owned declaration states
+    ///   ([`DeclaredEntry::declared_labels`]) are the declaration's all the
+    ///   same: the member's roster entry reads them from this apply on, and
+    ///   only the entry changes. A change of placement alone keeps the seat
+    ///   too: placement is read only for an identity no member holds.
     /// - An identity no member holds is seated Dormant: on the session its
     ///   member was last bound to when the identity entry's retirement
     ///   archived it (it comes back as the same identity, history kept, at
@@ -1704,10 +1776,13 @@ impl super::MobHandle {
             }
         }
         let mut declared: BTreeMap<AgentIdentity, DeclaredEntry> = BTreeMap::new();
-        for entry in entries {
+        for mut entry in entries {
             if duplicated.contains(&entry.spec.identity) {
                 continue;
             }
+            // The labels a roster-owned declaration names are the
+            // declaration's on every member the apply builds from its spec.
+            entry.seat_declared_labels();
             declared.insert(entry.spec.identity.clone(), entry);
         }
         for identity in &duplicated {
@@ -2736,7 +2811,12 @@ impl super::MobHandle {
                 // A store-owned identity's restamp seats its row's labels:
                 // the update wrote them into the row, and the seat takes
                 // them in the same rotation. A roster-owned seat keeps its
-                // labels, as the declared apply stores none.
+                // labels, as the declared apply stores none: the ones its
+                // declaration names were set on the member's roster entry
+                // in the declaration step
+                // ([`DeclaredEntry::declared_labels`]), and the successor
+                // is seated with the labels the roster reads, so its seat
+                // row carries them.
                 if entry.spec.created_custody {
                     request = request.with_labels(entry.spec.labels.clone().unwrap_or_default());
                 }

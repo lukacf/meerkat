@@ -827,6 +827,64 @@ async fn a_declared_listing_of_a_created_name_is_refused_for_that_identity_alone
     assert_eq!(mob.generation("owner").await, generation);
 }
 
+/// A roster's listing of a store-owned name follows no declared label. The
+/// listing names a label the member does not carry; it is noted as owned by
+/// the store, and the member's roster entry keeps the labels it had: a
+/// store-owned identity's labels are its row's.
+///
+/// RED: follow the declared labels of every listing a declaration step
+/// answers (drop the verdict guard and the Declared-origin guard of
+/// `MobActor::follow_declared_labels`): the created owner's entry takes the
+/// roster's label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_listing_of_a_created_name_follows_no_declared_label() {
+    let mut mob = CreatedMob::new("created-declared-labels").await;
+    mob.spawn_worker("owner").await;
+    mob.put_created("owner", CreatedIdentityPresence::Present)
+        .await;
+    mob.restart().await;
+    assert_eq!(mob.origin("owner"), Some(IdentityEntryOrigin::Created));
+    let labels = |mob: &CreatedMob| {
+        let handle = mob.handle.clone();
+        async move {
+            handle
+                .get_member(&id("owner"))
+                .await
+                .expect("roster read")
+                .map(|entry| entry.labels)
+        }
+    };
+    let before = labels(&mob).await;
+    assert!(
+        before
+            .as_ref()
+            .is_some_and(|labels| !labels.contains_key("group")),
+        "the owner carries no group label: {before:?}"
+    );
+
+    let outcome = mob
+        .apply(DeclaredRoster::complete([declared("owner")
+            .with_declared_labels(BTreeMap::from([(
+                "group".to_string(),
+                "Field".to_string(),
+            )]))]))
+        .await;
+    assert!(
+        matches!(
+            outcome.entries.get(&id("owner")),
+            Some(DeclaredEntryOutcome::Noted {
+                note: crate::runtime::DeclaredEntryNote::OwnedByStore
+            })
+        ),
+        "owner: {outcome:?}"
+    );
+    assert_eq!(
+        labels(&mob).await,
+        before,
+        "a store-owned identity's entry follows no roster label"
+    );
+}
+
 /// A complete declared roster that omits a created entry never retires it:
 /// the seal unlists Declared entries only, so the created owner keeps its
 /// seat, its session and its origin.

@@ -9177,10 +9177,18 @@ impl MobSessionBridge {
         &self,
         declared: &DeclaredIdentity,
     ) -> (meerkat_mob::DeclaredEntry, Option<BridgeError>) {
+        // The labels the declaration names, stated to Core with either
+        // build. They are the declaration's wherever Core seats the
+        // identity's member or leaves it on its seat: a member Core keeps
+        // takes them on its roster entry, with no build composed and no
+        // customizer asked, and a seat Core makes from the composed build
+        // carries them over the build's own.
+        let declared_labels = declared_seat_labels(&declared.spec);
         let facts_only = || {
             meerkat_mob::DeclaredEntry::new(lifecycle_facts_spawn_spec(&declared.spec))
                 .with_build(meerkat_mob::DeclaredBuild::FactsOnly)
                 .with_held_creation(declared.held_creation)
+                .with_declared_labels(declared_labels.clone())
         };
         let DeclaredIdentityBuild::Composed(draft) = &declared.build else {
             return (facts_only(), None);
@@ -9199,7 +9207,8 @@ impl MobSessionBridge {
             Ok(spawn_spec) => (
                 meerkat_mob::DeclaredEntry::new(spawn_spec)
                     .with_build(meerkat_mob::DeclaredBuild::Composed)
-                    .with_held_creation(declared.held_creation),
+                    .with_held_creation(declared.held_creation)
+                    .with_declared_labels(declared_labels.clone()),
                 None,
             ),
             Err(error) => {
@@ -9391,6 +9400,29 @@ fn lifecycle_facts_spawn_spec(spec: &DurableAgentSpec) -> SpawnMemberSpec {
         ));
     }
     spawn_spec
+}
+
+/// The label keys a roster seat is marked with
+/// ([`DraftLabels::RosterMarked`]): the seat's lowering writes them over
+/// whatever a spec or a draft names under them, so no declaration states
+/// them.
+const ROSTER_SEAT_MARK_KEYS: [&str; 2] = ["agent_identity", "profile_name"];
+
+/// The labels `spec` names, as a roster declaration states them to Core
+/// ([`meerkat_mob::DeclaredEntry::with_declared_labels`]): every label of the
+/// spec but the two a roster seat is marked with
+/// ([`ROSTER_SEAT_MARK_KEYS`]). A label key the roster declares is the
+/// declaration's: Core seats the identity's member with them, over the value
+/// the host's build step gave such a key, and a member Core keeps or
+/// restamps takes them on its roster entry. No build is composed and no
+/// customizer is asked for them, and a key only the host's build step adds
+/// stays as the member's seat carries it.
+fn declared_seat_labels(spec: &DurableAgentSpec) -> BTreeMap<String, String> {
+    spec.labels
+        .iter()
+        .filter(|(key, _)| !ROSTER_SEAT_MARK_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// The seat spec of an identity whose record is its row in the mob's
@@ -10005,14 +10037,12 @@ fn lower_build_draft(
     }
     let mut labels = draft.labels.clone();
     if marks == DraftLabels::RosterMarked {
+        let [identity_mark, profile_mark] = ROSTER_SEAT_MARK_KEYS;
         labels.insert(
-            "agent_identity".to_string(),
+            identity_mark.to_string(),
             spec.identity.as_str().to_string(),
         );
-        labels.insert(
-            "profile_name".to_string(),
-            spec.profile.as_str().to_string(),
-        );
+        labels.insert(profile_mark.to_string(), spec.profile.as_str().to_string());
     }
     spawn_spec.labels = Some(labels);
     if !draft.additional_instructions.is_empty() {
@@ -13665,6 +13695,65 @@ mod tests {
             correlation_id: None,
             requester: None,
         }
+    }
+
+    /// The labels a roster declaration states to Core are the spec's own,
+    /// without the two keys a roster seat is marked with: a declaration
+    /// that names a value for a mark states none for it, and the lowering
+    /// of a roster seat writes exactly those two keys over a draft.
+    #[test]
+    fn declared_seat_labels_leave_out_the_keys_a_roster_seat_is_marked_with() {
+        fn labels(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+        let mut spec = crate::identity_first::DurableAgentSpec {
+            identity: crate::identity_first::AgentIdentity::parse("scout").expect("identity"),
+            profile: meerkat_mob::ProfileName::from("lead"),
+            addressability: crate::identity_first::AgentAddressability::Addressable,
+            display_name: None,
+            labels: labels(&[
+                ("agent_identity", "someone-else"),
+                ("group", "Field"),
+                ("profile_name", "another-profile"),
+            ]),
+            context: None,
+            additional_instructions: Vec::new(),
+            initial_message: None,
+            runtime_mode_override: None,
+            backend: None,
+            binding: None,
+            placement: None,
+        };
+        assert_eq!(
+            super::declared_seat_labels(&spec),
+            labels(&[("group", "Field")]),
+            "a declaration states every label but a roster seat's marks"
+        );
+
+        spec.labels.clear();
+        let draft = crate::identity_first::IdentityRuntime::base_build_draft(&spec);
+        let lowered = super::build_spawn_spec(&spec, &draft, None)
+            .expect("a draft with no model lowers without a profile");
+        assert_eq!(
+            lowered.labels,
+            Some(labels(&[
+                ("agent_identity", "scout"),
+                ("profile_name", "lead"),
+            ])),
+            "a roster seat is lowered with its two marks"
+        );
+        assert_eq!(
+            lowered
+                .labels
+                .iter()
+                .flat_map(|labels| labels.keys().map(String::as_str))
+                .collect::<Vec<_>>(),
+            super::ROSTER_SEAT_MARK_KEYS,
+            "and the marks are the keys a declaration leaves out"
+        );
     }
 
     /// What a repair may carry across a member disposal, asserted at the owner.

@@ -22,6 +22,112 @@ use crate::runtime::identity_change::{
 };
 
 impl MobActor {
+    /// One declaration step ([`Self::decide_identity_entries`]), and then
+    /// the labels each roster declaration of the step names, set on the
+    /// roster entry of every identity whose member the step leaves on its
+    /// seat ([`Self::follow_declared_labels`]).
+    pub(super) async fn declare_identity_entries(
+        &mut self,
+        mut declarations: Vec<IdentityDeclaration>,
+        change: Option<Box<DeclaredChangeWrite>>,
+    ) -> Result<DeclarationStep, MobError> {
+        // The labels the step's roster declarations name, taken out of the
+        // declarations: the step's verdicts say which of their identities
+        // keep their member's seat. A store-owned identity's labels are its
+        // row's, which its own step follows.
+        let declared_labels: Vec<(AgentIdentity, BTreeMap<String, String>)> = declarations
+            .iter_mut()
+            .filter(|declaration| !declaration.created_custody)
+            .filter_map(|declaration| {
+                declaration
+                    .declared_labels
+                    .take()
+                    .map(|labels| (declaration.agent_identity.clone(), labels))
+            })
+            .collect();
+        let step = self.decide_identity_entries(declarations, change).await?;
+        self.follow_declared_labels(&declared_labels, &step.verdicts)
+            .await;
+        Ok(step)
+    }
+
+    /// Set, on the roster entry of each identity of `declared` whose member
+    /// the step leaves on its seat, the labels its host's declaration names
+    /// ([`crate::roster::Roster::follow_declared_labels`]): a Declared
+    /// entry the step answered `Kept`, `RuntimeModeRestamp` or
+    /// `RoleMigrate`. Only the roster entry changes here: no row is
+    /// written, no member step is taken, and nothing is built, woken or
+    /// released, so a member that holds work is left as it is. The
+    /// machine-state watchers are woken once when an entry changed, since
+    /// what lists a member's labels reads the roster.
+    ///
+    /// A restamp's successor is seated with its member's labels as the
+    /// roster reads them, so its seat row carries the labels set here: a
+    /// declaration that moves a member's runtime mode or role and names
+    /// other labels is carried out in one apply. A restamp that waits (its
+    /// member holds work) leaves the entry reading the declared labels.
+    ///
+    /// Every other verdict is left alone. A seat, a rotation and a fresh
+    /// life build their member from the declaration's spec, which carries
+    /// the labels the declaration names
+    /// ([`crate::runtime::declared_apply::DeclaredEntry::declared_labels`]);
+    /// a held or pending identity has no member; a held role move and a
+    /// member step in flight are the next apply's; and a candidate
+    /// composition's refusal declares nothing: a candidate follows no
+    /// label.
+    async fn follow_declared_labels(
+        &mut self,
+        declared: &[(AgentIdentity, BTreeMap<String, String>)],
+        verdicts: &[DeclarationVerdict],
+    ) {
+        if declared.is_empty() {
+            return;
+        }
+        // The identities to follow, read off the step's verdicts and the
+        // committed machine state before the roster is taken.
+        let seated: std::collections::BTreeSet<&AgentIdentity> = verdicts
+            .iter()
+            .filter(|verdict| {
+                matches!(
+                    &verdict.verdict,
+                    Ok(decided) if matches!(
+                        decided.verdict,
+                        mob_dsl::IdentityEntryVerdict::Kept
+                            | mob_dsl::IdentityEntryVerdict::RuntimeModeRestamp
+                            | mob_dsl::IdentityEntryVerdict::RoleMigrate
+                    )
+                )
+            })
+            .map(|verdict| &verdict.agent_identity)
+            .collect();
+        let followed: Vec<&(AgentIdentity, BTreeMap<String, String>)> = {
+            let state = self.dsl_authority.state();
+            declared
+                .iter()
+                .filter(|(identity, _)| {
+                    seated.contains(identity)
+                        && state
+                            .identity_entry_origins
+                            .get(&mob_dsl::AgentIdentity::from_domain(identity))
+                            == Some(&mob_dsl::IdentityEntryOrigin::Declared)
+                })
+                .collect()
+        };
+        if followed.is_empty() {
+            return;
+        }
+        let mut relabelled = false;
+        {
+            let mut roster = self.roster.write().await;
+            for (identity, labels) in followed {
+                relabelled |= roster.follow_declared_labels(identity, labels);
+            }
+        }
+        if relabelled {
+            self.publish_machine_state_projection();
+        }
+    }
+
     /// Decide one chunk of declarations in one MobMachine step: each
     /// identity's verdict (`DeclareIdentityEntry`), all applied on one
     /// prepared authority and committed once. A declaration no arm takes,
@@ -46,7 +152,7 @@ impl MobActor {
     /// store-owned update whose identity's member step is in flight (a
     /// spawn, wake, retirement, removal, archive or held construction) is
     /// refused retryable, with nothing written.
-    pub(super) async fn declare_identity_entries(
+    async fn decide_identity_entries(
         &mut self,
         declarations: Vec<IdentityDeclaration>,
         change: Option<Box<DeclaredChangeWrite>>,

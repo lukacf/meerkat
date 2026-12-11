@@ -228,6 +228,27 @@ them.
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
 
+- `meerkat-mob`: a host's declared roster can state the labels it names
+  for an identity (`DeclaredEntry::with_declared_labels`), and for those
+  keys the declaration is the authority wherever the declared apply seats
+  the identity's member or leaves it on its seat. A member the apply seats
+  from the spec carries them over the labels of the build the spec
+  carries. A member the apply keeps takes them on its roster entry: a key
+  the entry lacks is added and a key it holds under another value takes
+  the declared one, with no seat row, no successor and nothing built,
+  woken or released. A member the apply restamps (a runtime mode change, a
+  declared role migration on its session) takes them in the same apply,
+  and its successor's seat row carries them; a restamp that waits for its
+  member's work leaves the roster entry reading them. Every other label of
+  the member stays as its seat has it, a label the declaration stops
+  naming included, until the member's next seat. An identity hosted on its
+  first use is created by its host's own spawn, with that spawn's labels,
+  and takes the declared keys at the next apply that keeps it. A
+  declaration that states no labels changes nothing (`DeclaredEntry::new`
+  states none), a candidate composition follows none, and a store-owned
+  identity's labels stay its row's. `DeclaredEntry` is
+  `#[non_exhaustive]`.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.

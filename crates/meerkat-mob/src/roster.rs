@@ -1064,6 +1064,40 @@ impl Roster {
         }
     }
 
+    /// Set, on `agent_identity`'s entry, each label its host's declaration
+    /// names to the declared value, and answer whether the entry changed: a
+    /// key the entry lacks is added, and a key it holds under another value
+    /// takes the declared one. Every other key of the entry is left as it
+    /// is: a label only the member's seat carries (one the host's build
+    /// step added, a mark the host sets on its seats) stays, and so does a
+    /// label the declaration stopped naming, since what a declaration named
+    /// at the member's seat is recorded nowhere.
+    ///
+    /// Only the roster entry changes, as when a store-owned identity's
+    /// entry follows its row ([`Self::set_store_owned_seat_labels`]): no
+    /// seat row is written, the member keeps its generation, fence and
+    /// session, and its live session keeps the labels it was built with
+    /// until its next build. The journal's last seat row keeps the labels
+    /// the member was seated with, so a start projects those again and the
+    /// host's next declaration is followed again.
+    pub(crate) fn follow_declared_labels(
+        &mut self,
+        agent_identity: &AgentIdentity,
+        declared: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(agent_identity) else {
+            return false;
+        };
+        let mut changed = false;
+        for (key, value) in declared {
+            if entry.labels.get(key) != Some(value) {
+                entry.labels.insert(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The labels of `agent_identity`'s last seat row, as the journal holds
     /// them: what the member was last seated with, whatever its entry reads
     /// since ([`Self::set_store_owned_seat_labels`]). The entry's own labels
@@ -1670,6 +1704,73 @@ mod tests {
         let mut roster = Roster::new();
         roster.remove(&AgentIdentity::from("nonexistent"));
         assert!(roster.is_empty());
+    }
+
+    /// A declaration's labels are followed key by key: a key the entry
+    /// lacks is added, a key it holds under another value takes the
+    /// declared one, and every other key stays, also one the declaration
+    /// does not name. A declaration the entry agrees with changes nothing,
+    /// and neither does one that names no label or one of an identity no
+    /// member holds.
+    #[test]
+    fn follow_declared_labels_sets_the_declared_keys_and_keeps_the_rest() {
+        fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+        let mut roster = Roster::new();
+        let scout = AgentIdentity::from("scout");
+        roster.add(make_add_entry(
+            scout.clone(),
+            ProfileName::from("worker"),
+            MobRuntimeMode::TurnDriven,
+            MemberRef::from_bridge_session_id(session_id()),
+            labels(&[
+                ("group", "Research"),
+                ("team", "Research"),
+                ("built", "yes"),
+            ]),
+        ));
+
+        assert!(
+            !roster.follow_declared_labels(
+                &scout,
+                &labels(&[("group", "Research"), ("team", "Research")])
+            ),
+            "a declaration the entry agrees with changes nothing"
+        );
+        assert!(
+            roster
+                .follow_declared_labels(&scout, &labels(&[("group", "Field"), ("desk", "north")]))
+        );
+        assert_eq!(
+            roster.get(&scout).map(|entry| entry.labels.clone()),
+            Some(labels(&[
+                ("built", "yes"),
+                ("desk", "north"),
+                ("group", "Field"),
+                ("team", "Research"),
+            ])),
+            "the declared keys are set, the others stay"
+        );
+        assert!(
+            !roster
+                .follow_declared_labels(&scout, &labels(&[("group", "Field"), ("desk", "north")])),
+            "a declaration followed once is agreed with"
+        );
+        assert!(
+            !roster.follow_declared_labels(&scout, &BTreeMap::new()),
+            "a declaration that names no label changes nothing"
+        );
+        assert!(
+            !roster.follow_declared_labels(
+                &AgentIdentity::from("absent"),
+                &labels(&[("group", "Field")])
+            ),
+            "an identity no member holds has no entry to follow on"
+        );
     }
 
     #[test]

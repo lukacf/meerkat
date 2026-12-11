@@ -2257,6 +2257,632 @@ async fn a_descriptive_facet_change_is_never_a_new_life() {
     );
 }
 
+/// The labels of `pairs`.
+fn label_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
+
+/// A complete roster of `name`, a turn-driven worker whose build carries the
+/// labels `built` and whose declaration names the labels `declared`.
+fn roster_built_and_declared(
+    name: &str,
+    built: &[(&str, &str)],
+    declared: &[(&str, &str)],
+) -> DeclaredRoster {
+    let mut spec = worker_spec(name);
+    spec.labels = Some(label_map(built));
+    DeclaredRoster::complete([DeclaredEntry::new(spec).with_declared_labels(label_map(declared))])
+}
+
+/// A complete roster of `name`, declared from its lifecycle facts only, whose
+/// declaration names the labels `declared`.
+fn roster_declaring_labels(name: &str, declared: &[(&str, &str)]) -> DeclaredRoster {
+    DeclaredRoster::complete([declared_facts_only(name).with_declared_labels(label_map(declared))])
+}
+
+/// The labels of `name`'s last seat row in `journal`.
+fn seat_row_labels(journal: &[MobEvent], name: &str) -> Option<BTreeMap<String, String>> {
+    journal.iter().rev().find_map(|event| match &event.kind {
+        MobEventKind::MemberSpawned(spawned) if spawned.agent_identity.as_str() == name => {
+            Some(spawned.labels.clone())
+        }
+        _ => None,
+    })
+}
+
+impl ApplyMob {
+    /// `name`'s labels as the mob's roster holds them.
+    async fn labels(&self, name: &str) -> BTreeMap<String, String> {
+        self.handle
+            .get_member(&id(name))
+            .await
+            .expect("roster read")
+            .unwrap_or_else(|| panic!("{name} is a member"))
+            .labels
+    }
+}
+
+/// A roster-owned identity the apply keeps follows the labels its host's
+/// declaration names, on its roster entry and nowhere else. A host seats an
+/// identity whose build carries the labels it declares and one more that
+/// only its build step adds, restarts, and declares the identity again from
+/// its lifecycle facts only, with other values and a key the member never
+/// carried. The apply answers `Kept`, and the roster entry reads the declared
+/// values and the new key beside the label the build step added. Nothing else
+/// moves: the journal holds no new row, no session is created or read, and
+/// the member stays Dormant on its session at its generation. The journal's
+/// seat row is not rewritten either: after a further restart the roster reads
+/// the labels the member was seated with, and that start's declaration is
+/// followed again.
+///
+/// RED: let the declaration step follow nothing (return from
+/// `MobActor::follow_declared_labels` at once): the entry keeps the labels of
+/// its seat after the first restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_identity_follows_the_labels_its_declaration_names() {
+    let mut mob = ApplyMob::new("apply-labels-follow").await;
+    let built = [
+        ("built", "yes"),
+        ("group", "Research"),
+        ("team", "Research"),
+    ];
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &built,
+            &[("group", "Research"), ("team", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    assert_eq!(mob.labels("scout").await, label_map(&built));
+
+    mob.restart().await;
+    let journal = mob.journal().await.len();
+    let reads = (
+        mob.service.session_read_calls(),
+        mob.service.persisted_session_load_call_count(),
+    );
+    let moved = [("desk", "north"), ("group", "Field"), ("team", "Field")];
+    let followed = [
+        ("built", "yes"),
+        ("desk", "north"),
+        ("group", "Field"),
+        ("team", "Field"),
+    ];
+    let outcome = mob.apply(roster_declaring_labels("scout", &moved)).await;
+    assert!(
+        matches!(answer(&outcome, "scout"), DeclaredEntryOutcome::Kept),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&followed),
+        "the entry takes the declared keys and keeps the one its build added"
+    );
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a followed label writes no row"
+    );
+    assert_eq!(
+        (
+            mob.service.session_read_calls(),
+            mob.service.persisted_session_load_call_count(),
+        ),
+        reads,
+        "and reads no session"
+    );
+    assert!(
+        mob.service.recorded_create_requests().await.is_empty(),
+        "no session was created"
+    );
+    assert_eq!(
+        mob.service.active_session_count().await,
+        0,
+        "no member was woken"
+    );
+    assert_eq!(mob.session("scout").await, session);
+    assert_eq!(mob.generation("scout").await, Some(Generation::new(0)));
+    assert_eq!(
+        mob.materialization("scout"),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the member stays Dormant"
+    );
+
+    mob.restart().await;
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&built),
+        "the journal keeps the labels the member was seated with"
+    );
+    let again = mob.apply(roster_declaring_labels("scout", &moved)).await;
+    assert!(
+        matches!(answer(&again, "scout"), DeclaredEntryOutcome::Kept),
+        "{again:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&followed),
+        "each start's declaration is followed"
+    );
+    assert_eq!(mob.session("scout").await, session);
+    assert_eq!(mob.generation("scout").await, Some(Generation::new(0)));
+}
+
+/// A live member follows its declaration without being touched: the roster
+/// entry takes the declared labels while the member keeps serving on its
+/// session at its generation, and no row is written and no session created.
+/// What the member's own session was built with stays its until its next
+/// build.
+///
+/// RED: seat a successor for the labels (realize the kept identity's label
+/// change as a respawn with labels): the generation moves and a seat row is
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_member_follows_its_declaration_and_keeps_serving() {
+    let mob = ApplyMob::new("apply-labels-live").await;
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("group", "Research")],
+            &[("group", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    mob.wake("scout").await;
+    let journal = mob.journal().await.len();
+    let creates = mob.service.recorded_create_requests().await.len();
+
+    let outcome = mob
+        .apply(roster_declaring_labels("scout", &[("group", "Field")]))
+        .await;
+    assert!(
+        matches!(answer(&outcome, "scout"), DeclaredEntryOutcome::Kept),
+        "{outcome:?}"
+    );
+    assert_eq!(mob.labels("scout").await, label_map(&[("group", "Field")]));
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a followed label writes no row"
+    );
+    assert_eq!(
+        mob.service.recorded_create_requests().await.len(),
+        creates,
+        "and creates no session"
+    );
+    assert_eq!(mob.session("scout").await, session);
+    assert_eq!(mob.generation("scout").await, Some(Generation::new(0)));
+    assert_eq!(
+        mob.materialization("scout"),
+        Some(dsl::MemberMaterializationPhase::Live),
+        "the live member keeps serving"
+    );
+}
+
+/// A declaration that names no labels follows none, whatever build it
+/// carries: the labels of a kept identity's composed build are its host's to
+/// apply at the member's next build, and are not the declaration's.
+///
+/// RED: follow the labels of the declaration's spec in place of the labels
+/// it names (read `spec.labels` where `declared_labels` is read): the entry
+/// takes the build's labels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_that_names_no_labels_follows_none() {
+    let mob = ApplyMob::new("apply-labels-unnamed").await;
+    let built = |group: &str| {
+        let mut spec = worker_spec("scout");
+        spec.labels = Some(label_map(&[("group", group)]));
+        DeclaredRoster::complete([DeclaredEntry::new(spec)])
+    };
+    let seated = mob.apply(built("Research")).await;
+    assert!(seated_on(&seated, "scout").is_some(), "{seated:?}");
+
+    let outcome = mob.apply(built("Field")).await;
+    assert!(
+        matches!(answer(&outcome, "scout"), DeclaredEntryOutcome::Kept),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&[("group", "Research")]),
+        "the entry keeps the labels of its seat"
+    );
+}
+
+/// A candidate composition follows no declared label: its apply declares
+/// nothing, so the listed identity is refused `NonAuthoritative` (it would be
+/// kept) and its roster entry keeps the labels it had.
+///
+/// RED: follow the labels of an identity whose refusal reports `Kept` as the
+/// verdict an authoritative composition would give: the candidate's roster
+/// entry takes the declared labels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_composition_follows_no_declared_label() {
+    let mut mob = ApplyMob::new("apply-labels-candidate").await;
+    let built = [("group", "Research")];
+    let seated = mob
+        .apply(roster_built_and_declared("scout", &built, &built))
+        .await;
+    assert!(seated_on(&seated, "scout").is_some(), "{seated:?}");
+    mob.restart_as(MobCompositionAuthority::NonAuthoritative)
+        .await;
+
+    let outcome = mob
+        .apply(roster_declaring_labels("scout", &[("group", "Field")]))
+        .await;
+    assert!(
+        matches!(
+            answer(&outcome, "scout"),
+            DeclaredEntryOutcome::Refused {
+                refusal: DeclaredEntryRefusal::NonAuthoritative {
+                    would_be: DeclaredEntryVerdict::Kept
+                }
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&built),
+        "a candidate follows no label"
+    );
+}
+
+/// A member the apply seats is seated with the labels its declaration names.
+/// The host's build gives one declared key another value, lacks another, and
+/// adds a key of its own: the seat reads both declared keys as declared and
+/// keeps the build's own key. The seat row carries them, so a restart reads
+/// the same labels from the journal, and the same declaration, from its
+/// lifecycle facts only, keeps the seat and writes nothing.
+///
+/// RED: seat the build's labels as they are (return from
+/// `DeclaredEntry::seat_declared_labels` at once): the seat reads the build's
+/// value for the declared key and lacks the other, in the roster and in its
+/// seat row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seat_is_made_with_the_labels_its_declaration_names() {
+    let mut mob = ApplyMob::new("apply-labels-seat").await;
+    let declared = [("group", "Research"), ("team", "Research")];
+    let seated_with = [
+        ("built", "yes"),
+        ("group", "Research"),
+        ("team", "Research"),
+    ];
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("built", "yes"), ("group", "Customized")],
+            &declared,
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&seated_with),
+        "the seat reads the declared keys as declared and keeps the build's own"
+    );
+    assert_eq!(
+        seat_row_labels(&mob.journal().await, "scout"),
+        Some(label_map(&seated_with)),
+        "the seat row carries them"
+    );
+
+    mob.restart().await;
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&seated_with),
+        "a restart reads the seat row"
+    );
+    let journal = mob.journal().await.len();
+    let kept = mob.apply(roster_declaring_labels("scout", &declared)).await;
+    assert!(
+        matches!(answer(&kept, "scout"), DeclaredEntryOutcome::Kept),
+        "{kept:?}"
+    );
+    assert_eq!(mob.labels("scout").await, label_map(&seated_with));
+    assert_eq!(mob.journal().await.len(), journal, "nothing is written");
+    assert_eq!(mob.session("scout").await, session);
+    assert_eq!(mob.generation("scout").await, Some(Generation::new(0)));
+}
+
+/// A declaration that moves a member's runtime mode and names other labels
+/// is carried out in one apply: the member is restamped on its own session
+/// at its next generation, and its roster entry reads the declared labels
+/// right after that apply, beside the label only its seat carried. The
+/// restamp's seat row carries them. The labels of the build the declaration
+/// carries are not read: a restamp builds nothing from the spec.
+///
+/// RED: follow the labels of kept identities alone (leave
+/// `RuntimeModeRestamp` out of `MobActor::follow_declared_labels`): the
+/// restamped member reads the group it was seated with, in the roster and
+/// in its new seat row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restamp_carries_the_labels_its_declaration_names() {
+    let mob = ApplyMob::new("apply-labels-restamp").await;
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &[("built", "yes"), ("group", "Research")],
+            &[("group", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+    mob.wake("scout").await;
+
+    let moved = || {
+        let mut spec = spec_as("scout", "worker", crate::MobRuntimeMode::AutonomousHost);
+        spec.labels = Some(label_map(&[("built", "later"), ("group", "Customized")]));
+        DeclaredRoster::complete([DeclaredEntry::new(spec)
+            .with_declared_labels(label_map(&[("desk", "north"), ("group", "Field")]))])
+    };
+    let restamped = mob.apply_settled(moved(), "scout").await;
+    assert!(
+        matches!(
+            answer(&restamped, "scout"),
+            DeclaredEntryOutcome::Restamped { generation } if *generation == Generation::new(1)
+        ),
+        "{restamped:?}"
+    );
+    let carried = [("built", "yes"), ("desk", "north"), ("group", "Field")];
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&carried),
+        "the restamped member reads the declared labels beside its seat's own"
+    );
+    assert_eq!(
+        seat_row_labels(&mob.journal().await, "scout"),
+        Some(label_map(&carried)),
+        "the restamp's seat row carries them"
+    );
+    assert_eq!(
+        mob.session("scout").await,
+        session,
+        "the restamp keeps the member's session"
+    );
+    assert_eq!(mob.generation("scout").await, Some(Generation::new(1)));
+}
+
+/// A changed label takes effect at the apply even where the runtime mode
+/// change of the same declaration waits for the member's work. `scout`
+/// holds work (its kickoff's turn runs on) when its declaration moves its
+/// runtime mode and names another group: the member step is the runtime
+/// mode restamp, which a member that holds work defers. The roster entry
+/// reads the declared group right after the answer, on the same generation
+/// and session and under the runtime mode the member had, and no row is
+/// written.
+///
+/// RED: let the labels wait with the restamp (follow the labels of kept
+/// identities alone in `MobActor::follow_declared_labels`): the entry reads
+/// the group the member was seated with while the restamp waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restamp_that_waits_for_its_members_work_leaves_the_declared_labels_read() {
+    let mob = ApplyMob::new("apply-labels-restamp-waits").await;
+    let mut working = spec_as("scout", "worker", crate::MobRuntimeMode::AutonomousHost)
+        .with_initial_message(meerkat_core::types::ContentInput::from("Keep working."));
+    working.labels = Some(label_map(&[("group", "Research")]));
+    let embodied = mob
+        .apply(DeclaredRoster::complete([
+            DeclaredEntry::new(working).with_declared_labels(label_map(&[("group", "Research")]))
+        ]))
+        .await;
+    let session = match answer(&embodied, "scout") {
+        DeclaredEntryOutcome::Embodied { session_id, .. } => session_id.clone(),
+        other => panic!("the identity is embodied: {other:?}"),
+    };
+    // The kickoff's turn runs on: the member holds work.
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !mob
+        .service
+        .recorded_start_turn_prompts()
+        .await
+        .iter()
+        .any(|(ran_on, ran)| ran_on == &session && ran == "Keep working.")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scout's kickoff never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let journal = mob.journal().await.len();
+
+    let waiting = mob
+        .apply(DeclaredRoster::complete([declared_as(
+            "scout",
+            "worker",
+            crate::MobRuntimeMode::TurnDriven,
+        )
+        .with_build(DeclaredBuild::FactsOnly)
+        .with_declared_labels(label_map(&[("group", "Field")]))]))
+        .await;
+    assert!(
+        matches!(
+            answer(&waiting, "scout"),
+            DeclaredEntryOutcome::Deferred { .. }
+        ),
+        "a member that holds work defers its restamp: {waiting:?}"
+    );
+    let member = mob
+        .handle
+        .get_member(&id("scout"))
+        .await
+        .expect("roster read")
+        .expect("the member is seated");
+    assert_eq!(
+        member.labels,
+        label_map(&[("group", "Field")]),
+        "the entry reads the declared group while the restamp waits"
+    );
+    assert_eq!(
+        (member.generation, member.runtime_mode),
+        (Generation::new(0), crate::MobRuntimeMode::AutonomousHost),
+        "no restamp"
+    );
+    assert_eq!(mob.session("scout").await, session, "the same session");
+    assert_eq!(
+        mob.journal().await.len(),
+        journal,
+        "a followed label writes no row"
+    );
+}
+
+/// An identity hosted on its first use is created by its host's own spawn,
+/// outside the declared apply, so it is seated with that spawn's labels:
+/// the value its host's build gives a declared key stands until the next
+/// apply. That apply keeps the member and sets the labels its declaration
+/// names on its roster entry, beside the label only its build carried.
+/// The row holds a stated limit: the declared apply seats no such member,
+/// so its seat is not made with the declared labels.
+///
+/// RED: follow no label of a kept identity (return from
+/// `MobActor::follow_declared_labels` at once): the hosted member keeps the
+/// group its host's spawn gave it after the next apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identity_hosted_on_its_first_use_takes_its_declared_labels_at_the_next_apply() {
+    let _serial = lock_real_comms_tests();
+    let definition = with_unique_mob_id(
+        sample_definition_with_external_backend(),
+        "apply-labels-hosted",
+    );
+    let mob_id = definition.id.clone();
+    let storage = MobStorage::in_memory();
+    let (handle, _service) =
+        create_test_mob_with_real_comms_and_storage(definition, storage.clone()).await;
+    let external =
+        spawn_live_external_peer(&test_comms_name_for(&mob_id, "worker", "hosted")).await;
+    let mut spec = SpawnMemberSpec::host_root("worker", id("hosted"));
+    spec.binding = Some(external.binding());
+    spec.labels = Some(label_map(&[("built", "yes"), ("group", "Customized")]));
+    let roster = || {
+        DeclaredRoster::complete([DeclaredEntry::new(spec.clone())
+            .with_declared_labels(label_map(&[("group", "Research")]))])
+    };
+    let labels = || async {
+        handle
+            .get_member(&id("hosted"))
+            .await
+            .expect("roster read")
+            .expect("the member is seated")
+            .labels
+    };
+    let declared_outcome = tokio::time::timeout(STEP, handle.apply_declared_roster(roster()))
+        .await
+        .expect("the apply answers")
+        .expect("the apply runs");
+    assert!(
+        matches!(
+            declared_outcome.entries.get(&id("hosted")),
+            Some(DeclaredEntryOutcome::HostedOnFirstUse)
+        ),
+        "{declared_outcome:?}"
+    );
+
+    // The host creates the member: its spawn holds the entry's custody and
+    // carries the labels of the host's build.
+    let owner_context = handle
+        .create_generated_ops_owner_context_for_test()
+        .await
+        .expect("an owner context");
+    handle
+        .spawn_spec_receipt_with_owner_context(spec.clone().with_entry_custody(true), owner_context)
+        .await
+        .expect("the host's spawn creates the external member");
+    assert_eq!(
+        labels().await,
+        label_map(&[("built", "yes"), ("group", "Customized")]),
+        "the host's spawn seats its build's labels"
+    );
+
+    let kept = tokio::time::timeout(STEP, handle.apply_declared_roster(roster()))
+        .await
+        .expect("the apply answers")
+        .expect("the apply runs");
+    assert!(
+        matches!(
+            kept.entries.get(&id("hosted")),
+            Some(DeclaredEntryOutcome::Kept)
+        ),
+        "{kept:?}"
+    );
+    assert_eq!(
+        labels().await,
+        label_map(&[("built", "yes"), ("group", "Research")]),
+        "the next apply sets the declared group and keeps the build's own label"
+    );
+    drop(external);
+}
+
+/// A label a declaration stops naming stays on the member until its next
+/// seat. What a declaration named when its member was seated is recorded
+/// nowhere, so a key the declaration no longer names is not told from one
+/// the host's build step set, and both stay on a kept member. The member's
+/// next seat is made from the declaration as it stands then: the label the
+/// declaration stopped naming is not among its labels.
+///
+/// RED: let a kept member read the labels its declaration names and no
+/// others (replace the entry's labels in `Roster::follow_declared_labels`):
+/// the label only the build step set goes with the one the declaration
+/// stopped naming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_a_declaration_stops_naming_stays_until_the_next_seat() {
+    let mob = ApplyMob::new("apply-labels-removed").await;
+    let first = [
+        ("built", "yes"),
+        ("group", "Research"),
+        ("team", "Research"),
+    ];
+    let seated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &first,
+            &[("group", "Research"), ("team", "Research")],
+        ))
+        .await;
+    let (session, _) = seated_on(&seated, "scout").expect("the identity is seated");
+
+    let kept = mob
+        .apply(roster_declaring_labels("scout", &[("group", "Research")]))
+        .await;
+    assert!(
+        matches!(answer(&kept, "scout"), DeclaredEntryOutcome::Kept),
+        "{kept:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&first),
+        "a kept member keeps every label its declaration does not name"
+    );
+
+    mob.wake("scout").await;
+    tokio::time::timeout(STEP, mob.handle.retire(id("scout")))
+        .await
+        .expect("the retire answers")
+        .expect("the host retires the member");
+    assert!(!mob.is_member("scout").await);
+    let next = [("built", "yes"), ("group", "Research")];
+    let reseated = mob
+        .apply(roster_built_and_declared(
+            "scout",
+            &next,
+            &[("group", "Research")],
+        ))
+        .await;
+    assert_eq!(
+        seated_on(&reseated, "scout"),
+        Some((session, None)),
+        "the identity is seated again on its session: {reseated:?}"
+    );
+    assert_eq!(
+        mob.labels("scout").await,
+        label_map(&next),
+        "the next seat carries the labels of the declaration as it stands"
+    );
+}
+
 /// No member is built from a declaration of the identity's lifecycle facts
 /// only. An identity no member holds, declared with its facts only, is
 /// answered `BuildRequired`: no seat is taken, nothing materializes, and the

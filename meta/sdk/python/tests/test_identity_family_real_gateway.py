@@ -722,9 +722,14 @@ async def test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_ag
 
 class LabelledRoster:
     """``scout`` as the host's configuration declares it, with the labels
-    that configuration gives it."""
+    that configuration gives it. :meth:`declare` stands for an edit of a
+    running host's configuration: the next read of the roster answers the
+    new labels."""
 
     def __init__(self, labels: dict[str, str]) -> None:
+        self._labels = dict(labels)
+
+    def declare(self, labels: dict[str, str]) -> None:
         self._labels = dict(labels)
 
     async def roster(self, context: dict) -> list[DurableAgentSpec]:
@@ -741,10 +746,10 @@ class LabelledRoster:
 
 
 @contextlib.asynccontextmanager
-async def declaring(tmp_path: Path, labels: dict[str, str]):
-    """A gateway over ``tmp_path``'s state whose configuration declares
-    ``scout`` with ``labels``. Its console takes this process's reads, so a
-    row reads what a console is sent."""
+async def declaring(tmp_path: Path, roster: LabelledRoster):
+    """A gateway over ``tmp_path``'s state whose configuration is
+    ``roster``. Its console takes this process's reads, so a row reads what
+    a console is sent."""
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = tmp_path / "state"
@@ -754,7 +759,7 @@ async def declaring(tmp_path: Path, labels: dict[str, str]):
         .gateway(_GATEWAY_BIN)
         .mob(str(mob_toml))
         .persistent_state(str(state_dir))
-        .roster(LabelledRoster(labels))
+        .roster(roster)
         .identity_creation(_HOST_MAY_CHANGE_AGENTS)
         .console_auth_required(False)
         .build()
@@ -830,11 +835,14 @@ async def _settled(runtime, name: str, declared: dict[str, str], within: float =
         await asyncio.sleep(0.5)
 
 
-async def _session_of(runtime, name: str) -> str | None:
-    """The session ``name``'s member is bound to, as the console lists it."""
+async def _seat_of(runtime, name: str) -> tuple[str | None, str] | None:
+    """The seat ``name``'s member holds, as the console lists it: the
+    session it is bound to and its runtime member id. A member that is
+    seated again on its session keeps the session and takes the next id, so
+    the pair tells a kept seat from a new one."""
     for entry in await runtime.list_identities():
         if entry.identity == name:
-            return entry.session_id
+            return (entry.session_id, entry.runtime_member_id)
     return None
 
 
@@ -845,17 +853,28 @@ async def test_a_declared_agents_changed_labels_are_read_the_same_everywhere_aft
     gateway stops, the configuration moves the agent to another group, and
     the gateway starts again over the same state. The agent's record, the
     mob's member and what a console is sent then name one group, the one
-    the configuration declares now, and the member is still on the session
-    it had: nothing is seated again for a label."""
+    the configuration declares now, and the member still holds the seat it
+    had, on the same session and under the same runtime member id: nothing
+    is seated again for a label. The member names that group at the first
+    read after the start. A roster refresh of the running gateway follows a
+    further edit the same way."""
     before = {"group": "Research", "team": "Research"}
     after = {"group": "Field", "team": "Field"}
-    async with declaring(tmp_path, before) as runtime:
+    later = {"group": "Review", "team": "Review"}
+    async with declaring(tmp_path, LabelledRoster(before)) as runtime:
         assert await _settled(runtime, "scout", before) == _every_read(before)
-        session = await _session_of(runtime, "scout")
-        assert session
-    async with declaring(tmp_path, after) as runtime:
+        seat = await _seat_of(runtime, "scout")
+        assert seat and seat[0] and seat[1], seat
+    configuration = LabelledRoster(after)
+    async with declaring(tmp_path, configuration) as runtime:
+        first = await _labels_by_read(runtime, "scout", after)
+        assert first["member"] == after, first
         assert await _settled(runtime, "scout", after) == _every_read(after)
-        assert await _session_of(runtime, "scout") == session
+        assert await _seat_of(runtime, "scout") == seat
+        configuration.declare(later)
+        await runtime.reconcile()
+        assert await _settled(runtime, "scout", later) == _every_read(later)
+        assert await _seat_of(runtime, "scout") == seat
 
 
 async def test_an_agent_that_waits_for_its_host_says_so_and_names_its_create(tmp_path):

@@ -44904,7 +44904,8 @@ async fn a_running_start_joins_a_members_stop_cleanup_in_flight_and_then_takes_i
 /// take-over check found the member's registration live. A host stops the
 /// member's runtime there and the restore goes on: with the stop completed,
 /// or, `in_flight`, while the stop's cleanup is still running. The start
-/// stays Running, the member is revived and served, and so is its peer.
+/// stays Running; the member's registration is taken over once, the member
+/// is revived once, is not broken and is served, and so is its peer.
 #[cfg(feature = "runtime-adapter")]
 async fn member_stopped_during_its_startup_restore(
     point: super::actor::StartupMemberRestorePausePoint,
@@ -44925,6 +44926,7 @@ async fn member_stopped_during_its_startup_restore(
     .await;
     let (reached, release_restore) =
         super::actor::pause_startup_member_restore_for_test(&paused.mob_id, &identity, point);
+    let builds_before = member_build_count(&service, &identity).await;
     paused.release.send(()).expect("release the start");
     tokio::time::timeout(Duration::from_secs(10), reached)
         .await
@@ -45003,6 +45005,27 @@ async fn member_stopped_during_its_startup_restore(
         other => panic!("the stopped member is live again after the start: {other:?}"),
     }
     wait_for_member_served_again(&service, &adapter, &paused.session_id, &stopped).await;
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        1,
+        "the start takes the stopped registration over exactly once"
+    );
+    assert_eq!(
+        member_build_count(&service, &identity).await,
+        builds_before + 1,
+        "the member is revived once"
+    );
+    let revived = paused
+        .resumed
+        .member_status(&identity)
+        .await
+        .expect("member status");
+    assert_ne!(
+        revived.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the revived member is not broken: {:?}",
+        revived.error
+    );
     paused
         .resumed
         .member(&identity)
@@ -45225,6 +45248,145 @@ async fn a_running_start_keeps_the_refusal_when_the_members_stop_cleanup_fails()
         builds_before,
         "nothing is revived"
     );
+}
+
+/// A host stops the member `name` while the start's restore of it is paused
+/// after its take-over check, and the stop's cleanup does not complete: it
+/// fails, or, with `never_finishes`, it stays parked. The start's
+/// registration meets the stop in flight and joins its cleanup for the
+/// bounded wait only. What it then sees is no completed stop, so it takes
+/// nothing over, the member's registration stays as the stop left it,
+/// nothing is revived, and the start ends in the restore's refusal: the
+/// answers a stop that began before the start looked gets.
+#[cfg(feature = "runtime-adapter")]
+async fn stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+    never_finishes: bool,
+    name: &str,
+) {
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let identity = AgentIdentity::from(name);
+    let paused = paused_running_start(
+        &service,
+        &adapter,
+        &identity,
+        crate::MobRuntimeMode::TurnDriven,
+        &[],
+    )
+    .await;
+    let (reached, release_restore) = super::actor::pause_startup_member_restore_for_test(
+        &paused.mob_id,
+        &identity,
+        super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+    );
+    let builds_before = member_build_count(&service, &identity).await;
+    paused.release.send(()).expect("release the start");
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the member's restore reaches its pause")
+        .expect("the member's restore pause is armed");
+    let registration = adapter
+        .current_session_registration_witness(&paused.session_id)
+        .await
+        .expect("the member is registered while the start restores it");
+    service.park_exact_actor_discards();
+    let mut parked = service.parked_exact_actor_discard_entries();
+    let stop = {
+        let adapter = Arc::clone(&adapter);
+        let registration = registration.clone();
+        tokio::spawn(async move {
+            adapter
+                .stop_runtime_executor_until_terminal_if_current(
+                    &registration,
+                    "a host stops the member while the start restores it",
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        parked.wait_for(|entries| *entries > 0),
+    )
+    .await
+    .expect("the stop's post-stop cleanup parks")
+    .expect("the park counter stays open");
+    release_restore
+        .send(())
+        .expect("release the member's restore");
+
+    let parked_stop = if never_finishes {
+        Some(stop)
+    } else {
+        // The restore goes on while the stop's cleanup is still running;
+        // then the cleanup fails.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        service.fail_next_exact_actor_discard();
+        service.release_parked_exact_actor_discards();
+        let answer = tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("the stop answers")
+            .expect("the stop task");
+        assert!(
+            answer.is_err(),
+            "the failed post-stop cleanup fails the stop: {answer:?}"
+        );
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while paused.resumed.status().await.expect("mob status") != MobState::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start ends in the restore's refusal");
+    assert_eq!(
+        super::actor::startup_registration_takeovers_for_test(&paused.mob_id, &identity),
+        0,
+        "a stop whose cleanup did not complete is not taken over"
+    );
+    assert_eq!(
+        adapter
+            .current_session_registration_witness(&paused.session_id)
+            .await,
+        Some(registration),
+        "the stopped member's registration stays current"
+    );
+    assert_eq!(
+        member_build_count(&service, &identity).await,
+        builds_before,
+        "nothing is revived"
+    );
+    if let Some(stop) = parked_stop {
+        service.release_parked_exact_actor_discards();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stop).await;
+    }
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup
+/// fails keeps the refusal: the start joins the cleanup, sees it fail, takes
+/// nothing over and ends in the restore's refusal.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_keeps_the_refusal_when_a_stop_after_its_takeover_check_fails_cleanup() {
+    stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+        false,
+        "cleanup-fails-after-the-check",
+    )
+    .await;
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup
+/// never finishes does not hold the start: the start joins the cleanup for
+/// the bounded wait only, takes nothing over and ends in the restore's
+/// refusal.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_does_not_wait_forever_on_a_stop_after_its_takeover_check() {
+    stop_after_the_takeover_check_whose_cleanup_does_not_complete(
+        true,
+        "cleanup-never-finishes-after-the-check",
+    )
+    .await;
 }
 
 /// A missing-live revival does not belong to the caller that asked first.

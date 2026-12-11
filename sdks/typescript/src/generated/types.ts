@@ -120,6 +120,15 @@ export interface WireRunResult {
   reasoning_effort?: { requested: string; sent: Array<{ level: string; provider: string; model: string; route: { backend: string; api: string }; fields: string[]; facts: string; decided_by: string; requests: number }> };
 }
 
+export interface WireSkillResolutionFailure {
+  skill_key?: SkillKey;
+  reason: { reason_type: string } & Record<string, unknown>;
+}
+
+export interface WireRunAnswer extends WireRunResult {
+  skill_resolution_failures?: WireSkillResolutionFailure[];
+}
+
 export interface WireToolResult {
   tool_use_id: string;
   content: WireToolResultContent;

@@ -309,7 +309,8 @@ pub use rest::{
     RestResolveIdentityConvergenceBlockRequest, RestSessionDetailsResponse, RestSetConfigRequest,
 };
 pub use result::{
-    WireCallbackPending, WireCallbackPendingStatus, WirePendingToolCall, WireRunResult,
+    WireCallbackPending, WireCallbackPendingStatus, WirePendingToolCall, WireRunAnswer,
+    WireRunResult, WireSkillResolutionFailure,
 };
 pub use runtime::{
     PeerResponseTerminalStatusWire,

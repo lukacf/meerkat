@@ -274,6 +274,7 @@ export type {
   SystemPromptVersionIdentity,
   SessionToolResult,
   SkillQuarantineDiagnostic,
+  SkillResolutionFailure,
   SkillRuntimeDiagnostics,
   SkillKey,
   SkillRef,
@@ -941,4 +942,5 @@ export {
   isExtractionSucceeded,
   isExtractionFailed,
   isRunFailed,
+  isSkillResolutionFailed,
 } from "./events.js";

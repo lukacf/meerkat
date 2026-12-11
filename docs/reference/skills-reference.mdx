@@ -92,7 +92,7 @@ schedules, or when to use builtin tasks versus durable work.
 
 ## Activation paths
 
-- **Preload at session creation**: `preload_skills: SkillKey[]`; content is resolved into the system prompt before the first turn.
+- **Preload at session creation**: `preload_skills: SkillKey[]`; content is resolved into the system prompt before the first turn. A key that does not resolve is left out and reported, not refused: the session starts with the others, a `skill_resolution_failed` event names the skill, and an answer read without events names it in `skill_resolution_failures` (see [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve)).
 - **First-turn or per-turn injection**: `skill_refs: SkillRef[]`; content is injected for that turn.
 - **CLI preload convenience**: `rkat run --skill <skill-name>` materializes a
   builtin-source key from a bare slug. It does not currently address a local

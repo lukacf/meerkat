@@ -5728,7 +5728,13 @@ def _read_environment_faults(lines: list[str], where: str) -> list[str]:
     steps' environment from. The rule reads names, not commands, so it
     steps over no line: a comment that names one is refused with the rest,
     and no form of a line keeps a name from the rule."""
-    names = sorted({match.group(1) or match.group(2) for line in lines for match in READ_ENVIRONMENT.finditer(line)})
+    names = sorted(
+        {
+            match.group(1) or match.group(2)
+            for line in lines
+            for match in READ_ENVIRONMENT.finditer(line)
+        }
+    )
     if not names:
         return []
     return [
@@ -5746,7 +5752,11 @@ def _publisher_environment_faults(lines: list[str], where: str) -> list[str]:
     on any line. What a step writes there reaches the read of the archives:
     a directory first on the path can hold another `python3`. As in
     _read_environment_faults, no line is stepped over."""
-    matches = [match for line in lines for match in PUBLISHER_ENVIRONMENT.finditer(line)]
+    matches = [
+        match
+        for line in lines
+        for match in PUBLISHER_ENVIRONMENT.finditer(line)
+    ]
     faults: list[str] = []
     names = sorted({match.group(1) for match in matches if match.group(1)})
     if names:

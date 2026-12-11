@@ -14353,12 +14353,13 @@ async fn a_compaction_floor_is_not_recorded_while_a_stopped_processes_records_ca
         Err(failure) => failure.error.to_string(),
     };
     faults.lists_fail.store(false, Ordering::SeqCst);
+    let listed = listed_floor_records(&records).await.len();
     assert_eq!(
         (
             said.contains("nothing was asked of Core"),
             lock(&core.successors).len(),
             process.registry.get(&alice),
-            listed_floor_records(&records).await.len(),
+            listed,
         ),
         (true, 0, None, 0),
         "(whether the step's error says that nothing was asked of Core, the successors Core was \
@@ -14372,11 +14373,9 @@ async fn a_compaction_floor_is_not_recorded_while_a_stopped_processes_records_ca
         .floor_step(&alice)
         .await
         .expect("the floor's step is carried out once the records read");
+    let listed = listed_floor_records(&records).await.len();
     assert_eq!(
-        (
-            lock(&core.successors).len(),
-            listed_floor_records(&records).await.len(),
-        ),
+        (lock(&core.successors).len(), listed),
         (1, 1),
         "(the successors Core was asked for, the records the store lists) after the step that \
          follows a read of the records"
@@ -14422,12 +14421,13 @@ async fn a_compaction_floor_is_not_recorded_over_a_removal_a_stopped_process_lef
         Ok(_) => String::new(),
         Err(failure) => failure.error.to_string(),
     };
+    let heads = listed_heads(&records).await;
     assert_eq!(
         (
             said.contains("nothing was asked of Core"),
             lock(&core.successors).len(),
             next.registry.owed_removal(&alice),
-            listed_heads(&records).await,
+            heads,
         ),
         (true, 0, Some(rebuild_floor()), vec![Some(before_the_seat)]),
         "(whether the step's error says that nothing was asked of Core, the successors Core was \
@@ -14446,6 +14446,7 @@ async fn a_compaction_floor_is_not_recorded_over_a_removal_a_stopped_process_lef
         .await
         .expect("the floor's step is carried out once nothing is owed");
     let removal_then_floor = vec![Some(None), Some(Some(rebuild_floor()))];
+    let listed = listed_floor_records(&records).await.len();
     assert_eq!(
         (
             lock(&core.successors)
@@ -14453,7 +14454,7 @@ async fn a_compaction_floor_is_not_recorded_over_a_removal_a_stopped_process_lef
                 .map(|(_, _, floor)| *floor)
                 .collect::<Vec<_>>(),
             next.registry.owed_removal(&alice),
-            listed_floor_records(&records).await.len(),
+            listed,
         ),
         (removal_then_floor, None, 1),
         "(the floor change of each successor Core was asked for: the removal, then the step's \

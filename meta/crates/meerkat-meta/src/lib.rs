@@ -362,12 +362,12 @@ pub use process::{ProcessBoundaryError, run_process_json_line};
 pub use protocol::{ProtocolParseError, parse_module_event_line, parse_unified_event_line};
 pub use rpc::{
     CAPABILITY_UNAVAILABLE_CODE, COMPOSITION_PROVENANCE_CODE,
-    CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE, INIT_IN_PROGRESS_CODE, IdentityFirstContext,
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, MEMORY_BACKEND_UNAVAILABLE_CODE,
-    MEMORY_QUARANTINE_REVIEW_REFUSED_CODE, META_CONTRACT_VERSION, MOB_EVENTS_STALE_CURSOR_CODE,
-    STORAGE_RESOLUTION_CODE, SerializedRpcResponseDelivery, handle_console_ingress_json,
-    handle_meta_rpc_json, handle_unified_rpc_json, handle_unified_rpc_json_arc,
-    handle_unified_rpc_json_with_live_arc_delivery,
+    CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE, EVENT_LOG_CURSOR_REFUSED_CODE, INIT_IN_PROGRESS_CODE,
+    IdentityFirstContext, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    MEMORY_BACKEND_UNAVAILABLE_CODE, MEMORY_QUARANTINE_REVIEW_REFUSED_CODE, META_CONTRACT_VERSION,
+    MOB_EVENTS_STALE_CURSOR_CODE, STORAGE_RESOLUTION_CODE, SerializedRpcResponseDelivery,
+    handle_console_ingress_json, handle_meta_rpc_json, handle_unified_rpc_json,
+    handle_unified_rpc_json_arc, handle_unified_rpc_json_with_live_arc_delivery,
 };
 pub use rpc::{RpcCapabilities, RpcCapabilitiesError, parse_rpc_capabilities};
 pub use runtime::{
@@ -407,6 +407,10 @@ pub use runtime::{
     run_rpc_capabilities_boundary_once, session_store_contracts, start_meta_runtime,
     start_meta_runtime_with_options, validate_trusted_oidc_runtime_config,
 };
+
+// On a line of its own: one more name in the list above would re-wrap all of it.
+pub use runtime::CompactionFloorRecord;
+
 pub use storage_doctor::{
     DoctorOptions, MetaStorageMigrator, diagnose_state_dir, diagnose_state_dir_blocking,
     diagnose_state_dir_blocking_with_options, diagnose_state_dir_with_options,
@@ -455,12 +459,13 @@ pub use unified_runtime::{
     BootstrapCompletionRefused, BootstrapCompletionUnavailable, CompactionPreservedHistoryFit,
     DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS, DesiredPeerEdge, DesiredPeerEdgeError,
     Discovery, EdgeDiscovery, EdgeReconcileFailure, ErrorEvent, ErrorHook, EventLogConfig,
-    EventLogStore, EventQuery, HeldIdentityCompletion, IdentityAuthorityReleaseOutcome,
+    EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention, EventLogStore, EventQuery,
+    EventQueryOptions, HeldIdentityCompletion, IdentityAuthorityReleaseOutcome,
     IdentityBootstrapMode, InFlightDrainOutcome, InFlightDrainReport, MOB_STOP_FLOW_SETTLE_BUDGET,
     McpCloseUnsettledClass, MemberMcpSettlement, MemberMcpUnsettled, MemberRestore,
-    MemberTurnAdmission, MobStopFlowRunsUnsettled, MobStopOutcome, MobTerminalShutdownOutcome,
-    PersistedEvent, PostReconcileHook, PostSpawnHook, PreSpawnContext, PreSpawnHook,
-    RediscoverReport, RuntimeBootstrapCompleted, ShutdownDrainReport, UnifiedRuntime,
+    MemberTurnAdmission, MemoryEventLogStore, MobStopFlowRunsUnsettled, MobStopOutcome,
+    MobTerminalShutdownOutcome, PersistedEvent, PostReconcileHook, PostSpawnHook, PreSpawnContext,
+    PreSpawnHook, RediscoverReport, RuntimeBootstrapCompleted, ShutdownDrainReport, UnifiedRuntime,
     UnifiedRuntimeBootstrapError, UnifiedRuntimeBootstrapPhase,
     UnifiedRuntimeBootstrapPhaseObserver, UnifiedRuntimeBuilder, UnifiedRuntimeBuilderError,
     UnifiedRuntimeBuilderField, UnifiedRuntimeError, UnifiedRuntimeReconcileEdgesReport,

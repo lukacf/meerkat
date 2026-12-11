@@ -47,6 +47,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     one, read its occurrences for the member the detail names and write its
     `target` again without it.
 
+- **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
+  records nothing (behavior change):** With Core's mob refusing a reconcile
+  outside Running, a
+  whole-mob reconcile of a stopped or completed mob fails with
+  `UnifiedRuntimeReconcileError::Mob` carrying the mob's refusal
+  (`invalid state transition: Stopped -> Running`, or `Completed`), where
+  it answered a report built from the last reconcile the mob ran. A runtime
+  whose mob still waits for its activation refuses the call too,
+  where it answered Ok and did nothing. A destroyed mob answers an error,
+  as before. The desired specs are now recorded as the runtime's baseline
+  only after the mob has taken the reconcile: a refused reconcile leaves
+  the last baseline as it was, where it was replaced before the mob was
+  asked. A reconcile the mob takes records its baseline also when some
+  members failed, and returns `PartialFailure` with the report, as before.
+  A host that reconciles a stopped mob resumes it first; a host that
+  activates its runtime itself activates it first
+  (`activate_without_identity_context()`, or the identity bootstrap); a
+  runtime from `UnifiedRuntime::builder().build()` is already activated.
+
 ### Added
 
 - A held identity request shows it when a profile gives its placed agents
@@ -77,6 +96,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   are bounded as the names in the ready warning are, at eight: the reason
   of a ninth member is read from `meta/status`. Shown by rows over the real
   gateway: one line for one member left broken, eight for nine.
+- The event log a gateway keeps in memory takes limits.
+  `runtime_options.event_log` with `storage = "memory"` reads `max_events`
+  and `max_bytes` (positive integers) and `unbounded` (a boolean). The
+  Python SDK declares them with
+  `event_log.memory(max_events=..., max_bytes=..., unbounded=...)`, the
+  TypeScript SDK with `eventLog.memory({ maxEvents, maxBytes, unbounded })`.
+  The log keeps its newest events within both limits and drops the oldest
+  beyond them. A limit that is not named has its default: 50,000 events,
+  and 64 MiB counted as the gateway holds an event in memory, which is
+  several times its JSON size. `unbounded` keeps every event until the
+  gateway stops and cannot be combined with a limit. A value the gateway
+  cannot honour fails initialization, and so does any of the three keys
+  with `storage = "null"`. Any other key of the object is not read, as
+  before; the storage census (`meta/status`, `storage.slots`) now names
+  such keys, and the limits in force.
+  A gateway that reads the three keys lists the feature capability
+  `event_log_retention` (`supports_event_log_retention`,
+  `supportsEventLogRetention`). An earlier gateway ignores them and keeps
+  every event, so both SDKs refuse a launch that names one of them against
+  a gateway without the capability: the start fails with
+  `CapabilityUnavailableError` once `meta/init` has settled, and the
+  gateway is stopped. See `docs/reference/configuration.mdx`.
+- `meta/query_events` refuses a cursor its log cannot serve, with the new
+  code `-32063` and `data`
+  `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}`,
+  instead of answering it short. `event_log_history_trimmed`: a row the
+  request could have selected was dropped after its `after_seq`.
+  `event_log_cursor_ahead`: `after_seq` is past the newest row, so the
+  cursor is not of this log (a cursor kept from a gateway process that has
+  since stopped). Either way `resume_after_seq` is the cursor to read on
+  with, one below the oldest row kept (`null` while the log holds no row:
+  send no cursor): a reader handles both kinds in one branch, and the
+  request it sends next is answered unless further rows were dropped
+  meanwhile. What a request could have selected is judged by its mob, its
+  `member_id` and its `event_types`: the reader of one agent is not refused
+  because another agent's rows were dropped. Both SDKs raise the refusal
+  typed: `EventLogHistoryTrimmedError` and `EventLogCursorAheadError`, each
+  an `EventLogCursorRefusedError` with `after_seq`, `earliest_retained_seq`,
+  `latest_seq` and `resume_after_seq` (camel case in TypeScript, with the
+  guards `isEventLogCursorRefusedError`, `isEventLogHistoryTrimmedError`
+  and `isEventLogCursorAheadError`), and export
+  `EVENT_LOG_CURSOR_REFUSED_CODE`. See `docs/api/rpc.mdx`.
+- `meta/query_events` takes `require_complete`. A request with no
+  `after_seq`, or with 0, is answered the rows the log holds; with
+  `require_complete: true` it is refused with `-32063`
+  (`event_log_history_trimmed`, `after_seq` 0) when rows of its selection
+  were dropped, so a reader that needs its selection from the first row on
+  is told when the start is gone. `query_events(require_complete=True)` in
+  the Python SDK, `queryEvents(query, { requireComplete: true })` in the
+  TypeScript SDK. A gateway from before this release ignores the key and
+  keeps every event, so its answer is complete.
+- For Rust hosts: `MemoryEventLogStore`, the event log a gateway keeps in
+  memory, with its `EventLogRetention`; `EventLogCursorRefusal` (with
+  `EventLogCursorRefusalKind`), the error a store returns from a query to
+  have `meta/query_events` answer `-32063`, so a store of a host's own
+  that drops rows can tell its readers the same way;
+  `EventLogStore::query_with_options` with `EventQueryOptions`, a provided
+  method that carries `require_complete` to the store (the provided form
+  answers as `query` does, which is right for a store that keeps every
+  row; a store that can drop rows must override it); and
+  `EVENT_LOG_CURSOR_REFUSED_CODE`.
 - Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
   showed of a durable decision. `MobHandle.decisions_present` /
   `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
@@ -362,6 +442,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nothing. Unset or `0` changes nothing; a value that is not a whole number
   of seconds is refused at startup; glibc only. See
   [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
+- For an embedder with a metadata store of its own: `PersistentMetadataStore`
+  has three new provided methods, `set_compaction_floor_record`,
+  `clear_compaction_floor_record` and `compaction_floor_records`, with the
+  record type `CompactionFloorRecord`. `meta/compact_member` writes the
+  record before its first rebuild asks Meerkat for the seat with the
+  temporary threshold, and the gateway removes it once the threshold is off
+  and no removal is owed, so that a restart of the gateway no longer
+  forgets the threshold where the store keeps the record (see Fixed). The
+  stock stores implement the three: the SQLite store and the host store
+  keep the record across restarts; the in-memory store, and a SQLite store
+  opened in memory, keep it for the life of the process. A store outside
+  Meta compiles as it is and keeps no record until it implements them.
+  `set_compaction_floor_record` answers how long the record is kept (a
+  `RecordRetention`, or `None` from a store that keeps none, which is what
+  the provided method answers); a write that fails refuses the rebuild
+  before Meerkat is asked. Over a store that keeps no record across a
+  restart, the verb's answer says that a restart forgets an owed removal.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -445,6 +542,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is as it was: a Forge package is cut from a commit whose Meta SDK is
   unchanged since the guide's Meta release, and none is cut with this
   change.
+- A gateway's in-memory event log is bounded unless its launch says
+  otherwise. A launch with `runtime_options.event_log = {"storage":
+  "memory"}` and no further key (`event_log.memory()`,
+  `eventLog.memory()`) kept every event until the gateway stopped; it now
+  keeps the newest 50,000 events within 64 MiB. Two things change for a
+  reader of `meta/query_events` on such a gateway. A reader that pages with
+  `after_seq` and falls behind the rows kept is refused with `-32063`
+  until it reads on from the oldest row kept (`resume_after_seq`), where
+  it was answered every row before. And a request without a cursor is
+  answered the rows kept, not every row since the gateway started: once
+  the log has passed a limit that answer is short, and nothing in it says
+  so unless the request asks with `require_complete`. The Python and
+  TypeScript SDKs of earlier releases do not know `-32063`: they raise
+  their plain `RpcError` with the `code` and the `data`, so a reader that
+  fell behind fails where it was answered before, and must catch that
+  error and read on from `data.resume_after_seq`. Their `query_events`
+  cannot send `require_complete` either: a reader on an earlier SDK that
+  needs every row declares the log in the raw form,
+  `{"storage": "memory", "unbounded": true}`, or upgrades. To keep the
+  earlier behaviour on this release's gateway, launch with
+  `"unbounded": true` (`event_log.memory(unbounded=True)`,
+  `eventLog.memory({ unbounded: true })`). An earlier gateway keeps every
+  event without the key, and the SDKs refuse the key against it (see
+  Added).
+- `meta/query_events` refuses a request whose `after_seq` is greater than
+  the `seq` of the newest row (`-32063`, `event_log_cursor_ahead`), on a
+  bounded and on an unbounded log; it answered no row before. A reader
+  that kept a cursor across a gateway restart was answered no row until
+  the new log had grown past its cursor, and then rows of the new log as
+  if they followed the old ones. It is still answered that way once the
+  new log is longer than the old cursor: compare `source_epoch` to notice
+  a restart. An earlier SDK raises its plain `RpcError` for this refusal
+  too, where it returned an empty list.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm
@@ -470,6 +600,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Console log: a runtime's position among its console events is written when
+  its projection has caught up, not with every event. The live projection of
+  a runtime registered for the default mob stored the position of the last
+  event it had written, the watermark its recovery after a lag replays from,
+  in a statement of its own after every event: a second commit beside the
+  frame's. It now hands the position to the log when it has caught up with
+  its channel and before a recovery reads it, and a recovery hands over one
+  position for its whole replay, where it wrote one with each of up to 4,096
+  events. A projection that keeps up writes a position with every event, as
+  before, and so do a registration's replay at its start and a shutdown's
+  last projection. Nothing replays from that position after a restart (a
+  registration writes everything its event store holds), so a crash loses
+  what it lost before: the events its process had not written. A position
+  the log refuses the live projection or its recovery is kept and written
+  the next time, and is warned of as a position. Before, it was dropped and
+  warned of as an event that was not written, and inside a recovery it
+  ended the replay; a registration's replay at its start and a shutdown's
+  last projection still treat it so.
 - Grant gates and identity tools: a member whose profile both denies an
   identity tool and puts it behind a grant (`tools.deny` and
   `tools.grant_gated` name the same identity tool) is now built, and the
@@ -608,6 +756,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of its own for each client and was never read through this task: it still
   ends at a failed read of the journal, which its client sees as the end of
   the stream.
+
 - The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
   the log still held at a clean stop was written only when the runtime was
   dropped, after `shutdown()` had returned. A host that closed its store's
@@ -681,13 +830,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   policy), a profile that gates one builds its member, and a call of the
   name is answered `tool_not_found`. A profile that both denies an identity
   tool and gates it builds its member, and the deny wins: the tool is not
-  offered and a call of it is refused `access_denied`. Not changed: a gate
-  that names a tool of the host's agent customizer, which Known issues
-  describes. Shown by rows over the real gateway with a scripted model (a
+  offered and a call of it is refused `access_denied`. A gate that names a
+  tool of the host's agent customizer is repaired too: see the entry on a
+  member whose own profile puts a tool of the host's agent customizer
+  behind a grant. Shown
+  by rows over the real gateway with a scripted model (a
   command in flight at the kill, a model turn at the kill alone and with an
   input queued, two kills in a row, a misspelt gate at the first build and
   at the start after a kill, the two builds that were refused) and by rows
   of the hook with Core's factory.
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`) is
+  no longer broken by the start that follows a stop in a run. Such a member
+  that was in a run when the gateway stopped, by a kill or by a normal stop
+  (`meta/shutdown`), was named in `broken_members` by the next start and by
+  every start after it, with an `error` that ends `scoped tool grant gate
+  refused: '<tool>' is grant-gated, but no tool source of this build
+  provides it`. The cause: a start builds a member that was in a run before
+  the gateway has published the customizer's tools to it, and the member's
+  own grant gate refused that build for the name of a tool the build did
+  not mount. The gate's tool names of such a build are now judged where the
+  gateway publishes the customizer's tools to the member and releases its
+  run starts, before the member starts a run. A tool the customizer gives
+  is closed from the moment it is offered: the start names no member
+  broken, the run the stop interrupted goes on, and a call of the tool is
+  held `tool_grant_required` in the words it had before the stop. A name
+  that nothing provides once the tools are published (a misspelt tool name)
+  still leaves the member broken, for that name and in the same words, and
+  the member starts no run. Its status (`meta/status_identity`) then says
+  `broken` and names no unpublished customizer tools
+  (`customizer_tools_pending` is null), and a message to it is refused with
+  that reason, without the host's customizer being asked for the member
+  again. A message that reaches a member while the gateway is still waking
+  it under the hold for its customizer's tools is answered `-32052`
+  (`identity_wake_retryable`, retryable) where it was admitted before:
+  every such member until the wake's build has read that hold, and after
+  that a member whose gate names a tool, since its gate is judged once its
+  build is live. Retry the message. While the host's customizer gives no
+  tools (it answers the member's build with an error), nothing is published
+  and the member stays held, as before: it starts no run, and it is not
+  broken.
+  One thing is judged by name only there: a tool the profile's tool policy
+  refuses for its kind of effect and not by name is not refused where the
+  tools are published, and every call of it is still refused
+  `access_denied`. Shown by rows over the real gateway with a scripted
+  model (a kill and a normal stop in a run, a misspelt name at the first
+  build and at the start after a kill, a host whose customizer gives no
+  tools, and the same tool given by the session builder as the control);
+  that the customizer is not asked again for a broken member, by a unit
+  row.
+  Needs Meerkat with the same change (its entry on a member build that its
+  host holds).
 - The Console shows the failure of a fallback target. The frame of a
   `model_fallback_target_failed` event read the failure from keys this
   event does not carry and showed none. It reads the event's own report
@@ -770,17 +963,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Limits of this release, none of them the design: an agent placed on a
   member host is meant to differ from a local one as little as it can. It
   does not get the tools a build callback registers, or agent memory, yet
-  (the third point above). An agent whose profile sets `tools.mob` is not
-  placed yet: built on a member host it would hold the mob's operator tools
-  with nothing of the gateway bounding them, so the reconcile answers it
-  `refused` (`-32603`, with `placed_member_mob_tools_unsupported` and the
-  profile's name in the message) and nothing is sent to the member host; an
-  agent of that profile that is not placed is built as before.
-  `meta/identity/warm` answers `-32603` for a placed agent (it is built on
-  its host when it is declared), and a profile with WorkGraph tools is
-  refused at the build (`NonPortableWorkgraphTools`). Held by a row of the
-  gateway's own suite and five rows in each SDK's member host suite, against
-  a real gateway and a real `rkat mob host`.
+  (the third point above), and it is offered neither `ask_user` nor
+  `alert_user` yet, which are tools of the gateway's process too. An agent
+  whose profile sets `tools.mob` is not placed yet: built on a member host
+  it would hold the mob's operator tools with nothing of the gateway
+  bounding them, so the reconcile answers it `refused` (`-32603`, with
+  `placed_member_mob_tools_unsupported` and the profile's name in the
+  message) and nothing is sent to the member host; an agent of that profile
+  that is not placed is built as before. `meta/identity/warm` answers
+  `-32603` for a placed agent (it is built on its host when it is
+  declared), a profile with WorkGraph tools is refused at the build
+  (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
+  agent customizer set a compaction curator (Meerkat refuses one on a
+  placed spawn). Held by a row of the gateway's own suite and five rows in
+  each SDK's member host suite, against a real gateway and a real
+  `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -901,6 +1098,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   log has taken none of its events when it lags (its first write failed)
   now says that loss in a gap marker too, as a mob beside the default mob
   did; before, the events its channel had dropped were lost unsaid.
+- A gateway's in-memory event log (`runtime_options.event_log` with
+  `storage = "memory"`) grew for as long as the gateway ran, and every
+  `meta/query_events` copied the whole log while holding its lock, so a
+  poll that returned no row cost time in proportion to the log, and the
+  ingestion of new events waited behind it. On a gateway with one agent
+  streaming text, 103,419 rows held about 149 MiB, each page a reader took
+  copied the whole log, and a poll that returned no row took 36 ms at
+  21,210 rows and 200 ms at 103,419 (a debug build). The log is now
+  bounded (see Changed), a query finds its first row by its sequence
+  number and copies the rows it answers and no other, and it copies them
+  after it has let go of the lock, so an append waits for no copy.
+- The gateway's in-memory event log kept a row twice when it was appended
+  twice, where the store contract asks a store to keep a row once by its
+  `id`. The gateway's own ingestion sends a row again only after an append
+  failed, and this store's appends did not fail, so no reader of a stock
+  gateway saw an event twice. The store now keeps a row once, and it is run
+  against the published store conformance chapter for event logs, whose
+  first step it failed.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension
@@ -1137,14 +1352,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and a session bridge of the host's own answers the new provided method
   `SessionBridge::member_session_holds_work` (its default is that it cannot
   say, so no delivery tries the removal).
-  Not changed: a gateway restart forgets that a removal is owed; a gateway
-  that stops while the threshold is on the seat leaves it there with no
-  record, and nothing at a start takes it off; no RPC method reads whether a
-  seat carries the threshold, or how an operation ended after an early
-  answer (the gateway's log has it); and a member that an earlier release
-  left with the threshold keeps it through the upgrade. The
-  `meta/compact_member` section of the RPC reference lists the answers and
-  what clears the threshold.
+  Across a gateway restart: the gateway writes a record of the threshold to
+  the realm's metadata store before the first rebuild asks for the seat
+  that carries it, and removes it once the threshold is off and no removal
+  is owed. Over a durable metadata store (`rpc_gateway` over a state
+  directory or a host store realm, `meta_gateway` with persistent sessions)
+  the record outlives the gateway: the next one reads it before its first
+  delivery or compaction call and owes the removal, which the member's next
+  delivery that finds it without work, or the next `meta/compact_member`
+  for the identity, makes. That holds for a removal that was owed when the
+  gateway stopped and for a gateway that stopped while the threshold was on
+  the seat. A record whose step never reached Meerkat is dropped with
+  nothing asked, and a gateway that stopped after a removal and before its
+  record was removed costs the member one more seat without the threshold.
+  A record that cannot be written refuses the first rebuild with nothing
+  asked of Meerkat (`compact_member_rebuild_failed` at stage
+  `floor_install`), and so do the records a stopped gateway left while they
+  cannot be read. Over a launch that keeps its metadata in memory, and
+  over an embedder's store without the three record methods (see Added), a
+  restart forgets as through 0.9.22: the threshold stays on the seat with
+  no record of it, nothing at a start takes it off, and an answer that
+  leaves the removal owed says so, with "a gateway restart forgets that its
+  removal is owed" before the words.
+  Not changed: no RPC method reads whether a seat carries the threshold, or
+  how an operation ended after an early answer (the gateway's log has it);
+  and a member that an earlier release left with the threshold keeps it
+  through the upgrade. The `meta/compact_member` section of the RPC
+  reference lists the answers and what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -1227,26 +1461,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript the old behaviour took work that held the thread from an I/O
   callback or what follows one; work in a timer callback did not show it.
 
-### Known issues
-
-- A member whose own profile puts a tool of the host's agent customizer
-  behind a grant (the profile names the tool in its `tools.grant_gated`),
-  and that is in a run at a stop of the gateway, a normal stop included, is
-  broken at the next start and at the starts after it. Its `error` in
-  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
-  grant-gated, but no tool source of this build provides it`. Until it is
-  repaired, either give the tool from the host's session builder
-  (`callback/build_agent`) in place of its agent customizer, which brings
-  the member back at the next start with the gate holding throughout, or
-  declare the mob definition without the gate entry (a one-shot mob
-  definition update) and start: that brings the member back and its run
-  goes on, but the tool is open while the entry is out; declare the entry
-  again at a start that finds the member idle. A normal stop and start
-  alone does not help. This stands on runs of a gateway built from the
-  0.9.22 tag, after a normal stop. A gate that names an identity tool is
-  repaired: see the entry under Fixed on a member whose own profile puts an
-  identity tool behind a grant. The repair of this one is planned.
-
 ### Upgrade notes
 
 - Hosts that declare `near_notice` in a compaction policy and later go back
@@ -1261,10 +1475,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
   host holds now: the mob is given its owner before the bind, whatever the
   bind then answers. What an agent placed on the host does not get yet:
-  agent memory, the tools a build callback registers, and a profile that
-  sets `tools.mob` (the reconcile answers such an agent `refused`). Parity
-  with a local agent is the aim; plan a placed agent without the three for
-  now.
+  agent memory, the tools a build callback registers, the stock tools
+  `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
+  reconcile answers such an agent `refused`). Parity with a local agent is
+  the aim; plan a placed agent without the four for now.
 - Gateways that give a profile's placed agents the work order tools
   (`placed_work_orders` in a mob's definition). Both the gateway and the
   member host run this release: a member host of an earlier release never
@@ -1312,6 +1526,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the create spec rule of this release affects and says what its columns
   mean; a gateway's schedule store is `schedule.sqlite` in its state
   directory.
+
+- Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
+  run. A stopped or completed mob, and a runtime whose mob still waits for
+  its activation, now answer `UnifiedRuntimeReconcileError::Mob` with the
+  mob's refusal where they answered Ok, and the baseline is kept. Resume a
+  stopped mob first (through `mob_handle()`); a host that activates its
+  runtime itself activates it first (`activate_without_identity_context()`,
+  or the identity bootstrap); then reconcile.
 
 ## [0.9.22] - 2026-12-10
 

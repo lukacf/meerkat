@@ -19,6 +19,7 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import type { MetaBuilderConfig } from "./builder.js";
+import { RETENTION_KEYS as EVENT_LOG_RETENTION_KEYS } from "./config/event-log.js";
 import {
   CallbackDispatcher,
   type DecisionNoticeHandler,
@@ -81,6 +82,8 @@ import {
 } from "./identities.js";
 import {
   MOB_EVENTS_STALE_CURSOR_CODE,
+  EVENT_LOG_CURSOR_REFUSED_CODE,
+  EventLogCursorRefusedError,
   CAPABILITY_UNAVAILABLE_CODE,
   CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE,
   STALE_DELIVERY_SCOPE_CODE,
@@ -505,6 +508,8 @@ import {
   type AnnouncementSourceView,
   type SourceAdvanceResult,
   type AnnouncementAuditEntry,
+  EVENT_LOG_RETENTION,
+  type QueryEventsOptions,
   FLOW_ROLE_TARGETS,
   supportsFlowRoleTargets,
   FLOW_RUN_IDEMPOTENCY_KEY,
@@ -1925,6 +1930,11 @@ function rpcErrorFromPayload(
   if (code === MOB_EVENTS_STALE_CURSOR_CODE) {
     return MobEventsStaleError.fromRpcError(rpcError);
   }
+  if (code === EVENT_LOG_CURSOR_REFUSED_CODE) {
+    // A kind this SDK does not list stays the plain error.
+    const cursorRefused = EventLogCursorRefusedError.fromRpcError(rpcError);
+    if (cursorRefused !== null) return cursorRefused;
+  }
   return rpcError;
 }
 
@@ -2283,6 +2293,10 @@ export class MetaRuntime {
           `meta/init failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      // A gateway that does not read how much the event log keeps took the
+      // declaration and ignored it: the launch is refused, and the gateway
+      // stopped, before anything runs on a log with no bound.
+      await this._requireEventLogRetention();
     } else if (this._config.sessionBuilder) {
       this._dispatcher.registerBuilder(this._config.sessionBuilder);
     } else {
@@ -2698,6 +2712,43 @@ export class MetaRuntime {
         { capability },
       );
     }
+  }
+
+  /**
+   * Refuse a launch that declared how much its event log keeps on a gateway
+   * that does not read the declaration.
+   *
+   * `max_events`, `max_bytes` and `unbounded` are read by a gateway that
+   * lists the `event_log_retention` feature capability. An earlier gateway
+   * takes the declaration, ignores those keys and keeps every event: the
+   * caller asked for a bound and would have none. The capability can only be
+   * read once `meta/init` has settled, so the refusal comes after the
+   * gateway started; the caller's start rejects with
+   * {@link CapabilityUnavailableError} and the gateway is stopped.
+   */
+  private async _requireEventLogRetention(): Promise<void> {
+    if (!this._config.eventLog) return;
+    const declared = serializeConfig(this._config.eventLog);
+    if (typeof declared !== "object" || declared === null) return;
+    const named = EVENT_LOG_RETENTION_KEYS.filter(
+      (key) => key in (declared as Record<string, unknown>),
+    );
+    if (named.length === 0) return;
+    // The runtime takes no ordinary request before its start has ended: the
+    // gateway is asked on the start's own path.
+    const raw = await this._rpcUnchecked("meta/capabilities");
+    const listed =
+      typeof raw === "object" && raw !== null
+        ? (raw as Record<string, unknown>).feature_capabilities
+        : undefined;
+    if (Array.isArray(listed) && listed.includes(EVENT_LOG_RETENTION)) return;
+    throw new CapabilityUnavailableError(
+      `capability ${EVENT_LOG_RETENTION} is not available: this gateway does not read ` +
+        `${named.join(", ")} in the event log declaration and would keep every event`,
+      "",
+      "meta/init",
+      { capability: EVENT_LOG_RETENTION },
+    );
   }
 
   /** The handle of the mob the launch names. Its requests name no mob. */
@@ -4819,11 +4870,42 @@ export class MobHandle {
    * {@link CapabilityUnavailableError} and the query is not sent. A query
    * that names no mob on that handle reads no capability.
    *
+   * **Paging.** `query.afterSeq` is the cursor: pass the `seq` of the last
+   * row you read and the rows after it are returned in `seq` order. The log
+   * keeps its newest rows within its limits (see the `eventLog` config
+   * module), so a reader can fall behind the rows kept. It is then told,
+   * never answered short: a query whose `afterSeq` is 1 or more rejects
+   * with `EventLogHistoryTrimmedError` when a row it could have selected
+   * was dropped after that cursor, and with `EventLogCursorAheadError` when
+   * the cursor is past the newest row (a cursor kept from a gateway process
+   * that has since stopped). Both are {@link EventLogCursorRefusedError};
+   * its `resumeAfterSeq` is the cursor the gateway names to read on with:
+   * pass it as the next query's `afterSeq` (`undefined` sends no cursor),
+   * and that query is answered. A reader of a mob, a member or event types
+   * that lost no row is not refused while other rows are dropped.
+   *
+   * **From the start.** A query with no `afterSeq` (or with 0) is answered
+   * the rows the log holds, whether or not older rows were dropped. Pass
+   * `{ requireComplete: true }` as the second argument when the answer must
+   * hold the selection from its first row on, to sum it for one: the query
+   * then rejects with `EventLogHistoryTrimmedError` (`afterSeq` 0) when
+   * rows of its selection were dropped. A gateway without the
+   * `event_log_retention` feature capability ignores the key, and it keeps
+   * every event, so its answer is complete.
+   *
    * A gateway with no event log configured answers an empty list: an empty
    * result does not show that no event happened.
    */
-  async queryEvents(query?: EventQuery): Promise<PersistedEvent[]> {
+  async queryEvents(
+    query?: EventQuery,
+    options?: QueryEventsOptions,
+  ): Promise<PersistedEvent[]> {
+    const requireComplete = options?.requireComplete;
+    if (requireComplete !== undefined && typeof requireComplete !== "boolean") {
+      throw new TypeError("queryEvents: requireComplete must be a boolean");
+    }
     const params = query ? eventQueryToDict(query) : {};
+    if (requireComplete === true) params.require_complete = true;
     if (query?.mobId !== undefined && this.mobId === null) {
       // A named handle asks through its view; the launch's handle asks here.
       await this._runtime._requireFeature(

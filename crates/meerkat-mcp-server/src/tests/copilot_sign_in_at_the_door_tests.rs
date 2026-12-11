@@ -1032,6 +1032,91 @@ fn a_failed_live_turn_that_needs_a_new_sign_in_answers_its_turn_error() {
     );
 }
 
+/// A required sign-in reads alike wherever it is met. A live turn's error
+/// for a session's own binding and the one for its model fallback target
+/// get the same typed answer: the two differ in the binding they name and
+/// its provider, nowhere else. A turn held on a fallback target that has no
+/// usable credential has no typed answer here: it is answered from the
+/// turn's error alone, as before.
+#[test]
+fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+    use meerkat_core::event::AgentErrorReason;
+    use meerkat_core::{TurnErrorMetadata, TurnTerminalCauseKind, TurnTerminalOutcome};
+
+    let answer_for = |provider: &str, binding: &str| {
+        let sentence =
+            format!("LLM error ({provider}): Authentication failed: user reauth required");
+        let error = crate::SessionError::Agent(meerkat::AgentError::TerminalFailure {
+            outcome: TurnTerminalOutcome::Failed,
+            cause_kind: TurnTerminalCauseKind::LlmFailure,
+            message: format!("LLM failure terminal turn: {sentence}"),
+        });
+        let mut turn_error = TurnErrorMetadata::terminal(
+            TurnTerminalCauseKind::LlmFailure,
+            TurnTerminalOutcome::Failed,
+            sentence,
+        );
+        turn_error.provider = Some(provider.to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+            binding_key: format!("{COPILOT_REALM}/{binding}"),
+            message: format!(
+                "provider authentication failed: provider={provider} \
+                 kind=user_reauth_required binding={COPILOT_REALM}/{binding}"
+            ),
+        });
+        let answer = crate::failed_live_turn_tool_error(&error, &turn_error)
+            .expect("a turn that needs a new sign-in has a typed answer");
+        wire_error(&answer)
+    };
+    let own = answer_for("openai", "own_sign_in");
+    let target = answer_for("anthropic", "fallback_key");
+    assert_eq!(
+        target["code"], -32603,
+        "the code such a failed turn always had here: {target}"
+    );
+    assert_eq!(
+        target["data"]["error"]["reason"]["binding_key"],
+        format!("{COPILOT_REALM}/fallback_key"),
+        "the target's answer names the target's binding: {target}"
+    );
+    let renamed: Value = serde_json::from_str(
+        &target
+            .to_string()
+            .replace("fallback_key", "own_sign_in")
+            .replace("anthropic", "openai"),
+    )
+    .expect("the renamed answer is JSON");
+    assert_eq!(
+        renamed, own,
+        "the two answers differ in the binding and its provider only"
+    );
+    assert_names_no_credential("a fallback target that needs a new sign-in", &target);
+
+    let held_error = crate::SessionError::Agent(meerkat::AgentError::TerminalFailure {
+        outcome: TurnTerminalOutcome::Failed,
+        cause_kind: TurnTerminalCauseKind::FatalFailure,
+        message: "fatal turn failure".to_string(),
+    });
+    let mut held = TurnErrorMetadata::terminal(
+        TurnTerminalCauseKind::FatalFailure,
+        TurnTerminalOutcome::Failed,
+        "fallback-origin session requires explicit model reconfiguration",
+    );
+    held.provider = Some("anthropic".to_string());
+    held.model = Some("claude-sonnet-4-5".to_string());
+    held.retryable = Some(false);
+    held.reason = Some(AgentErrorReason::ModelFallbackResumeHeld {
+        provider: Provider::Anthropic,
+        model: "claude-sonnet-4-5".to_string(),
+        reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+    });
+    assert!(
+        crate::failed_live_turn_tool_error(&held_error, &held).is_none(),
+        "a held fallback target is answered from the turn's error alone, as before"
+    );
+}
+
 /// At the door: a live session on the account, and then the provider
 /// refuses the sign-in (the account's lease requires a new one). A plain
 /// `meerkat_resume` asks the account nothing and answers the typed turn

@@ -228,6 +228,14 @@ exact-operation results with required `output`, `tokens_used`,
 `turns`, and `tool_calls`; `retirement_error` is present only when cleanup
 debt remains after the certified result was captured.
 
+No REST route takes a mob definition or a mob profile, and the portable
+profile of the identity adoption route has no such member, so a profile's
+`tools.placed_work_orders`
+([Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member))
+is not stated through this API. State it where a definition or a realm
+profile is written: JSON-RPC, the MCP tools, a mobpack's `definition.json`
+or an SDK's mob calls.
+
 <Note>
 Schedule endpoints return the same flattened public `Schedule` contract as
 JSON-RPC. Planning, labels, and created/updated timestamps are top-level;
@@ -699,7 +707,12 @@ owner and are rejected on this session route.
 
 ### GET /sessions
 
-List sessions. Supports optional label filters via query parameters.
+List sessions. The query takes `limit`, `offset` and a repeatable `label`
+filter: each `label` value is one `key=value` pair, URL-encoded
+(`?label=env%3Dprod&label=team%3Dinfra`), and the list returns the sessions
+that carry every pair. A pair is split at its first `=`, so a value may
+contain `=` and may be empty. A `label` value without `=`, and a key named
+with two different values, answer 400.
 
 ```json Response
 {

@@ -170,8 +170,8 @@ themselves in their state directory, and by `rkat-rpc`, `rkat-rest`,
 `rkat-mcp` and the CLI's mob host, for the WorkGraph store of the realm they
 serve. A host that is running obeys what it read at its start: a change to
 the key, by patch or by editing the document, takes effect at that host's
-next start. The command line is the same: one `rkat run` or `rkat resume`
-process reads the key once, and every WorkGraph service that process builds
+next start. The command line is the same: one `rkat run` process, with or
+without `--resume`, reads the key once, and every WorkGraph service it builds
 takes that one read. Turning the key off and on again is not a pause: a host
 that runs with the key off writes past the ledger, and one such write closes
 the store's attention turns until an operator declares a restore and

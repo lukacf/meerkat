@@ -60,6 +60,9 @@ function runGatewayCases() {
       "tests/question-opens-while-host-is-connected-real-gateway.test.ts",
       "tests/workgraph-finish-by-real-gateway.test.ts",
       "tests/terminal-usage-real-gateway.test.ts",
+      // One row of this file: the bounded event log on a built gateway. Its
+      // other rows play the gateway themselves and need none.
+      "tests/event-log-retention.test.ts",
       "tests/host-tool-call-cut-real-gateway.test.ts",
       "tests/init-protocol.test.ts",
       "tests/identities-real-gateway.test.ts",
@@ -116,6 +119,7 @@ function runGatewayCases() {
     "reports each call of a run of two model calls and the session total",
     "carries the same typed usage on the mob stream",
     "leaves every call without usage when the model reports none",
+    "refuses a reader behind its rows and lets it read on",
     "aborts the signal of a session builder's tool with a typed cut at the operator's tool timeout",
     "names the time limit of an answered call of a session builder's tool and aborts nothing",
     "hands the dedupe key of a run's call to a session builder's tool",

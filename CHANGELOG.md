@@ -89,6 +89,39 @@ them.
   `meerkat_core::handles::FallbackResumeAdmission` is new: neither breaks an
   existing implementation.
 
+- **Rust hosts that write the MobMachine state in full, or match it field by
+  field:** the mob machine records, per member, the kind of the retryable
+  end of its last wake (see Added). The catalog type `MobMachineState`
+  (`meerkat-machine-schema`, `catalog::dsl::mob_machine`) and the kernel's
+  `State` (`meerkat-machine-kernels`, `generated::mob`) gain the public
+  field `member_wake_retrying`, a map from a member's `AgentIdentity` to its
+  `MemberWakeRetryableKind`. A struct literal that names every field no
+  longer compiles until it names the new one (an empty map says that no
+  member's last wake ended retryable), and a pattern that names every field
+  needs the new one or `..`. No input, signal, effect or transition is
+  added. The field is kept in the process only: a mob built again starts
+  with an empty map.
+
+- **Rust hosts that match the generated MeerkatMachine vocabulary
+  exhaustively:** on a GPT Live voice channel the start of a user turn takes
+  the place of an earlier turn the channel still records as open (see
+  Fixed), and the machine reports the abandoned turn with a new effect. In
+  the `meerkat_machine::dsl` bridge copies (`meerkat-runtime`) and the
+  catalog types (`meerkat-machine-schema`, `catalog::dsl::meerkat_machine`),
+  `MeerkatMachineEffect` gains `LiveHeldProviderTurnAbandoned { channel_id,
+  superseding_interaction_id, superseding_provider_turn_ref }` and
+  `MeerkatMachineEffectVariant` gains `LiveHeldProviderTurnAbandoned`, each
+  after every variant already published. In the kernel
+  (`meerkat-machine-kernels`, `generated::meerkat`),
+  `effects::LiveHeldProviderTurnAbandoned` is new; `Effect` and `EffectKind`
+  gain `LiveHeldProviderTurnAbandoned`; and `TransitionId` gains, after
+  every variant already published,
+  `ObserveLiveProviderTurnStartedOverHeldTurnIdle`,
+  `ObserveLiveProviderTurnStartedOverHeldTurnAttached` and
+  `ObserveLiveProviderTurnStartedOverHeldTurnRunning`, so no existing
+  variant's discriminant moves. No input and no state field is added.
+  Exhaustive matches must add the new variants.
+
 - **Rust hosts that hold a session's operations registry or build a job
   delivery sink (behavior change):** a
   `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its
@@ -285,6 +318,36 @@ them.
   lacks the member: it can neither refresh nor revoke such a host until the
   record is written without the member (see Upgrade notes).
 
+- **Rust hosts that write the MobMachine state or its inputs in full, or
+  match the generated MobMachine vocabulary exhaustively:** the mob machine
+  records, for each bound host, whether it declared member work orders,
+  and which placed members were admitted with that requirement (see
+  Added). In the catalog
+  (`meerkat-machine-schema`, `catalog::dsl::mob_machine`), `MobMachineState`
+  gains the public fields `host_member_work_orders`, a map from a `HostId`
+  to a `bool`, and `placed_members_with_work_orders`, a set of
+  `AgentIdentity`; the `MobMachineInput` variant `BeginSpawnExec` gains the
+  field `member_work_orders_required`; its variants `CommitHostBind`,
+  `HostRebound` and `RefreshHostCapabilities` and the `MobMachineSignal`
+  variants `RecoverHostBinding` and `RecoverCommittedPlacedSpawn` gain the
+  field `member_work_orders`; each of these fields is a `bool`; and
+  `MobMachineEffect` and `MobMachineEffectVariant` gain
+  `SpawnMemberWorkOrdersNotDeclared`, after every variant already published.
+  In the kernel (`meerkat-machine-kernels`, `generated::mob`), `State` gains
+  the same two fields; the payload structs `inputs::BeginSpawnExec`,
+  `inputs::CommitHostBind`, `inputs::HostRebound`,
+  `inputs::RefreshHostCapabilities`, `signals::RecoverHostBinding` and
+  `signals::RecoverCommittedPlacedSpawn` gain the same fields as their
+  catalog variants; `effects::SpawnMemberWorkOrdersNotDeclared` is new;
+  `Effect` and `EffectKind` gain `SpawnMemberWorkOrdersNotDeclared`; and
+  `TransitionId` gains
+  `BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders`, each after every
+  variant already published, so no existing variant's discriminant moves. A
+  struct literal or a struct variant that names every field no longer
+  compiles until it names the new one (`false`, an empty map, an empty
+  set), a pattern that names every field needs the new one or `..`, and
+  exhaustive matches must add the new variants.
+
 - Behaviour-only (not measured by the gate): a turn that fails because the
   session refused a tool call's session effect is answered with
   `data.error.kind` `fatal_failure`, where it was `runtime_apply_failure`
@@ -329,6 +392,45 @@ them.
   dropped in between. The doc comments of both methods state the bound.
   Until now the record grew without bound for the life of a session, by
   about 3 KiB a turn, and nothing in a stock host reads it.
+
+- **A reconcile of a stopped or completed mob is refused (behavior change):**
+  `MobHandle::reconcile`
+  and `mob/reconcile` on a stopped or completed mob answered Ok; they now
+  answer `MobError::InvalidTransition` (to `Running`), as a spawn on such a
+  mob is answered: on JSON-RPC an error with code -32602 and the message
+  `invalid state transition: Stopped -> Running` (or `Completed`), raised as
+  `MeerkatError` by the Python and TypeScript clients, and nothing is
+  spawned or retired. A destroyed mob answers an error, as before. The Ok
+  was not a reconcile of the list it was given: the mob machine took the
+  input in those phases without computing which members to spawn and
+  retire, so the answer reported the lists of the last reconcile made while
+  the mob ran. A member named again by the new list could be retired by it,
+  when its retire in that earlier reconcile had failed, with no failure
+  reported. A caller that reconciles a stopped mob resumes it first
+  (`mob/lifecycle` with `resume`) and then reconciles; a completed mob is
+  not reconciled. In Meta, `UnifiedRuntime::reconcile` records the desired
+  members as its baseline only once the mob has taken the reconcile, so a
+  refused reconcile leaves the last baseline as it was.
+
+- **Rust hosts that release a run a restart marked resumable (behavior
+  change):** `MeerkatMachine::release_resumable_run` keeps its signature and
+  now refuses a run whose provisional tail holds committed work of the run:
+  a tool round, whose call may have run, besides the run's re-base, which it
+  refused already. A release discards the run's tail and returns its inputs
+  to their lanes, to start a run of their own. Up to 0.9.22, on a store that
+  keeps a session as one document (a JSONL or a memory realm, a host store),
+  the release of a run after a tool round answered `Ok`: the prompt began
+  again from a transcript without the call, the model asked for the call
+  again, and a shell command that had run was run a second time. Now such a
+  release answers `RuntimeDriverError::Internal`, with a text that says the
+  run is not released, and releases nothing: the run stays marked, with its
+  tail and its inputs as they were. Resume the run, or settle it
+  (`MeerkatMachine::settle_retained_run`). A run whose tail holds no
+  committed work is released as before. The answer is the same on a SQLite
+  realm, where such a release failed before as well: the store refused to
+  discard a checkpoint it had applied, and the release answered the store's
+  text. The release is a call of a Rust embedder: no stock surface makes
+  it.
 
 ### Added
 
@@ -376,6 +478,20 @@ them.
   loads a mob it still runs the attention ledger's host start step, once in
   the process, and it binds the pursuit of every mob that becomes managed,
   which makes that mob's start-time pass.
+
+- `generate_image` can use Gemini Nano Banana 3. A request that names
+  `model: "gemini-nano-banana-3"` (with `provider: "gemini"`, with its alias
+  `google`, or with no provider where Gemini is a configured image provider)
+  is sent to that model on the Gemini API's `generateContent` image route,
+  with the `aspect_ratio` and `image_size` values (`1K`, `2K`, `4K`) the
+  other Gemini image models take. The model is used only when a request
+  names it: the Gemini image default stays `gemini-nano-banana-2.1`, a
+  request that names no model is sent as before, and no configuration value
+  selects the new model. Google offers it on the paid tier of the Gemini API
+  only. Not offered through `generate_image`: the model's 8K output, its
+  editing additions (transparent backgrounds, layers, masks, upscaling) and
+  the Interactions API. No wire type, schema or SDK changes; the image
+  generation guide lists the model.
 
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
@@ -676,6 +792,8 @@ them.
   figures and what was not measured are in
   [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
 
+- `meerkat-auth-core`, `meerkat`: public pre-registered MCP OAuth clients. A host could install a pre-registered client (`McpOAuthClientProfile`) for an authorization server without dynamic client registration only as a confidential client with a secret (`client_secret_basic` or `client_secret_post`), so a native host whose client is registered as public (a client id, a loopback redirect, PKCE only) could not log in to such a server: `mcp_login_start` failed with `authorization server metadata has no registration_endpoint`. Now `McpOAuthClientProfile::public(issuer, client_id, redirect_uri)` builds a public profile, with the new method `McpOAuthClientAuthMethod::None` (wire name `none`; the enum is `#[non_exhaustive]`). It is installed, replaced, removed and read back as before (`HostAuthService::mcp_install_client_profile` and the rest). Its redirect must be an `http` loopback redirect on `127.0.0.1` or `localhost` with an explicit port, the loopback rule confidential profiles already follow (IPv4 loopback names only: `[::1]` is not accepted, for public or confidential profiles); a registered `https` redirect, the central callback included, is refused for it (`McpOAuthClientProfileRefusal::Invalid("redirect URI")`). A profile with method `none` and a secret, or a confidential method without one, is refused (`Invalid("client secret")`). The login is the same one, with PKCE S256 and the profile's scopes and resource; the code exchange and every refresh send `client_id` in the body with no client authentication, as for a dynamically registered client. The custody row of a public profile holds no secret. The method is one of the profile's facts: replacing a public profile with a confidential one of the same client id and redirect, or the other way round, ends the credential minted under the old one at its next refresh (`reauth_required`), and it is never refreshed as the other kind. Downgrade: a build without this change does not know the method `none`, so it cannot parse a public profile's stored row. Its `bound_profile_from_row` then refuses the slot as `McpOAuthClientProfileRefusal::BindingMismatch` (`configuration_invalid`): its login starts (registered and loopback), `client_profile` and `registered_login_redirect_uri` are refused, a replace is refused (`BindingMismatch`) and an install too (`AlreadyInstalled`), and nothing falls back to dynamic registration; `remove_client_profile_entered` still clears the row, after which that build registers dynamically again. A credential minted under the public profile keeps its access token until it expires; its next refresh in that build reads the profile, is refused, and closes the credential for a new login (`reauth_required`), sending nothing. Unchanged: confidential profiles, their stored rows (they load as before) and their meaning; the server's `token_endpoint_auth_methods_supported` is still not read; the `https` token endpoint rule under an `https` issuer applies to public profiles too. See [Pre-registered clients](docs/api/mcp.mdx). No wire format, schema or SDK changes.
+
 - A mob member placed on another host can read the work order offers made to
   it and accept or decline them as itself. Four order tools reach such a
   member: `workgraph_order_pending`, `workgraph_order_get`,
@@ -694,12 +812,18 @@ them.
   refused on a placement, and the other five order tools are not offered to
   a placed member. It is off unless both hosts choose it: the controlling
   host's side names the profiles whose placed members get the tools, and the
-  member host states that it serves them. The mob's definition names a
-  profile with the key `placed_work_orders` in the profile's tool table
+  member host states that it serves them. A profile makes the choice with
+  the key `placed_work_orders` in its tool table
   (`tools.placed_work_orders` on the wire, left out when false): each placed
-  spawn reads it from the role's profile as the definition holds it then, it
-  is stored with the definition, and a spawn's own profile cannot switch it
-  on. A Rust host can name profiles on its builder as well
+  spawn reads it from the role's profile, an inline profile as the mob's
+  definition holds it and a realm profile as the realm holds it at that
+  spawn. It is stored with the definition or with the realm profile, and a
+  spawn's own profile cannot switch it on. The key is taken wherever a
+  definition or a realm profile is written:
+  a definition file, JSON-RPC `mob/create`, `mob/profile/create` and
+  `mob/profile/update`, the MCP and the agent mob tools, and a mobpack's
+  `definition.json`; REST takes neither. A Rust host can name profiles on
+  its builder as well
   (`MobBuilder::with_placed_member_work_order_tools`), which is kept nowhere
   else; a placed member is given the tools when either names its profile. A
   mob that names no profile
@@ -717,6 +841,22 @@ them.
   mob. The retirement removes the record on both hosts. See
   [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member)
   and Breaking for the Rust types that grow.
+
+- Python, TypeScript and Web SDKs: a profile's tool table takes
+  `placed_work_orders`, the definition's key of the entry above. Python: the
+  generated `MobToolConfigInput` (a profile of the definition given to
+  `create_mob`) and `WireMobToolConfig` (a spawn's `override_profile`) have
+  the member, and `MobProfileTools`, the `tools` mapping of a realm profile,
+  gains `placed_work_orders: bool`. TypeScript: the generated
+  `MobToolConfigInput` and `WireMobToolConfig` have the optional member, so a
+  profile of `createMob`'s definition, a realm profile given to
+  `createMobProfile` or `updateMobProfile`, and a spawn's `overrideProfile`
+  take it. Web: `ToolConfig` gains the optional member `placed_work_orders`;
+  the browser runtime places no member on another host, so the key changes
+  nothing there and is typed so that a definition written for a host that
+  does can be loaded as it is. In each SDK the key is left out when it is
+  not set, and on a spawn's own profile it is sent and gives the member
+  nothing: the role's profile decides.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -1257,6 +1397,10 @@ them.
   absent from published 0.9.22. Rust accessibility, fields, method signatures
   and callback behavior are unchanged.
 
+- A WorkGraph attention target that names a stored session of a mob member
+  is classified by the labels the session's document holds, as a live
+  session's is: it names the member the session was built for.
+
 - Web SDK (`@rkat/web`): an event whose `type` is outside the generated
   inventory is refused with the SDK's `MeerkatError` and the code
   `UNKNOWN_EVENT_TYPE`, the code the Python and TypeScript SDKs give the
@@ -1334,6 +1478,31 @@ them.
   points, and the host store reference (Reads While A Save Is In Flight)
   says what Core keeps to answer this way.
 
+- Over a host store, the warning about a store call's wait that lasts says
+  which call waits. The line named the lock and what the call waits behind
+  (the call that holds a scope; for the runtime store's gate the call that
+  has it whole, the call that has waited longest to have it whole, or the
+  call inside it that has held a scope longest), and not the call whose wait
+  it reported: a log with several stalled calls named the holders alone.
+  While a wait for a scope, for a share of the gate or for the gate whole
+  still lasts, the line's `scope` field now ends with `, waited for by
+  <store method>`, and for a call that takes its scopes through the realm
+  without a name with `, waited for by a call that gave no name`. The line
+  that ends a reported wait is unchanged and names the lock alone. The
+  method is the runtime store's own (`load_input_states`, for example), not
+  the surface method that asked for it, and the wait for the end of a
+  controller custody of the in-memory image is reported as before.
+
+- Gemini image requests no longer carry an output token limit. The request
+  that `generate_image` sends to a Gemini image model was built on a text
+  request and so carried `generationConfig.maxOutputTokens: 4096`, a value
+  no image request chose. Its generation config is now the image modality
+  and the image config alone. This changes the request for every Gemini
+  image model, the default `gemini-nano-banana-2.1` included: the
+  provider's own limit applies to them now. Gemini Nano Banana 3 refuses a
+  request that carries the limit (HTTP 400, `INVALID_ARGUMENT`), so the
+  model could not be used while it was sent.
+
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
   on the network before any answer, or GitHub's token endpoint answered
@@ -1385,6 +1554,12 @@ them.
   for a host lease to expire, preserving the existing recovery checks.
 
 ### Fixed
+
+- Reject a queued live delegation worker start after its interaction was
+  abandoned. The public generated authority returns a typed refusal without
+  changing state, including after recovery from the generated state. Valid
+  non-abandoned starts after channel close remain accepted.
+
 
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
@@ -1527,6 +1702,49 @@ them.
   whose first turn fails this way is kept and runs its next turn, where it
   was torn down and the next `turn/start` was answered `session not found`.
 
+- A mob member whose own grant gate names a tool that its host publishes
+  after the member's build is no longer left broken by a build its host
+  holds for those tools. A host can hold a member's run starts until it has
+  published the member's tools (its build preparer answers
+  `HoldUntilReleased`). The member's build then comes before the tools, and
+  its own gate refused it for a gated tool name the build did not mount
+  (`'<tool>' is grant-gated, but no tool source of this build provides
+  it`): the member was recorded broken by that build and by every later
+  one. A build under the `ToolsNotPublished` run-start hold now leaves the
+  tool names of its own gate to the release of the hold. Each is gated from
+  the moment its tool appears, and `MobHandle::release_member_run_starts`
+  judges them as a build does, from the member's live session and before
+  the member starts a run. A name that nothing provides then, or one the
+  build's tool policy refused, records the member broken with the gate's
+  refusal, keeps the hold, and is what the release answers
+  (`MobError::MemberRestoreFailed`), as does every later release of that
+  member until a lifecycle step builds it again; a name a tool source that
+  is still connecting may provide is not refused, as at a build. Two limits
+  of the release's judgment: it reads the tool catalog the member's session
+  service answers (`MobSessionService::tool_catalog_view`; the ephemeral and
+  the persistent session service answer one, and so do the services the
+  stock surfaces put over them), so with a service that answers none (a
+  host's own, or the in-memory service of `MobMcpState::new_in_memory()`) no
+  name is refused for being provided nowhere, and the release logs a warning
+  that says so; and a missing name that only the member's declared tool
+  vocabulary knows is refused as unknown, where a build says it is not
+  mounted. A release that arrives while the mob is still waking the member
+  under the hold is refused with `MobError::Internal` and keeps the hold,
+  where a release before registration otherwise cancels the staged hold:
+  released then, the wake's build would end under no hold with its names
+  judged by nobody, or find no hold and judge its own gate before its
+  host's tools exist. The host releases again once the member is live. A
+  member the mob holds Dormant is released as before, and so is one whose
+  waking build has read its hold and left no name (its own gate names no
+  tool). A host that
+  never releases keeps the member held: it starts no run, and its gate is
+  not judged. A build under no such hold judges its own gate itself, as
+  before, and so do the families and MCP servers of a held build's gate. The
+  tool policy is judged by name at the release, as a build judges a name it
+  does not mount yet: a name the policy refuses only for its tool's kind of
+  effect is not refused there, and every call of it is still denied.
+  `meerkat::judge_held_member_grant_gate` is the rule the release applies.
+
 - An input is admitted when its session's SQLite runtime store was busy at
   the moment the admission wrote its rows. Where the write transaction could
   not begin because another writer held the database for the whole busy
@@ -1609,6 +1827,40 @@ them.
   `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
   and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
   this defect.
+
+- A respawn whose retirement fails before it starts no longer stops the mob.
+  A respawn (`MobHandle::respawn`, `mob/respawn`, the `mob_respawn` tool)
+  retires its member first. When that retirement failed before its start was
+  recorded, the mob's actor stopped for cold recovery: the respawn answered
+  `ActorReplyChannelClosed`, and the mob served again only after it was
+  resumed from its stores, although nothing of that retirement had been
+  recorded and there was nothing to recover. The respawn now answers the
+  retirement's own failure, the member keeps its incarnation, and the mob
+  serves on; a later respawn of the member runs as usual. A retirement that
+  fails after its start was recorded is handled as before. A respawn of a
+  member that is already retiring stopped the actor in the same way when the
+  mob was stopped or completed, and when a stop that was waiting for a
+  member's turn completed while that respawn ran. It is now refused, with an
+  invalid state transition, wherever the mob takes no member operations: when
+  it is not running, and while a stop, complete or reset of the mob is under
+  way.
+
+- A placed member's forwarded tool call is sent again while the route to
+  its controlling host is being republished. A member placed on another
+  host reaches the controlling host through one route, and its host
+  republishes that route for every command of the controlling host the
+  member takes, as a removal followed by an addition. A forwarded call (a
+  mob operator tool of a placed member, and from this release its four work
+  order tools) whose send fell between the two found no route and ended at
+  once as `upcall send failed: peer not found: <the controlling host's peer
+  id>`, although nothing had been sent and the route was back a moment
+  later. The forwarder now sends such a call again under the same request
+  id, at most five times with a pause of 20 ms before each, within the
+  call's budget. Every other send error ends the call at its first send, as
+  before, and a controlling host whose route stays missing ends the call as
+  the same error after those sends. The route is still republished in two
+  steps, as in 0.9.22; this change has the forwarder wait the gap out. No
+  type, wire format, schema or SDK changes.
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller
@@ -2032,7 +2284,7 @@ them.
   was refused first and hid that cause. The mobs guide said these surfaces
   place members; it now says they do not, and which hosts do. The refusal
   has no data member on the wire: its message is its only carrier. By source
-  the earlier refusal is in 0.8.42 through 0.9.22.
+  the earlier refusal is in 0.8.0 through 0.9.22.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at
@@ -2145,6 +2397,59 @@ them.
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
 
+- A session's labels stay with the session on a persistent session service.
+  Since 0.8.11 the labels a create names (`labels` on `session/create`,
+  `POST /sessions` and `meerkat_run`, `--label` on `rkat run`) were kept on
+  the session's live handle and never written into its document. The list
+  answered none for the session once it was stored (over JSON-RPC from its
+  first turn on), a list filtered by a label did not return it, and after a
+  restart its read answered none either. One reader inside the platform
+  was affected with them: WorkGraph attention bound to a mob member goes to
+  the newest session listed under the member's `mob_id` and
+  `agent_identity` labels and built as the member, and with no session
+  listed, each of two live sessions of one member took it for its own.
+  The session service now hands the labels a create names to the session's
+  build, and the document holds them before its first save. What holds now:
+  1. The list, a list filtered by a label and a read answer a session's
+     labels before and after its runs and after a restart, on both store
+     profiles and through the host store interface.
+  2. A later build of the session that names labels replaces the stored
+     labels: the whole set, not a merge. A build that names none, or an
+     empty set, keeps them. So `rkat run --resume` with `--label` replaces
+     the session's stored labels and a resume without the flag keeps them,
+     every build of a mob member writes the member's labels, and a session
+     continued after a restart over JSON-RPC (`turn/start`), REST
+     (`POST /sessions/{id}/messages`) or MCP (`meerkat_resume`), which name
+     none, keeps its own. No call clears a session's labels: an empty set
+     is not a request to remove them.
+  3. A fork child starts without labels: `session/fork_at`,
+     `session/fork_replace` and a mob member's rewind copy the transcript
+     and not the labels of the session they fork. The child of a member is
+     given its own labels by the build that first seats it, and until then
+     the newest session listed under the source member's labels is still
+     the source's.
+  4. REST's `GET /sessions` reads its `label` query, once or repeated
+     (`?label=env%3Dprod&label=team%3Dinfra`). Since 0.4.1 a request that
+     carried a `label` pair answered 400 before the filter was read. The
+     list returns the sessions that carry every pair, so a key named with
+     two different values answers 400.
+
+  A session created with labels by 0.8.11 through 0.9.22 has none stored,
+  and this change cannot bring them back: the list answers none for it and
+  a label filter does not return it until a build names labels for it
+  again. A mob member's next build does, and so does `rkat run --resume`
+  with `--label`. A session continued over JSON-RPC, REST or MCP stays
+  without labels, and a host that needs the label there creates the session
+  again. A session created by 0.8.10 or earlier kept its labels. A host's
+  own `SessionAgentBuilder` writes the build's initial metadata entries
+  into the session it builds, as the stock factory does, or its sessions
+  keep their labels on the live handle only. A create that names labels
+  reaches such a builder with build options also when its caller gave
+  none (the default options and the labels entry), where it reached it
+  with none: a builder that tells an absent `build` from default options
+  sees the difference. No wire type, schema or SDK changes;
+  `docs/reference/session-contracts.mdx` (Labels) states the rules.
+
 - A stored session in a run is listed as active. Where sessions are stored,
   the session list took `is_active` from the session's stored runtime state,
   and no stored state says that a run is under way: a run is a fact of the
@@ -2199,6 +2504,44 @@ them.
   agents with a builder of its own calls `reconcile_waits` when it builds
   an agent on a registration. By source the wait, its recovery as running
   and the route to the base sink alone are in 0.9.0.
+
+- A run that has committed work of its own is not run again from its prompt
+  when it then fails with an error the runtime answers by running the run's
+  inputs again (a model call whose authorization cannot be obtained is such
+  an error). Committed work is a tool round, whose call may have run, or a
+  re-base of the run by a compaction, which put its inputs into the
+  committed transcript. Up to 0.9.22 such a run was started over on a store
+  that keeps a session as one document (a JSONL or a memory realm, a host
+  store): its tool round was dropped and the model asked for the call
+  again. On a SQLite realm the session's registration was marked for a
+  reload with the run's input left open, and the run's caller was answered
+  `runtime session unregistered before terminal failure`. Now the runtime
+  settles the run in the same process, on every store. The run's inputs
+  end abandoned with the stored reason `resumed_run_failed` and the failed
+  run's receipt, and a caller that waits for one is told the run's failure
+  with its cause. The run is closed as interrupted: the transcript keeps
+  the prompt, the call and its result, and a notice tells the model that
+  the run was closed. A steer that had joined the run and is in what the
+  run saved is consumed with it. The session keeps serving, and an input
+  queued behind the run runs next. The stored reason keeps its name and is
+  now also written for a run that was not resumed. A resumed run and a
+  re-based run that fail this way inside the session service are settled
+  the same way. Up to 0.9.22 the runtime stopped for such a resumed run on
+  a store that keeps a session as one document, which ended the session's
+  unfinished inputs as stopped, and a re-based run's inputs ended
+  consumed; they now end abandoned with the same stored reason. A re-based
+  run still stops there when its failure requires a reload of the
+  session's runtime or when the store cannot show what its re-base
+  committed.
+  Where the run cannot be closed safely in the process (a steer kept in
+  the run's session image, an input of another run beside its tail, a
+  store that cannot be read) the session's registration is marked for a
+  reload. A run that fails this way before it committed work of its own is
+  run again, as before, and a run whose failure is a terminal of its own (a
+  provider error, for one) ends with its inputs consumed, as before. A
+  store on which an earlier release left such a run unsettled is settled by
+  the next start: the run is closed as interrupted and its input reads
+  `consumed`.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -2266,6 +2609,14 @@ them.
 
 ### Upgrade notes
 
+- Rust hosts that apply `AuthorizeLiveDelegationWorkerStart` directly to the
+  generated MeerkatMachine authority must handle
+  `MeerkatMachineTransitionError::GuardRejected` after
+  `AbandonLiveInteraction`. The same queued start could previously be
+  accepted and violate worker custody. Do not retry the abandoned
+  interaction as a valid worker start. This change adds no public fields
+  or variants and requires no stored-state conversion.
+
 - Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
   A 0.9.22 process ignores the key: its sessions are told again when a
   compaction is near. A configuration patch it makes (`rkat config patch`,
@@ -2294,15 +2645,27 @@ them.
 - Member work orders on a member host are off unless the host's operator
   turns them on (`rkat mob host --member-work-orders`). A host that is not
   given the option declares nothing, and its answers and its stored records
-  are what 0.9.22 wrote. Give a member host the option only when its
-  controlling host runs this release or a later one: a 0.9.22 controller
-  refuses the bind and status answers of a host that declares member work
-  orders. Before a controller or a member host that used the
+  are what 0.9.22 wrote. The order of an upgrade is the controlling host
+  first and the option last: give a member host the option only when its
+  controlling host runs this release or a later one. A 0.9.22 controller
+  cannot read the bind and status answers of a host that declares member
+  work orders, and its bind of such a host is not refused but uncertain:
+  the controller has sent the bind and cannot decode the answer, so its
+  mob's actor stops and its commands are refused until the controlling
+  host is restarted. After the restart the mob answers again with the
+  host still unbound, and every further bind of that host by a 0.9.22
+  controller ends the same way, also after the member host is started
+  again without the option. Such a controller cannot drop the bind
+  either: its revoke of the host is refused while the bind is unfinished.
+  The bind ends once the controlling host runs this release: with the
+  member host started without the option, the host is then bound and
+  declares nothing.
+  Before a controller or a member host that used the
   option goes back to 0.9.22: retire the members that were admitted with
-  member work orders, start the member host without the option, and bind
-  the host again from the controller (a bind of a bound host takes its
-  capabilities anew and writes the stored record without the member; the
-  status poll of a running mob does the same). For the member host's own
+  member work orders, start the member host without the option, and wait
+  for the running mob's next status poll of the host: the poll takes the
+  host's capabilities anew and writes the stored record without the
+  member. For the member host's own
   binding record, bind the host anew (revoke, then bind) or rotate the
   supervisor. Do this before the downgrade. A 0.9.22 member host reads
   every stored binding record when it starts and stops on one it cannot
@@ -2346,6 +2709,14 @@ them.
   when such a member is built. Nothing stored changes shape, and nothing
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
+
+- Callers that reconcile a stopped or completed mob. `MobHandle::reconcile`
+  and `mob/reconcile` answered Ok there and now answer
+  `MobError::InvalidTransition` (to `Running`); on JSON-RPC code -32602,
+  raised as `MeerkatError` by the Python and TypeScript clients. Resume a
+  stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
+  completed mob is not reconciled. Nothing stored changes, and a store
+  written by this release is read by 0.9.22 as before.
 
 ### Known issues
 

@@ -322,6 +322,17 @@ Multi-host placement and host/grant mutation are trusted JSON-RPC operator
 surfaces, not agent-callable mob tools. Agent-callable spawn also cannot carry
 the Rust-only `resume_from_role` one-shot durable role-migration declaration.
 
+A profile's `tools` take `placed_work_orders` wherever the SDK sends a tool
+table: on a profile of the definition given to `createMob`, on a realm
+profile given to `createMobProfile` or `updateMobProfile`, and on a spawn's
+`overrideProfile`. It gives the profile's members that are placed on another
+host the four work order tools; the role's profile decides, so on a spawn's
+own profile the key is sent and gives the member nothing. It is left out
+when it is not set, and a profile read back without it does not set it. A
+server of an earlier release refuses a definition or a spawn's profile that
+states it and does not keep it on a realm profile. See
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+
 ---
 
 ## MeerkatClient

@@ -474,6 +474,7 @@
       "unified_runtime::in_flight_drain_tests",
       "unified_runtime::lifecycle::shutdown_horizon_tests",
       "unified_runtime::lifecycle_effect_restart_tests",
+      "unified_runtime::memory_event_log_tests",
       "unified_runtime::mob_console_log_tests",
       "unified_runtime::mob_identity_plane_tests",
       "unified_runtime::mob_ops::tests",

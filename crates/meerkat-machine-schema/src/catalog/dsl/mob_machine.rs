@@ -13138,6 +13138,12 @@ macro_rules! mob_catalog_machine_dsl {
         // fully recomputes the sets so successive reconciles stay self-fresh.
         // The diff ranges over workers only: an identity entry is never in
         // either set (worker_reconcile_spares_entries).
+        // A reconcile is admitted only while the mob runs: in Stopped,
+        // Completed or Destroyed no arm takes the input, so it is refused as a
+        // spawn or an ensure is there. The sets are not cleared after the
+        // handle has acted on them, so an arm that took the input without
+        // recomputing them would let the handle act on the last running
+        // reconcile's sets.
         transition ReconcileRunning {
             on input Reconcile { desired, retire_stale }
             guard { self.lifecycle_phase == Phase::Running }
@@ -13148,27 +13154,6 @@ macro_rules! mob_catalog_machine_dsl {
                 self.desired_members = desired;
             }
             to Running
-        }
-
-        transition ReconcileStopped {
-            on input Reconcile { desired, retire_stale }
-            guard { self.lifecycle_phase == Phase::Stopped }
-            update {}
-            to Stopped
-        }
-
-        transition ReconcileCompleted {
-            on input Reconcile { desired, retire_stale }
-            guard { self.lifecycle_phase == Phase::Completed }
-            update {}
-            to Completed
-        }
-
-        transition ReconcileDestroyed {
-            on input Reconcile { desired, retire_stale }
-            guard { self.lifecycle_phase == Phase::Destroyed }
-            update {}
-            to Destroyed
         }
 
         transition ObserveRuntimeReady {

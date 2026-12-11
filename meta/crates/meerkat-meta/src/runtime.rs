@@ -97,8 +97,8 @@ pub(crate) use gating::{
 };
 pub(crate) use memory::staged_ledger_path;
 pub use metadata::{
-    IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore, LabelRpcResult,
-    LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
+    CompactionFloorRecord, IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore,
+    LabelRpcResult, LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
     LifecycleEffectKind, LifecycleEffectVerb, LifecycleIntentKey, LifecycleIntentSlot,
     LifecycleProjectionBacklog, LifecycleProjectionCursor, MemberIdleRetireOverrideRecord,
     MetadataScope, MetadataStoreError, MobRecordsRelease, PersistentMetadataStore, RecordRetention,

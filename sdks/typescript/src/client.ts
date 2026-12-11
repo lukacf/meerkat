@@ -6079,7 +6079,12 @@ export class MeerkatClient {
     });
   }
 
-  /** Declarative reconcile: converge roster to the desired spec list. */
+  /**
+   * Declarative reconcile: converge roster to the desired spec list. A mob
+   * that does not run (stopped, completed or destroyed) refuses it with an
+   * error, as it refuses a spawn, and spawns or retires nothing; resume a
+   * stopped mob first.
+   */
   async mobReconcile(
     mobId: string,
     desired: RpcMobMemberSpecWire[],

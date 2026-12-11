@@ -4567,14 +4567,18 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   The key is the role's. Each placed spawn reads it from the role's profile:
   an inline profile as the definition the mob was created or resumed with
   states it, a realm profile the role names as the realm holds it at that
-  spawn. It is stored with the definition, so a resumed mob has it. A spawn's
+  spawn. It is stored with the definition, or with the realm profile, so a
+  resumed mob has it. A spawn's
   own profile is not asked: it can switch the tools neither on nor off, and
   no member states the key. On the
   wire it is the member `placed_work_orders` of a profile's tool config,
   left out when it is false, so a definition that does not state it is the
   definition earlier releases took. It changes nothing for a member on the
   controlling host, whose WorkGraph tools are the `workgraph` key, and a
-  profile that sets `workgraph` is still refused on a placement. A Rust host
+  profile that sets `workgraph` is still refused on a placement. The key
+  acts where a host places members; which hosts do is said above, under
+  "Not every host places a member": through the stock JSON-RPC server and
+  the CLI it is taken and stored and has nothing to act on. A Rust host
   can make the same choice on its builder,
   `MobBuilder::with_placed_member_work_order_tools(["worker"])`, and the two
   add up: a placed member is given the tools when either names its profile.
@@ -4598,8 +4602,11 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   host `MobHostActorOptions::with_member_work_orders(true)` passed to
   `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor` declares
   nothing). The one option does both things: the host states the
-  capability in every bind, rebind and status answer, and it builds the
-  members that were given the tools with them. The controlling host refuses
+  capability in its bind, rebind and status answers, and it builds the
+  members that were given the tools with them. A bind the host has already
+  taken is answered again from the record it stored then, so a host that
+  was started with or without the option after its bind shows that at the
+  next status poll of the running mob. The controlling host refuses
   to place a member of a named profile on a host that did not state it,
   before anything is sent to that host
   (`MobError::MemberWorkOrdersNotDeclared`, naming the host), and a member

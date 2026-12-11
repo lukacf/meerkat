@@ -9,6 +9,8 @@
 //! `host_member_revival`). These rows hold what the guard answers when it is
 //! asked.
 
+#![allow(clippy::expect_used)]
+
 use std::sync::Arc;
 
 use super::PlacedMemberRefusal;

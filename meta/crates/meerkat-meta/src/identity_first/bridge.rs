@@ -7341,8 +7341,13 @@ fn unmasked_resume_divergence(
 /// retirement it asks for when its first rebuild fails; the removal a later
 /// call or a delivery finishes; a reset; a respawn of an identity the host's
 /// roster declares). A process that ends mid-verb therefore leaves the member
-/// compacting at the floor after the next boot, with no entry here, and
-/// nothing at a start takes the floor off.
+/// compacting at the floor after the next boot, with no entry here. The
+/// runtime that holds this registry covers that: before it asks for the seat
+/// that carries a floor it writes a record of the floor to the realm's
+/// metadata store, and the next process reads those records once, before its
+/// first delivery or compaction call, and owes each removal here
+/// (`owe_removal`). Over a metadata store that keeps no such record across
+/// a restart, nothing at a start takes the floor off.
 #[derive(Debug, Default)]
 pub struct CompactionFloorRegistry {
     floors: std::sync::Mutex<std::collections::BTreeMap<String, CompactionFloorEntry>>,
@@ -10376,6 +10381,19 @@ impl SessionBridge for MobSessionBridge {
         {
             // Not a member of this mob: nothing holds it.
             Ok(()) | Err(meerkat_mob::MobError::MemberNotFound(_)) => Ok(()),
+            // Core judged the member's own grant gate at this release (the
+            // build it held left the gate's tool names to it) and refused
+            // it: the member is Broken with Core's reason, and its run
+            // starts stay held.
+            Err(meerkat_mob::MobError::MemberRestoreFailed {
+                session_id: Some(session_id),
+                reason,
+                ..
+            }) => Err(BridgeError::ResumeRejected {
+                kind: ResumeRejectionKind::MemberRestoreFailed,
+                session_id,
+                detail: reason,
+            }),
             Err(error) => Err(BridgeError::Mob(format!(
                 "releasing the ToolsNotPublished run-start hold of {member_id} failed: {error}"
             ))),

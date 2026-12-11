@@ -5379,6 +5379,38 @@ pub async fn create_controlling_mob_with_definition_and_builder(
     create_controlling_mob_composed(label, None, None, mutate_definition, mutate_builder).await
 }
 
+/// [`create_controlling_mob_with_definition_and_builder`] over the storage
+/// `compose_storage` composes (see [`create_controlling_mob_with_storage`]):
+/// a row that also needs a store the fixture's storage does not hold, such
+/// as the realm profiles a role's realm reference is read from.
+pub async fn create_controlling_mob_with_definition_builder_and_storage(
+    label: &str,
+    mutate_definition: impl FnOnce(&mut meerkat_mob::MobDefinition),
+    mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+    compose_storage: impl FnOnce(
+        &meerkat_mob::store::InMemoryMobEventStore,
+        meerkat_mob::MobStorage,
+        Arc<dyn meerkat_mob::store::MobIdentityStore>,
+    ) -> (
+        meerkat_mob::MobStorage,
+        Arc<dyn meerkat_mob::store::MobIdentityStore>,
+    ),
+) -> ControllingMob {
+    create_controlling_mob_composed_with_client(
+        label,
+        None,
+        None,
+        mutate_definition,
+        mutate_builder,
+        Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::Anthropic,
+        )),
+        compose_storage,
+        true,
+    )
+    .await
+}
+
 /// A controlling mob whose LOCAL members run turns on `local_llm_client`
 /// (for example a stalling client that parks a live local run).
 pub async fn create_controlling_mob_with_local_llm_client(

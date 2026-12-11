@@ -715,6 +715,7 @@ holds none, the refusal is the `-32602` with
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
+| `-32063` | From 0.9.23. `meta/query_events` refused the request's cursor instead of answering it short (see [`meta/query_events`](#meta%2Fquery_events)). `event_log_history_trimmed`: rows the request could have selected were dropped after its `after_seq`, or, for a request with `require_complete` and no cursor, before the first row the log holds. `event_log_cursor_ahead`: `after_seq` is past the newest row, so the cursor is not of this log. Either way `resume_after_seq` is the cursor the next request is answered with (`null`: send none). `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in both SDKs, each an `EventLogCursorRefusedError` (`EVENT_LOG_CURSOR_REFUSED_CODE`). | `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}` |
 
 A send to an identity whose host governs its input answers its host's refusal
 as `-32603` with
@@ -7788,7 +7789,7 @@ other members, `list` counts it in the host's `materialized_member_count`,
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
-can: the three "not yet" entries are limits of this release, not the design.
+can: the four "not yet" entries are limits of this release, not the design.
 
 - **The gateway's base prompt.** A placed agent whose profile has no skill of
   its own is built with the base system prompt of the gateway's Meerkat
@@ -7800,6 +7801,11 @@ can: the three "not yet" entries are limits of this release, not the design.
   callback is still asked for a placed agent and is told its `placement`, so
   a host can tell which agent it is building. The placed agent is offered
   its profile's own tools.
+- **Not yet: `ask_user` and `alert_user`.** The two stock tools with which an
+  agent reaches a person ([question sets](/concepts/gating#question-sets)
+  and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
+  too. A placed agent is offered neither, where a local agent of the same
+  profile is offered both.
 - **Not yet: agent memory.** Agent memory is kept by the gateway's process
   and does not follow an agent to a member host yet. A placed agent is given
   no `memory` tool, none of its protocol text and no memory section in its
@@ -7813,10 +7819,13 @@ can: the three "not yet" entries are limits of this release, not the design.
   the same profile that is not placed is built as before. Place the agent
   under a profile without `tools.mob`, or leave it on the gateway's host.
 
-Also not served for a placed agent: `meta/identity/warm` (`-32603`), and a
+Also not served for a placed agent: `meta/identity/warm` (`-32603`); a
 profile with WorkGraph tools, which Meerkat refuses to place (the reconcile's
 outcome for the agent is `refused`, `-32603`, naming
-`NonPortableWorkgraphTools`).
+`NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
+agent customizer sets on the agent's build, which is passed on with the
+spawn and which Meerkat refuses on a placed spawn ("compaction curator
+overrides are in-process host behavior").
 
 ### A work order for a placed agent
 
@@ -10147,6 +10156,10 @@ with these words. The answers that end with them:
   answer for an operation still in flight ("compaction already owns this
   member") does not carry them: that operation answers for itself.
 
+An answer that leaves the removal of the threshold owed can carry one
+clause before the words, "a gateway restart forgets that its removal is
+owed": see "The threshold across a gateway restart" below.
+
 Through 0.9.22 no answer said so, and the threshold stayed after: a failed
 terminal on 0.9.9 through 0.9.14 (the upgrade repairs nothing stored); a
 terminal that is not definite; a maintenance turn whose end could not be
@@ -10158,21 +10171,26 @@ session.
 One case no answer covers, on every release: a gateway that stops while the
 threshold is on the seat. That is between the call's two rebuilds, and,
 inside a first rebuild that fails, between its seat with the threshold and
-the step that takes it off again. The pending record is kept in the
-gateway's memory only, so after the restart the threshold is on the seat
-with no record of it, and nothing at a start takes it off.
+the step that takes it off again. Through 0.9.22 the pending record was
+kept in the gateway's memory only, so after the restart the threshold was
+on the seat with no record of it, and nothing at a start took it off. From
+0.9.23 the gateway also writes the record to the realm's metadata store,
+and what a restart keeps of it depends on that store (see "The threshold
+across a gateway restart" below).
 
 What a later `meta/compact_member` for the identity does depends on the
 pending record the earlier call left:
 
-- no record: the call is not refused busy. This is the state after a
-  gateway restart too, whatever the seat carries.
+- no record: the call is not refused busy. This is also the state after a
+  gateway restart whose metadata store kept no record of the threshold,
+  whatever the seat carries.
 - a record that owes the removal (from 0.9.23): the earlier call was
   entitled to take the threshold off and could not, or a successor on the
-  same session replaced its member. The later call first asks Meerkat for
-  the step that seats the member without the threshold, without waking it:
-  for an agent the host's configuration declares the host's
-  `customize_build` is asked for that seat first, then the member's
+  same session replaced its member, or the gateway restarted over a
+  metadata store that kept the record of a threshold. The later call first
+  asks Meerkat for the step that seats the member without the threshold,
+  without waking it: for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat first, then the member's
   generation advances once more, and a run it has in flight is ended as a
   respawn ends it. A member the same-session step does not serve is retired
   by that step and seated again at once without the threshold, with the
@@ -10190,16 +10208,81 @@ pending record the earlier call left:
   is not definite. Nothing proves that its maintenance turn ended for good,
   so no call may rebuild the member, and later calls answer
   `compact_member_busy` ("a prior compaction floor remains unsettled", from
-  0.9.23 with the words) until the gateway restarts. Through 0.9.22 a
-  record kept after a failed restoring rebuild was answered the same way.
+  0.9.23 with the words) until the gateway restarts. After the restart a
+  record the metadata store kept owes the removal. Through 0.9.22 a record
+  kept after a failed restoring rebuild was answered the same way.
 
 `meta/respawn` and `meta/reset` do not touch the record. A record that owes
 the removal is still settled by the next `meta/compact_member` for the
 identity, or by the member's next delivery that finds it without work (see
 "An owed removal at a delivery" below), by one more seat, also where the
-respawn or the reset already left the member without the threshold. A
+respawn or the reset already left the member without the threshold. Over a
+metadata store that keeps no record of the threshold across a restart, a
 restart drops the record and clears only the busy refusal, not the
 threshold, and nothing tries the removal after it.
+
+**The threshold across a gateway restart.** From 0.9.23 the first rebuild
+writes a record of the threshold to the realm's metadata store before it
+asks Meerkat for the seat that carries it, and the gateway removes the
+record once the threshold is off the seat and no removal is owed. A record
+that cannot be written refuses the rebuild with nothing asked of Meerkat
+(`compact_member_rebuild_failed` at `floor_install`, the plain failure),
+and so do the records a stopped gateway left while they cannot be read.
+What a restart keeps depends on the store:
+
+- a durable metadata store keeps the record across restarts: `rpc_gateway`
+  over a state directory or a host store realm, and `meta_gateway` with
+  persistent sessions;
+- a launch that keeps its metadata in memory keeps the record for the life
+  of the process, and a restart forgets it;
+- a metadata store an embedder supplies
+  (`UnifiedRuntimeBuilder::persistent_metadata`) keeps the record where it
+  implements `set_compaction_floor_record`, `clear_compaction_floor_record`
+  and `compaction_floor_records`. They are provided methods of
+  `PersistentMetadataStore`, and their provided forms keep nothing: a
+  store without them forgets the threshold at a restart.
+
+A gateway reads the records its store kept once, before its first delivery
+through the identity door or its first `meta/compact_member`, whichever
+comes first; a read that fails is logged and made again at the next of
+them, and no call writes a record of its own before that read was made. A
+record whose step never reached Meerkat is removed with nothing
+asked: after the point the record names, Meerkat's journal of the member's
+lifecycle holds neither a seat of the member nor the start of the
+retirement that seats its successor. Every other record owes the removal,
+as the record of a call that could not take its threshold off does: the
+member's next delivery that finds it without work tries the removal, and
+the next `meta/compact_member` for the identity takes the threshold off
+before anything else. That covers a gateway that stopped between a call's
+two rebuilds, one that stopped inside the step that seats the member with
+the threshold once Meerkat had started it, and a record that was not
+settled. A gateway that stopped after a removal was carried out and before
+its record was removed owes that removal once more, which costs the member
+one more seat without the threshold.
+
+Where the store keeps no record across a restart, a restart forgets the
+threshold as it did through 0.9.22, and an answer that leaves the removal
+owed says so: its message ends with "a gateway restart forgets that its
+removal is owed; the temporary threshold may still be on the member". Over
+a store that keeps the record across restarts the message ends with the
+words alone.
+
+Covered by tests: over a scripted stand-in for Meerkat, a record a stopped
+process left with the threshold on the seat, whose removal the next
+process's first delivery makes; a record whose step never reached Meerkat;
+a record whose step had started the retirement and seated nothing yet; a
+record whose removal had already been made, and one that names no point of
+the journal; a store without the three methods; a record that cannot be
+written; and kept records that cannot be read, or that owe a removal, when
+a call comes to its first rebuild. On the stock bridge, a threshold a
+stopped process left, with its records in a SQLite file that the next
+process opens again, and the answer's ending over each kind of store. On
+the shipped `rpc_gateway` over a state directory, a gateway process that is
+killed inside a call's maintenance turn, with the threshold on the seat:
+the metadata store lists the record, the gateway started next runs that
+maintenance turn with its compaction, the member's first delivery after it
+takes the threshold off with one more seat, the turns after that run
+without a compaction, and no record is left.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.
@@ -10359,11 +10442,13 @@ compacts every third model request, and a turn on a short conversation can
 fail with "compaction is irreducible at the configured retention" (see
 [A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
 The removal is tried again by the next `meta/compact_member` for the
-identity and, from 0.9.23, at the member's deliveries. A gateway restart
-forgets that it is owed while the threshold stays on the seat, and nothing
-tries it after that. A `meta/compact_member` that completes clears the
-threshold, and for an agent the host's configuration declares so does
-`meta/respawn`.
+identity and, from 0.9.23, at the member's deliveries. Over a metadata
+store that keeps no record of the threshold across a restart, a gateway
+restart forgets that the removal is owed while the threshold stays on the
+seat, and nothing tries it after that; the answer says so there (see "The
+threshold across a gateway restart" above). A `meta/compact_member` that
+completes clears the threshold, and for an agent the host's configuration
+declares so does `meta/respawn`.
 
 **An owed removal at a delivery.** A delivery to a member whose removal is
 owed tries the removal before the delivery is admitted, and the delivery
@@ -10399,10 +10484,11 @@ nothing does not.
   a Console message that expects another session). The wake, the bind, the
   admission, the schedule's reader and the Console message's session need
   the member the try may have replaced. A delivery refused or stopped at
-  one of those can have made the removal; the member is then left seated
-  and not awake. The two checks are made again when the delivery itself
-  takes the identity's lock: a change between the try and that moment (an
-  alias that moved) can refuse a delivery whose try was already made.
+  any of the eight, not only at those five, can have made the removal; the
+  member is then left seated and not awake. The two checks are made again
+  when the delivery itself takes the identity's lock: a change between the
+  try and that moment (an alias that moved) can refuse a delivery whose try
+  was already made.
 - One delivery tries once. A governed delivery whose bind is made again
   tries at its first bind alone.
 - The removal is the step every seat is asked through, with no threshold.
@@ -10475,7 +10561,8 @@ record with the removal owed. Meerkat finishes that retirement later: a
 later same-session step seats its own successor (the next call's removal
 seats it without the threshold), while a gateway restart seats the
 successor the unfinished step recorded, threshold included (read from the
-source; not run).
+source; not run). A record the metadata store kept owes the removal after
+that restart as it did before it.
 
 Covered by tests: on the stock bridge, the wake refused for the session
 limit, for an agent the host's configuration declares and for one created at
@@ -10488,7 +10575,8 @@ refuses the seat after the retire; seated again, or kept seated by a host
 that refuses, at a later call's removal), the wake that does not keep the
 session, and the three ways Meerkat can hold the member after a failed step.
 Not run on a gateway. A gateway that stops inside such a call still leaves
-the threshold, as said above.
+the threshold on the seat; what becomes of it after the restart is said
+under "The threshold across a gateway restart" above.
 
 Through 0.9.22 the threshold stayed on the member's seat and the answer did
 not say so. The member was not refused: it compacted at its next run, after
@@ -11746,9 +11834,10 @@ The method answers rows only on a host that was started with an event log.
 The SDK gateway ingests events when it is launched with
 `runtime_options.event_log` (see
 [Configuration](/reference/configuration)): `storage: "memory"` keeps the
-rows in the gateway process, with no size limit; `storage: "null"` ingests
-and drops them, so every query is answered no row. Without the option
-nothing is ingested, and the method answers the result
+newest rows in the gateway process, within a number of rows and a number of
+bytes (see **What the log keeps** below); `storage: "null"` ingests and
+drops them, so every query is answered no row. Without the option nothing is
+ingested, and the method answers the result
 `{"status": "no_event_log_configured", "events": []}`, which is not an
 error.
 
@@ -11757,7 +11846,8 @@ error.
 |-------|------|----------|-------------|
 | `mob_id` | `string` | no | The addressing id (see [Addressing a mob](#addressing-a-mob)): the mob whose rows are selected. Without it, the launch mob's rows and those of the mobs its members created. |
 | `member_id` | `string` | no | Rows of one agent. It is matched exactly against a row's `member_id`, the projected agent id, which can end in a generation suffix (for example `desk:0`). Unlike the `agent_id` of `meta/events/subscribe`, a bare alias does not match a suffixed id. |
-| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. |
+| `after_seq` | `integer` | no | Exclusive cursor: only rows whose `seq` is greater. A cursor of 1 or more that the log cannot serve is refused, not answered short (see **A reader behind the rows kept** and **A cursor that is not of this log** below). No cursor, and the cursor 0, are answered the rows the log holds. |
+| `require_complete` | `boolean` | no | From 0.9.23. Refuse the request, instead of answering the rows that are left, when rows of its selection were dropped before the first row the log holds (see **From the first row on** below). A gateway that does not know the key ignores it. |
 | `limit` | `integer` | no | At most this many rows, lowest `seq` first. The mob is selected before the limit cuts the answer. |
 | `since_ms` | `integer` | no | Only rows whose `timestamp_ms` is this or later. |
 | `until_ms` | `integer` | no | Only rows whose `timestamp_ms` is earlier than this. |
@@ -11806,6 +11896,79 @@ of one `session_id` between a `run_started` and the next `run_completed` or
 stream it writes one row of `event_type` `stream_truncated`; the events of
 the gap are not in the log.
 
+**What the log keeps.** From 0.9.23 the `memory` log keeps its newest rows
+within two limits: `max_events` rows (50,000 unless the launch names another
+number) and `max_bytes` bytes (67,108,864, which is 64 MiB, unless it names
+another). An append that takes the log over a limit drops its oldest rows
+until it is within both; the newest row is always kept. The bytes are
+counted as the gateway holds a row in memory, which is several times the
+row's JSON: a short text delta row of about 430 bytes of JSON counts about
+1,400. A launch with `unbounded: true` keeps every row until the gateway
+stops, as every gateway before 0.9.23 did. A request reads the rows after
+its cursor until `limit` rows match, and copies only the rows it answers:
+one that selects few rows still reads every row after its cursor, and an
+append waits while it reads. The limits bound that; `unbounded: true` does
+not. A gateway that bounds its log
+lists the feature capability `event_log_retention` in `meta/capabilities`;
+one that does not list it keeps every row, ignores `max_events`,
+`max_bytes`, `unbounded` and `require_complete`, and never answers `-32063`.
+
+**A reader behind the rows kept.** A reader that pages with `after_seq` can
+fall behind a busy log. It is told, not answered short: a request whose
+`after_seq` is 1 or more is refused with JSON-RPC `-32063` when a row it
+could have selected was dropped after its cursor. The error's `data` is
+`{"kind": "event_log_history_trimmed", "after_seq", "earliest_retained_seq",
+"latest_seq", "resume_after_seq"}`: the request's cursor, the `seq` of the
+oldest and of the newest row the log holds, and the cursor to read on with.
+The reader has lost rows. It reads on with `after_seq` set to
+`resume_after_seq`, which is one below the oldest row kept, so the answer
+starts at that row. That request is not refused again unless further rows
+were dropped in the meantime.
+
+What a request could have selected is judged by its mob, its `member_id` and
+its `event_types`: the reader of one agent is not refused because another
+agent's rows were dropped. Two judgements err towards the refusal. A request
+that names both `member_id` and `event_types` is judged by each alone, so it
+can be refused although no row of both was dropped. And the gateway
+remembers the newest dropped row of a bounded number of agents and event
+types; a request for one it no longer remembers is judged by a row at or
+after that one. A refusal can therefore come without a loss; an answer never
+hides one. A request whose `since_ms` is later than the time of every
+dropped row lost nothing and is answered.
+
+**From the first row on.** A request with no `after_seq`, or with 0, claims
+to have seen nothing: it is answered the rows the log holds, whether or not
+older rows were dropped. A reader that needs its selection whole sends
+`require_complete: true`; the request is then refused with the same `-32063`
+(`after_seq` is 0 in `data`) when rows of its selection were dropped, and
+`resume_after_seq` names where the rows kept start. Complete means every
+row this log took, the log of this gateway process: it holds no row of an
+earlier process (see **Across a restart**). A gateway from before
+0.9.23 ignores the key and keeps every row, so its answer is complete.
+
+**A cursor that is not of this log.** A request whose `after_seq` is greater
+than the `seq` of the newest row is refused with `-32063` and `data.kind`
+`event_log_cursor_ahead` (the same fields). Such a cursor was kept from
+another log, usually that of a gateway process that has since stopped. The
+reader does what it does when rows were trimmed: it reads on with
+`after_seq` set to `resume_after_seq`, which reads every row this log holds.
+While the log holds no row, `earliest_retained_seq` and `latest_seq` are 0
+and `resume_after_seq` is `null`: send no `after_seq`.
+This catches a restart only while the new log is shorter than the old
+cursor. Once the new process has logged more rows than the old cursor
+counts, the old cursor is a cursor of the new log too and is answered from
+there. To notice a restart whatever the cursor, compare `source_epoch`.
+
+**Reading usage.** A `run_completed` row's `usage` is the session's total to
+date, not the run's share (see
+[Token usage payload](/concepts/events#token-usage-payload)): read a
+session's total from its newest `run_completed` row, and do not add such
+rows up. One call's usage, with its provider and model, is on a
+`turn_completed` row. A sum over those rows needs every one of them: page
+from the first row with `require_complete: true`, keep the last `seq` as the
+cursor, and treat `-32063`, like a `stream_truncated` row of that agent, as
+rows missing from the sum.
+
 **Across a restart.** No stock gateway keeps this log durably, on
 persistent state either: after a restart the log is empty, and `seq` starts
 at 1 again. Events of before the restart cannot be read; events after it
@@ -11816,8 +11979,9 @@ process, not by `seq`.
 [Addressing a mob](#addressing-a-mob)): a request that names a mob that is
 not loaded is answered the rows kept of it and the mob stays not loaded.
 
-Invalid params are refused with JSON-RPC `-32602`; a store that fails
-answers `-32603` (`query_events failed: ...`).
+Invalid params are refused with JSON-RPC `-32602`, a `require_complete` that
+is not a boolean among them; a cursor the log cannot serve answers `-32063`;
+a store that fails answers `-32603` (`query_events failed: ...`).
 
 ---
 

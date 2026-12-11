@@ -625,11 +625,12 @@ impl WorkOrderHostFacts for MobWorkOrderHostFacts {
     /// order, and with no seat nothing is offered to it either.
     ///
     /// A member placed on a member host WITH the work order tools
-    /// ([`crate::MobBuilder::with_placed_member_work_order_tools`]) has its
-    /// seat: MobMachine admitted its placed spawn with member work orders,
-    /// its order inputs reach this host on the member upcall lane, and the
-    /// mob binds its WorkGraph service to the member the machine admitted
-    /// for each of them.
+    /// ([`crate::MobBuilder::with_placed_member_work_order_tools`], or the
+    /// `placed_work_orders` key of its role's profile) has its seat:
+    /// MobMachine admitted its placed spawn with member work orders, its
+    /// order inputs reach this host on the member upcall lane, and the mob
+    /// binds its WorkGraph service to the member the machine admitted for
+    /// each of them.
     ///
     /// A member being retired has no seat to act from: its accept of an
     /// offer made before the retirement started, and every other input of

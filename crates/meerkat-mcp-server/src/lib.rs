@@ -18962,6 +18962,102 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         );
     }
 
+    /// The session list answers the labels of a session whose run has ended,
+    /// a label filter returns it, and a filter on another value does not. A
+    /// restarted server over the same stores answers the same, and
+    /// `meerkat_resume`, which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_meerkat_sessions_lists_and_filters_a_run_session_by_its_labels() {
+        /// The list under each filter and `meerkat_read` answer `labels` for
+        /// `session_id`, and a filter on another value does not return it.
+        async fn assert_answers(
+            state: &MeerkatMcpState,
+            session_id: &meerkat::SessionId,
+            labels: &Value,
+            stage: &str,
+        ) {
+            let id = session_id.to_string();
+            for (filter, returned) in [
+                (json!({}), true),
+                (json!({"labels": {"org": "acme"}}), true),
+                (json!({"labels": {"org": "acme", "tier": "gold"}}), true),
+                (json!({"labels": {"org": "another"}}), false),
+            ] {
+                let listed = Box::pin(handle_tools_call(state, "meerkat_sessions", &filter))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{stage}: the sessions list answers: {}", err.message)
+                    });
+                let listed = unwrap_payload(listed);
+                let session = listed["sessions"]
+                    .as_array()
+                    .expect("the list holds its sessions")
+                    .iter()
+                    .find(|session| session["session_id"] == id.as_str());
+                assert_eq!(
+                    session.map(|session| &session["labels"]),
+                    returned.then_some(labels),
+                    "{stage}: the list under {filter} {} the session: {listed}",
+                    if returned {
+                        "returns"
+                    } else {
+                        "does not return"
+                    }
+                );
+            }
+            let read = Box::pin(handle_tools_call(
+                state,
+                "meerkat_read",
+                &json!({ "session_id": id }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{stage}: the read answers: {}", err.message));
+            assert_eq!(
+                &unwrap_payload(read)["state"]["labels"],
+                labels,
+                "{stage}: the read answers the session's labels"
+            );
+        }
+
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let labels = json!({"org": "acme", "tier": "gold"});
+        // A restarted test server opens a fresh realm, and a WorkGraph
+        // namespace grant is bound to its realm, so the session leaves
+        // WorkGraph off to stay resumable there.
+        let run_input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "hello",
+            "model": "claude-sonnet-4-5",
+            "provider": "anthropic",
+            "enable_workgraph": false,
+            "labels": labels,
+        }))
+        .expect("run input");
+        let session_id = session_id_of(
+            Box::pin(handle_meerkat_run(&state, run_input, None, None))
+                .await
+                .expect("meerkat_run succeeds"),
+        );
+        assert_answers(&state, &session_id, &labels, "after the run").await;
+
+        drop(state);
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        assert_answers(&state, &session_id, &labels, "a restarted server").await;
+
+        resume_with_client_tools(&state, &session_id, vec![]).await;
+        assert_answers(
+            &state,
+            &session_id,
+            &labels,
+            "resumed without naming labels",
+        )
+        .await;
+    }
+
     #[cfg(feature = "comms")]
     #[tokio::test]
     async fn test_handle_meerkat_run_keep_alive_requires_comms_name() {
@@ -20965,6 +21061,122 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         .await
         .expect("profile get should succeed");
         assert_eq!(unwrap_tool_payload_json(kept)["revision"], 1);
+    }
+
+    /// A profile may give its placed members the work order tools
+    /// (`tools.placed_work_orders`). The realm profile tools take the key, and
+    /// a profile read back shows it where it is set and not otherwise;
+    /// `meerkat_mob_create` takes a definition whose profile states it, and the
+    /// mob holds the profile as it was stated; the three tools advertise the
+    /// key in their input schemas.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_public_mcp_server_takes_a_profiles_placed_work_orders_key() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let profile = |tools: Value| json!({ "model": "claude-sonnet-4-6", "tools": tools });
+        let shown = |answer: &Value| {
+            answer["profile"]["tools"]
+                .get("placed_work_orders")
+                .and_then(Value::as_bool)
+        };
+
+        for (name, tools, expected) in [
+            (
+                "order-taker",
+                json!({ "comms": true, "placed_work_orders": true }),
+                Some(true),
+            ),
+            ("plain", json!({ "comms": true }), None),
+        ] {
+            let created = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_create",
+                &json!({ "name": name, "profile": profile(tools) }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{name}: the profile is stored: {}", err.message));
+            let created = unwrap_tool_payload_json(created);
+            assert_eq!(shown(&created), expected, "{name}: {created}");
+            let read = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_get",
+                &json!({ "name": name }),
+            ))
+            .await
+            .expect("the profile is read");
+            let read = unwrap_tool_payload_json(read);
+            assert_eq!(shown(&read), expected, "{name}: {read}");
+        }
+
+        // An update states the key for a profile that did not have it.
+        let updated = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_profile_update",
+            &json!({
+                "name": "plain",
+                "profile": profile(json!({ "comms": true, "placed_work_orders": true })),
+                "expected_revision": 1,
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the update is stored: {}", err.message));
+        let updated = unwrap_tool_payload_json(updated);
+        assert_eq!(shown(&updated), Some(true), "{updated}");
+
+        let created = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "order-mob",
+                    "profiles": {
+                        "keeper": profile(json!({ "comms": true, "placed_work_orders": true })),
+                        "clerk": profile(json!({ "comms": true })),
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the definition is taken: {}", err.message));
+        assert_eq!(unwrap_tool_payload_json(created)["mob_id"], "order-mob");
+        let handle = state
+            .mob_state
+            .handle_for(&meerkat_mob::MobId::from("order-mob"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            held["profiles"]["keeper"]["tools"]["placed_work_orders"],
+            json!(true),
+            "the mob holds the key the definition stated: {}",
+            held["profiles"]["keeper"]
+        );
+        assert!(
+            held["profiles"]["clerk"]["tools"]
+                .get("placed_work_orders")
+                .is_none(),
+            "a profile that does not state the key holds none: {}",
+            held["profiles"]["clerk"]
+        );
+
+        let advertised = tools_list();
+        for tool in [
+            "meerkat_mob_create",
+            "meerkat_mob_profile_create",
+            "meerkat_mob_profile_update",
+        ] {
+            let schema = advertised
+                .iter()
+                .find(|listed| listed["name"] == tool)
+                .unwrap_or_else(|| panic!("{tool} is advertised"));
+            assert!(
+                schema["inputSchema"]
+                    .to_string()
+                    .contains("\"placed_work_orders\""),
+                "{tool} advertises the key in its input schema"
+            );
+        }
     }
 
     /// The unified server's `tools/call` answers a reserved label or context

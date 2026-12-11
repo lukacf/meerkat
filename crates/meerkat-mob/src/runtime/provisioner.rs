@@ -1939,6 +1939,53 @@ pub trait MobProvisioner: Send + Sync {
     ) -> Result<(), MobError> {
         Ok(())
     }
+    /// What the release of the member's `ToolsNotPublished` hold finds of
+    /// the member's build under that hold, in one step with what that
+    /// release does where nothing is left to it
+    /// ([`super::member_grant_gate::HeldBuildGateAtRelease`]). A held build
+    /// leaves the tool names of its own grant gate to the release
+    /// ([`super::member_grant_gate::HeldBuildGate`]), which judges them.
+    ///
+    /// A build reads the hold staged for its registration and keeps what it
+    /// found in one step, and this is the release's side of that step. A
+    /// build that found the hold staged and left names has them read here
+    /// by every release after it. Where no build left anything (a member
+    /// built under no such hold, one whose own gate names no tool, one
+    /// whose runtime this process does not host), the hold staged for the
+    /// member's next registration is cancelled before this answers
+    /// `NothingLeft`, so a build that reads after it finds no hold and
+    /// judges its own gate itself: no build finds the hold staged and then
+    /// registers under none. The one case it cancels nothing in is
+    /// `waking`, with the hold staged and no build of the session having
+    /// read it yet: the wake's build is about to, so this answers
+    /// `BuildNotRead` and the release is refused.
+    ///
+    /// Two stretches lie outside this step. The release that goes on after
+    /// `NothingLeft` removes the staged reason once more where it releases
+    /// the hold (the runtime's `release_run_starts` unstages first), after
+    /// this step and under no lock of it: a hold staged in between, for a
+    /// wake that had none staged when this answered, is cancelled there,
+    /// and that wake's build then judges its own gate. And what an earlier
+    /// build of the session kept answers until the next build of it reads:
+    /// names it left refuse a release that comes during the next wake, and
+    /// where it left none such a release cancels the hold staged for that
+    /// wake before its build has read it, which matters only if the
+    /// member's gate gained a tool name between the two builds.
+    ///
+    /// The default holds nothing and cancels nothing: `NothingLeft`.
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        _member_ref: &MemberRef,
+        _waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        super::member_grant_gate::HeldBuildGateAtRelease::NothingLeft
+    }
+    /// Forget what [`Self::held_build_gate_at_release`] reads for the
+    /// member: its release judged it and released the hold, or the build
+    /// that left it was rolled back. The default forgets nothing.
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, _member_ref: &MemberRef) {}
     async fn hard_cancel_member(
         &self,
         member_ref: &MemberRef,
@@ -2626,6 +2673,20 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // What each member build this backend made under its host's
+    // `ToolsNotPublished` hold found where it read that hold staged, by the
+    // build's session and shared by the backend's clones (see
+    // `HeldBuildRead`): the tool names it left to the release of the hold,
+    // or that it left none. A build reads the hold and writes this under
+    // this lock, and the release reads it and cancels a staged hold under
+    // it too (`held_build_gate_at_release`). Process-local, as the hold is:
+    // a restart builds the member again.
+    #[cfg(feature = "runtime-adapter")]
+    held_build_gates: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<SessionId, super::member_grant_gate::HeldBuildRead>,
+        >,
+    >,
     // The shared work guard of the mob actor this backend provisions for
     // (see `work_guard`), shared by its clones: every owner task this
     // backend detaches on that actor's side holds a guard from it. A backend
@@ -6778,6 +6839,8 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            #[cfg(feature = "runtime-adapter")]
+            held_build_gates: Arc::default(),
             work_guards: super::work_guard::WorkGuardCounter::new(),
             work_order_host_facts: Arc::default(),
             member_work_order_tools: Arc::default(),
@@ -6986,6 +7049,13 @@ impl SessionBackend {
                 ));
             }
         };
+        // What a held build of the session left to the release of its hold
+        // goes with the session: nothing releases a disposed session.
+        #[cfg(feature = "runtime-adapter")]
+        self.held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         if !matches!(
             disposal,
             MemberSessionDisposalVerdict::ArchivedWithRecoveredOpsRetired
@@ -15112,6 +15182,52 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
 
 #[cfg(feature = "runtime-adapter")]
 impl SessionBackend {
+    /// A build's read of its host's `ToolsNotPublished` hold, in one step
+    /// with what it keeps of it for the release of that hold.
+    ///
+    /// A build its host holds for tools it has not published yet comes
+    /// before those tools: the tool names of its own grant gate are left to
+    /// the release of the hold (`HeldBuildGate`), which judges them once the
+    /// host says the tools are published. The hold is read where it stands
+    /// staged for the registration of `session_id`, so every build under it
+    /// is covered: a wake's, a start's restore, an explicit resume's rebuild
+    /// and a spawn's. A build under no such hold judges its own gate itself,
+    /// and forgets what an earlier build of the session kept.
+    ///
+    /// The hold is read and what the build found is kept under one lock,
+    /// the lock the release reads it under
+    /// ([`MobProvisioner::held_build_gate_at_release`]). A release that
+    /// finds nothing kept cancels the staged hold in that same step. So a
+    /// build that found the hold staged has what it left read by every
+    /// release after it, and a build that reads after such a release finds
+    /// no hold: no build finds the hold staged and then registers under
+    /// none with its names judged by nobody.
+    pub(super) fn read_held_build_hold(
+        &self,
+        session_id: &SessionId,
+        build: &mut meerkat_core::service::SessionBuildOptions,
+    ) {
+        let mut gates = self
+            .held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = self.runtime_adapter.as_ref().is_some_and(|adapter| {
+            adapter.registration_run_start_hold_staged(
+                session_id,
+                meerkat_runtime::RunStartHoldReason::ToolsNotPublished,
+            )
+        });
+        if held {
+            let read = match super::member_grant_gate::HeldBuildGate::leave_to_the_release(build) {
+                Some(left) => super::member_grant_gate::HeldBuildRead::Left(left),
+                None => super::member_grant_gate::HeldBuildRead::NothingLeft,
+            };
+            gates.insert(session_id.clone(), read);
+        } else {
+            gates.remove(session_id);
+        }
+    }
+
     /// Provision a member up to (not including) its publication: the
     /// saga of [`MobProvisioner::provision_member`] through actor creation
     /// and final built-surface verification. The returned owner finishes
@@ -15205,6 +15321,18 @@ impl SessionBackend {
                 .member_session_authorities
                 .receiver(session_id, build.external_tools.take());
             build.external_tools = Some(Arc::new(receiver));
+        }
+        // A build its host holds for tools it has not published yet leaves
+        // the tool names of its own grant gate to the release of that hold;
+        // it reads the hold and keeps what it found in one step
+        // (`read_held_build_hold`).
+        if let Some(build) = req.create_session.build.as_mut()
+            && let Some(session_id) = build
+                .resume_session
+                .as_ref()
+                .map(|session| session.id().clone())
+        {
+            backend.read_held_build_hold(&session_id, build);
         }
         let session_origin = req.session_origin;
         let mut requested_materialization = match session_origin {
@@ -17244,6 +17372,60 @@ impl MobProvisioner for SessionBackend {
             adapter.unstage_registration_run_start_hold(&session_id, reason);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        if let Some(session_id) = member_ref.bridge_session_id() {
+            self.held_build_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        member_ref: &MemberRef,
+        waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        use super::member_grant_gate::{HeldBuildGateAtRelease, HeldBuildRead};
+        const REASON: meerkat_runtime::RunStartHoldReason =
+            meerkat_runtime::RunStartHoldReason::ToolsNotPublished;
+        let Some(session_id) = member_ref.bridge_session_id() else {
+            return HeldBuildGateAtRelease::NothingLeft;
+        };
+        // Held until this returns: a build reads the staged hold and keeps
+        // what it found under the same lock.
+        let gates = self
+            .held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match gates.get(session_id) {
+            Some(HeldBuildRead::Left(left)) => return HeldBuildGateAtRelease::Left(left.clone()),
+            Some(HeldBuildRead::NothingLeft) => {}
+            None => {
+                // No build of the session has read a staged hold. While the
+                // mob is waking the member under one, the wake's build is
+                // about to: the hold is left for it.
+                if waking
+                    && self.runtime_adapter.as_ref().is_some_and(|adapter| {
+                        adapter.registration_run_start_hold_staged(session_id, REASON)
+                    })
+                {
+                    return HeldBuildGateAtRelease::BuildNotRead;
+                }
+            }
+        }
+        // Nothing is left to judge, so the release goes on. What it does
+        // first is done here, under the lock: the hold staged for the
+        // member's next registration is cancelled, and a build that reads
+        // after this finds none.
+        if let Some(adapter) = &self.runtime_adapter {
+            adapter.unstage_registration_run_start_hold(session_id, REASON);
+        }
+        HeldBuildGateAtRelease::NothingLeft
     }
 
     async fn hard_cancel_member(
@@ -21415,6 +21597,22 @@ impl MobProvisioner for MultiBackendProvisioner {
                     .await
             }
         }
+    }
+
+    // A remote member is built on its host, which holds no build of it for
+    // this mob's host: only the session backend answers.
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        self.session.forget_held_build_gate(member_ref);
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        member_ref: &MemberRef,
+        waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        self.session.held_build_gate_at_release(member_ref, waking)
     }
 
     async fn hard_cancel_member(

@@ -238,6 +238,7 @@ impl Row {
             auth_config: None,
             candidate,
             runtime_options: None,
+            host_tools: None,
         })
     }
 

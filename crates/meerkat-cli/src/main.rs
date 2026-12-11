@@ -2159,6 +2159,8 @@ enum Commands {
         block_tools: Vec<String>,
 
         /// Session label (key=value, repeatable). Attached at creation for filtering.
+        /// With `--resume`, the labels named replace the session's stored labels (the
+        /// whole set, not a merge); a resume without `--label` keeps them.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label, hide_short_help = true, help_heading = "Advanced options")]
         labels: Vec<(String, String)>,
 
@@ -22246,6 +22248,34 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     }
 }
 
+/// The sessions `rkat session list` lists: the realm's sessions under the
+/// command's limit, offset and label filter.
+#[cfg(feature = "session-store")]
+async fn sessions_listed(
+    limit: usize,
+    offset: Option<usize>,
+    labels: Vec<(String, String)>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Vec<meerkat_core::service::SessionSummary>> {
+    let (config, _) = load_config(scope).await?;
+    let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+    let query = SessionQuery {
+        limit: Some(limit),
+        offset,
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(std::collections::BTreeMap::from_iter(labels))
+        },
+    };
+
+    let sessions = service
+        .list(query)
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}")))?;
+    Ok(sessions)
+}
+
 /// List sessions from the realm-scoped persistent backend.
 async fn list_sessions(
     limit: usize,
@@ -22260,21 +22290,7 @@ async fn list_sessions(
     }
     #[cfg(feature = "session-store")]
     {
-        let (config, _) = load_config(scope).await?;
-        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
-        let query = SessionQuery {
-            limit: Some(limit),
-            offset,
-            labels: if labels.is_empty() {
-                None
-            } else {
-                Some(std::collections::BTreeMap::from_iter(labels))
-            },
-        };
-
-        let sessions = service.list(query).await.map_err(|e| {
-            exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}"))
-        })?;
+        let sessions = sessions_listed(limit, offset, labels, scope).await?;
 
         if sessions.is_empty() {
             println!("No sessions found.");
@@ -28129,6 +28145,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "session-store")]
+    mod session_label_rows;
     #[cfg(feature = "mob")]
     mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
@@ -36568,6 +36586,54 @@ default_model = "gemma"
         }
     }
 
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
+    }
+
     #[test]
     fn test_canonical_commands_parse() {
         let session_cli =
@@ -40816,6 +40882,113 @@ auth_profile = "inline"
         assert!(
             output.contains(&format!("deployed\tmob={mob_id}\tsurface=cli")),
             "deploy should use packed definition id and complete CLI deploy path: {output}"
+        );
+    }
+
+    /// A mobpack's `definition.json` may give a profile's placed members the
+    /// work order tools (`tools.placed_work_orders`). The definition a
+    /// verified pack hands to the mob that is built from it states the key
+    /// for the profile that set it and for no other, and the mob that
+    /// `rkat mob run` creates from the pack in the realm's mob state holds
+    /// each profile so.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mobpack_keeps_a_profiles_placed_work_orders_key() {
+        fn stated<D: serde::Serialize>(definition: &D, profile: &str) -> Option<bool> {
+            let definition = serde_json::to_value(definition).expect("the definition serializes");
+            definition["profiles"][profile]["tools"]
+                .get("placed_work_orders")
+                .and_then(serde_json::Value::as_bool)
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut scope = test_scope_with_context(temp.path().to_path_buf());
+        scope.user_config_root = Some(temp.path().to_path_buf());
+        let mob_id = unique_test_mob_id("placed-work-orders");
+        let profile = |tools: serde_json::Value| {
+            serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "skills": [],
+                "tools": tools,
+                "peer_description": "Member",
+                "external_addressable": true
+            })
+        };
+        let mob_dir = write_mobpack_fixture_dir(
+            temp.path(),
+            "placed-work-orders-mob",
+            &serde_json::json!({
+                "id": mob_id,
+                "orchestrator": {"profile": "lead"},
+                "profiles": {
+                    "lead": profile(serde_json::json!({"comms": true})),
+                    "keeper": profile(
+                        serde_json::json!({"comms": true, "placed_work_orders": true})
+                    )
+                },
+                "skills": {}
+            }),
+            false,
+        );
+        let pack_out = temp.path().join("placed-work-orders.mobpack");
+        execute_mob_pack(&mob_dir, &pack_out, None)
+            .await
+            .expect("pack should succeed");
+
+        // `rkat mob deploy` and `rkat mob run` build their mob from the
+        // definition the verified pack parsed.
+        let VerifiedMobpack {
+            archive,
+            digest,
+            trust_warnings,
+            ..
+        } = load_verified_mobpack(
+            &scope,
+            &pack_out,
+            Some(TrustPolicyArg::Permissive),
+            "mob run failed",
+        )
+        .await
+        .expect("the pack verifies");
+        assert_eq!(
+            stated(&archive.definition, "keeper"),
+            Some(true),
+            "the pack's definition states the key where the pack set it"
+        );
+        assert_eq!(
+            stated(&archive.definition, "lead"),
+            None,
+            "and no key where it did not"
+        );
+
+        // `rkat mob run` creates the pack's mob in the realm's mob state with
+        // that definition; the mob it serves holds the key.
+        let state = load_cli_mob_state(&scope).await.expect("the mob state");
+        let created = state
+            .mob_create_from_mobpack(
+                archive.definition.clone(),
+                archive.skills.clone(),
+                meerkat_mob::MobDefinitionSourceIdentity::mobpack(
+                    digest.to_string(),
+                    trust_warnings,
+                ),
+            )
+            .await
+            .expect("the pack's mob is created");
+        assert_eq!(created.as_str(), mob_id.as_str());
+        let handle = state
+            .handle_for(&created)
+            .await
+            .expect("the created mob is served");
+        assert_eq!(
+            stated(&handle.definition(), "keeper"),
+            Some(true),
+            "the mob holds the key the pack stated"
+        );
+        assert_eq!(
+            stated(&handle.definition(), "lead"),
+            None,
+            "a profile that does not state the key holds none"
         );
     }
 

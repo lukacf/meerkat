@@ -42516,6 +42516,162 @@ mod tests {
         );
     }
 
+    /// The agent of the row above, on the model `primary`, built with
+    /// `build_channel` as its default event channel: one retry, no delay,
+    /// and a coordinator that records a fallback's durable commit.
+    #[cfg(feature = "workspace-tests")]
+    async fn fallback_agent_built_with(
+        client: &Arc<FallbackActivatingClient>,
+        build_channel: mpsc::Sender<crate::AgentEvent>,
+    ) -> crate::agent::Agent<FallbackActivatingClient, NoTools, NoopStore> {
+        use crate::retry::RetryPolicy;
+
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_default_event_tx(build_channel)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+        .with_sticky_model_fallback_commit_coordinator(Arc::new(
+            RecordingStickyFallbackCoordinator::default(),
+        ))
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(Arc::clone(client), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent
+    }
+
+    /// The failed calls on a fallback target that `events` tell: the model
+    /// the session came from, the target, and the failure's report.
+    #[cfg(feature = "workspace-tests")]
+    fn fallback_target_failures(
+        events: &[crate::AgentEvent],
+    ) -> Vec<(String, String, crate::event::AgentErrorReport)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::AgentEvent::ModelFallbackTargetFailed {
+                    previous,
+                    target,
+                    error,
+                } => Some((previous.model.clone(), target.model.clone(), error.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A model call that fails on the fallback target the session runs on is
+    /// told once, on the channel the run was started with: the model the
+    /// session came from, the target, and the failure as its typed report.
+    /// Two calls fail in this run. The primary fails overloaded while the
+    /// session runs on no fallback target, and that failure is not told this
+    /// way; the session moves to the target, whose one call fails rate
+    /// limited, and that failure is. The channel the agent was built with is
+    /// told nothing of it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_failed_call_on_the_fallback_target_is_told_once_on_the_runs_channel() {
+        let client = Arc::new(FallbackActivatingClient::with_terminal_backup_rate_limit());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        agent
+            .run_with_events("both models fail".to_string().into(), run_tx)
+            .await
+            .expect_err("the call on the fallback target fails and the retries are spent");
+        let on_the_run = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(client.model(), "backup", "the session moved to the target");
+        assert_eq!(
+            client.seen_requests().len(),
+            2,
+            "one failed call on the primary and one on the fallback target"
+        );
+        let report = crate::event::AgentErrorReport::from_agent_error(&AgentError::llm(
+            "backup-mock",
+            crate::error::LlmFailureReason::RateLimited {
+                retry_after: Some(Duration::from_millis(1)),
+            },
+            "backup rate limited",
+        ));
+        assert_eq!(report.class, crate::event::AgentErrorClass::Llm);
+        assert_eq!(
+            report.reason,
+            Some(crate::event::AgentErrorReason::LlmRateLimited {
+                retry_after_ms: Some(1),
+            })
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_run),
+            vec![("primary".to_string(), "backup".to_string(), report)],
+            "the run's channel is told the target's failed call, once, with both models"
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_build),
+            Vec::new(),
+            "the channel the agent was built with is told nothing of this run's fallback"
+        );
+    }
+
+    /// A turn on the fallback target that is answered tells no failed call.
+    /// The first run moves the session to the target, which answers; the
+    /// second run starts on the target and is answered too. The channel that
+    /// reads both runs is told the switch and nothing else of the fallback.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_answered_turn_on_the_fallback_target_tells_no_failed_call() {
+        let client = Arc::new(FallbackActivatingClient::new());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        for prompt in ["the primary fails", "this turn starts on the target"] {
+            let result = agent
+                .run_with_events(prompt.to_string().into(), run_tx.clone())
+                .await
+                .expect("the fallback target answers");
+            assert_eq!(result.text, "ok after fallback", "{prompt}");
+            assert_eq!(client.model(), "backup", "{prompt}");
+        }
+        let on_the_runs = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(
+            client.seen_requests().len(),
+            3,
+            "the primary's failed call, then one answered call on the target for each turn"
+        );
+        assert_eq!(
+            fallback_events(&on_the_runs),
+            vec![
+                ("staged", "backup".to_string(), None),
+                ("committed", "backup".to_string(), None),
+            ],
+            "the runs' channel is told the switch"
+        );
+        assert_eq!(fallback_target_failures(&on_the_runs), Vec::new());
+        assert_eq!(fallback_target_failures(&on_the_build), Vec::new());
+    }
+
     /// A non-teardown coordinator rejection skips the fallback; the turn then
     /// terminalizes through the machine-owned retry budget on the still-failing
     /// primary provider, with the client compensated before every next run.

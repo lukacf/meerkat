@@ -220,10 +220,9 @@ LaneArm(id) ==
     \/ ResolveAgentLaneMemberAdmissionAdmittedStopped(id)
     \/ ResolveAgentLaneMemberAdmissionIdentityMemberStopped(id)
 
-\* The worker reconcile and ensure.
+\* The worker reconcile (admitted only while the mob runs) and ensure.
 ReconcileArm(desired, stale) ==
     \/ ReconcileRunning(desired, stale)
-    \/ ReconcileStopped(desired, stale)
 EnsureArm(id) ==
     \/ EnsureMemberRunningExisting(id)
     \/ EnsureMemberRunningMissing(id)

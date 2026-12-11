@@ -211,9 +211,10 @@ pub(crate) struct CompileMemberSpecParams<'a> {
     /// default operator authority exactly as before ceilings existed.
     pub operator_authority_ceiling: Option<&'a super::MemberOperatorAuthorityCeiling>,
     /// The controlling host gives this placed member the work order tools:
-    /// its host declared the member's profile for them
-    /// (`MobBuilder::with_placed_member_work_order_tools`). `false` compiles
-    /// the spec exactly as before the tools existed.
+    /// its builder names the member's role profile for them
+    /// (`MobBuilder::with_placed_member_work_order_tools`), or the role's
+    /// profile sets its `placed_work_orders` key. `false` compiles the spec
+    /// exactly as before the tools existed.
     pub work_orders: bool,
 }
 

@@ -785,8 +785,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override)` | outcome |
-| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
 | `withdraw(*, request_id=None, operation_id=None)` | exactly one of the two | `IdentityWithdrawn` |
@@ -856,6 +856,31 @@ would answer.
 `internal_only`) and `runtime_mode_override` (`autonomous_host`,
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `None` when it is the default.
+
+`AgentSpec(display_group=...)` names the agent's display group, the section
+the Console lists it in, and `AgentRecord.display_group` reads it back
+(`None` where the agent has none). On an update,
+`AgentSet(display_group=...)` sets it and
+`AgentSet(clear_display_group=True)` takes it off. `display_group` writes
+the label `group`: a host whose access rules select agents by that label
+reads a display group as an access attribute too. Apart from that it is
+display only. It is a label change: the change class `descriptive` of your
+policy, unless the policy reserves `group`. A policy that only reserves the
+key refuses the write `reserved_key`; one that names `group` an authority
+field takes the write as an `authority` change, which sets a value the
+policy lists and only under a human decision. A `console_group` that the
+host's declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and raises `ValueError`, before anything is
+sent, for a value that is not a text, that is empty then, or that holds a
+control character. It raises the same for the member beside a
+`labels["group"]` that names another group (the same group twice is fine),
+for a set together with a clear, and for a set or a clear that `labels` or
+`labels_remove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.display_group` does.
 
 A create of an agent of a profile whose preparation the policy names
 `required` returns `IdentityPendingPreparation`: prepare what the agent

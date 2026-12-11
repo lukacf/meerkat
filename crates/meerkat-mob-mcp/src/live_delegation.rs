@@ -4520,6 +4520,19 @@ impl ExperimentalLiveDelegationCoordinator {
             authority.binding().channel_id().clone(),
         );
         let mut turns = self.active_user_turns.lock().await;
+        if authority.superseded_held_turn() {
+            // The machine took this start in place of a turn it still held
+            // open (the held turn's end never reached it) and abandoned that
+            // turn. The record kept here for the held turn goes with it: left
+            // in place it would refuse this start after the machine recorded
+            // it, and then refuse the delegation joined to this turn.
+            tracing::warn!(
+                channel_id = %authority.binding().channel_id(),
+                superseding_interaction_id = %authority.interaction_id(),
+                "a user turn started on a voice channel whose earlier turn never ended; the earlier turn is abandoned"
+            );
+            turns.remove(&key);
+        }
         if turns.contains_key(&key) {
             return Err(
                 "provider turn start duplicated an active local turn projection".to_string(),

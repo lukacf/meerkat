@@ -258,6 +258,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Member hosts: an agent placed on a bound member host is built there and
+  takes a message. A gateway could bind a member host and could not place an
+  agent on it: an agent declared with a `placement` was refused when it was
+  built, and after that a message to it was refused. Four things stood in
+  the way.
+  - The mob had no owner of its placed agents' operations. A placed agent
+    keeps its provisioning and the outcome of each of its turns with one
+    session of the gateway, the mob's owner bridge session, and the mob
+    places an agent only while it has one. A mob the gateway created for
+    itself had none (`-32603`, "requires a generated owner-bridge ops
+    binding"). `meta/mob_hosts/bind` (`bind_host`, `bindHost`) now gives
+    such a mob its owner before the bind, as Meerkat's `mob/bind_host`
+    does: a session the gateway mints, which no agent holds and which makes
+    nobody the mob's owner. The first bind writes one event,
+    `mob_owner_bridge_session_bound`, into the mob's journal, before the
+    bind itself and whatever the bind then answers; a later bind, and a
+    gateway started again on the same state, find that owner and write
+    nothing. A mob that has an owner keeps it, and a bind refused before
+    the mob is asked (params that do not read, a descriptor whose identity
+    is no key, a candidate launch) gives it none.
+  - A placed agent whose profile has no skill and no prompt of its own is
+    built with the gateway's base system prompt, and no source for it was
+    wired ("needs the controlling host's base system prompt"). The gateway
+    now resolves it from the config its agents are built with.
+  - A host that composes an agent customizer, or agent memory, attached
+    each agent's tool dispatcher to its build, and a build on another host
+    cannot carry a dispatcher of the gateway host's process (`-32603`,
+    `NonPortablePerSpawnExternalTools`), also when the customizer
+    registered no tool. A placed agent's build now carries none: the build
+    callback is still asked for a placed agent, and is told its
+    `placement`, and a tool it registers is offered to local agents only.
+    Agent memory gives a placed agent nothing: no `memory` tool, none of
+    its protocol text and no memory section in its prompt.
+  - `meta/send` and `meta/status_identity` refused a placed agent as a
+    stale binding (`-32000`, `stale_identity_runtime_binding`): the guard
+    before an identity control call compared the session the identity is
+    registered under with the session of the mob roster's member entry,
+    and that entry holds none for an agent whose session lives on another
+    host. The guard now reads the session the mob binds such an agent to.
+  Not served for a placed agent: `meta/identity/warm` answers `-32603`
+  (the agent is built on its host when it is declared), and a profile with
+  WorkGraph tools is refused at the build (`NonPortableWorkgraphTools`).
+  Held by a row of the gateway's own suite and four rows in each SDK's
+  member host suite, against a real gateway and a real `rkat mob host`.
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1
@@ -330,6 +374,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+- Member hosts bound by a 0.9.22 or 0.9.23 gateway. Such a bind gave the mob
+  no owner of its placed agents' operations, and the mob's state holds the
+  host without one: an agent placed on it stays refused. Call `bind_host`
+  (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
+  host holds now: the mob is given its owner before the bind, whatever the
+  bind then answers.
 
 ## [0.9.22] - 2026-12-10
 

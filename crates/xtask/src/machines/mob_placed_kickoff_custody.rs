@@ -49,8 +49,8 @@ const RECORDS: &[&str] = &[
 const OBLIGATION: &str = r#"[agent_identity |-> "agentidentity_1", host_id |-> "hostid_1", host_binding_generation |-> 1, member_session_id |-> "sessionid_1", generation |-> 1, fence_token |-> 1, input_id |-> "inputid_1", objective_id |-> "alpha"]"#;
 const PREFIX: &[&str] = &[
     r#"RecoverOwnerBridgeSessionRunning("sessionid_2", FALSE, FALSE)"#,
-    r#"RecoverHostBindingRunning("hostid_1", "peersigningkey_2", "peeraddress_2", 1, 1, 4, 4, "alpha", TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, {}, FALSE, None)"#,
-    r#"RecoverCommittedPlacedSpawnRunning("placedspawnid_1", "agentidentity_1", "agentruntimeid_1", 1, 1, "hostid_1", 1, "sessionid_1", [name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1", transport |-> "Inproc"], "alpha", "AutonomousHost", FALSE, "alpha", "sessionid_2")"#,
+    r#"RecoverHostBindingRunning("hostid_1", "peersigningkey_2", "peeraddress_2", 1, 1, 4, 4, "alpha", TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, {}, FALSE, None, FALSE)"#,
+    r#"RecoverCommittedPlacedSpawnRunning("placedspawnid_1", "agentidentity_1", "agentruntimeid_1", 1, 1, "hostid_1", 1, "sessionid_1", [name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1", transport |-> "Inproc"], "alpha", "AutonomousHost", FALSE, "alpha", "sessionid_2", FALSE)"#,
     r#"KickoffMarkPending("agentidentity_1", "alpha")"#,
 ];
 

@@ -15869,12 +15869,14 @@ impl IdentityRuntime {
         // A floor is recorded before the step that seats the member with
         // it asks Core for anything, so that a process that stops before
         // the floor is off again leaves its removal owed to the next one.
-        // A record that cannot be written refuses the step here.
+        // A record that cannot be written refuses the step here, and so do
+        // the records of a stopped process while they cannot be read.
         if let Some(floor) = change.floor {
             self.record_compaction_floor_locked(
                 identity,
                 expected,
                 before.session_id.as_ref(),
+                change.registry,
                 change.operation_id,
                 floor,
             )

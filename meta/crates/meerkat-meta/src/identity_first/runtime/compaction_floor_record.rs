@@ -50,7 +50,18 @@ impl IdentityRuntime {
     /// with the compaction floor `floor`: record the floor in the identity
     /// records' store, while the caller holds the identity's lifecycle
     /// lock. `expected` and `session_id` are the member's seat before the
-    /// step.
+    /// step, and `registry` is the call's floor registry.
+    ///
+    /// A process writes a record of its own only after it has read the
+    /// records a stopped process left
+    /// ([`Self::owe_recorded_compaction_floors`]): a read made later would
+    /// meet the record of a step that is under way, find none of its facts
+    /// in Core's journal yet, and drop it. The verb reads them before its
+    /// first step; where that read failed it is made again here, and the
+    /// step is refused typed, with nothing asked of Core, while it fails.
+    /// It is refused the same way where the registry owes a removal for
+    /// the identity, which only that read can have found: the step's record
+    /// would replace the record of the floor that is owed.
     ///
     /// Refused typed, with nothing asked of Core, when the record cannot be
     /// written. A store that keeps no such record says so and the step goes
@@ -63,9 +74,33 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         expected: &CapturedIncarnation,
         session_id: Option<&SessionId>,
+        registry: &CompactionFloorRegistry,
         operation_id: &str,
         floor: NonZeroU64,
     ) -> Result<(), IdentityRuntimeError> {
+        if !self.compaction_floor_records_were_read() {
+            Box::pin(self.owe_recorded_compaction_floors(registry)).await;
+            if !self.compaction_floor_records_were_read() {
+                return Err(IdentityRuntimeError::IdentityHistoryUnavailable {
+                    identity: identity.clone(),
+                    detail: "nothing was asked of Core: the compaction floor records a stopped \
+                             process left could not be read"
+                        .to_string(),
+                });
+            }
+        }
+        // A removal that is owed keeps its record until it is made. The
+        // verb takes an owed floor off before its first step, so one stands
+        // here only where the read above found it; this step's record
+        // would replace the one that is owed.
+        if registry.owed_removal(identity).is_some() {
+            return Err(IdentityRuntimeError::IdentityHistoryUnavailable {
+                identity: identity.clone(),
+                detail: "nothing was asked of Core: an earlier temporary compaction threshold may \
+                         still be on the member's seat, and its removal comes first"
+                    .to_string(),
+            });
+        }
         let asked_after = match self.lifecycle_journal_head(identity).await {
             Ok(head) => head,
             Err(error) => {

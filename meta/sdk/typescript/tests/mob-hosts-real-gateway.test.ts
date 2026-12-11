@@ -1338,14 +1338,30 @@ describe("a mob's member hosts on a real gateway", () => {
 const PLACED_MODEL = "mob-hosts-row-fake";
 const PLACED = "outpost";
 const LOCAL = "clerk";
+const LOCAL_OPERATOR = "steward";
 
 /**
  * The mob of the placed rows: one profile on the self-hosted route. With
  * `skill` the profile has a skill of its own; without, an agent built
  * elsewhere needs the gateway's base system prompt. With `memory` the
- * profile's memory switch is on.
+ * profile's memory switch is on. With `operator` the mob has a second
+ * profile, `operator`, that gives its agents the mob tools.
  */
-function placedMobToml(skill: boolean, memory = false): string {
+function placedMobToml(skill: boolean, memory = false, operator = false): string {
+  const operatorProfile = operator
+    ? `
+[profiles.operator]
+model = "${PLACED_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+${skill ? 'skills = ["post"]\n' : ""}
+[profiles.operator.tools]
+comms = true
+mob = true
+`
+    : "";
   return `[mob]
 id = "${MOB_ID}"
 
@@ -1362,7 +1378,7 @@ runtime_mode = "turn_driven"
 ${skill ? 'skills = ["post"]\n' : ""}
 [profiles.researcher.tools]
 comms = true
-${memory ? "memory = true\n" : ""}`;
+${memory ? "memory = true\n" : ""}${operatorProfile}`;
 }
 
 /** The configuration that reaches the stand-in model: the self-hosted route, no credential. */
@@ -1501,14 +1517,21 @@ class StandInModel {
 /**
  * The agents the host's configuration declares: one local agent, and one
  * placed on a member host from the moment the row knows that host's id.
+ * `placedProfile` is the placed agent's profile; with `localOperator` a
+ * second local agent runs on the `operator` profile.
  */
 class PlacedRoster {
   placement: string | null = null;
 
+  constructor(
+    private readonly placedProfile = "researcher",
+    private readonly localOperator = false,
+  ) {}
+
   async roster() {
-    const agent = (identity: string) => ({
+    const agent = (identity: string, profile = "researcher") => ({
       identity,
-      profile: "researcher",
+      profile,
       addressability: "addressable",
       displayName: null,
       labels: {},
@@ -1516,9 +1539,12 @@ class PlacedRoster {
       additionalInstructions: [],
       runtimeModeOverride: "turn_driven",
     });
+    const local = this.localOperator
+      ? [agent(LOCAL), agent(LOCAL_OPERATOR, "operator")]
+      : [agent(LOCAL)];
     return this.placement === null
-      ? [agent(LOCAL)]
-      : [agent(LOCAL), { ...agent(PLACED), placement: this.placement }];
+      ? local
+      : [...local, { ...agent(PLACED, this.placedProfile), placement: this.placement }];
   }
 }
 
@@ -1530,6 +1556,8 @@ interface PlacedLaunch {
   customizer?: AgentCustomizer;
   /** Agent memory is on, for a profile whose memory switch is on. */
   memory?: boolean;
+  /** The mob has the `operator` profile, which gives its agents the mob tools. */
+  operator?: boolean;
 }
 
 /**
@@ -1545,7 +1573,10 @@ async function withGatewayAndModel(
 ): Promise<void> {
   mkdirSync(dir, { recursive: true });
   const mobToml = join(dir, "mob.toml");
-  writeFileSync(mobToml, placedMobToml(launch.skill, launch.memory === true));
+  writeFileSync(
+    mobToml,
+    placedMobToml(launch.skill, launch.memory === true, launch.operator === true),
+  );
   const config = join(dir, "config.toml");
   writeFileSync(config, standInConfigToml(baseUrl));
   let builder = Meta.builder()
@@ -1656,6 +1687,10 @@ describe("an agent placed on a bound member host", () => {
   // tools it registers are dispatchers of the host's own process, so the
   // local agent's turn is offered the tool and the placed agent, built on its
   // host, is offered its other tools without it.
+  //
+  // The row pins what this release does, not what a placed agent is meant to
+  // have: a placed agent does not get the tools a build callback registers
+  // yet. When it does, this row changes with it.
   it(
     "an agent placed under a host customizer is built without the customizer's tools",
     { skip: skipMemberHost },
@@ -1695,6 +1730,10 @@ describe("an agent placed on a bound member host", () => {
   // it to use that tool. The local agent's turn is given both. The agent
   // placed on a member host is built there without the tool and without a
   // word about it.
+  //
+  // The row pins what this release does, not what a placed agent is meant to
+  // have: a placed agent does not get agent memory yet. When it does, this
+  // row changes with it.
   it(
     "an agent placed under agent memory is built without the memory surface",
     { skip: skipMemberHost },
@@ -1711,6 +1750,76 @@ describe("an agent placed on a bound member host", () => {
           assert.ok(!placedTurn.text.includes(recorderProtocol), placedTurn.text.slice(0, 2000));
         },
       );
+    },
+  );
+
+  // This release does not place an agent whose profile gives the mob tools
+  // (`tools.mob`): built on a member host, such an agent would hold the mob's
+  // operator tools with nothing of the gateway bounding them. The reconcile
+  // answers that agent refused, with the refusal's kind and the profile in
+  // its text, and nothing reaches the member host. An agent of the same
+  // profile that stays on the gateway's host is built as before.
+  //
+  // The row pins a limit of this release: an agent placed on a member host is
+  // meant to differ from a local one as little as it can.
+  it(
+    "an agent whose profile gives the mob tools is not placed yet",
+    { skip: skipMemberHost },
+    async () => {
+      const refusalKind = "placed_member_mob_tools_unsupported";
+      await inScratch(async (dir) => {
+        const model = await StandInModel.start();
+        const host = new MemberHost(join(dir, "member-host"));
+        try {
+          host.setConfig(standInConfigToml(model.baseUrl));
+          host.start();
+          const descriptor = await host.descriptor();
+          const roster = new PlacedRoster("operator", true);
+          await withGatewayAndModel(
+            dir,
+            model.baseUrl,
+            roster,
+            { skill: true, operator: true },
+            async (runtime) => {
+              const mob = runtime.mobHandle();
+              const bound = await mob.bindHost(descriptor);
+
+              // The host's configuration now declares an agent of the
+              // operator profile on that host.
+              roster.placement = bound.hostId;
+              const reconciled = (await runtime.reconcileIdentity()) as {
+                outcomes: Record<string, { outcome?: string; error?: { message?: string } | null }>;
+              };
+              const refused = reconciled.outcomes[PLACED];
+              assert.ok(refused, JSON.stringify(reconciled));
+              assert.equal(refused.outcome, "refused", JSON.stringify(refused));
+              const message = refused.error?.message ?? "";
+              assert.ok(message.includes(refusalKind), JSON.stringify(refused));
+              assert.ok(message.includes("'operator'"), JSON.stringify(refused));
+
+              // Nothing was built on the member host.
+              const listed = await mob.hosts();
+              assert.equal(listed.length, 1);
+              assert.equal(listed[0].materializedMemberCount, 0, JSON.stringify(listed[0]));
+
+              // The same profile on the gateway's own host is built as
+              // before, and the local agents are the mob's members.
+              const local = reconciled.outcomes[LOCAL_OPERATOR];
+              assert.ok(local, JSON.stringify(reconciled));
+              assert.equal(local.error ?? null, null, JSON.stringify(local));
+              const members = (await mob.listMembers()).map((member) => member.agentIdentity);
+              assert.ok(members.includes(LOCAL), JSON.stringify(members));
+              assert.ok(members.includes(LOCAL_OPERATOR), JSON.stringify(members));
+            },
+          );
+        } finally {
+          try {
+            await host.stop();
+          } finally {
+            await model.close();
+          }
+        }
+      });
     },
   );
 });

@@ -1046,15 +1046,33 @@ async def test_a_revoke_the_host_takes_and_does_not_answer_is_settled_when_the_g
 
 _PLACED = "outpost"
 _LOCAL = "clerk"
+_LOCAL_OPERATOR = "steward"
 
 
-def _placed_mob_toml(*, skill: bool, memory: bool = False) -> str:
+def _placed_mob_toml(*, skill: bool, memory: bool = False, operator: bool = False) -> str:
     """The mob of the placed rows: one profile on the self-hosted route. With
     ``skill`` the profile has a skill of its own; without, an agent built
     elsewhere needs the gateway's base system prompt. With ``memory`` the
-    profile's memory switch is on."""
+    profile's memory switch is on. With ``operator`` the mob has a second
+    profile, ``operator``, that gives its agents the mob tools."""
     skills = 'skills = ["post"]\n' if skill else ""
     memory_switch = "memory = true\n" if memory else ""
+    operator_profile = (
+        f"""
+[profiles.operator]
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+{skills}
+[profiles.operator.tools]
+comms = true
+mob = true
+"""
+        if operator
+        else ""
+    )
     return f"""\
 [mob]
 id = "{_MOB_ID}"
@@ -1072,7 +1090,7 @@ runtime_mode = "turn_driven"
 {skills}
 [profiles.researcher.tools]
 comms = true
-{memory_switch}"""
+{memory_switch}{operator_profile}"""
 
 
 class _ModelThatKeepsTools(_FakeModel):
@@ -1113,10 +1131,14 @@ async def _the_turn_that_reports(fake: _ModelThatKeepsTools, token: str, log: Pa
 class PlacedRoster:
     """The agents the host's configuration declares: one local agent, and
     one placed on a member host from the moment the row knows that host's
-    id."""
+    id. ``placed_profile`` is the placed agent's profile; with
+    ``local_operator`` a second local agent runs on the ``operator``
+    profile."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, placed_profile: str = "researcher", local_operator: bool = False) -> None:
         self.placement: str | None = None
+        self.placed_profile = placed_profile
+        self.local_operator = local_operator
 
     async def roster(self, context: dict) -> list[DurableAgentSpec]:
         agents = [
@@ -1127,11 +1149,20 @@ class PlacedRoster:
                 runtime_mode_override="turn_driven",
             )
         ]
+        if self.local_operator:
+            agents.append(
+                DurableAgentSpec(
+                    identity=_LOCAL_OPERATOR,
+                    profile="operator",
+                    addressability="addressable",
+                    runtime_mode_override="turn_driven",
+                )
+            )
         if self.placement is not None:
             agents.append(
                 DurableAgentSpec(
                     identity=_PLACED,
-                    profile="researcher",
+                    profile=self.placed_profile,
                     addressability="addressable",
                     runtime_mode_override="turn_driven",
                     placement=self.placement,
@@ -1149,14 +1180,16 @@ async def gateway_with_a_model(
     skill: bool,
     customizer=None,
     memory: bool = False,
+    operator: bool = False,
 ):
     """A gateway on the state directory under ``scratch`` whose agents run on
     the stand-in model at ``base_url``: with the host's agent customizer when
-    one is given, and with ``memory`` with agent memory on, for a profile
-    whose memory switch is on."""
+    one is given, with ``memory`` with agent memory on, for a profile whose
+    memory switch is on, and with ``operator`` with the mob's ``operator``
+    profile."""
     scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
-    mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory))
+    mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory, operator=operator))
     config = scratch / "config.toml"
     config.write_text(_config_toml(base_url))
     state_dir = scratch / "state"
@@ -1274,7 +1307,11 @@ async def test_an_agent_placed_under_a_host_customizer_is_built_without_the_cust
     customizer is asked for the placed agent and is told its placement; the
     tools it registers are dispatchers of the host's own process, so the
     local agent's turn is offered the tool and the placed agent, built on
-    its host, is offered its other tools without it."""
+    its host, is offered its other tools without it.
+
+    The row pins what this release does, not what a placed agent is meant
+    to have: a placed agent does not get the tools a build callback
+    registers yet. When it does, this row changes with it."""
     customizer = _ToolForEveryAgent()
 
     def the_tool_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
@@ -1302,7 +1339,11 @@ async def test_an_agent_placed_under_agent_memory_is_built_without_the_memory_su
     tool is a dispatcher of that process, and the protocol text of its build
     tells it to use that tool. The local agent's turn is given both. The
     agent placed on a member host is built there without the tool and
-    without a word about it."""
+    without a word about it.
+
+    The row pins what this release does, not what a placed agent is meant
+    to have: a placed agent does not get agent memory yet. When it does,
+    this row changes with it."""
 
     def the_memory_surface_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
         del bound
@@ -1318,3 +1359,54 @@ async def test_an_agent_placed_under_agent_memory_is_built_without_the_memory_su
         memory=True,
         check=the_memory_surface_is_the_local_agents_alone,
     )
+
+
+_MOB_TOOLS_REFUSAL = "placed_member_mob_tools_unsupported"
+
+
+@needs_a_member_host
+async def test_an_agent_whose_profile_gives_the_mob_tools_is_not_placed_yet(scratch):
+    """This release does not place an agent whose profile gives the mob
+    tools (``tools.mob``): built on a member host, such an agent would hold
+    the mob's operator tools with nothing of the gateway bounding them. The
+    reconcile answers that agent refused, with the refusal's kind and the
+    profile in its text, and nothing reaches the member host. An agent of
+    the same profile that stays on the gateway's host is built as before.
+
+    The row pins a limit of this release: an agent placed on a member host
+    is meant to differ from a local one as little as it can."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster(placed_profile="operator", local_operator=True)
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, operator=True
+            ) as runtime:
+                mob = runtime.mob_handle()
+                bound = await mob.bind_host(descriptor)
+
+                # The host's configuration now declares an agent of the
+                # operator profile on that host.
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+
+                refused = outcomes[_PLACED]
+                assert refused["outcome"] == "refused", refused
+                message = refused["error"]["message"]
+                assert _MOB_TOOLS_REFUSAL in message, refused
+                assert "'operator'" in message, refused
+
+                # Nothing was built on the member host.
+                (listed,) = await mob.hosts()
+                assert listed.materialized_member_count == 0, listed
+
+                # The same profile on the gateway's own host is built as
+                # before, and the local agents are the mob's members.
+                assert outcomes[_LOCAL_OPERATOR].get("error") is None, outcomes[_LOCAL_OPERATOR]
+                members = sorted(member.agent_identity for member in await mob.list_members())
+                assert _LOCAL in members and _LOCAL_OPERATOR in members, members
+        finally:
+            host.stop()

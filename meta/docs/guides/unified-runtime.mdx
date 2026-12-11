@@ -616,14 +616,18 @@ managed peer edges, and delivery routing. When the `router` module is loaded,
 it maintains route keys named `mob.member.{member_id}` with the
 `notification` channel.
 
-The mob takes a reconcile only while it runs. On a stopped, completed or
-destroyed mob `reconcile` fails with the mob's refusal
-(`MobError::InvalidTransition` to `Running`, as a spawn there fails), nothing
-is spawned or retired, and the desired specs are not recorded as the
-runtime's baseline: the baseline stays the one of the last reconcile the mob
-took. Resume a stopped mob before reconciling it. A reconcile the mob takes
-records its desired specs as the baseline also when some members failed, and
-then returns `UnifiedRuntimeReconcileError::PartialFailure` with the report.
+The mob takes a reconcile only while it runs. On a stopped or completed mob
+`reconcile` fails with the mob's refusal (`MobError::InvalidTransition` to
+`Running`, as a spawn there fails), nothing is spawned or retired, and the
+desired specs are not recorded as the runtime's baseline: the baseline stays
+the one of the last reconcile the mob took. A runtime whose mob still waits
+for its activation refuses the call too; a destroyed mob answers an error.
+Resume a stopped mob before reconciling it, and if your host activates the
+runtime itself, activate it first (`activate_without_identity_context()`, or
+the identity bootstrap); a runtime from `UnifiedRuntime::builder().build()`
+is already activated. A reconcile the mob takes records its desired specs as
+the baseline also when some members failed, and then returns
+`UnifiedRuntimeReconcileError::PartialFailure` with the report.
 
 For an identity-first runtime, roster and topology providers own desired state.
 Refresh those providers through the identity authority instead:

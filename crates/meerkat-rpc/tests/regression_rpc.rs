@@ -2013,29 +2013,36 @@ async fn mob_reconcile_on_a_mob_that_does_not_run_is_refused() {
         "the refusal names the mob's state: {refused}"
     );
 
-    // A completed mob refuses it the same way.
-    for (id, action) in [(4, "resume"), (5, "complete")] {
-        send_request(
-            &mut writer,
-            &serde_json::json!({
+    // What a caller does instead: resume, and the reconcile is taken. Then a
+    // completed mob refuses it the same way a stopped one did.
+    for (id, action) in [(4, "resume"), (5, "reconcile"), (6, "complete")] {
+        let request = if action == "reconcile" {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mob/reconcile",
+                "params": {"mob_id": &mob_id, "desired": []}
+            })
+        } else {
+            serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "mob/lifecycle",
                 "params": {"mob_id": &mob_id, "action": action}
-            }),
-        )
-        .await;
+            })
+        };
+        send_request(&mut writer, &request).await;
         let moved = read_response(&mut reader).await;
         assert!(
-            moved["error"].is_null(),
-            "mob/lifecycle({action}) failed: {moved}"
+            moved["error"].is_null() && !moved["result"].is_null(),
+            "{action} on the resumed mob is taken: {moved}"
         );
     }
     send_request(
         &mut writer,
         &serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 6,
+            "id": 7,
             "method": "mob/reconcile",
             "params": {"mob_id": &mob_id, "desired": []}
         }),

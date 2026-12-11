@@ -18035,11 +18035,11 @@ impl MobHandle {
     ///
     /// Composition over spawn + retire + list_members; no new lifecycle.
     ///
-    /// A reconcile is admitted only while the mob runs: on a stopped,
-    /// completed or destroyed mob it is refused
-    /// [`MobError::InvalidTransition`] (to `Running`), as a spawn there is,
-    /// and nothing is spawned or retired. Resume a stopped mob before
-    /// reconciling it.
+    /// A reconcile is admitted only while the mob runs: on a stopped or
+    /// completed mob it is refused [`MobError::InvalidTransition`] (to
+    /// `Running`), as a spawn there is, and nothing is spawned or retired;
+    /// a destroyed mob's handle answers an error. Resume a stopped mob
+    /// before reconciling it.
     pub async fn reconcile(
         &self,
         desired: Vec<SpawnMemberSpec>,

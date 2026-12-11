@@ -636,11 +636,11 @@ describe("Mob console wrappers (phase 7)", () => {
   });
 });
 
-describe("reconcile on a mob that does not run", () => {
+describe("reconcile on a stopped or completed mob", () => {
   // The server's refusal is the one a spawn on such a mob gets: -32602 and
   // `invalid state transition: <state> -> Running`. The request goes out on
   // the client's stdin and the answer comes back through its line reader.
-  for (const state of ["Stopped", "Completed", "Destroyed"]) {
+  for (const state of ["Stopped", "Completed"]) {
     it(`mobReconcile rejects with the refusal of a ${state} mob`, async () => {
       const client = new MeerkatClient();
       const requests = [];

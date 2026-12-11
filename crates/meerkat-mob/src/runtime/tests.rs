@@ -105154,6 +105154,40 @@ async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_r
             "{kept} stays on the roster of the stopped mob: {listed:?}"
         );
     }
+
+    // What a caller does instead: resume, and the reconcile the stopped mob
+    // refused is taken.
+    handle.resume().await.expect("resume");
+    let resumed = handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("the reconcile is taken once the mob runs again");
+    let mut retired = resumed.retired.clone();
+    retired.sort();
+    assert_eq!(
+        (
+            resumed
+                .spawned
+                .iter()
+                .map(|spawned| spawned.agent_identity.to_string())
+                .collect::<Vec<_>>(),
+            retired,
+            resumed.failures.is_empty(),
+        ),
+        (
+            vec!["stopped-mob-c".to_string()],
+            vec![
+                AgentIdentity::from("stopped-mob-a"),
+                AgentIdentity::from("stopped-mob-b"),
+            ],
+            true,
+        ),
+        "{}",
+        reconcile_report_line(&resumed)
+    );
 }
 
 /// A member a running reconcile retired is not reported retired again by a

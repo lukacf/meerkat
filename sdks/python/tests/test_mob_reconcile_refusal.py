@@ -1,7 +1,7 @@
-"""`mob/reconcile` on a mob that does not run is refused.
+"""`mob/reconcile` on a stopped or completed mob is refused.
 
-A stopped, completed or destroyed mob answers `mob/reconcile` with the
-refusal a spawn on it gets: JSON-RPC code -32602 and the text
+A stopped or completed mob answers `mob/reconcile` with the refusal a
+spawn on it gets: JSON-RPC code -32602 and the text
 `invalid state transition: <state> -> Running`
 (`MobError::InvalidTransition` in crates/meerkat-mob/src/error.rs). The
 client sends the request over its stdio transport and reads the answer
@@ -42,8 +42,8 @@ class _RefusingStdin:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["Stopped", "Completed", "Destroyed"])
-async def test_mob_reconcile_on_a_mob_that_does_not_run_raises_the_refusal(
+@pytest.mark.parametrize("state", ["Stopped", "Completed"])
+async def test_mob_reconcile_on_a_stopped_or_completed_mob_raises_the_refusal(
     state: str,
 ) -> None:
     refusal = {

@@ -13750,6 +13750,18 @@ async fn seed_floor_record(
     generation: u64,
     asked_after: Option<u64>,
 ) {
+    seed_floor_record_of(records, identity, generation, asked_after, None).await;
+}
+
+/// [`seed_floor_record`], for a record that names `incarnation` of the mob
+/// (`None`: the record names none).
+async fn seed_floor_record_of(
+    records: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    identity: &AgentIdentity,
+    generation: u64,
+    asked_after: Option<u64>,
+    incarnation: Option<String>,
+) {
     let record = crate::runtime::CompactionFloorRecord::new(
         FLOOR_RECORDS_MOB,
         identity.as_str(),
@@ -13757,6 +13769,7 @@ async fn seed_floor_record(
         "operation-1",
         1_700_000_000_000,
     )
+    .with_incarnation(incarnation)
     .with_seat(Some(generation), None)
     .with_asked_after(asked_after);
     records
@@ -13914,7 +13927,9 @@ impl FloorProcess {
 /// `meta/compact_member` call, so that the member's successor holds the
 /// seat with the floor, and stops before the floor comes off. The step
 /// recorded the floor in the identity records' store before it asked Core:
-/// the store lists one record, for the identity, the floor and the call.
+/// the store lists one record, for the identity, the floor and the call,
+/// with the generation of the seat the step found and the head of Core's
+/// journal as the step read it.
 /// The next process over the same Core and the same store owes nothing
 /// before it delivers. Its first delivery reads the record, owes the
 /// removal and makes it as an owed removal is made at a delivery: the host
@@ -13936,23 +13951,36 @@ async fn a_compaction_floor_a_stopped_process_left_is_taken_off_at_the_next_proc
     // A process seats the member's successor with the floor, and stops
     // before the floor comes off.
     let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    let head_before_the_step = core.core.journal_head().expect("the head reads").cursor;
     stopped
         .seat_the_floor_and_journal_the_seat(&core, &alice, &session)
         .await;
     let recorded = listed_floor_records(&records)
         .await
         .into_iter()
-        .map(|record| (record.identity, record.floor, record.operation_id))
+        .map(|record| {
+            (
+                record.identity,
+                record.floor,
+                record.operation_id,
+                record.generation,
+                record.asked_after,
+            )
+        })
         .collect::<Vec<_>>();
     let floored = (
         alice.as_str().to_string(),
         rebuild_floor(),
         "operation-1".to_string(),
+        Some(0),
+        Some(head_before_the_step),
     );
     assert_eq!(
         recorded,
         vec![floored],
-        "(identity, floor, operation) of each record the store lists after the floor's step"
+        "(identity, floor, operation, the generation of the seat the step found, the head of \
+         Core's journal the step read before it asked Core) of each record the store lists \
+         after the floor's step"
     );
     drop(stopped);
 
@@ -14112,7 +14140,10 @@ async fn a_compaction_floor_record_whose_step_may_have_reached_core_costs_one_se
 /// and nothing is owed.
 ///
 /// RED while the read asked Core's journal for a seat alone: the record of
-/// the rotation was dropped, and nothing was owed.
+/// the rotation was dropped, and nothing was owed. The record here is the
+/// one the process's own step wrote, so the row is red too when the step
+/// writes no generation into its record: the read then has no incarnation
+/// to ask the journal about.
 #[tokio::test]
 async fn a_compaction_floor_record_whose_step_started_a_rotation_owes_the_removal_before_any_seat()
 {
@@ -14130,17 +14161,22 @@ async fn a_compaction_floor_record_whose_step_started_a_rotation_owes_the_remova
         let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
             Arc::new(crate::runtime::InMemoryMetadataStore::new());
 
-        // A process built the member, recorded a floor with the journal's
-        // head, and stopped once Core had journaled the start of the
-        // retirement of the member's incarnation.
+        // A process built the member and took the floor's step, which
+        // recorded the floor: the generation of the seat and the head of
+        // the journal in the record are the step's own. The double's
+        // successor journals nothing, so what Core journals of the step is
+        // the start of the retirement of the member's incarnation alone,
+        // and the process stopped there.
         let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
         let live = core
             .core
             .live_member(&alice)
             .expect("Core's member reads")
             .expect("Core holds the member");
-        let head = core.core.journal_head().expect("the head reads").cursor;
-        seed_floor_record(&records, &alice, 0, Some(head)).await;
+        stopped
+            .floor_step(&alice)
+            .await
+            .expect("the floor's step is asked of Core");
         core.core.start_retirement(&live.agent_runtime_id, rotation);
         drop(stopped);
 
@@ -14167,6 +14203,76 @@ async fn a_compaction_floor_record_whose_step_started_a_rotation_owes_the_remova
         ],
         "(what the retirement Core started after the record's head carries out, the removal the \
          next process's registry owes once it has read the records, the records the store lists)"
+    );
+}
+
+/// A record that names another incarnation of the mob owes nothing: the mob
+/// was destroyed and created again since the record was written, and no
+/// seat of the mob that runs now carries that floor. Two records a stopped
+/// process left for a member, each over a Core, a store and processes of
+/// its own. Both keep a head of Core's journal after which the journal
+/// holds a seat of the member (the head read before Core seated it), so by
+/// the journal alone each would owe the removal:
+///
+/// - a record that names the incarnation of the mob Core's journal has;
+/// - a record that names another one.
+///
+/// The first costs one seat without a floor at the next process's first
+/// delivery, as any record whose step may have reached Core does. The
+/// second is dropped: the host is asked for no build, Core for no
+/// successor, the registry owes nothing and the store lists no record. Both
+/// deliveries are admitted.
+///
+/// RED when the read does not compare the record's incarnation with the
+/// mob's: the second record costs a seat too.
+#[tokio::test]
+async fn a_compaction_floor_record_of_another_incarnation_of_the_mob_is_dropped_with_nothing_asked()
+{
+    let mut read = Vec::new();
+    for (names, another) in [
+        ("the mob's incarnation", false),
+        ("another incarnation", true),
+    ] {
+        let alice = identity("personal:alice");
+        let session = SessionId::new();
+        let core = floor_record_core();
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::InMemoryMetadataStore::new());
+        let before_the_seat = core.core.journal_head().expect("the head reads");
+        let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+        let incarnation = if another {
+            format!("{}-of-an-earlier-life", before_the_seat.incarnation)
+        } else {
+            before_the_seat.incarnation.clone()
+        };
+        seed_floor_record_of(
+            &records,
+            &alice,
+            0,
+            Some(before_the_seat.cursor),
+            Some(incarnation),
+        )
+        .await;
+        drop(stopped);
+
+        let next = FloorProcess::start(&core, &records, &alice, None).await;
+        next.runtime
+            .send(&alice, &text("the first delivery after the restart"))
+            .await
+            .expect("the delivery is admitted");
+        read.push((names, next.facts(&core, &records, &alice).await));
+    }
+
+    assert_eq!(
+        read,
+        [
+            ("the mob's incarnation", (vec![Some(None)], None, 1, 0, 1)),
+            ("another incarnation", (Vec::new(), None, 0, 0, 1)),
+        ],
+        "(the incarnation of the mob the record names, (the floor change of each successor \
+         Core was asked for, the removal the next process's registry owes, the builds its host \
+         was asked for, the records the store lists, the deliveries Core admitted) after the \
+         next process's first delivery)"
     );
 }
 

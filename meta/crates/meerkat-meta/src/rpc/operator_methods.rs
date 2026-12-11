@@ -5112,6 +5112,265 @@ comms = true
         harness.teardown().await;
     }
 
+    /// An in-memory record store whose list of the compaction floor records
+    /// fails while `lists_fail` is set: a process over it has not read the
+    /// records a stopped process left until the list reads.
+    #[derive(Default)]
+    struct FloorListFaults {
+        inner: crate::runtime::InMemoryMetadataStore,
+        lists_fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::runtime::PersistentMetadataStore for FloorListFaults {
+        async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
+            self.inner.get_subscription_cursor(mob_id).await
+        }
+
+        async fn set_subscription_cursor(&self, mob_id: &str, cursor: u64) -> StoreResult<()> {
+            self.inner.set_subscription_cursor(mob_id, cursor).await
+        }
+
+        async fn identity_tool_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<Option<crate::runtime::IdentityToolRecord>> {
+            self.inner.identity_tool_record(mob_id, identity).await
+        }
+
+        async fn set_identity_tool_record(
+            &self,
+            record: &crate::runtime::IdentityToolRecord,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_tool_record(record).await
+        }
+
+        async fn load_identity_rotation_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::IdentityRotationIntent>> {
+            self.inner.load_identity_rotation_intents(mob_id).await
+        }
+
+        async fn set_identity_rotation_intent(
+            &self,
+            intent: &crate::runtime::IdentityRotationIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_rotation_intent(intent).await
+        }
+
+        async fn clear_identity_rotation_intent(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_identity_rotation_intent(mob_id, identity)
+                .await
+        }
+
+        async fn set_compaction_floor_record(
+            &self,
+            record: &crate::runtime::CompactionFloorRecord,
+        ) -> StoreResult<Option<crate::runtime::RecordRetention>> {
+            self.inner.set_compaction_floor_record(record).await
+        }
+
+        async fn clear_compaction_floor_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_compaction_floor_record(mob_id, identity)
+                .await
+        }
+
+        async fn compaction_floor_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::CompactionFloorRecord>> {
+            if self.lists_fail.load(Ordering::SeqCst) {
+                return Err(crate::runtime::MetadataStoreError::Io(
+                    "floor record lists fail".to_string(),
+                ));
+            }
+            self.inner.compaction_floor_records(mob_id).await
+        }
+
+        async fn lifecycle_projection_cursor(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Option<crate::runtime::LifecycleProjectionCursor>> {
+            self.inner.lifecycle_projection_cursor(mob_id).await
+        }
+
+        async fn set_lifecycle_projection_cursor(
+            &self,
+            cursor: &crate::runtime::LifecycleProjectionCursor,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_projection_cursor(cursor).await
+        }
+
+        async fn lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<Option<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn set_lifecycle_effect_intent(
+            &self,
+            intent: &crate::runtime::LifecycleEffectIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_effect_intent(intent).await
+        }
+
+        async fn clear_lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<()> {
+            self.inner.clear_lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn lifecycle_effect_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intents(mob_id).await
+        }
+
+        async fn record_lifecycle_effect_failure(
+            &self,
+            failure: &crate::runtime::LifecycleEffectFailure,
+        ) -> StoreResult<()> {
+            self.inner.record_lifecycle_effect_failure(failure).await
+        }
+
+        async fn lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            skip: usize,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectFailure>> {
+            self.inner
+                .lifecycle_effect_failures(mob_id, skip, limit)
+                .await
+        }
+
+        async fn prune_lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            keep: usize,
+        ) -> StoreResult<usize> {
+            self.inner
+                .prune_lifecycle_effect_failures(mob_id, keep)
+                .await
+        }
+
+        async fn release_mob_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<crate::runtime::MobRecordsRelease> {
+            self.inner.release_mob_records(mob_id).await
+        }
+    }
+
+    /// A `meta/compact_member` call can be the first thing a process does
+    /// that reads the compaction floor records a stopped process left: no
+    /// delivery read them before it. Here the list of the records fails
+    /// while the member's conversation is seeded, so every delivery's read
+    /// fails and none has been made; then the store lists a record a
+    /// stopped process left for the identity, which keeps no head of Core's
+    /// journal and so owes its removal whatever the journal holds, and the
+    /// list reads. The seat carries no threshold. The call reads the
+    /// records before it reads its registry, takes the owed threshold off
+    /// as a step of its own, which costs the member one seat and changes no
+    /// threshold, and then compacts as a call does: no error, the
+    /// compaction applied, nothing in the registry, no threshold on the
+    /// seat, and no record in the store.
+    ///
+    /// RED without the call's own read of the records: its registry owes
+    /// nothing when it starts, its first rebuild makes the read, finds the
+    /// removal owed and is refused (`compact_member_rebuild_failed` at
+    /// `floor_install`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_processes_record_is_settled_by_a_call_that_no_delivery_came_before() {
+        const MOB: &str = "operator-compact-record-met-by-a-call";
+        let harness = operator_verb_harness("worker:main", MOB).await;
+        let store = Arc::new(FloorListFaults::default());
+        store.lists_fail.store(true, Ordering::SeqCst);
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> = store.clone();
+        harness
+            .identity_runtime
+            .set_identity_records(Arc::clone(&records), MOB.to_string());
+        // Every delivery of the seeding reads the records and fails.
+        seed_a_long_conversation(&harness).await;
+
+        // What a stopped process left, and a list that reads again.
+        let left = crate::runtime::CompactionFloorRecord::new(
+            MOB,
+            harness.identity.as_str(),
+            NonZeroU64::new(256).expect("a floor"),
+            "the-stopped-process's-call",
+            1_700_000_000_000,
+        );
+        records
+            .set_compaction_floor_record(&left)
+            .await
+            .expect("the record is written");
+        store.lists_fail.store(false, Ordering::SeqCst);
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        assert_eq!(
+            (
+                harness.floors.owed_removal(&harness.identity),
+                harness.seat_threshold().await,
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+            ),
+            (None, None, 1),
+            "before the call: (the removal the registry owes, the seat's threshold, how many \
+             records the store lists)"
+        );
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        let builds = host.asked.load(Ordering::SeqCst);
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                response["result"]["compaction_applied"].as_bool(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+                builds > 0,
+            ),
+            (None, Some(true), None, None, 0, true),
+            "the call that met the stopped process's record: (error kind, compaction applied, \
+             the registry's floor, the seat's threshold, how many records the store lists, \
+             whether the host was asked for a build; it was asked for {builds}): {response:#}"
+        );
+        harness.teardown().await;
+    }
+
     /// An admission of the maintenance turn that admits nothing and answers
     /// a refusal that is certain: the turn was not admitted and will not
     /// run.

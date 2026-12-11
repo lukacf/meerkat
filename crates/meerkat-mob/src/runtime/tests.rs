@@ -105058,6 +105058,89 @@ async fn test_reconcile_spawns_missing_and_retires_stale() {
     );
 }
 
+/// A reconcile on a Stopped mob is refused, as a spawn on it is: it must not
+/// answer Ok from the sets an earlier reconcile left behind (`retained`
+/// naming the earlier desired members, the newly named one nowhere).
+#[tokio::test]
+async fn test_reconcile_on_a_stopped_mob_is_refused_not_answered_from_the_last_reconcile() {
+    use crate::runtime::reconcile::ReconcileOptions;
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let spec = |id: &str| {
+        crate::runtime::handle::SpawnMemberSpec::new(
+            ProfileName::from("worker"),
+            AgentIdentity::from(id),
+        )
+    };
+
+    let running = handle
+        .reconcile(
+            vec![spec("stopped-mob-a"), spec("stopped-mob-b")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+        .expect("reconcile while running");
+    assert_eq!(
+        running.spawned.len(),
+        2,
+        "both members spawned while running"
+    );
+    assert!(running.failures.is_empty(), "{:?}", running.failures);
+
+    handle.stop().await.expect("stop");
+
+    // The control: a spawn on the stopped mob is refused.
+    assert!(
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("stopped-mob-spawned"),
+                None,
+            )
+            .await
+            .is_err(),
+        "a spawn on a stopped mob is refused"
+    );
+
+    match handle
+        .reconcile(
+            vec![spec("stopped-mob-c")],
+            ReconcileOptions { retire_stale: true },
+        )
+        .await
+    {
+        Err(_) => {}
+        Ok(report) => panic!(
+            "a reconcile on a stopped mob answered Ok: desired {:?}, spawned {:?}, retained {:?}, retired {:?}, failures {:?}",
+            report.desired,
+            report
+                .spawned
+                .iter()
+                .map(|receipt| receipt.agent_identity.clone())
+                .collect::<Vec<_>>(),
+            report.retained,
+            report.retired,
+            report
+                .failures
+                .iter()
+                .map(|failure| (failure.agent_identity.clone(), failure.error.to_string()))
+                .collect::<Vec<_>>(),
+        ),
+    }
+
+    let listed: Vec<AgentIdentity> = handle
+        .list_members()
+        .await
+        .into_iter()
+        .map(|entry| entry.agent_identity)
+        .collect();
+    for kept in ["stopped-mob-a", "stopped-mob-b"] {
+        assert!(
+            listed.contains(&AgentIdentity::from(kept)),
+            "{kept} stays on the roster of the stopped mob: {listed:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_reconcile_treats_retired_history_as_missing_not_retained_or_stale() {
     use crate::runtime::reconcile::ReconcileOptions;

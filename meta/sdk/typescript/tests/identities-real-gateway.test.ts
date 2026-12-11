@@ -25,7 +25,7 @@ import {
   Meta,
   parseIdentityStatus,
 } from "../src/index.js";
-import type { IdentitiesHandle } from "../src/index.js";
+import type { IdentitiesHandle, MobHandle } from "../src/index.js";
 
 import { enterOwnHomes } from "./own-homes.js";
 
@@ -140,7 +140,11 @@ const roster = {
 };
 
 async function withGateway(
-  run: (identities: IdentitiesHandle, rpc: (m: string, p: unknown) => Promise<unknown>) => Promise<void>,
+  run: (
+    identities: IdentitiesHandle,
+    rpc: (m: string, p: unknown) => Promise<unknown>,
+    mob: MobHandle,
+  ) => Promise<void>,
   policy: Record<string, unknown> | null = HOST_MAY_CHANGE_AGENTS,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "meta-identities-"));
@@ -160,8 +164,10 @@ async function withGateway(
     if (policy !== null) builder = builder.identityCreation(policy);
     const runtime = await builder.build();
     try {
-      await run(runtime.identities, (method, params) =>
-        runtime._rpc(method, params as Record<string, unknown>),
+      await run(
+        runtime.identities,
+        (method, params) => runtime._rpc(method, params as Record<string, unknown>),
+        runtime.mobHandle(),
       );
     } finally {
       await runtime.shutdown();
@@ -397,6 +403,70 @@ describe("identity family on a real gateway", () => {
       );
       assert.equal(stale.kind, "stale_spec");
       assert.equal(stale.details.current_digest, agent.specDigest);
+    });
+  });
+
+  // `displayGroup` writes the label `group`, and no request member of its
+  // own: the agent's record and its member in the mob both read it, after a
+  // create, an update and a clear.
+  it("a display group is the label group wherever the agent is read", { skip }, async () => {
+    await withGateway(async (identities, _rpc, mob) => {
+      const read = async () => {
+        const record = await identities.get("editor");
+        const member = (await mob.listMembers()).find((one) => one.agentIdentity === "editor");
+        assert.ok(member !== undefined, "the agent has a member in the mob");
+        return {
+          displayGroup: record.displayGroup,
+          record: record.labels.group,
+          member: member.labels.group,
+          area: [record.labels.area, member.labels.area],
+        };
+      };
+      const everywhere = (group: string | undefined) => ({
+        displayGroup: group,
+        record: group,
+        member: group,
+        // The agent's other label is kept through every change.
+        area: ["features", "features"],
+      });
+      const digestOf = (outcome: { agents: readonly { specDigest: string | null }[] }): string => {
+        const digest = outcome.agents[0].specDigest;
+        assert.ok(digest !== null);
+        return digest;
+      };
+
+      const createdAgent = await identities.create(
+        [{ name: "editor", profile: "writer", labels: { area: "features" }, displayGroup: " Review " }],
+        { requestId: "create-editor" },
+      );
+      assert.ok(createdAgent.outcome === "done", JSON.stringify(createdAgent));
+      assert.deepEqual(await read(), everywhere("Review"));
+
+      const updated = await identities.update("editor", {
+        expectedSpecDigest: digestOf(createdAgent),
+        requestId: "group-set",
+        set: { displayGroup: "Desk" },
+      });
+      assert.ok(updated.outcome === "done", JSON.stringify(updated));
+      assert.deepEqual(await read(), everywhere("Desk"));
+
+      const cleared = await identities.update("editor", {
+        expectedSpecDigest: digestOf(updated),
+        requestId: "group-cleared",
+        set: { clearDisplayGroup: true },
+      });
+      assert.ok(cleared.outcome === "done", JSON.stringify(cleared));
+      assert.deepEqual(await read(), everywhere(undefined));
+
+      // Written as a label, the group goes as it is given: the gateway takes
+      // an empty value, which the record reads as no display group.
+      const raw = await identities.update("editor", {
+        expectedSpecDigest: digestOf(cleared),
+        requestId: "group-raw-empty",
+        set: { labels: { group: "" } },
+      });
+      assert.ok(raw.outcome === "done", JSON.stringify(raw));
+      assert.deepEqual(await read(), { ...everywhere(""), displayGroup: undefined });
     });
   });
 

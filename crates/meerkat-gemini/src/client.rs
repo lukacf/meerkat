@@ -4764,14 +4764,15 @@ mod tests {
 
         let bodies = seen.lock().expect("seen mutex");
         let body = bodies.first().expect("captured Gemini image request");
+        // The whole object: an image request asks for the image modality and
+        // its image config, and carries nothing else of a text request.
         assert_eq!(
-            body["generationConfig"]["responseModalities"],
-            serde_json::json!(["IMAGE"])
-        );
-        assert_eq!(
-            body["generationConfig"]["imageConfig"],
+            body["generationConfig"],
             serde_json::json!({
-                "aspectRatio": "16:9"
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "16:9"
+                }
             })
         );
         assert_eq!(
@@ -4852,10 +4853,13 @@ mod tests {
         let bodies = seen.lock().expect("seen mutex");
         let body = bodies.first().expect("captured Gemini image request");
         assert_eq!(
-            body["generationConfig"]["imageConfig"],
+            body["generationConfig"],
             serde_json::json!({
-                "aspectRatio": "9:16",
-                "imageSize": "1K"
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "9:16",
+                    "imageSize": "1K"
+                }
             })
         );
 
@@ -4933,20 +4937,27 @@ mod tests {
         );
 
         // One request went out, on the named model's own route, in the body
-        // the Gemini image route sends.
+        // the Gemini image route sends: the prompt and a generation config of
+        // the image modality and the image config alone. Nothing of a text
+        // request rides along, an output token limit least of all: the model
+        // refuses a request that carries one.
         let requests = seen.lock().expect("seen mutex");
         assert_eq!(requests.len(), 1, "{requests:?}");
         let (path, body) = &requests[0];
         assert_eq!(path, "/v1beta/models/gemini-nano-banana-3:generateContent");
         assert_eq!(
-            body["generationConfig"]["responseModalities"],
-            serde_json::json!(["IMAGE"])
+            body.as_object()
+                .map(|members| members.keys().map(String::as_str).collect::<Vec<_>>()),
+            Some(vec!["contents", "generationConfig"])
         );
         assert_eq!(
-            body["generationConfig"]["imageConfig"],
+            body["generationConfig"],
             serde_json::json!({
-                "aspectRatio": "1:1",
-                "imageSize": "1K"
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "1:1",
+                    "imageSize": "1K"
+                }
             })
         );
         assert_eq!(
@@ -6895,6 +6906,17 @@ mod tests {
         assert_eq!(
             generate_bodies[0]["contents"][0]["parts"][0]["fileData"]["fileUri"],
             "https://generativelanguage.googleapis.com/v1beta/files/registered-video"
+        );
+        // A projected transcript changes the contents alone: the generation
+        // config stays the image modality and the image config.
+        assert_eq!(
+            generate_bodies[0]["generationConfig"],
+            json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "16:9"
+                }
+            })
         );
         Ok(())
     }

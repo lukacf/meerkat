@@ -642,12 +642,11 @@ mod image_generation_substrate {
         let (path, body) = captured_gemini_image_request("some-image-model").await;
         assert_eq!(path, "/v1beta/models/some-image-model:generateContent");
         assert_eq!(
-            body["generationConfig"]["responseModalities"],
-            json!(["IMAGE"])
-        );
-        assert_eq!(
-            body["generationConfig"]["imageConfig"],
-            json!({"aspectRatio": "1:1", "imageSize": "1K"})
+            body["generationConfig"],
+            json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {"aspectRatio": "1:1", "imageSize": "1K"}
+            })
         );
         assert!(
             body["contents"][0]["parts"][0]["text"]

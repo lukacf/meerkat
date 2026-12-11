@@ -286,18 +286,18 @@ async fn generate_image_naming_nano_banana_3_stores_the_bytes_the_route_returns(
     assert_eq!(payload.media_type, "image/jpeg");
 
     // One request went out, on the named model's own route, in the body the
-    // Gemini image route sends.
+    // Gemini image route sends: the prompt and a generation config of the
+    // image modality and the image config alone.
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "{requests:?}");
     let (path, body) = &requests[0];
     assert_eq!(path, "/v1beta/models/gemini-nano-banana-3:generateContent");
     assert_eq!(
-        body["generationConfig"]["responseModalities"],
-        json!(["IMAGE"])
-    );
-    assert_eq!(
-        body["generationConfig"]["imageConfig"],
-        json!({"aspectRatio": "1:1", "imageSize": "1K"})
+        body["generationConfig"],
+        json!({
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"aspectRatio": "1:1", "imageSize": "1K"}
+        })
     );
     assert_eq!(body["contents"][0]["parts"][0]["text"], PROMPT);
 }

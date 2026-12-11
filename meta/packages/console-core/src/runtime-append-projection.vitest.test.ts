@@ -263,6 +263,8 @@ const STATUS_SAMPLES: Record<string, Record<string, unknown>> = {
 
 const comms = (extra: Record<string, unknown> = {}) =>
   ({ type: "comms", kind: "message", direction: "incoming", ...extra });
+const externalEvent = (extra: Record<string, unknown> = {}) =>
+  ({ type: "external_event", source: "s", event_type: "e", ...extra });
 const toolConfig = (payload: Record<string, unknown> = {}) => ({
   type: "tool_config",
   payload: { operation: "add", target: "tool", settled: true, status_info: STATUS_SAMPLES.warning_failed_closed,
@@ -307,10 +309,23 @@ describe("every value of every list is accepted where the projection decides by 
     ...Object.values(CONTENT_SAMPLES).flat().map(block =>
       [`comms content ${block.type}${block.source ? `[${block.source}]` : ""}`, [comms({ content: [block] })]] as
         [string, Array<Record<string, unknown>>]),
+    ...Object.values(CONTENT_SAMPLES).flat().map(block =>
+      [`external_event content ${block.type}${block.source ? `[${block.source}]` : ""}`,
+        [externalEvent({ content: [block] })]] as [string, Array<Record<string, unknown>>]),
   ];
   for (const [name, blocks, kind] of cases) {
     test(name, () => expect(projected(blocks, kind)).toBe(true));
   }
+});
+
+describe("one refused element refuses its whole list", () => {
+  const refused = { type: "image", media_type: "image/png", source: "inline" };
+  test("a comms content list", () =>
+    expect(projected([comms({ content: [CONTENT_SAMPLES.text[0], refused] })])).toBe(false));
+  test("an external event's content list", () =>
+    expect(projected([externalEvent({ content: [CONTENT_SAMPLES.text[0], refused] })])).toBe(false));
+  test("a notice's block list", () =>
+    expect(projected([comms(), { type: "background_job", job_id: "job", status: "not_a_status" }])).toBe(false));
 });
 
 describe("a tag is an own key of its table, never an inherited name", () => {
@@ -322,6 +337,8 @@ describe("a tag is an own key of its table, never an inherited name", () => {
       expect(projected([comms({ content: [{ ...CONTENT_SAMPLES.video[0], source: inherited }] })]),
         "video source").toBe(false);
       expect(projected([toolConfig({ status_info: { kind: inherited, error: "e" } })]), "status kind").toBe(false);
+      expect(projected([externalEvent({ content: [{ type: inherited, text: "t" }] })]),
+        "external event content type").toBe(false);
     });
   }
 });

@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -880,6 +881,35 @@ class WriteTests(GuardTest):
         self.assertIn("requirements.txt:1: requirement demo-meta==1.4.1", err)
         self.assertNotIn("package.json", err)
         self.assertNotIn("pyproject.toml", err)
+
+    def test_a_write_that_fails_has_named_the_manifests_it_moved_before(self):
+        # A caller stages the manifests --write names, and a second run finds their pins moved
+        # and names none. So each manifest is named as soon as it is written: a write that
+        # fails at a later file ends with an error and has named what it moved before it.
+        first = self.repo.write("connect/py/pyproject.toml", '[project]\nname = "demo-py"\nversion = "1.4.2"\n'
+                                '[project.optional-dependencies]\nhost = ["demo-meta==1.4.1"]\n')
+        second = self.repo.write("connect/sdk/package.json", json.dumps({
+            "name": "@rkat/demo-connect", "version": "1.4.2",
+            "peerDependencies": {"@rkat/demo": ">=1.4.1 <2.0.0"}}, indent=2) + "\n")
+        written = Path.write_text
+
+        def refused_at_the_second(path, *args, **kwargs):
+            if path == second:
+                raise PermissionError(13, "Permission denied", str(path))
+            return written(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", refused_at_the_second):
+            code, out, err = self.repo.run(write=True)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "moved in-repo pins in connect/py/pyproject.toml\n")
+        self.assertIn("Permission denied", err)
+        self.assertIn('host = ["demo-meta==1.4.2"]', first.read_text())
+        self.assertIn('"@rkat/demo": ">=1.4.1 <2.0.0"', second.read_text())
+        # The run after the repair moves what is left, and names only that.
+        code, out, err = self.repo.run(write=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("moved in-repo pins in connect/sdk/package.json", out)
+        self.assertNotIn("connect/py/pyproject.toml", out)
 
     def test_write_leaves_allowed_pins_in_place(self):
         # An allowed pin (an upgrade fixture, or a pin another change removes) is not

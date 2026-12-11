@@ -78,6 +78,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The gateway's
+/// callback builder, callback dispatcher and memory gating bridge below name
+/// it where they write such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[derive(Clone, Default)]
 struct GatewayGatingConfig {
     action_risk_tiers: HashMap<String, String>,
@@ -17202,7 +17207,6 @@ async fn reconcile_missing_callback_after_lease(
     }
 }
 
-#[async_trait]
 impl AgentToolDispatcher for CallbackToolDispatcher {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tool_defs)
@@ -17245,56 +17249,118 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
 
     /// A call dispatched without its run's context: it names no requester
     /// and carries no dedupe key.
-    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(
-            call,
-            None,
-            None,
-            crate::host_tool_call::HostToolCallBounds::of_limit(None),
-        )
-        .await
+    fn dispatch<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_boxed(call)
     }
 
     /// A `callback/call_tool` request that names the original requester of
     /// the run the call serves and carries the call's dedupe key, both from
     /// its dispatch context.
-    async fn dispatch_with_context(
-        &self,
-        call: ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-    ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(
-            call,
-            context.requester(),
-            context.tool_call_dedupe_key(call),
-            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
-        )
-        .await
+    fn dispatch_with_context<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_with_context_boxed(call, context)
     }
 
-    async fn dispatch_resolved_with_context(
-        &self,
-        call: ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-        plan: &meerkat_core::ResolvedToolExecutionPlan,
-    ) -> Result<ToolDispatchOutcome, ToolError> {
-        match plan.mode() {
-            // The call's time bounds are those of its resolved plan.
-            ToolExecutionMode::Fast => {
-                self.call_tool(
-                    call,
-                    context.requester(),
-                    context.tool_call_dedupe_key(call),
-                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
-                )
-                .await
+    fn dispatch_resolved_with_context<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        call: ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+        plan: &'life3 meerkat_core::ResolvedToolExecutionPlan,
+    ) -> BoxedSend<'async_trait, Result<ToolDispatchOutcome, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_resolved_with_context_boxed(call, context, plan)
+    }
+}
+
+/// The bodies of [`CallbackToolDispatcher`]'s tool dispatcher methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl CallbackToolDispatcher {
+    fn dispatch_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            self.call_tool(
+                call,
+                None,
+                None,
+                crate::host_tool_call::HostToolCallBounds::of_limit(None),
+            )
+            .await
+        })
+    }
+
+    fn dispatch_with_context_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            self.call_tool(
+                call,
+                context.requester(),
+                context.tool_call_dedupe_key(call),
+                crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+            )
+            .await
+        })
+    }
+
+    fn dispatch_resolved_with_context_boxed<'a>(
+        &'a self,
+        call: ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+        plan: &'a meerkat_core::ResolvedToolExecutionPlan,
+    ) -> BoxedSend<'a, Result<ToolDispatchOutcome, ToolError>> {
+        Box::pin(async move {
+            match plan.mode() {
+                // The call's time bounds are those of its resolved plan.
+                ToolExecutionMode::Fast => {
+                    self.call_tool(
+                        call,
+                        context.requester(),
+                        context.tool_call_dedupe_key(call),
+                        crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                    )
+                    .await
+                }
+                ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
+                ToolExecutionMode::Streaming => Err(ToolError::unavailable(
+                    call.name,
+                    meerkat_core::ToolUnavailableReason::ExecutionModeOwnerUnavailable,
+                )),
             }
-            ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
-            ToolExecutionMode::Streaming => Err(ToolError::unavailable(
-                call.name,
-                meerkat_core::ToolUnavailableReason::ExecutionModeOwnerUnavailable,
-            )),
-        }
+        })
     }
 }
 
@@ -18796,7 +18862,6 @@ impl StdioCallbackAgentBuilder {
     }
 }
 
-#[async_trait]
 impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     type Agent = FactoryAgent;
 
@@ -18814,11 +18879,16 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     // session then states no lowering: an update of an agent's
     // instructions would say when the change applies without knowing how
     // the agent's model takes it.
-    async fn instruction_lowering_for_identity(
-        &self,
-        identity: &meerkat_core::SessionLlmIdentity,
-    ) -> Option<meerkat_core::InstructionLowering> {
-        self.inner.instruction_lowering_for_identity(identity).await
+    fn instruction_lowering_for_identity<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'async_trait, Option<meerkat_core::InstructionLowering>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.instruction_lowering_for_identity_boxed(identity)
     }
 
     // Forwarded: the inner factory builder builds every agent and records a
@@ -18830,116 +18900,83 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     // would not be recognised as running the binding its member names. The
     // answer is the inner builder's, unchanged: its resolved form, and its
     // own error for a binding it refuses.
-    async fn recorded_auth_binding(
-        &self,
-        auth_binding: &meerkat_core::AuthBindingRef,
-    ) -> Result<Option<meerkat_core::AuthBindingRef>, SessionError> {
-        self.inner.recorded_auth_binding(auth_binding).await
+    fn recorded_auth_binding<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        auth_binding: &'life1 meerkat_core::AuthBindingRef,
+    ) -> BoxedSend<'async_trait, Result<Option<meerkat_core::AuthBindingRef>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.recorded_auth_binding_boxed(auth_binding)
     }
 
-    async fn abort_absent_session_compaction_stages(
-        &self,
-        session_id: &meerkat_core::SessionId,
-    ) -> Result<(), SessionError> {
-        // This wrapper only adds SDK callbacks around agent construction. The
-        // inner factory still owns the canonical durable-memory backend and
-        // therefore the pre-materialization compaction reconciliation seam.
-        // Falling back to the trait default here fails every retire/respawn of
-        // an already disposed session even though the factory can reconcile it.
-        self.inner
-            .abort_absent_session_compaction_stages(session_id)
-            .await
+    fn abort_absent_session_compaction_stages<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::SessionId,
+    ) -> BoxedSend<'async_trait, Result<(), SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.abort_absent_session_compaction_stages_boxed(session_id)
     }
 
-    async fn finalize_absent_session_compaction_stages(
-        &self,
-        session_id: &meerkat_core::SessionId,
-        projections: &[meerkat_core::memory::CompactionProjectionId],
-    ) -> Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError> {
-        // Forwarded for the same reason: the inner factory owns the
-        // canonical durable-memory backend a cold settle of a session's
-        // owed compaction projections finalizes into.
-        self.inner
-            .finalize_absent_session_compaction_stages(session_id, projections)
-            .await
+    fn finalize_absent_session_compaction_stages<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::SessionId,
+        projections: &'life2 [meerkat_core::memory::CompactionProjectionId],
+    ) -> BoxedSend<'async_trait, Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.finalize_absent_session_compaction_stages_boxed(session_id, projections)
     }
 
     // Forwarded: the inner factory builder holds the detached-job store its
     // builds record a session's background shell jobs in. The trait's
     // default ends nothing, and a retired member's jobs would then run on.
-    async fn end_archived_session_background_work(
-        &self,
-        session: &meerkat_core::Session,
+    fn end_archived_session_background_work<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session: &'life1 meerkat_core::Session,
         deadline: meerkat_core::time_compat::Instant,
-    ) -> Result<(), SessionError> {
-        self.inner
-            .end_archived_session_background_work(session, deadline)
-            .await
+    ) -> BoxedSend<'async_trait, Result<(), SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.end_archived_session_background_work_boxed(session, deadline)
     }
 
-    async fn archived_session_background_work_not_ended(
-        &self,
-        session: &meerkat_core::Session,
-    ) -> Result<Option<Vec<String>>, SessionError> {
-        self.inner
-            .archived_session_background_work_not_ended(session)
-            .await
+    fn archived_session_background_work_not_ended<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session: &'life1 meerkat_core::Session,
+    ) -> BoxedSend<'async_trait, Result<Option<Vec<String>>, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.archived_session_background_work_not_ended_boxed(session)
     }
 
-    async fn build_agent(
-        &self,
-        req: &CreateSessionRequest,
+    fn build_agent<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> Result<Self::Agent, SessionError> {
-        if !self.has_session_builder {
-            let normalized_req = CreateSessionRequest {
-                model: req.model.clone(),
-                prompt: req.prompt.clone(),
-                system_prompt: req.system_prompt.clone(),
-                max_tokens: req.max_tokens,
-                event_tx: req.event_tx.clone(),
-                initial_turn: req.initial_turn.clone(),
-                build: req.build.clone(),
-                labels: req.labels.clone(),
-                deferred_prompt_policy: req.deferred_prompt_policy,
-                injected_context: req.injected_context.clone(),
-            };
-            return self.inner.build_agent(&normalized_req, event_tx).await;
-        }
-
-        // Generate a unique scope ID for this build — used to isolate tool
-        // handlers between concurrent sessions on the Python side.
-        let scope_id = format!(
-            "build-{}",
-            self.bridge
-                .counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-
-        // Send callback to Python with full session context.
-        // app_context flows from SpawnMemberSpec.context → build.app_context.
-        let options = callback_build_agent_options(req, &scope_id);
-        let params = json!({ "options": options });
-        let callback_result = self.bridge.call_typed("callback/build_agent", params).await;
-
-        match callback_result {
-            Ok(result) => {
-                let shared_tools = req
-                    .build
-                    .as_ref()
-                    .and_then(|build| build.external_tools.clone());
-                let modified_req = self
-                    .answered_build_request(req, shared_tools, &result, &scope_id)
-                    .await?;
-                self.inner.build_agent(&modified_req, event_tx).await
-            }
-            Err(failure) => {
-                // Propagate the error — before_create failure aborts session creation.
-                // This is an intentional breaking change from v0.5.x where failures
-                // were silently swallowed with a fallback to default build.
-                Err(build_callback_failure(failure))
-            }
-        }
+    ) -> BoxedSend<'async_trait, Result<Self::Agent, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.build_agent_boxed(req, event_tx)
     }
 
     /// The owned build: the request's external tool dispatcher moves into the
@@ -18951,41 +18988,193 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     /// The original request's tool slot is drained FIRST, before any clone, so
     /// no copy of the request keeps the dispatcher. Everything else in `req`
     /// stays readable after the call, as the trait requires.
-    async fn build_agent_taking_tools(
-        &self,
-        req: &mut CreateSessionRequest,
+    fn build_agent_taking_tools<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        req: &'life1 mut CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> Result<Self::Agent, SessionError> {
-        if !self.has_session_builder {
-            // The borrowed path's normalization copies every field unchanged;
-            // forwarding the owned request directly is the same request with
-            // its tools handed over.
-            return self.inner.build_agent_taking_tools(req, event_tx).await;
-        }
+    ) -> BoxedSend<'async_trait, Result<Self::Agent, SessionError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.build_agent_taking_tools_boxed(req, event_tx)
+    }
+}
 
-        let scope_id = format!(
-            "build-{}",
-            self.bridge
-                .counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let owned_tools = req
-            .build
-            .as_mut()
-            .and_then(|build| build.external_tools.take());
-        let options = callback_build_agent_options(req, &scope_id);
-        let params = json!({ "options": options });
-        match self.bridge.call_typed("callback/build_agent", params).await {
-            Ok(result) => {
-                let mut modified_req = self
-                    .answered_build_request(req, owned_tools, &result, &scope_id)
-                    .await?;
-                self.inner
-                    .build_agent_taking_tools(&mut modified_req, event_tx)
-                    .await
+/// The bodies of [`StdioCallbackAgentBuilder`]'s session agent builder methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl StdioCallbackAgentBuilder {
+    fn instruction_lowering_for_identity_boxed<'a>(
+        &'a self,
+        identity: &'a meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'a, Option<meerkat_core::InstructionLowering>> {
+        Box::pin(async move { self.inner.instruction_lowering_for_identity(identity).await })
+    }
+
+    fn recorded_auth_binding_boxed<'a>(
+        &'a self,
+        auth_binding: &'a meerkat_core::AuthBindingRef,
+    ) -> BoxedSend<'a, Result<Option<meerkat_core::AuthBindingRef>, SessionError>> {
+        Box::pin(async move { self.inner.recorded_auth_binding(auth_binding).await })
+    }
+
+    fn abort_absent_session_compaction_stages_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::SessionId,
+    ) -> BoxedSend<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            // This wrapper only adds SDK callbacks around agent construction. The
+            // inner factory still owns the canonical durable-memory backend and
+            // therefore the pre-materialization compaction reconciliation seam.
+            // Falling back to the trait default here fails every retire/respawn of
+            // an already disposed session even though the factory can reconcile it.
+            self.inner
+                .abort_absent_session_compaction_stages(session_id)
+                .await
+        })
+    }
+
+    fn finalize_absent_session_compaction_stages_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::SessionId,
+        projections: &'a [meerkat_core::memory::CompactionProjectionId],
+    ) -> BoxedSend<'a, Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError>> {
+        Box::pin(async move {
+            // Forwarded for the same reason: the inner factory owns the
+            // canonical durable-memory backend a cold settle of a session's
+            // owed compaction projections finalizes into.
+            self.inner
+                .finalize_absent_session_compaction_stages(session_id, projections)
+                .await
+        })
+    }
+
+    fn end_archived_session_background_work_boxed<'a>(
+        &'a self,
+        session: &'a meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> BoxedSend<'a, Result<(), SessionError>> {
+        Box::pin(async move {
+            self.inner
+                .end_archived_session_background_work(session, deadline)
+                .await
+        })
+    }
+
+    fn archived_session_background_work_not_ended_boxed<'a>(
+        &'a self,
+        session: &'a meerkat_core::Session,
+    ) -> BoxedSend<'a, Result<Option<Vec<String>>, SessionError>> {
+        Box::pin(async move {
+            self.inner
+                .archived_session_background_work_not_ended(session)
+                .await
+        })
+    }
+
+    fn build_agent_boxed<'a>(
+        &'a self,
+        req: &'a CreateSessionRequest,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BoxedSend<'a, Result<Self::Agent, SessionError>> {
+        Box::pin(async move {
+            if !self.has_session_builder {
+                let normalized_req = CreateSessionRequest {
+                    model: req.model.clone(),
+                    prompt: req.prompt.clone(),
+                    system_prompt: req.system_prompt.clone(),
+                    max_tokens: req.max_tokens,
+                    event_tx: req.event_tx.clone(),
+                    initial_turn: req.initial_turn.clone(),
+                    build: req.build.clone(),
+                    labels: req.labels.clone(),
+                    deferred_prompt_policy: req.deferred_prompt_policy,
+                    injected_context: req.injected_context.clone(),
+                };
+                return self.inner.build_agent(&normalized_req, event_tx).await;
             }
-            Err(failure) => Err(build_callback_failure(failure)),
-        }
+
+            // Generate a unique scope ID for this build — used to isolate tool
+            // handlers between concurrent sessions on the Python side.
+            let scope_id = format!(
+                "build-{}",
+                self.bridge
+                    .counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+
+            // Send callback to Python with full session context.
+            // app_context flows from SpawnMemberSpec.context → build.app_context.
+            let options = callback_build_agent_options(req, &scope_id);
+            let params = json!({ "options": options });
+            let callback_result = self.bridge.call_typed("callback/build_agent", params).await;
+
+            match callback_result {
+                Ok(result) => {
+                    let shared_tools = req
+                        .build
+                        .as_ref()
+                        .and_then(|build| build.external_tools.clone());
+                    let modified_req = self
+                        .answered_build_request(req, shared_tools, &result, &scope_id)
+                        .await?;
+                    self.inner.build_agent(&modified_req, event_tx).await
+                }
+                Err(failure) => {
+                    // Propagate the error — before_create failure aborts session creation.
+                    // This is an intentional breaking change from v0.5.x where failures
+                    // were silently swallowed with a fallback to default build.
+                    Err(build_callback_failure(failure))
+                }
+            }
+        })
+    }
+
+    fn build_agent_taking_tools_boxed<'a>(
+        &'a self,
+        req: &'a mut CreateSessionRequest,
+        event_tx: mpsc::Sender<AgentEvent>,
+    ) -> BoxedSend<'a, Result<Self::Agent, SessionError>> {
+        Box::pin(async move {
+            if !self.has_session_builder {
+                // The borrowed path's normalization copies every field unchanged;
+                // forwarding the owned request directly is the same request with
+                // its tools handed over.
+                return self.inner.build_agent_taking_tools(req, event_tx).await;
+            }
+
+            let scope_id = format!(
+                "build-{}",
+                self.bridge
+                    .counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let owned_tools = req
+                .build
+                .as_mut()
+                .and_then(|build| build.external_tools.take());
+            let options = callback_build_agent_options(req, &scope_id);
+            let params = json!({ "options": options });
+            match self.bridge.call_typed("callback/build_agent", params).await {
+                Ok(result) => {
+                    let mut modified_req = self
+                        .answered_build_request(req, owned_tools, &result, &scope_id)
+                        .await?;
+                    self.inner
+                        .build_agent_taking_tools(&mut modified_req, event_tx)
+                        .await
+                }
+                Err(failure) => Err(build_callback_failure(failure)),
+            }
+        })
     }
 }
 
@@ -25762,44 +25951,74 @@ impl GatewayMemoryGatingBridge {
     }
 }
 
-#[async_trait]
 impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
-    async fn enqueue_promotion_gate(
-        &self,
-        realm: &str,
-        description: &str,
-        entity: &str,
-        topic: &str,
-    ) -> Result<String, String> {
-        let Some(runtime) = self.runtime.get() else {
-            return Err("runtime not yet bound".to_string());
-        };
-        let result = runtime
-            .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
-                action: description.to_string(),
-                actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
-                risk_tier: crate::runtime::GatingRiskTier::R3,
-                rationale: Some(
-                    "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
-                ),
-                requested_approver: self.gate.requested_approver.clone(),
-                approval_recipient: None,
-                approval_channel: None,
-                approval_timeout_ms: self.gate.approval_timeout_ms,
-                entity: Some(entity.to_string()),
-                topic: Some(topic.to_string()),
+    fn enqueue_promotion_gate<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        realm: &'life1 str,
+        description: &'life2 str,
+        entity: &'life3 str,
+        topic: &'life4 str,
+    ) -> BoxedSend<'async_trait, Result<String, String>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.enqueue_promotion_gate_boxed(realm, description, entity, topic)
+    }
+}
+
+/// The body of [`GatewayMemoryGatingBridge`]'s memory gating bridge method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl GatewayMemoryGatingBridge {
+    fn enqueue_promotion_gate_boxed<'a>(
+        &'a self,
+        realm: &'a str,
+        description: &'a str,
+        entity: &'a str,
+        topic: &'a str,
+    ) -> BoxedSend<'a, Result<String, String>> {
+        Box::pin(async move {
+            let Some(runtime) = self.runtime.get() else {
+                return Err("runtime not yet bound".to_string());
+            };
+            let result = runtime
+                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                    action: description.to_string(),
+                    actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
+                    risk_tier: crate::runtime::GatingRiskTier::R3,
+                    rationale: Some(
+                        "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
+                    ),
+                    requested_approver: self.gate.requested_approver.clone(),
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: self.gate.approval_timeout_ms,
+                    entity: Some(entity.to_string()),
+                    topic: Some(topic.to_string()),
+                })
+                .await;
+            result.pending_id.ok_or_else(|| {
+                format!(
+                    "gating evaluation returned outcome {:?} without a pending entry{}",
+                    result.outcome,
+                    result
+                        .fallback_reason
+                        .as_deref()
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default()
+                )
             })
-            .await;
-        result.pending_id.ok_or_else(|| {
-            format!(
-                "gating evaluation returned outcome {:?} without a pending entry{}",
-                result.outcome,
-                result
-                    .fallback_reason
-                    .as_deref()
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default()
-            )
         })
     }
 }

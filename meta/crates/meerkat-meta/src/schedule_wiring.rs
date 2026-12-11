@@ -5388,7 +5388,6 @@ impl MobIdentityScheduleToolDispatcher {
     }
 }
 
-#[async_trait]
 impl meerkat_core::AgentToolDispatcher for MobIdentityScheduleToolDispatcher {
     fn bind_session_mob_tool_authority(
         &self,
@@ -5411,68 +5410,109 @@ impl meerkat_core::AgentToolDispatcher for MobIdentityScheduleToolDispatcher {
         self.inner.tool_catalog()
     }
 
-    async fn dispatch(
-        &self,
-        call: meerkat_core::types::ToolCallView<'_>,
-    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        self.dispatch_with_context(call, &meerkat_core::ToolDispatchContext::default())
-            .await
+    fn dispatch<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        call: meerkat_core::types::ToolCallView<'life1>,
+    ) -> BoxedSend<'async_trait, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_boxed(call)
     }
 
     /// The rewrite keeps the turn's dispatch context for the inner dispatcher,
     /// rewritten or not: the trait default would drop it and call `dispatch`.
-    async fn dispatch_with_context(
-        &self,
-        call: meerkat_core::types::ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        if call.name != "meerkat_schedule_create" && call.name != "meerkat_schedule_update" {
-            return self.inner.dispatch_with_context(call, context).await;
-        }
+    fn dispatch_with_context<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        call: meerkat_core::types::ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'async_trait, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_with_context_boxed(call, context)
+    }
+}
 
-        let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
-            meerkat_core::ToolError::invalid_arguments(
-                call.name,
-                format!("invalid schedule tool-call arguments JSON: {error}"),
-            )
-        })?;
-        // A stopped mob state is Meta's stopped driver: refused as
-        // temporarily unavailable, as Core refuses a stopped driver.
-        let rewritten = self
-            .rewrite_args(call.name, args)
-            .await
-            .map_err(|MobStateStopped| {
-                meerkat_core::ToolError::unavailable(
-                    call.name,
-                    meerkat_core::ToolUnavailableReason::TemporarilyUnavailable,
-                )
-            })?;
-        // A private member's schedule aimed at another member than itself,
-        // and any caller's schedule aimed at a member private to a person the
-        // caller is not private to, is refused (`schedule_target_refusal`).
-        if let Some((registry, service)) = self.reach.as_ref()
-            && let Some(refusal) =
-                schedule_target_refusal(registry, service, call.name, &rewritten, context).await
-        {
-            return Err(refusal);
-        }
-        let rewritten_raw = serde_json::value::RawValue::from_string(rewritten.to_string())
-            .map_err(|error| {
+/// The bodies of [`MobIdentityScheduleToolDispatcher`]'s tool dispatcher methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl MobIdentityScheduleToolDispatcher {
+    fn dispatch_boxed<'a>(
+        &'a self,
+        call: meerkat_core::types::ToolCallView<'a>,
+    ) -> BoxedSend<'a, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>> {
+        Box::pin(async move {
+            self.dispatch_with_context(call, &meerkat_core::ToolDispatchContext::default())
+                .await
+        })
+    }
+
+    fn dispatch_with_context_boxed<'a>(
+        &'a self,
+        call: meerkat_core::types::ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'a, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>> {
+        Box::pin(async move {
+            if call.name != "meerkat_schedule_create" && call.name != "meerkat_schedule_update" {
+                return self.inner.dispatch_with_context(call, context).await;
+            }
+
+            let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(
                     call.name,
-                    format!("failed to encode rewritten schedule arguments: {error}"),
+                    format!("invalid schedule tool-call arguments JSON: {error}"),
                 )
             })?;
-        self.inner
-            .dispatch_with_context(
-                meerkat_core::types::ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &rewritten_raw,
-                },
-                context,
-            )
-            .await
+            // A stopped mob state is Meta's stopped driver: refused as
+            // temporarily unavailable, as Core refuses a stopped driver.
+            let rewritten =
+                self.rewrite_args(call.name, args)
+                    .await
+                    .map_err(|MobStateStopped| {
+                        meerkat_core::ToolError::unavailable(
+                            call.name,
+                            meerkat_core::ToolUnavailableReason::TemporarilyUnavailable,
+                        )
+                    })?;
+            // A private member's schedule aimed at another member than itself,
+            // and any caller's schedule aimed at a member private to a person the
+            // caller is not private to, is refused (`schedule_target_refusal`).
+            if let Some((registry, service)) = self.reach.as_ref()
+                && let Some(refusal) =
+                    schedule_target_refusal(registry, service, call.name, &rewritten, context).await
+            {
+                return Err(refusal);
+            }
+            let rewritten_raw = serde_json::value::RawValue::from_string(rewritten.to_string())
+                .map_err(|error| {
+                    meerkat_core::ToolError::invalid_arguments(
+                        call.name,
+                        format!("failed to encode rewritten schedule arguments: {error}"),
+                    )
+                })?;
+            self.inner
+                .dispatch_with_context(
+                    meerkat_core::types::ToolCallView {
+                        id: call.id,
+                        name: call.name,
+                        args: &rewritten_raw,
+                    },
+                    context,
+                )
+                .await
+        })
     }
 }
 

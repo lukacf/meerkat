@@ -1965,7 +1965,7 @@ struct HandWrittenTrait {
 
 /// The traits whose implementors the row below holds. A further trait is a
 /// further entry here.
-const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 7] = [
+const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 14] = [
     HandWrittenTrait {
         name: "SessionBridge",
         declared_in: "src/identity_first/bridge.rs",
@@ -2045,6 +2045,58 @@ const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 7] = [
             ("mob_announcements/native.rs", "MobNativeDelivery"),
             ("mob_announcements/native.rs", "AnnouncementNativeDelivery"),
         ],
+    },
+    HandWrittenTrait {
+        name: "AlertUserNotices",
+        declared_in: "../../../crates/meerkat-runtime/src/alert_user.rs",
+        known_async: &["deliver"],
+        implementors: &[("ask_user/alerts.rs", "MemberKeyedNotices")],
+    },
+    HandWrittenTrait {
+        name: "AskUserNotices",
+        declared_in: "../../../crates/meerkat-runtime/src/ask_user.rs",
+        known_async: &["deliver"],
+        implementors: &[("ask_user.rs", "MemberKeyedNotices")],
+    },
+    HandWrittenTrait {
+        name: "SessionAgentBuilder",
+        declared_in: "../../../crates/meerkat-session/src/ephemeral.rs",
+        known_async: &["build_agent", "build_agent_taking_tools"],
+        implementors: &[("rpc_gateway.rs", "StdioCallbackAgentBuilder")],
+    },
+    HandWrittenTrait {
+        name: "MemoryGatingBridge",
+        declared_in: "src/memory/steward.rs",
+        known_async: &["enqueue_promotion_gate"],
+        implementors: &[("rpc_gateway.rs", "GatewayMemoryGatingBridge")],
+    },
+    HandWrittenTrait {
+        name: "AgentToolDispatcher",
+        declared_in: "../../../crates/meerkat-core/src/agent.rs",
+        known_async: &[
+            "dispatch",
+            "dispatch_with_context",
+            "dispatch_resolved_with_context",
+        ],
+        implementors: &[
+            ("rpc_gateway.rs", "CallbackToolDispatcher"),
+            ("schedule_wiring.rs", "MobIdentityScheduleToolDispatcher"),
+        ],
+    },
+    HandWrittenTrait {
+        name: "HeldChangeFamilies",
+        declared_in: "src/identity_creation/decided.rs",
+        known_async: &["of"],
+        implementors: &[(
+            "unified_runtime/mob_identity_plane.rs",
+            "HostHeldChangeFamilies",
+        )],
+    },
+    HandWrittenTrait {
+        name: "GovernedInputBinder",
+        declared_in: "src/identity_first/bridge.rs",
+        known_async: &["try_bind", "submitting"],
+        implementors: &[("http_console.rs", "SubmittingSendBinder")],
     },
 ];
 

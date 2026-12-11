@@ -121,6 +121,10 @@ use crate::unified_runtime::console_events::{
 use crate::unified_runtime::mob_events::MobEventsStore;
 use crate::unified_runtime::{EventLogStore, EventQuery};
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The Console's
+/// send binder below names it where it writes such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[derive(Clone)]
 pub struct ConsoleJsonState {
     pub decisions: RuntimeDecisionState,
@@ -7730,34 +7734,37 @@ impl SubmittingSendBinder {
     }
 }
 
-#[async_trait::async_trait]
 impl crate::identity_first::GovernedInputBinder for SubmittingSendBinder {
-    async fn try_bind(
-        &self,
-        context: &crate::identity_first::GovernedBindContext,
+    fn try_bind<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        context: &'life1 crate::identity_first::GovernedBindContext,
         input: meerkat_runtime::Input,
-    ) -> Result<crate::identity_first::BoundGovernedInput, crate::identity_first::GovernedBindError>
+    ) -> BoxedSend<
+        'async_trait,
+        Result<crate::identity_first::BoundGovernedInput, crate::identity_first::GovernedBindError>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
     {
-        self.inner.try_bind(context, input).await
+        self.try_bind_boxed(context, input)
     }
 
     fn wait_budget(&self) -> crate::identity_first::GovernedWaitBudget {
         self.inner.wait_budget()
     }
 
-    async fn submitting(
-        &self,
-        session_id: &meerkat_core::types::SessionId,
-    ) -> Result<(), crate::identity_first::GovernedBindRefusal> {
-        self.inner.submitting(session_id).await?;
-        self.aggregator
-            .mark_interaction_submitted(&self.frame_id, session_id)
-            .await
-            .map_err(|error| {
-                crate::identity_first::GovernedBindRefusal::unavailable(format!(
-                    "the Console could not record the send's submission: {error}"
-                ))
-            })
+    fn submitting<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 meerkat_core::types::SessionId,
+    ) -> BoxedSend<'async_trait, Result<(), crate::identity_first::GovernedBindRefusal>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.submitting_boxed(session_id)
     }
 
     fn retain_unresolved(
@@ -7786,6 +7793,45 @@ impl crate::identity_first::GovernedInputBinder for SubmittingSendBinder {
                 }
             });
         }
+    }
+}
+
+/// The bodies of [`SubmittingSendBinder`]'s governed input binder methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl SubmittingSendBinder {
+    fn try_bind_boxed<'a>(
+        &'a self,
+        context: &'a crate::identity_first::GovernedBindContext,
+        input: meerkat_runtime::Input,
+    ) -> BoxedSend<
+        'a,
+        Result<crate::identity_first::BoundGovernedInput, crate::identity_first::GovernedBindError>,
+    > {
+        Box::pin(async move { self.inner.try_bind(context, input).await })
+    }
+
+    fn submitting_boxed<'a>(
+        &'a self,
+        session_id: &'a meerkat_core::types::SessionId,
+    ) -> BoxedSend<'a, Result<(), crate::identity_first::GovernedBindRefusal>> {
+        Box::pin(async move {
+            self.inner.submitting(session_id).await?;
+            self.aggregator
+                .mark_interaction_submitted(&self.frame_id, session_id)
+                .await
+                .map_err(|error| {
+                    crate::identity_first::GovernedBindRefusal::unavailable(format!(
+                        "the Console could not record the send's submission: {error}"
+                    ))
+                })
+        })
     }
 }
 

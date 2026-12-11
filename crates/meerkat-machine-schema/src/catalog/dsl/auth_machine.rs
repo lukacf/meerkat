@@ -753,6 +753,14 @@ macro_rules! auth_catalog_machine_dsl {
             // that typed verdict. This separation lets MCP OAuth durably clear
             // a terminal credential before lifecycle terminality is committed
             // without duplicating the observation predicate in the shell.
+            //
+            // A permanent refusal is the endpoint's own statement that this
+            // grant will not be honoured again: HTTP 401 or 403, or one of
+            // the OAuth codes below. `bad_refresh_token` is the code GitHub's
+            // token endpoint is reported to answer, under a success status,
+            // for a refresh token it no longer accepts; no documentation
+            // lists it. Every other code stays transient: it does not say
+            // that a new sign-in is needed.
             transition ResolveRefreshFailureDispositionTransient {
                 per_phase [Refreshing]
                 on input ResolveRefreshFailureDisposition { http_status, oauth_error_code, local_credential_unusable }
@@ -767,6 +775,7 @@ macro_rules! auth_catalog_machine_dsl {
                     && oauth_error_code != Some("access_denied")
                     && oauth_error_code != Some("permission_denied")
                     && oauth_error_code != Some("expired_token")
+                    && oauth_error_code != Some("bad_refresh_token")
                 }
                 update {}
                 to Refreshing
@@ -789,6 +798,7 @@ macro_rules! auth_catalog_machine_dsl {
                     || oauth_error_code == Some("access_denied")
                     || oauth_error_code == Some("permission_denied")
                     || oauth_error_code == Some("expired_token")
+                    || oauth_error_code == Some("bad_refresh_token")
                 }
                 update {}
                 to Refreshing

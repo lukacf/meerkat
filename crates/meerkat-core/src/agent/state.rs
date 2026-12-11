@@ -2812,6 +2812,30 @@ where
         Ok(commit_error.to_string())
     }
 
+    /// Tell the run that the durable commit refused a staged fallback target
+    /// without teardown: the target is skipped and the turn goes on with the
+    /// previous model. The store's refusal is no fact about the target, so
+    /// the reason is `admission_unavailable`.
+    async fn emit_staged_fallback_refused_by_commit(
+        &self,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+        retry: &crate::retry::LlmRetrySchedule,
+        target: &crate::SessionLlmIdentity,
+    ) {
+        let _ = crate::event_tap::tap_emit(
+            &self.event_tap,
+            event_tx.as_ref(),
+            AgentEvent::ModelFallbackSkipped {
+                retry: retry.clone(),
+                target: crate::AgentLlmFallbackSkippedTarget::new(
+                    target.clone(),
+                    crate::model_fallback::ModelFallbackSkipReason::AdmissionUnavailable,
+                ),
+            },
+        )
+        .await;
+    }
+
     /// Settle a supervised sticky-fallback transaction whose await was
     /// interrupted when the session task dropped the run future. The durable
     /// operation continues independently; this method publishes its confirmed
@@ -2842,6 +2866,9 @@ where
         extraction_output_schema: Option<&crate::types::OutputSchema>,
         durable_visibility_parent: Option<&crate::SessionToolVisibilityState>,
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
+        // The run's channel. A staged target that is not committed is told
+        // there, where the run was told that it was staged.
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<ModelFallbackSwitchOutcome, AgentError> {
         let MachineAcceptedModelFallbackActivation {
             switch,
@@ -2858,7 +2885,7 @@ where
         ) {
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target: skipped.as_ref().clone(),
@@ -3082,7 +3109,7 @@ where
             for target in targets {
                 let _ = crate::event_tap::tap_emit(
                     &self.event_tap,
-                    self.default_event_tx.as_ref(),
+                    event_tx.as_ref(),
                     AgentEvent::ModelFallbackSkipped {
                         retry: retry.clone(),
                         target,
@@ -3104,7 +3131,7 @@ where
         ) {
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target: *target,
@@ -3175,7 +3202,7 @@ where
             );
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target,
@@ -3214,6 +3241,12 @@ where
                         &switch.new_identity,
                         auth_rotation,
                     )?;
+                    self.emit_staged_fallback_refused_by_commit(
+                        event_tx,
+                        &retry,
+                        &switch.new_identity,
+                    )
+                    .await;
                     return Ok(ModelFallbackSwitchOutcome::SkippedNonDurable { reason });
                 }
             };
@@ -3239,6 +3272,12 @@ where
                 }
                 Err(error) => {
                     let reason = self.skip_pending_sticky_model_fallback(error)?;
+                    self.emit_staged_fallback_refused_by_commit(
+                        event_tx,
+                        &retry,
+                        &switch.new_identity,
+                    )
+                    .await;
                     return Ok(ModelFallbackSwitchOutcome::SkippedNonDurable { reason });
                 }
             }
@@ -4605,6 +4644,7 @@ where
                     context.extraction_output_schema,
                     state.durable_visibility_parent.as_ref(),
                     &fallback_request,
+                    context.event_tx,
                 )
                 .await?
             {

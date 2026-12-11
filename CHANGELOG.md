@@ -992,9 +992,10 @@ them.
   active" in this section), the probe answers busy, and the occurrence
   ends `skipped` with failure class `target_busy` and nothing is
   delivered, as it does on REST, the MCP server and the CLI, whose probes
-  ask the session's read. The Python and TypeScript SDKs run this server,
-  so their schedules change with it. A schedule that is to reach a
-  session behind its running turn names
+  ask the session's read. A skipped occurrence is not delivered later,
+  and a one-time schedule plans no other. The Python and TypeScript SDKs
+  run this server, so their schedules change with it. A schedule that is
+  to reach a session behind its running turn names
   `"overlap_policy": "allow_concurrent"`: its occurrence is delivered
   while the turn runs, as before. A redelivery of an occurrence the
   target already admitted is not ended by a busy target under either

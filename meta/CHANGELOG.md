@@ -1028,7 +1028,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   agent customizer set a compaction curator (Meerkat refuses one on a
   placed spawn). Held by a row of the gateway's own suite and five rows in
   each SDK's member host suite, against a real gateway and a real
-  `rkat mob host`.
+  `rkat mob host`. A placed agent lacks more than these for now, and the
+  RPC page lists it all under "An agent placed on a member host": a member
+  status read of it carries no preview and a token count of 0 (its session
+  is not read), the gateway's
+  gating does not see its tool calls, the Console neither shows that it is
+  placed nor delivers a person's message to it (the send is refused) nor
+  loads its earlier conversation, a Console with sign-in gives its frames
+  to an administrator only, a placed agent and a local agent that are wired
+  to each other cannot message each other (the wiring succeeds and shows as
+  wired), and it cannot use the announcement tools.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1529,7 +1538,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   agent memory, the tools a build callback registers, the stock tools
   `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
   reconcile answers such an agent `refused`). Parity with a local agent is
-  the aim; plan a placed agent without the four for now.
+  the aim; plan a placed agent without them for now, and read the list
+  under "An agent placed on a member host" on the RPC page before you place
+  one: it names more, the status read, gating, the Console and a wire to a
+  local agent among it.
 - Gateways that give a profile's placed agents the work order tools
   (`placed_work_orders` in a mob's definition). Both the gateway and the
   member host run this release: a member host of an earlier release never

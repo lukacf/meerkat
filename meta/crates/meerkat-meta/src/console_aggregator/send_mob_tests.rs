@@ -4420,6 +4420,24 @@ impl ADefaultRegistration {
     fn position_writes(&self) -> usize {
         position_writes_of(&self.counted) - self.positions_at_the_start
     }
+
+    /// Wait, for at most a minute, until the position the log holds for the
+    /// registration is `position`, and say whether it is.
+    async fn handed_over(&self, position: Option<&str>) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            let holds = self
+                .position
+                .read(&self.aggregator, &self.store)
+                .await
+                .as_deref()
+                == position;
+            if holds || tokio::time::Instant::now() >= deadline {
+                break holds;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// What a position row found.
@@ -4743,13 +4761,14 @@ async fn the_default_mobs_failed_recovery_hands_over_the_position_of_the_last_ev
 /// A recovery leaves no older position for its registration to hand over.
 /// The registration is behind when it lags (a burst is made while it writes
 /// its second event), and the log refuses the hand-over of that event's
-/// position before the recovery. The recovery runs all the same, from the
-/// position the log holds, and hands over the position of the last event it
-/// replayed. The position the registration could not hand over is older
-/// than that one and is dropped: after an event that leaves no position
-/// (its frame is refused) nothing is handed over, and the next event's
-/// position is the fourth the log is handed after the registration's
-/// replay: the first event's, the refused one, the recovery's and this one.
+/// position before the recovery reads. The recovery runs all the same, from
+/// the position the log holds. The positions of the events it replays take
+/// the place of the one the log refused, which is older than each of them,
+/// and the last one's is handed over when the replay ends. After an event
+/// that leaves no position (its frame is refused) nothing is handed over,
+/// and the next event's position is the fourth the log is handed after the
+/// registration's replay: the first event's, the refused one, the
+/// recovery's and this one.
 ///
 /// RED on the base by count: a position with every event.
 #[tokio::test]
@@ -4808,5 +4827,189 @@ async fn the_default_mobs_recovery_leaves_no_older_position_to_hand_over() {
         "one gap marker, and four positions: the first event's, the one the log refused \
          before the recovery, the recovery's and the last event's; none after the event that \
          left no position"
+    );
+}
+
+/// A position the log refused before a recovery that failed is not handed
+/// over after it. The registration is behind when it lags (a burst is made
+/// while it writes its second event), and the log refuses the hand-over of
+/// that event's position before the recovery reads. The recovery says the
+/// gap and writes what its store holds, up to an event whose frame the log
+/// refuses every time. The positions of the events it replayed took the
+/// place of the refused one, and the last one's is handed over. One event
+/// arrived while it replayed, so the receiver that lagged, which a failed
+/// recovery keeps, lags again at its next read. The second recovery reads
+/// the position the first one handed over, and the store still holds it:
+/// nothing was lost, and no second gap marker is written.
+///
+/// A registration that still kept the refused position would hand it over
+/// before the second recovery's read, over the newer one. The store no
+/// longer holds it, so the loss would be said a second time and the store's
+/// events written again.
+///
+/// The log is handed five positions after the registration's replay: the
+/// first event's, the one it refuses, the first recovery's, that one again
+/// from the second recovery (a replay starts at the event its position
+/// names, and this one ends at the refused event after it), and the newest
+/// event's when the registration has caught up. The base says the gap once
+/// too (a position whose write failed is dropped there with its event) and
+/// is RED by count: a position with every event.
+#[tokio::test]
+async fn the_default_mobs_failed_recovery_leaves_no_older_position_to_hand_over() {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(
+        &events,
+        "send-rows-position-failed-twice-default-mob",
+        LagWith {
+            a_burst_at_the_event: Some("event-1"),
+            // The marker's, the first event's, then the hand-over before
+            // the recovery.
+            fails_the_position_write: Some(3),
+            // In the middle of what the store holds after the burst.
+            never_written: Some("event-2100"),
+            // The last event the first recovery writes.
+            arrives_at_the_event: Some("event-2099"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    made_without_a_yield(&events, 0, 1).await;
+    let wrote_the_first = registered.wrote_the_newest(&events).await;
+    // The log makes the burst while it writes this event's frame.
+    made_without_a_yield(&events, 1, 1).await;
+    let wrote_the_newest = registered.wrote_the_newest(&events).await;
+    let gap_markers = registered.counted.at_a_lag.as_ref().map_or(0, |at| {
+        at.gap_writes.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let position_writes = registered.position_writes();
+    registered.runtime.shutdown().await;
+
+    assert!(
+        registered.replayed && wrote_the_first && wrote_the_newest,
+        "the registration's replay is over, it wrote the first event, and after the lag it \
+         wrote the newest event its store holds, the one that arrived while its first recovery \
+         replayed"
+    );
+    assert_eq!(
+        (gap_markers, position_writes),
+        (1, 5),
+        "one gap marker, and five positions: the first event's, the one the log refused \
+         before the first recovery, that recovery's, the same one from the second recovery \
+         and the newest event's"
+    );
+}
+
+/// A position the log refuses fails no recovery. The registration has
+/// caught up when it lags. Its recovery says the gap and writes the 4096
+/// events its store holds, and the log refuses the position of the last
+/// one. One event arrives while the recovery replays. Every frame is
+/// written, so the registration goes on from its channel's newest event,
+/// taken before the recovery read the store: it holds the event that
+/// arrived, and the registration writes it and hands over its position.
+/// The lost stretch is said once.
+///
+/// A recovery that answered the refusal as a failure of its own would keep
+/// the receiver that lagged. That receiver lags again at the event that
+/// arrived, and the log still holds the position from before the lag: a
+/// second gap marker, and the store's events a second time, for nothing
+/// lost.
+///
+/// RED on the base, with two gap markers: the third position the log is
+/// handed there is the one of the first event the recovery replays, and a
+/// position the log refuses ends a replay.
+#[tokio::test]
+async fn the_default_mobs_recovery_is_not_failed_by_a_position_the_log_refuses() {
+    let found = after_a_lag(
+        EventOf::TheDefaultMob,
+        "send-rows-position-refused-at-the-end-default-mob",
+        LagWith {
+            // The marker's, the position of the event made before the lag,
+            // then the recovery's when its replay ends.
+            fails_the_position_write: Some(3),
+            // The first event the recovery replays.
+            arrives_at_the_event: Some("event-65"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    assert!(
+        went_on_after_the_lag(&found),
+        "the registration's replay is over, it has a position, and after the lag it wrote the \
+         newest event its store holds, the one that arrived while its recovery replayed, and \
+         one made later"
+    );
+    assert_eq!(
+        (found.gap_markers, found.position_writes),
+        (1, 4),
+        "one gap marker, and four positions: the event's that was made before the lag, the \
+         one the log refused when the replay ended, the arrived event's and the later event's"
+    );
+}
+
+/// A position a recovery could not hand over stays with its registration
+/// and is handed over the next time. The registration has caught up when it
+/// lags. Its recovery says the gap and writes the 4096 events its store
+/// holds, and the log refuses the position of the last one. The next event
+/// leaves no position (the log refuses its frame), and the registration,
+/// which has caught up, hands over the one it still keeps: the log then
+/// holds the position of the last event the recovery replayed.
+///
+/// The log is handed the frame of the event made before the lag, the 4096
+/// the store kept and the refused one, each once, and three positions after
+/// the registration's replay: the first event's, the one it refuses and
+/// that one again. A recovery that answered the refusal as a failure of its
+/// own would keep the receiver that lagged and hand the log the 4096 events
+/// a second time.
+///
+/// RED on the base by count: a position with every event.
+#[tokio::test]
+async fn the_default_mobs_position_a_recovery_could_not_hand_over_is_handed_over_again() {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(
+        &events,
+        "send-rows-position-kept-by-recovery-default-mob",
+        LagWith {
+            // The marker's, the first event's, then the recovery's when its
+            // replay ends.
+            fails_the_position_write: Some(3),
+            // The event made after the recovery.
+            never_written: Some("event-4161"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    made_without_a_yield(&events, 0, 1).await;
+    let wrote_the_first = registered.wrote_the_newest(&events).await;
+    made_without_a_yield(&events, 1, BURST).await;
+    let refused = reached_within_a_minute(|| registered.position_writes() == 2).await;
+    let last_replayed = events.latest_event_id().await;
+    // An event whose frame the log refuses: it leaves no position.
+    made_without_a_yield(&events, 1 + BURST, 1).await;
+    let handed_over_again = registered.handed_over(last_replayed.as_deref()).await;
+    let (gap_markers, event_frames) = registered.counted.at_a_lag.as_ref().map_or((0, 0), |at| {
+        (
+            at.gap_writes.load(std::sync::atomic::Ordering::SeqCst),
+            at.event_frames.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
+    let position_writes = registered.position_writes();
+    registered.runtime.shutdown().await;
+
+    assert!(
+        registered.replayed && wrote_the_first && refused,
+        "the registration's replay is over, it wrote the first event, and the log was handed \
+         the position of the last event the recovery replayed and refused it"
+    );
+    assert!(
+        last_replayed.is_some() && handed_over_again,
+        "the log holds the position of the last event the recovery replayed: the registration \
+         kept it and handed it over when it had caught up again"
+    );
+    assert_eq!(
+        (gap_markers, event_frames, position_writes),
+        (1, 1 + 4096 + 1, 3),
+        "one gap marker; the frames of the event made before the lag, of the 4096 the store \
+         kept and of the refused one, each handed to the log once; and three positions: the \
+         first event's, the one the log refused and that one again"
     );
 }

@@ -589,10 +589,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `unverified` with the backend
     `not opened for tool bundles: candidate launch`, and a
     `candidate launch census` warning says the same.
-  - A mob create that the extension checks is refused under such a
-    candidate, because the check asks the document store whether a document
-    names the id. Until now the candidate admitted the create, made the
-    child mob's store and recorded the child's holder.
+  - A mob create is refused under such a candidate before the extension's
+    check is asked, as every create under a candidate launch is (the next
+    entry). Until now the candidate admitted the create, made the child
+    mob's store and recorded the child's holder.
   - The authoritative launch is unchanged: it opens the store, makes it
     where there is none, and records the holders a candidate left
     unrecorded.
@@ -606,6 +606,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- A candidate launch creates no mob and spawns no member below the RPC
+  surface either. Over RPC a candidate already refused the methods that do
+  (`meta/mobs/create`, `meta/spawn_member`, `meta/rediscover` and the others
+  of their families), so this concerns a host that builds the runtime in Rust
+  and what runs under it.
+  - Creates. Its agent mob tools refuse every create, whoever asks (a host
+    that calls them itself, a member's `mob_create`, the implicit mob of a
+    delegation, the mob of a temporary council), before anything of the mob
+    exists, with the mob tools' create refusal (`mob_create_refused`) and a
+    reason that names the candidate launch. Until now such a create was
+    admitted: the candidate made the child mob's store and its records in
+    the state directory it is meant to leave as it found it. Where the host
+    keeps something under the id that a create must release first (a
+    schedule that names an earlier mob of the id), the create was refused
+    before too, in the words of the failed release; the candidate's own
+    refusal now comes before the release is asked.
+  - Spawns. `UnifiedRuntime::spawn`, `spawn_many` for a list that names a
+    member, and `rediscover` on a launch with a discovery are refused before
+    anything of the member exists and before the mob is reset. The refusal
+    names the candidate launch, and the new
+    `MobRuntimeError::is_candidate_launch_refusal` recognizes it. Until now
+    these were admitted where the stored mob was running (the store of a
+    process that was killed, a copy of a live state directory): the member
+    was journalled, its session was made, a turn the host asked of it ran,
+    and a rediscover reset the stored mob and spawned again. Over a mob that
+    a shutdown stopped, the mob itself refused the spawn by its phase.
+  - Reconcile. `UnifiedRuntime::reconcile` is refused before its member
+    step, with the same refusal inside `UnifiedRuntimeReconcileError::Mob`;
+    `reconcile_edges` stays the dry run it was. Until now a candidate over a
+    stored mob that was running spawned the members its list added and
+    retired the stored ones the list left out; over a mob that a shutdown
+    stopped it answered a report with nothing done.
+  - Forks. `UnifiedRuntime::fork_member` and
+    `fork_member_with_identity_runtime` are refused before the fork's
+    durable child session exists, with the same refusal inside
+    `ForkMemberError::Mob`, which the new
+    `ForkMemberError::is_candidate_launch_refusal` recognizes. Until now a
+    candidate over a stored mob that was running seated the child; over a
+    mob that a shutdown stopped the fork failed at the seat and left the
+    child session it had committed first.
+  - Start. A candidate launch no longer asks its `Discovery` at its start; a
+    `candidate launch census` warning says that the discovery is left to the
+    authoritative launch. Until now the start asked it and spawned what it
+    named, and over a mob that a shutdown stopped the launch failed to start,
+    because the stopped mob refused that spawn.
+  - Not reached: a Rust host's own calls on Core's handle of the mob
+    (`UnifiedRuntime::mob_handle`, `MobRuntime::handle`), which the mob
+    answers alone. By runs under a candidate: where the stored mob is
+    running, the handle admits a spawn, a respawn, a retire, a reconcile
+    (which spawns what its list adds and retires what it leaves out) and a
+    fork (which seats the child); where a shutdown stopped the mob, its
+    phase refuses a spawn and a respawn but not a retire, a reconcile
+    answers a report with nothing done, and a fork fails at the seat and
+    leaves the child session it committed first. The handle's other calls
+    are answered by the mob alone as well and were not run. A member spawned
+    that way has its agent mob tools. Also not reached:
+    `UnifiedRuntime::spawn_member`, which starts a configured module's
+    process; and a temporary council a host starts itself, which is refused
+    where it creates its mob and leaves its own record in the council store.
 - `meta/compact_member` no longer leaves its temporary threshold on a
   member without saying so. The call's first rebuild seats the member with
   the temporary threshold. Through 0.9.22 a call that failed after that
@@ -757,6 +816,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+- Rust hosts that launch a candidate (a mob spec with
+  `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
+  members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,
+  `reconcile` and `fork_member` now answer the candidate launch's refusal
+  (`MobRuntimeError::is_candidate_launch_refusal`, for a reconcile inside
+  `UnifiedRuntimeReconcileError::Mob`; for a fork
+  `ForkMemberError::is_candidate_launch_refusal`), a create through the agent
+  mob tools answers `mob_create_refused`, and the launch no longer asks its
+  `Discovery` at its start. Members and mobs are made by the launch that
+  speaks for the composition.
 
 - Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
   gateway, or go back to one. A 0.9.22 gateway does not read the member:

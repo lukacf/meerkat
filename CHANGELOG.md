@@ -107,6 +107,20 @@ them.
   in the Python SDK and `signInRequired(error)` in the TypeScript and Web
   SDKs.
 
+- **Rust callers that write `MobSpawnParams` or `MobSpawnSpecParams` in
+  full:** the request types of `mob/spawn` and of a `mob/spawn_many` spec
+  gain the public member `kickoff_notices`, an `Option`, in both crates
+  that publish them: `meerkat_contracts::MobSpawnParams` and
+  `meerkat_contracts::MobSpawnSpecParams` (`Option<WireMobKickoffNotices>`),
+  and `meerkat_rpc::handlers::mob::MobSpawnParams` and
+  `meerkat_rpc::handlers::mob::MobSpawnSpecParams`
+  (`Option<meerkat_mob::KickoffNotices>`). None of the four has a default
+  and none is `#[non_exhaustive]`, so a struct literal that names every
+  member needs `kickoff_notices: None`, which states nothing. Code that
+  builds them from JSON or only reads members is unaffected. On the wire
+  the member is optional and left out when it is not stated: a request
+  without it is the request a server always took. See Added. (#3508)
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -391,6 +405,57 @@ them.
     result of `session/create` and `turn/start`; with nothing left out its
     JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
     for the build's warning log line.
+
+- **A host can spawn a mob member whose kickoff tells no peer.** Every phase
+  of a member's kickoff is sent to its wired peers as a lifecycle notice,
+  and each notice costs the receiving peer a model turn. A host that starts
+  a member for a task often needs none of them: its own spawn call told it
+  that the member started. A spawn now states `kickoff_notices`:
+  `wired_peers`, which is the default and what every earlier release did,
+  or `off`. With `off` none of the six kickoff notices
+  (`mob.kickoff_pending`, `mob.kickoff_starting`,
+  `mob.kickoff_callback_pending`, `mob.kickoff_started`,
+  `mob.kickoff_failed`, `mob.kickoff_cancelled`) is sent to the member's
+  wired peers, for a first message and for an autonomous member's fallback
+  prompt alike.
+  - Only the notices are withheld. The first message is recorded with the
+    membership and run once as before, a process that ends before it ran
+    runs it at the next start, and the member's own status holds the
+    kickoff's phase, now and after a restart (`kickoff.phase` in the
+    member's status and in the answer of a kickoff wait). A later message of
+    the member reaches its peers as before. MobMachine is unchanged: it
+    emits the same effects for the kickoff of a member spawned with the
+    option as for one spawned without it, and the choice is read where a
+    notice would be sent.
+  - The choice is the host's and is per spawn. Rust:
+    `SpawnMemberSpec::with_kickoff_notices(KickoffNotices::Off)`
+    (`meerkat_mob::KickoffNotices`, new). JSON-RPC: `"kickoff_notices":
+    "off"` on `mob/spawn` and on a spec of `mob/spawn_many` (wire type
+    `WireMobKickoffNotices`, new). MCP: `kickoff_notices` on
+    `meerkat_mob_spawn` and on a spec of `meerkat_mob_spawn_many`. Browser
+    runtime: `kickoff_notices` on a spawn spec. Python SDK:
+    `Mob.spawn(..., kickoff_notices="off")`,
+    `MeerkatClient.spawn_mob_member(..., kickoff_notices="off")`, and the
+    `kickoff_notices` key of a `spawn_many` spec. TypeScript SDK:
+    `kickoffNotices: "off"` on a spawn spec. Web SDK:
+    `kickoff_notices: 'off'` on a spawn spec.
+  - It is recorded with the member: on its spawn row in the mob's journal,
+    where the key is written only when the choice is not the default, and
+    in the roster. A respawn's successor and a rotation's next incarnation
+    keep it, whatever their own spec states; to change it, retire the member
+    and spawn it again. `MobHandle::member_kickoff_notices(identity)` reads
+    the recorded choice.
+  - No agent-facing tool takes it, and none lists it. `fork_off`, and the
+    operator spawn tools of a member placed on another host, refuse a call
+    that states it, as they refuse every argument they do not define; the
+    other spawn tools do not read it. A member an agent spawns is recorded
+    with the default.
+  - Limits. A member declared through `mob/ensure_member` has no such
+    member in its spec, and its kickoff notices are sent as before. The
+    recorded choice has no wire read.
+
+  See "Spawning a member whose kickoff tells no peer" in
+  `docs/guides/comms.mdx`. (#3508)
 
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
@@ -1483,6 +1548,16 @@ them.
   session) prints one read-only statement for the schedule store that lists
   the stored schedules the create spec rule of this release affects, and
   says what its columns mean.
+
+- Hosts that spawn members with `kickoff_notices` and later go back to
+  0.9.22. A 0.9.22 server refuses a spawn request that states
+  `kickoff_notices`: the member is unknown to its request types, which
+  refuse unknown members, so `mob/spawn` and `mob/spawn_many` answer
+  invalid params and the MCP tools refuse the call. A journal row with the
+  new key is read by 0.9.22 as an ordinary member row: the member is
+  restored as it was, the key is not read, and the notices of its kickoff
+  are sent again. Nothing has to be changed in a store before going back.
+  (#3508)
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

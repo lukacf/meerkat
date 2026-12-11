@@ -833,6 +833,7 @@ export type {
   WireMobDestroyIncompleteData,
   WireMobDestroyMemberRefusal,
   WireMobDestroyReport,
+  WireMobKickoffNotices,
   WireMobMemberStatus,
   WireMobProfile,
   WireMobRuntimeMode,

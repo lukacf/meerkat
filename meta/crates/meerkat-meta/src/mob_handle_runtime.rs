@@ -12454,6 +12454,39 @@ pub(crate) const CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB: &str = "a candidate launch
     rediscovers no mob: it certifies a composition without acting for it, and the authoritative \
     launch resets the mob and spawns what its discovery names";
 
+/// The reason a candidate launch refuses a whole-mob reconcile with.
+pub(crate) const CANDIDATE_LAUNCH_RECONCILES_NO_MOB: &str = "a candidate launch reconciles no \
+    mob: it certifies a composition without acting for it, and the authoritative launch spawns \
+    and retires the members of this installation";
+
+/// The reason a candidate launch refuses a member fork with.
+pub(crate) const CANDIDATE_LAUNCH_FORKS_NO_MEMBER: &str = "a candidate launch forks no member: \
+    it certifies a composition without acting for it, and the authoritative launch forks the \
+    members of this installation";
+
+/// The mob error a candidate launch's refusal carries: a session failure
+/// whose structured data names the kind `"candidate_launch"`, the carrier of
+/// a refused create with another kind.
+pub(crate) fn candidate_launch_refusal_error(reason: &str) -> MobError {
+    MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+        message: reason.to_string(),
+        data: serde_json::json!({ "kind": CANDIDATE_LAUNCH_REFUSED_KIND }),
+    })
+}
+
+/// Whether `error` is the mob error of a candidate launch's refusal
+/// ([`candidate_launch_refusal_error`]).
+pub(crate) fn is_candidate_launch_refusal_error(error: &MobError) -> bool {
+    matches!(
+        error,
+        MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+            data,
+            ..
+        }) if data.get("kind").and_then(serde_json::Value::as_str)
+            == Some(CANDIDATE_LAUNCH_REFUSED_KIND)
+    )
+}
+
 impl MobRuntimeError {
     /// A candidate launch's refusal of an act it leaves to the authoritative
     /// launch, in `reason`. The carrier is the one the mob tools use for a
@@ -12461,12 +12494,7 @@ impl MobRuntimeError {
     /// `kind` `"candidate_launch"`, so no error type gains a variant.
     /// [`Self::is_candidate_launch_refusal`] recognizes it.
     pub(crate) fn candidate_launch_refusal(reason: &str) -> Self {
-        Self::Mob(MobError::SessionError(
-            meerkat_core::service::SessionError::FailedWithData {
-                message: reason.to_string(),
-                data: serde_json::json!({ "kind": CANDIDATE_LAUNCH_REFUSED_KIND }),
-            },
-        ))
+        Self::Mob(candidate_launch_refusal_error(reason))
     }
 
     /// Whether this error is a candidate launch's refusal: the launch does
@@ -12475,13 +12503,7 @@ impl MobRuntimeError {
     /// structured data carries `kind` `"candidate_launch"`.
     #[must_use]
     pub fn is_candidate_launch_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::Mob(MobError::SessionError(
-                meerkat_core::service::SessionError::FailedWithData { data, .. }
-            )) if data.get("kind").and_then(serde_json::Value::as_str)
-                == Some(CANDIDATE_LAUNCH_REFUSED_KIND)
-        )
+        matches!(self, Self::Mob(error) if is_candidate_launch_refusal_error(error))
     }
 }
 

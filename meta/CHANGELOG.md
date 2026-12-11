@@ -341,15 +341,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     was journalled, its session was made, a turn the host asked of it ran,
     and a rediscover reset the stored mob and spawned again. Over a mob that
     a shutdown stopped, the mob itself refused the spawn by its phase.
+  - Reconcile. `UnifiedRuntime::reconcile` is refused before its member
+    step, with the same refusal inside `UnifiedRuntimeReconcileError::Mob`;
+    `reconcile_edges` stays the dry run it was. Until now a candidate over a
+    stored mob that was running spawned the members its list added and
+    retired the stored ones the list left out; over a mob that a shutdown
+    stopped it answered a report with nothing done.
+  - Forks. `UnifiedRuntime::fork_member` and
+    `fork_member_with_identity_runtime` are refused before the fork's
+    durable child session exists, with the same refusal inside
+    `ForkMemberError::Mob`, which the new
+    `ForkMemberError::is_candidate_launch_refusal` recognizes. Until now a
+    candidate over a stored mob that was running seated the child; over a
+    mob that a shutdown stopped the fork failed at the seat and left the
+    child session it had committed first.
   - Start. A candidate launch no longer asks its `Discovery` at its start; a
     `candidate launch census` warning says that the discovery is left to the
     authoritative launch. Until now the start asked it and spawned what it
     named, and over a mob that a shutdown stopped the launch failed to start,
     because the stopped mob refused that spawn.
-  - Not reached: a Rust host's own spawn through Core's handle of the mob
+  - Not reached: a Rust host's own calls on Core's handle of the mob
     (`UnifiedRuntime::mob_handle`, `MobRuntime::handle`), which the mob
-    answers alone and admits where the stored mob is running, with the agent
-    mob tools of a member spawned that way; `UnifiedRuntime::spawn_member`,
+    answers alone: it admits a spawn and a respawn where the stored mob is
+    running, and a retire also where a shutdown stopped it, and a member
+    spawned that way has its agent mob tools; `UnifiedRuntime::spawn_member`,
     which starts a configured module's process; and a temporary council a
     host starts itself, which is refused where it creates its mob and leaves
     its own record in the council store.
@@ -406,12 +421,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
 - Rust hosts that launch a candidate (a mob spec with
-  `CompositionAuthority::NonAuthoritative`) and spawned members on it.
-  `UnifiedRuntime::spawn`, `spawn_many` and `rediscover` now answer the
-  candidate launch's refusal (`MobRuntimeError::is_candidate_launch_refusal`),
-  a create through the agent mob tools answers `mob_create_refused`, and the
-  launch no longer asks its `Discovery` at its start. Members and mobs are
-  made by the launch that speaks for the composition.
+  `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
+  members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,
+  `reconcile` and `fork_member` now answer the candidate launch's refusal
+  (`MobRuntimeError::is_candidate_launch_refusal`, for a reconcile inside
+  `UnifiedRuntimeReconcileError::Mob`; for a fork
+  `ForkMemberError::is_candidate_launch_refusal`), a create through the agent
+  mob tools answers `mob_create_refused`, and the launch no longer asks its
+  `Discovery` at its start. Members and mobs are made by the launch that
+  speaks for the composition.
 
 ## [0.9.22] - 2026-12-10
 

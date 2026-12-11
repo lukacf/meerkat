@@ -2,9 +2,9 @@
 //!
 //! A launch that does not speak for the composition of its mob storage
 //! certifies that composition without acting for it. A mob create, a member
-//! spawn and a rediscover are acting, whoever asks: a candidate launch
-//! refuses them before anything of the mob or the member exists, and does
-//! not ask its discovery at its own start.
+//! spawn, a rediscover, a whole-mob reconcile and a member fork are acting,
+//! whoever asks: a candidate launch refuses them before anything of the mob
+//! or the member exists, and does not ask its discovery at its own start.
 //!
 //! These rows run with no tool bundle registered, so nothing but the launch's
 //! own authority decides. `extension_state.rs` runs the same creates with a
@@ -18,9 +18,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use meerkat_core::types::{ContentInput, HandlingMode};
+use meerkat_meta::fork::ForkMemberError;
 use meerkat_meta::mob_composition_manifest::CompositionAuthority;
 use meerkat_meta::{
     AgentDiscoverySpec, Discovery, MobBootstrapOptions, MobBootstrapSpec, UnifiedRuntime,
+    UnifiedRuntimeReconcileError,
 };
 use meerkat_mob::{AgentIdentity, MobDefinition, MobError, MobId, SpawnMemberSpec};
 use meerkat_mob_mcp::MobMcpState;
@@ -241,6 +243,16 @@ struct Directory {
 
 impl Directory {
     async fn left(left: Left) -> Self {
+        Self::written(left, None).await
+    }
+
+    /// As [`Self::left`], by a launch that had spawned the member
+    /// [`STORED`] and run one turn of it before the directory was left.
+    async fn left_with_a_member(left: Left) -> Self {
+        Self::written(left, Some(STORED)).await
+    }
+
+    async fn written(left: Left, member: Option<&str>) -> Self {
         let mob_of = tempfile::tempdir().unwrap();
         let first = launch(
             mob_of.path(),
@@ -250,6 +262,13 @@ impl Directory {
         )
         .await
         .unwrap();
+        if let Some(member) = member {
+            first.spawn(worker(member)).await.unwrap();
+            assert_eq!(
+                first_turn_runs(&first, member).await,
+                "its first turn ran to its end"
+            );
+        }
         let copy = match left {
             Left::Stopped => None,
             Left::Running => {
@@ -533,6 +552,292 @@ async fn an_authoritative_launch_spawns_the_member() {
     assert!(
         !changes.is_empty(),
         "the comparison sees what the spawn and the turn wrote"
+    );
+}
+
+/// The member the directories of the reconcile and fork rows store.
+const STORED: &str = "stored";
+
+/// The members the mob of `runtime` lists, retiring ones included.
+async fn roster(runtime: &UnifiedRuntime) -> Vec<String> {
+    let mut members = runtime
+        .mob_handle()
+        .list_members_including_retiring()
+        .await
+        .into_iter()
+        .map(|member| member.agent_identity.as_str().to_string())
+        .collect::<Vec<_>>();
+    members.sort();
+    members
+}
+
+/// Whether `member` leaves the roster of `runtime` within a bound.
+async fn leaves_the_roster(runtime: &UnifiedRuntime, member: &str) -> bool {
+    for _ in 0..300 {
+        if !roster(runtime).await.iter().any(|listed| listed == member) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A candidate launch over a directory left as `left`, whose mob stores a
+/// member, refuses a host's whole-mob reconcile in the candidate launch's
+/// words before the member step: toward a list that names a new member,
+/// which a reconcile spawns, and toward an empty list, which retires the
+/// stored member. The roster is the one the launch found, and the directory
+/// holds what it held.
+async fn a_candidate_refuses_a_reconcile(left: Left) {
+    let directory = Directory::left_with_a_member(left).await;
+
+    let candidate = directory
+        .launch(CompositionAuthority::NonAuthoritative, Discovers::Nothing)
+        .await
+        .unwrap();
+    assert!(!candidate.speaks_for_composition());
+    let found = roster(&candidate).await;
+    let toward_a_new_member = candidate
+        .reconcile(vec![worker(STORED), worker("candidate-reconciled")])
+        .await
+        .map(|report| format!("{:?}", report.mob));
+    let toward_no_member = candidate
+        .reconcile(Vec::new())
+        .await
+        .map(|report| format!("{:?}", report.mob));
+    let left_with = roster(&candidate).await;
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+    let changes = directory.changes();
+
+    for (reconcile, outcome) in [
+        ("a reconcile toward a new member", toward_a_new_member),
+        ("a reconcile toward no member", toward_no_member),
+    ] {
+        let refused = match outcome {
+            Ok(reconciled) => panic!(
+                "{left:?}, {reconcile}: a candidate launch reconciled its mob: {reconciled}; the \
+                 roster was {found:?} and is {left_with:?}; {} entries of the state directory \
+                 differ, the first: {:#?}",
+                changes.len(),
+                changes.iter().take(8).collect::<Vec<_>>()
+            ),
+            Err(refused) => refused,
+        };
+        assert!(
+            matches!(
+                &refused,
+                UnifiedRuntimeReconcileError::Mob(refusal) if refusal.is_candidate_launch_refusal()
+            ),
+            "{left:?}, {reconcile}: {refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("a candidate launch reconciles no mob"),
+            "{left:?}, {reconcile}: {refused}"
+        );
+    }
+    assert_eq!(
+        found,
+        [STORED],
+        "{left:?}: the launch lists its stored member"
+    );
+    assert_eq!(
+        found, left_with,
+        "{left:?}: the roster of a candidate launch's mob changed"
+    );
+    assert!(
+        changes.is_empty(),
+        "{left:?}: a candidate launch changed the state directory: {changes:#?}"
+    );
+}
+
+/// A candidate launch reconciles no mob that was left running: the store of
+/// a process that was killed, or a copy of a live state directory. Such a
+/// mob would spawn the member a list adds and retire the stored one a list
+/// leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_refuses_a_reconcile_in_a_mob_left_running() {
+    a_candidate_refuses_a_reconcile(Left::Running).await;
+}
+
+/// A candidate launch reconciles no mob that a shutdown stopped, and says
+/// so itself: the refusal is the candidate launch's, before the mob is
+/// asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_refuses_a_reconcile_in_a_mob_left_stopped() {
+    a_candidate_refuses_a_reconcile(Left::Stopped).await;
+}
+
+/// The control of the reconcile rows: over a directory left by a shutdown, a
+/// launch that speaks for the composition reconciles its mob toward each
+/// list. It spawns the member the first list adds, which takes a turn, and
+/// retires the stored member the second list leaves out; the directory
+/// comparison sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authoritative_launch_reconciles_its_mob() {
+    let directory = Directory::left_with_a_member(Left::Stopped).await;
+
+    let authoritative = directory
+        .launch(CompositionAuthority::Authoritative, Discovers::Nothing)
+        .await
+        .unwrap();
+    let toward_a_new_member = authoritative
+        .reconcile(vec![worker(STORED), worker("candidate-reconciled")])
+        .await
+        .map(|report| format!("{:?}", report.mob));
+    let with_the_new_member = roster(&authoritative).await;
+    let then = match &toward_a_new_member {
+        Ok(_) => first_turn_runs(&authoritative, "candidate-reconciled").await,
+        Err(_) => String::new(),
+    };
+    let toward_the_new_member_alone = authoritative
+        .reconcile(vec![worker("candidate-reconciled")])
+        .await
+        .map(|report| format!("{:?}", report.mob));
+    let retired = leaves_the_roster(&authoritative, STORED).await;
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+    let changes = directory.changes();
+
+    if let Err(refused) = toward_a_new_member {
+        panic!("an authoritative launch refused the reconcile: {refused}");
+    }
+    assert_eq!(with_the_new_member, ["candidate-reconciled", STORED]);
+    assert_eq!(then, "its first turn ran to its end");
+    if let Err(refused) = toward_the_new_member_alone {
+        panic!("an authoritative launch refused the second reconcile: {refused}");
+    }
+    assert!(retired, "the second reconcile retires the stored member");
+    assert!(
+        !changes.is_empty(),
+        "the comparison sees what the reconciles and the turn wrote"
+    );
+}
+
+/// A candidate launch over a directory left as `left`, whose mob stores a
+/// member with one turn in its transcript, refuses a host's fork of that
+/// member in the candidate launch's words before the durable child session,
+/// which a fork commits ahead of the child's seat, exists: the roster is
+/// the one the launch found, and the directory holds what it held.
+async fn a_candidate_refuses_a_member_fork(left: Left) {
+    let directory = Directory::left_with_a_member(left).await;
+
+    let candidate = directory
+        .launch(CompositionAuthority::NonAuthoritative, Discovers::Nothing)
+        .await
+        .unwrap();
+    assert!(!candidate.speaks_for_composition());
+    let found = roster(&candidate).await;
+    let forked = candidate
+        .fork_member(STORED, worker("candidate-forked"), None)
+        .await
+        .map(|outcome| format!("the member {:?}", outcome.member_alias));
+    let left_with = roster(&candidate).await;
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+    let changes = directory.changes();
+
+    let refused = match forked {
+        Ok(forked) => panic!(
+            "{left:?}: a candidate launch forked {forked}; the roster was {found:?} and is \
+             {left_with:?}; {} entries of the state directory differ, the first: {:#?}",
+            changes.len(),
+            changes.iter().take(8).collect::<Vec<_>>()
+        ),
+        Err(refused) => refused,
+    };
+    // The refusal as a host that matches on the error meets it: a session
+    // failure whose structured data names the kind.
+    assert!(
+        matches!(
+            &refused,
+            ForkMemberError::Mob(MobError::SessionError(
+                meerkat_core::service::SessionError::FailedWithData { data, .. }
+            )) if data.get("kind").and_then(serde_json::Value::as_str) == Some("candidate_launch")
+        ),
+        "{left:?}: {refused:?}; {} entries of the state directory differ, the first: {:#?}",
+        changes.len(),
+        changes.iter().take(8).collect::<Vec<_>>()
+    );
+    assert!(
+        refused.is_candidate_launch_refusal(),
+        "{left:?}: {refused:?}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("a candidate launch forks no member"),
+        "{left:?}: {refused}"
+    );
+    assert!(
+        !refused.committed_fork_is_recoverable(),
+        "{left:?}: the refusal leaves no committed fork session to resume"
+    );
+    assert_eq!(
+        found,
+        [STORED],
+        "{left:?}: the launch lists its stored member"
+    );
+    assert_eq!(
+        found, left_with,
+        "{left:?}: the roster of a candidate launch's mob changed"
+    );
+    assert!(
+        changes.is_empty(),
+        "{left:?}: a candidate launch changed the state directory: {changes:#?}"
+    );
+}
+
+/// A candidate launch forks no member of a mob that was left running: the
+/// store of a process that was killed, or a copy of a live state directory.
+/// Such a mob would seat the child.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_refuses_a_member_fork_in_a_mob_left_running() {
+    a_candidate_refuses_a_member_fork(Left::Running).await;
+}
+
+/// A candidate launch forks no member of a mob that a shutdown stopped, and
+/// says so before the fork's durable child session exists: a stopped mob
+/// seats no child, and the session a fork commits first would stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_refuses_a_member_fork_in_a_mob_left_stopped() {
+    a_candidate_refuses_a_member_fork(Left::Stopped).await;
+}
+
+/// The control of the fork rows: over a directory left by a shutdown, a
+/// launch that speaks for the composition forks the stored member, the
+/// child takes a turn, and the directory comparison sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authoritative_launch_forks_the_member() {
+    let directory = Directory::left_with_a_member(Left::Stopped).await;
+
+    let authoritative = directory
+        .launch(CompositionAuthority::Authoritative, Discovers::Nothing)
+        .await
+        .unwrap();
+    let forked = authoritative
+        .fork_member(STORED, worker("candidate-forked"), None)
+        .await
+        .map(|outcome| outcome.member_alias);
+    let with_the_child = roster(&authoritative).await;
+    let then = match &forked {
+        Ok(_) => first_turn_runs(&authoritative, "candidate-forked").await,
+        Err(_) => String::new(),
+    };
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+    let changes = directory.changes();
+
+    if let Err(refused) = forked {
+        panic!("an authoritative launch refused the fork: {refused}");
+    }
+    assert_eq!(with_the_child, ["candidate-forked", STORED]);
+    assert_eq!(then, "its first turn ran to its end");
+    assert!(
+        !changes.is_empty(),
+        "the comparison sees what the fork and the turn wrote"
     );
 }
 

@@ -561,20 +561,29 @@ member exists and before the mob is reset, with a refusal that
 `MobRuntimeError::is_candidate_launch_refusal` recognizes and a reason that
 names the candidate launch; and a candidate launch does not ask its
 `Discovery` at its start (a `candidate launch census` WARN says that the
-discovery is left to the authoritative launch). This matters where the stored
-mob is running, as in the store of a process that was killed or in a copy of
-a live state directory: there the mob itself admits a spawn. Over a mob that
-a shutdown stopped, the mob refuses a spawn by its phase.
+discovery is left to the authoritative launch). `UnifiedRuntime::reconcile`
+is refused before its member step, which spawns the members its list adds
+and retires the stored ones the list leaves out (the refusal is inside
+`UnifiedRuntimeReconcileError::Mob`; `reconcile_edges` stays a dry run), and
+`UnifiedRuntime::fork_member` is refused before the fork's durable child
+session exists (the refusal is inside `ForkMemberError::Mob`, and
+`ForkMemberError::is_candidate_launch_refusal` recognizes it). This matters
+where the stored mob is running, as in the store of a process that was killed
+or in a copy of a live state directory: there the mob itself admits a spawn
+and a fork. Over a mob that a shutdown stopped, the mob refuses a spawn by
+its phase, and a fork would leave the child session it commits before the
+seat.
 
-Three calls of a Rust host stay outside these refusals. A spawn through
+Three things a Rust host can reach stay outside these refusals. The calls on
 Core's own handle of the mob (`UnifiedRuntime::mob_handle`,
-`MobRuntime::handle`) is answered by the mob alone, which admits it where the
-stored mob is running; a member spawned that way takes turns, and its agent
-mob tools are the only ones that run under a candidate, because the run
-starts of every stored session stay held. `UnifiedRuntime::spawn_member`
-starts a configured module's process as on any launch. And a temporary
-council that a host starts itself is refused where it creates its mob, after
-its own record was written to the council store.
+`MobRuntime::handle`) are answered by the mob alone: it admits a spawn and a
+respawn where the stored mob is running, and a retire also where a shutdown
+stopped it. A member spawned that way takes turns, and its agent mob tools
+are the only ones that run under a candidate, because the run starts of every
+stored session stay held. `UnifiedRuntime::spawn_member` starts a configured
+module's process as on any launch. And a temporary council that a host starts
+itself is refused where it creates its mob, after its own record was written
+to the council store.
 
 A candidate changes no stored member: its roster pass retires and respawns
 none (a member its roster no longer lists, or lists under another profile,

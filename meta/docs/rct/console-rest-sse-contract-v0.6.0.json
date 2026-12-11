@@ -411,7 +411,7 @@
     "cross_origin": {
       "option": "console_allowed_origins",
       "option_value": "A list of at most 32 origins in the form of #/listed_gateways/list/members/base_url. Absent, null or empty lists no origin. A value outside the form fails the start.",
-      "routes": "Every route of #/surfaces. The live WebSocket route is not one of them and answers as before.",
+      "routes": "Every route of #/surfaces: the ten of #/surfaces/rest (the blob route among them), the two RPC endpoints and the three streams of #/surfaces/sse. The live WebSocket route is not one of them and answers as before.",
       "request_classes": {
         "no_origin": "The request carries no Origin header: answered as before.",
         "own_origin": "The Origin's host and port are those of the request's Host header: answered as before.",

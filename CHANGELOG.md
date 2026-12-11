@@ -868,6 +868,16 @@ them.
   no longer leaves its committed document among the 64 the service keeps.
   SQLite and JSONL realms were not affected: their runtime store answers the
   comparison itself.
+  A schedule host probes a session target with such a read. Where the read
+  waited, the probe answered after the turn that the session was ready, and
+  an occurrence under `skip_if_running` that fell due during the turn was
+  delivered behind it; the probe now answers during the turn that the
+  session is busy and the occurrence is skipped, as it already was wherever
+  the read did not wait (the read's answer is held by rows; that the probe
+  decides by it is read from the source, not run). A session whose document
+  another writer committed during its turn is the exception: its read
+  answers that committed document, which says not active, during the turn
+  as it did after it.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

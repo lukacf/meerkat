@@ -40339,6 +40339,10 @@ mod tests {
         read.map(|view| {
             let view = view.expect("the read answers");
             assert_eq!(view.state.session_id, id);
+            assert!(
+                view.state.is_active,
+                "{store:?}: a session read while its turn runs is read as active"
+            );
             view
         })
     }
@@ -40560,6 +40564,10 @@ mod tests {
             view.state.message_count,
             moved.messages().len(),
             "the read answers the document the other writer committed"
+        );
+        assert!(
+            !view.state.is_active,
+            "the committed document's view says not active, during the turn as after it"
         );
         assert_eq!(
             service
@@ -40936,6 +40944,10 @@ mod tests {
         read.map(|view| {
             let view = view.expect("the read answers");
             assert_eq!(view.state.session_id, id);
+            assert!(
+                view.state.is_active,
+                "{store:?}: a session read in its first turn is read as active"
+            );
             view
         })
     }

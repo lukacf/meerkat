@@ -2404,6 +2404,15 @@ unless the launch declares a retention with `console_log`, one of the
 number of milliseconds, at least one hour. The option is the launch's own and
 is stored nowhere: a launch that does not carry it removes nothing.
 
+A launch without `persistent_state` has no such file. The gateway then keeps
+the console log in its own memory: every turn adds frames to it, and they
+stay until the process stops. A retention applies to that log as well. The
+log is empty when the gateway starts, so the first run finds nothing to
+remove, and a removable frame goes at the first hourly run after one
+retention since it was stored. The retention is
+`runtime_options.console_log.retention_ms` for `rpc_gateway` and both SDKs,
+and `console_log.retention_ms` among the init params of `meta_gateway`.
+
 **What is removed, and when.** A run removes from the old end of the log. It
 walks the frames in the order they were stored, steps over the frames
 retention keeps, removes each other frame that is older than the retention,

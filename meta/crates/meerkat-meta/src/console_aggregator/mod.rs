@@ -1064,8 +1064,7 @@ async fn record_of_session_member(
 /// session there, so its row names none, and MobMachine alone holds the
 /// session it bound the member to (`bound_session`), the session the
 /// member's events name (the guard of an identity control call reads the
-/// same two facts for the same reason: `live_member_session_id` in
-/// `identity_control_target.rs`).
+/// same two facts for the same reason, in `identity_control_target.rs`).
 ///
 /// The row is asked first, and alone where it names a session: a release
 /// during a retirement empties MobMachine's binding and leaves the row's,

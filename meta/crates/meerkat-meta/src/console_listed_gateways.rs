@@ -1154,6 +1154,51 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
+    /// An answer names the origin that asked, whichever of the origins the
+    /// launch lists it is: the preflight's answer, a route's answer while
+    /// access control is on and the refusal while it is off each carry that
+    /// one origin and no other the launch lists.
+    #[tokio::test]
+    async fn an_answer_names_the_listed_origin_that_asked() {
+        const LISTED_ORIGINS: [&str; 3] =
+            [LISTED, "https://west.example.com", "http://127.0.0.1:9100"];
+        let allowed = ConsoleAllowedOrigins::parse(LISTED_ORIGINS).expect("three listed origins");
+        let enforcing = enforcing();
+        for (access, refused) in [(Some(&enforcing), false), (None, true)] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let door = answering_listed_origins(routes(&runs), &allowed, access);
+            for asking in LISTED_ORIGINS {
+                for preflight in [true, false] {
+                    let (status, headers, _) =
+                        answer(&door, request("GET", "/read", Some(asking), preflight)).await;
+                    let expected = if preflight {
+                        StatusCode::NO_CONTENT
+                    } else if refused {
+                        StatusCode::FORBIDDEN
+                    } else {
+                        StatusCode::OK
+                    };
+                    assert_eq!(
+                        status, expected,
+                        "{asking}: preflight {preflight}, refused {refused}"
+                    );
+                    let named: Vec<&str> = headers
+                        .iter()
+                        .filter(|(name, _)| name == "access-control-allow-origin")
+                        .map(|(_, value)| value.as_str())
+                        .collect();
+                    assert_eq!(
+                        named,
+                        [asking],
+                        "preflight {preflight}, refused {refused}: {headers:?}"
+                    );
+                }
+            }
+            let routes_run = if refused { 0 } else { LISTED_ORIGINS.len() };
+            assert_eq!(runs.load(Ordering::SeqCst), routes_run, "refused {refused}");
+        }
+    }
+
     /// While access control is off (no controller, or a disabled one) a
     /// request from a listed origin is refused before its route runs: 403
     /// with the refusal's three members and the headers that let the page

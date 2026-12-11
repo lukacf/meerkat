@@ -1481,23 +1481,22 @@ them.
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
 
-- A stored session in a run is listed as active. Where sessions are
-  stored, the session list took `is_active` from the session's stored
-  runtime state, and no stored state says that a run is under way: a run
-  is a fact of the live session alone. So `session/list`, `GET /sessions`,
-  the MCP server's session list and the Rust `list` and `session_summary`
-  answered `is_active: false` for a session in the middle of a run, while
-  `session/read` of that session answered `true`. The list and the summary
-  now take the flag from the session's live actor, as the read does:
-  `true` while this process runs a turn of the session and `false`
-  otherwise, also for a session that another process runs. The flag costs
-  no read of the store and waits for no save, so a summary still answers
-  at once while the session's save is outstanding. In Rust,
-  `SessionRuntime::session_state` and `SessionRuntime::list_sessions` of
-  `meerkat-rpc` answer `SessionState::Running` for such a session, where
-  they answered `Idle`. `session/read` of a session in a run answers what
-  it answered, and so does the service's `read`. No wire, schema or SDK
-  type changes.
+- A stored session in a run is listed as active. Where sessions are stored,
+  the session list took `is_active` from the session's stored runtime state,
+  and no stored state says that a run is under way: a run is a fact of the
+  live session alone. So `session/list`, `GET /sessions`, the MCP server's
+  session list and the Rust `list` and `session_summary` answered `is_active:
+  false` for a session in the middle of a run, while `session/read` of that
+  session answered `true`. The list and the summary now take the flag from the
+  session's live actor, as a read does that the live session answers: `true`
+  while this process runs a turn of the session and `false` otherwise, also
+  for a session that another process runs. The flag costs no read of the store
+  and waits for no save, so a summary still answers at once while the
+  session's save is outstanding. In Rust, `SessionRuntime::session_state` and
+  `SessionRuntime::list_sessions` of `meerkat-rpc` answer
+  `SessionState::Running` for such a session, where they answered `Idle`.
+  `session/read` of a session in a run answers what it answered, and so does
+  the service's `read`. No wire, schema or SDK type changes.
 
 - A wait on a detached job no longer stays running after its job ended
   while the session had no runtime registration. A job's delivery tells the

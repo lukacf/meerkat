@@ -129,6 +129,7 @@ fn portable_spec(identity: &str) -> PortableMemberSpec {
             auth_binding: None,
             budget_limits: None,
             runtime_mode: WireMobRuntimeMode::TurnDriven,
+            work_orders: false,
             continuity_intent: WireSpawnContinuityIntent::Ephemeral,
         },
         required_env_keys: Vec::new(),
@@ -243,6 +244,7 @@ fn binding_promotion_witness(
         mcp: true,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     })?;
     machine.apply_signal(MobMachineSignal::RecoverCommittedPlacedSpawn {
@@ -263,6 +265,7 @@ fn binding_promotion_witness(
         external_addressable: expected.spec.profile.external_addressable,
         provision_operation_id: expected.provision_operation_id.to_string(),
         operation_owner_session_id: SessionId(expected.operation_owner_session_id.to_string()),
+        member_work_orders: false,
     })?;
     let transition = MobMachineMutator::apply(
         &mut machine,
@@ -297,7 +300,38 @@ fn attempt_witnesses(
     effective_model_override_present: bool,
     kickoff_intent: Option<MobPlacedKickoffIntent>,
 ) -> TestResult<AttemptWitnesses> {
-    let mut spec = portable_spec(identity);
+    attempt_witnesses_of(
+        portable_spec(identity),
+        host_id,
+        spawn_id,
+        member_session_id,
+        provision_operation_id,
+        operation_owner_session_id,
+        endpoint_key_byte,
+        endpoint_port,
+        effective_profile_override_present,
+        effective_model_override_present,
+        kickoff_intent,
+    )
+}
+
+/// The witnesses of one placed spawn attempt of the member `spec` names.
+#[allow(clippy::too_many_arguments)]
+fn attempt_witnesses_of(
+    mut spec: PortableMemberSpec,
+    host_id: RuntimePeerId,
+    spawn_id: PlacedSpawnId,
+    member_session_id: RuntimeSessionId,
+    provision_operation_id: OperationId,
+    operation_owner_session_id: RuntimeSessionId,
+    endpoint_key_byte: u8,
+    endpoint_port: u16,
+    effective_profile_override_present: bool,
+    effective_model_override_present: bool,
+    kickoff_intent: Option<MobPlacedKickoffIntent>,
+) -> TestResult<AttemptWitnesses> {
+    let identity = spec.agent_identity.clone();
+    let identity = identity.as_str();
     let runtime_mode = if kickoff_intent.is_some() {
         spec.profile.runtime_mode = WireMobRuntimeMode::AutonomousHost;
         spec.overlay.runtime_mode = WireMobRuntimeMode::AutonomousHost;
@@ -344,6 +378,7 @@ fn attempt_witnesses(
         mcp: true,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     })?;
     machine.apply_signal(MobMachineSignal::RecoverOwnerBridgeSession {
@@ -401,6 +436,7 @@ fn attempt_witnesses(
             effective_model_override_present,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         },
     )?;
     let pending_write =
@@ -850,6 +886,139 @@ async fn sqlite_store_obeys_canonical_placed_spawn_cas_contract() -> TestResult 
     let path = directory.path().join("carrier-contract.sqlite");
     let store = SqliteMobStores::open(&path)?.runtime_metadata_store();
     exercise_canonical_carrier_store(&store).await
+}
+
+/// A spec that gives its member the work order tools, with the operator
+/// authority every spec of this file carries or without it.
+fn spec_with_work_order_tools(identity: &str, operator_authority: bool) -> PortableMemberSpec {
+    let mut spec = portable_spec(identity);
+    spec.overlay.work_orders = true;
+    if !operator_authority {
+        spec.profile.tools.mob = false;
+        spec.overlay.mob_tool_authority_context = None;
+    }
+    spec
+}
+
+/// The work order grant and the operator authority are two projections of
+/// the committed carrier, each of its own member of the spec. A pending
+/// carrier gives no grant; a committed one gives it for exactly its
+/// generation; a carrier with operator authority and no work order tools
+/// gives no grant; and a carrier with the work order tools and no operator
+/// authority gives no operator authority.
+async fn exercise_work_order_grant_projection(store: &dyn MobRuntimeMetadataStore) -> TestResult {
+    const BOTH: &str = "worker-both";
+    const ORDERS_ONLY: &str = "worker-orders";
+    const OPERATOR_ONLY: &str = "worker-operator";
+    let mob_id = MobId::from(MOB_ID);
+    let host_id = RuntimePeerId::new();
+    let attempt = |spec: PortableMemberSpec, key_byte: u8, port: u16| {
+        attempt_witnesses_of(
+            spec,
+            host_id,
+            PlacedSpawnId::new(),
+            RuntimeSessionId::new(),
+            OperationId::new(),
+            RuntimeSessionId::new(),
+            key_byte,
+            port,
+            true,
+            true,
+            None,
+        )
+    };
+    let attempts = [
+        attempt(spec_with_work_order_tools(BOTH, true), 31, 4301)?,
+        attempt(spec_with_work_order_tools(ORDERS_ONLY, false), 32, 4302)?,
+        attempt(portable_spec(OPERATOR_ONLY), 33, 4303)?,
+    ];
+
+    for attempt in &attempts {
+        let identity = attempt.pending.agent_identity.as_str();
+        assert_eq!(
+            store
+                .begin_placed_spawn_if_absent(&mob_id, &attempt.pending, &attempt.pending_write)
+                .await?,
+            BeginPlacedSpawnResult::Inserted
+        );
+        assert_eq!(
+            store
+                .load_committed_placed_member_work_order_grant(&mob_id, identity, GENERATION)
+                .await?,
+            None,
+            "a pending carrier grants no work order tools ({identity})"
+        );
+    }
+    for attempt in &attempts {
+        assert_eq!(
+            store
+                .compare_and_commit_placed_spawn(
+                    &mob_id,
+                    &attempt.pending,
+                    &attempt.committed,
+                    &attempt.commit_write,
+                )
+                .await?,
+            CommitPlacedSpawnResult::Committed
+        );
+    }
+
+    for identity in [BOTH, ORDERS_ONLY] {
+        let grant = store
+            .load_committed_placed_member_work_order_grant(&mob_id, identity, GENERATION)
+            .await?
+            .ok_or_else(|| io::Error::other(format!("{identity}: no work order grant")))?;
+        assert_eq!(grant.agent_identity, identity);
+        assert_eq!(grant.generation, GENERATION);
+        assert_eq!(
+            store
+                .load_committed_placed_member_work_order_grant(&mob_id, identity, GENERATION + 1)
+                .await?,
+            None,
+            "the work order grant is generation-exact ({identity})"
+        );
+    }
+    assert_eq!(
+        store
+            .load_committed_placed_member_work_order_grant(&mob_id, OPERATOR_ONLY, GENERATION)
+            .await?,
+        None,
+        "operator authority is no work order grant"
+    );
+    assert_eq!(
+        store
+            .load_committed_placed_member_operator_authority(&mob_id, OPERATOR_ONLY, GENERATION)
+            .await?,
+        Some(expected_operator_authority(OPERATOR_ONLY))
+    );
+    assert_eq!(
+        store
+            .load_committed_placed_member_operator_authority(&mob_id, BOTH, GENERATION)
+            .await?,
+        Some(expected_operator_authority(BOTH)),
+        "the work order tools change nothing of the operator authority"
+    );
+    assert_eq!(
+        store
+            .load_committed_placed_member_operator_authority(&mob_id, ORDERS_ONLY, GENERATION)
+            .await?,
+        None,
+        "the work order grant is no operator authority"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_memory_store_projects_the_work_order_grant_from_its_own_member() -> TestResult {
+    exercise_work_order_grant_projection(&InMemoryMobRuntimeMetadataStore::new()).await
+}
+
+#[tokio::test]
+async fn sqlite_store_projects_the_work_order_grant_from_its_own_member() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("carrier-work-orders.sqlite");
+    let store = SqliteMobStores::open(&path)?.runtime_metadata_store();
+    exercise_work_order_grant_projection(&store).await
 }
 
 fn raw_insert_carrier(path: &Path, value: &Value) -> TestResult {

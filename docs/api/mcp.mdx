@@ -141,6 +141,20 @@ member-host materialization protocol. It is not an MCP permission or a standing
 profile setting.
 </Warning>
 
+<Note>
+A profile's tool config may state `placed_work_orders`, a boolean that is left
+out when it is false, in a profile of the definition `meerkat_mob_create`
+takes and in the profile `meerkat_mob_profile_create` and
+`meerkat_mob_profile_update` take. It is stored as stated, and
+`meerkat_mob_profile_get` shows it only where it is set. It gives the members
+of that profile that are placed on another host the four work order tools,
+read at each placed spawn from the profile the member's role names; what else
+they need is in
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+The spawn tools take no profile of their own, so nothing a spawn states
+switches the tools on.
+</Note>
+
 ### Surface boundaries
 
 The MCP server deliberately does not mirror every operator API:

@@ -3593,6 +3593,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("begin spawn exec");
@@ -4217,6 +4218,7 @@ mod tests {
                     mcp: true,
                     resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                     approval_forwarding: false,
+                    member_work_orders: false,
                     live_endpoint: None,
                 })
                 .expect("recover host binding");
@@ -4236,6 +4238,7 @@ mod tests {
                     external_addressable: true,
                     provision_operation_id: "placed-operation".to_string(),
                     operation_owner_session_id: mob_dsl::SessionId::from("owner-session"),
+                    member_work_orders: false,
                 })
                 .expect("recover committed placed member");
             let mut roster = Roster::new();

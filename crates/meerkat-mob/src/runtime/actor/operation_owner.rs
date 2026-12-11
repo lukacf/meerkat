@@ -726,6 +726,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover the member host");
@@ -750,6 +751,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "placed-operation".to_string(),
                 operation_owner_session_id: mob_dsl::SessionId::from_domain(&owner),
+                member_work_orders: false,
             })
             .expect("recover the placed member");
         authority

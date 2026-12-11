@@ -891,6 +891,11 @@ impl ReachabilityObservations {
                 last_verified: previous_last_verified,
                 freshness_reason: if timed_out {
                     "host_status_timeout"
+                } else if matches!(error, MobError::HostCapabilityContractViolation { .. }) {
+                    // The host answered; what it answered breaks its capability
+                    // contract. Not a transport failure, so it has a reason of
+                    // its own.
+                    "host_capability_contract_violation"
                 } else {
                     "host_status_unreachable"
                 }
@@ -1949,6 +1954,7 @@ pub fn profile_to_wire(profile: &crate::Profile) -> meerkat_contracts::WireMobPr
             deny: tools.deny.clone(),
             mcp: tools.mcp.clone(),
             grant_gated: (&tools.grant_gated).into(),
+            placed_work_orders: tools.placed_work_orders,
         },
         peer_description: profile.peer_description.clone(),
         external_addressable: profile.external_addressable,
@@ -2470,6 +2476,11 @@ pub struct HostCapabilityReport {
     pub mcp: bool,
     pub resolvable_providers: BTreeSet<String>,
     pub approval_forwarding: bool,
+    /// The host declared that members placed on it may act on work orders
+    /// offered to them. `false` for a host that declared nothing, and then
+    /// left out of the serialized report.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub member_work_orders: bool,
     /// Advertised ws/wss live base URL; `None` = live-incapable (DL5:
     /// presence IS the capability).
     pub live_endpoint: Option<String>,
@@ -2496,6 +2507,7 @@ impl HostCapabilityReport {
             mcp: self.mcp,
             resolvable_providers: self.resolvable_providers.clone(),
             approval_forwarding: self.approval_forwarding,
+            member_work_orders: self.member_work_orders,
             live_endpoint: self.live_endpoint.clone(),
         }
     }
@@ -3087,6 +3099,11 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         // placement/portability arms): same family as MobMachineRejected —
         // the machine refused the requested transition.
         MobError::SpawnMemberAdmissionDenied { .. } => {
+            mob_dsl::MobSpawnManyFailureObservationKind::InvalidTransition
+        }
+        // The same family: the spawn ladder refused a placed spawn whose
+        // host did not declare member work orders.
+        MobError::MemberWorkOrdersNotDeclared { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::InvalidTransition
         }
         // MobMachine refused a member build whose lineage runs under a tool
@@ -18459,6 +18476,11 @@ impl MobHandle {
                                 .get(host_id)
                                 .copied()
                                 .ok_or_else(|| missing_fact("approval_forwarding capability"))?,
+                            member_work_orders: state
+                                .host_member_work_orders
+                                .get(host_id)
+                                .copied()
+                                .ok_or_else(|| missing_fact("member_work_orders capability"))?,
                             // DL5: presence IS the live capability; absence is
                             // the fact, not a missing-fact fault.
                             live_endpoint: state
@@ -26553,6 +26575,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("begin spawn exec should admit");
@@ -26661,6 +26684,7 @@ mod tests {
                     effective_model_override_present: false,
                     entry_custody: false,
                     created_custody: false,
+                    member_work_orders_required: false,
                 },
             )
             .expect("begin spawn exec should admit");
@@ -27060,6 +27084,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("begin spawn exec should admit");

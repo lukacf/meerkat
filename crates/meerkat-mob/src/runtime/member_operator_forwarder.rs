@@ -17,6 +17,13 @@
 //! "retries safely through dedup". Exhaustion is the typed `upcall_timeout`
 //! tool error (`ToolError::Timeout`), agent-visible and retryable.
 //!
+//! A send that finds no route to the bound supervisor is made again a
+//! bounded number of times within the same budget (see
+//! [`SUPERVISOR_ROUTE_RESENDS`]): the member's drain republishes that route
+//! as a removal followed by an addition, and a send between the two finds
+//! no row for the supervisor. Nothing was sent by such an attempt, so the
+//! same `request_id` goes out again.
+//!
 //! Bridge-classifier note (W2-F): this file consumes `BridgeReply` and MUST
 //! route every terminal-vs-progress decision through the typed
 //! `response_terminality` fact stamped on the drained candidate — it never
@@ -36,6 +43,21 @@ use super::bridge_protocol::{
 };
 use super::member_upcall::{MemberUpcallBindingStamp, UpcallBudget, op_tool_name};
 use crate::ids::AgentIdentity;
+
+/// How many times one call sends again after a send found no route to the
+/// bound supervisor.
+///
+/// The member's drain republishes the supervisor's route for every
+/// supervisor command it takes, as a removal and then an addition in two
+/// awaited steps. A send that falls between the two is answered
+/// [`SendError::PeerNotFound`] for the supervisor although the route is back
+/// a moment later, and nothing of the request was sent. The count is for the
+/// whole call, not for each attempt, so a supervisor that is really gone
+/// ends as the same typed send error after at most this many pauses.
+const SUPERVISOR_ROUTE_RESENDS: u32 = 5;
+
+/// The pause before each such send: the gap is two awaited steps wide.
+const SUPERVISOR_ROUTE_RESEND_PAUSE: Duration = Duration::from_millis(20);
 
 /// Transport seam for the upcall round trip.
 ///
@@ -179,6 +201,7 @@ impl MemberOperatorForwarder {
 
         let started = Instant::now();
         let mut last_envelope: Option<Uuid> = None;
+        let mut route_resends_left = SUPERVISOR_ROUTE_RESENDS;
         for _attempt in 0..self.budget.attempts {
             let remaining = self
                 .budget
@@ -189,14 +212,8 @@ impl MemberOperatorForwarder {
                 break;
             }
             let (waiter, envelope_id) = self
-                .transport
-                .send_with_reply_waiter(&self.supervisor, params.clone())
-                .await
-                .map_err(|error| {
-                    ToolError::execution_failed(format!(
-                        "tool '{tool_name}' upcall send failed: {error}"
-                    ))
-                })?;
+                .send_attempt(tool_name, &params, started, &mut route_resends_left)
+                .await?;
             last_envelope = Some(envelope_id);
 
             let attempt_budget = self.budget.attempt.min(remaining);
@@ -229,6 +246,50 @@ impl MemberOperatorForwarder {
         }
         let timeout_ms = u64::try_from(self.budget.total.as_millis()).unwrap_or(u64::MAX);
         Err(ToolError::timeout(tool_name, timeout_ms))
+    }
+
+    /// One attempt's send, with its reply waiter.
+    ///
+    /// A send that finds no route to the bound supervisor is made again
+    /// after a short pause: the route is being republished and nothing was
+    /// sent, so the same request goes out again, within the call's budget
+    /// and at most `route_resends_left` times for the whole call. Every
+    /// other send error, and a supervisor whose route stays missing, ends
+    /// the call as the typed send error.
+    async fn send_attempt(
+        &self,
+        tool_name: &str,
+        params: &serde_json::Value,
+        started: Instant,
+        route_resends_left: &mut u32,
+    ) -> Result<(tokio::sync::oneshot::Receiver<PeerInputCandidate>, Uuid), ToolError> {
+        loop {
+            let error = match self
+                .transport
+                .send_with_reply_waiter(&self.supervisor, params.clone())
+                .await
+            {
+                Ok(sent) => return Ok(sent),
+                Err(error) => error,
+            };
+            let pause = SUPERVISOR_ROUTE_RESEND_PAUSE.min(
+                self.budget
+                    .total
+                    .checked_sub(started.elapsed())
+                    .unwrap_or(Duration::ZERO),
+            );
+            let supervisor_route_missing = matches!(
+                &error,
+                SendError::PeerNotFound(peer) if *peer == self.supervisor.peer_id.to_string()
+            );
+            if !supervisor_route_missing || *route_resends_left == 0 || pause.is_zero() {
+                return Err(ToolError::execution_failed(format!(
+                    "tool '{tool_name}' upcall send failed: {error}"
+                )));
+            }
+            *route_resends_left = route_resends_left.saturating_sub(1);
+            tokio::time::sleep(pause).await;
+        }
     }
 }
 
@@ -652,5 +713,347 @@ mod tests {
             }
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    fn accept_request() -> MemberOperatorOp {
+        serde_json::from_value(serde_json::json!({
+            "op": "work_order_accept",
+            "order_id": "order_0001",
+            "expected_version": 3,
+            "input_key": "accept-1",
+        }))
+        .expect("a work order request decodes")
+    }
+
+    /// A work order request that gets no reply (the controlling host is
+    /// down or unreachable) is sent again inside the budget as the same
+    /// bytes, with its request id and its input key, and then ends as the
+    /// typed timeout under the tool's own name. Whether the accept
+    /// committed is not known to the member; the same input key reads the
+    /// answer when it asks again.
+    #[tokio::test]
+    async fn a_work_order_request_without_a_reply_ends_as_a_typed_timeout_of_its_tool() {
+        let transport = Arc::new(NeverRepliesTransport::new());
+        let forwarder = MemberOperatorForwarder::with_transport(
+            supervisor_route(),
+            Arc::new(MemberUpcallBindingStamp::new(
+                7,
+                11,
+                "host-a",
+                13,
+                "member-session-a",
+            )),
+            Arc::clone(&transport) as Arc<dyn UpcallTransport>,
+            tiny_budget(),
+        );
+        let error = forwarder
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect_err("exhausted budget must fail typed");
+        match &error {
+            ToolError::Timeout { name, timeout_ms } => {
+                assert_eq!(name, "workgraph_order_accept");
+                assert_eq!(*timeout_ms, 200);
+            }
+            other => panic!("expected ToolError::Timeout, got {other:?}"),
+        }
+
+        let sends = transport.sends.lock().unwrap().clone();
+        assert_eq!(sends.len(), 2, "exactly the budgeted attempt count");
+        assert_eq!(sends[0], sends[1], "a re-send carries the identical bytes");
+        assert_eq!(sends[0]["op"]["op"], "work_order_accept");
+        assert_eq!(sends[0]["op"]["input_key"], "accept-1");
+        assert_eq!(
+            sends[0]["agent_identity"], "b2",
+            "the member is named by the envelope its host stamps, never by the request"
+        );
+        assert!(
+            sends[0]["op"].get("agent_identity").is_none()
+                && sends[0]["op"].get("acceptor").is_none(),
+            "the request names no party: {}",
+            sends[0]["op"]
+        );
+    }
+
+    /// Transport whose every send is answered at once with one prepared
+    /// reply.
+    struct RepliesTransport {
+        sends: Mutex<Vec<serde_json::Value>>,
+        reply: BridgeReply,
+        sender: meerkat_core::comms::PeerId,
+    }
+
+    #[async_trait::async_trait]
+    impl UpcallTransport for RepliesTransport {
+        async fn send_with_reply_waiter(
+            &self,
+            _to: &PeerRoute,
+            params: serde_json::Value,
+        ) -> Result<(tokio::sync::oneshot::Receiver<PeerInputCandidate>, Uuid), SendError> {
+            self.sends.lock().unwrap().push(params);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut candidate = operator_reply_candidate(self.sender, "unused");
+            let InteractionContent::Response { result, .. } = &mut candidate.interaction.content
+            else {
+                panic!("the candidate is a response");
+            };
+            *result = serde_json::to_value(&self.reply).expect("encode the reply");
+            let _ = tx.send(candidate);
+            Ok((rx, Uuid::new_v4()))
+        }
+
+        fn tombstone_reply_waiter(&self, _envelope_id: Uuid) {}
+
+        fn record_request_timed_out(&self, _envelope_id: Uuid) {}
+    }
+
+    /// A controlling host that does not know a work order request (one of
+    /// an earlier release, whose decoder has no such request) answers a
+    /// bare typed rejection. The member's call ends there, once, as the
+    /// rejected outcome with that cause: the request is not sent again.
+    #[tokio::test]
+    async fn a_controlling_host_that_does_not_know_a_work_order_request_refuses_it_once() {
+        let transport = Arc::new(RepliesTransport {
+            sends: Mutex::new(Vec::new()),
+            reply: BridgeReply::Rejected {
+                cause: BridgeRejectionCause::Unsupported,
+                reason: "invalid bridge command: unknown variant `work_order_accept`".to_string(),
+            },
+            sender: supervisor_route().peer_id,
+        });
+        let forwarder = MemberOperatorForwarder::with_transport(
+            supervisor_route(),
+            Arc::new(MemberUpcallBindingStamp::new(
+                7,
+                11,
+                "host-a",
+                13,
+                "member-session-a",
+            )),
+            Arc::clone(&transport) as Arc<dyn UpcallTransport>,
+            tiny_budget(),
+        );
+        let outcome = forwarder
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect("a typed rejection is an outcome");
+        match outcome {
+            MemberOperatorOutcome::Rejected { cause, reason } => {
+                assert_eq!(cause, BridgeRejectionCause::Unsupported);
+                assert!(reason.contains("work_order_accept"), "{reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert_eq!(
+            transport.sends.lock().unwrap().len(),
+            1,
+            "a refused request is not sent again"
+        );
+    }
+
+    /// Transport whose first sends fail with one prepared send error, and
+    /// whose later sends are answered at once with a completed reply that
+    /// echoes the request id it was sent.
+    struct RouteGapTransport {
+        sends: Mutex<Vec<serde_json::Value>>,
+        /// How many sends fail before one is taken.
+        failing: std::sync::atomic::AtomicU32,
+        failure: SendError,
+        sender: meerkat_core::comms::PeerId,
+    }
+
+    impl RouteGapTransport {
+        fn new(failing: u32, failure: SendError) -> Arc<Self> {
+            Arc::new(Self {
+                sends: Mutex::new(Vec::new()),
+                failing: std::sync::atomic::AtomicU32::new(failing),
+                failure,
+                sender: supervisor_route().peer_id,
+            })
+        }
+
+        fn forwarder(self: &Arc<Self>) -> MemberOperatorForwarder {
+            MemberOperatorForwarder::with_transport(
+                supervisor_route(),
+                Arc::new(MemberUpcallBindingStamp::new(
+                    7,
+                    11,
+                    "host-a",
+                    13,
+                    "member-session-a",
+                )),
+                Arc::clone(self) as Arc<dyn UpcallTransport>,
+                // Room for every pause: these rows count sends, not time.
+                UpcallBudget {
+                    attempt: Duration::from_secs(10),
+                    attempts: 2,
+                    total: Duration::from_secs(30),
+                },
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UpcallTransport for RouteGapTransport {
+        async fn send_with_reply_waiter(
+            &self,
+            _to: &PeerRoute,
+            params: serde_json::Value,
+        ) -> Result<(tokio::sync::oneshot::Receiver<PeerInputCandidate>, Uuid), SendError> {
+            let request_id = params["request_id"]
+                .as_str()
+                .expect("request_id field")
+                .to_string();
+            self.sends.lock().unwrap().push(params);
+            let fails = self
+                .failing
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+            if fails {
+                return Err(self.failure.clone());
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(operator_reply_candidate(self.sender, &request_id));
+            Ok((rx, Uuid::new_v4()))
+        }
+
+        fn tombstone_reply_waiter(&self, _envelope_id: Uuid) {}
+
+        fn record_request_timed_out(&self, _envelope_id: Uuid) {}
+    }
+
+    fn supervisor_route_missing() -> SendError {
+        SendError::PeerNotFound(supervisor_route().peer_id.to_string())
+    }
+
+    /// The member's drain republishes the supervisor's route as a removal
+    /// followed by an addition, and a send that falls between the two finds
+    /// no route to the supervisor. Nothing was sent by it, so the forwarder
+    /// sends again under the same request id, and the call ends with the
+    /// reply instead of "peer not found".
+    #[tokio::test]
+    async fn a_send_that_finds_no_route_to_the_supervisor_is_made_again_under_the_same_request_id()
+    {
+        let transport = RouteGapTransport::new(1, supervisor_route_missing());
+        let outcome = transport
+            .forwarder()
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect("the call ends with the reply once the route is back");
+        assert!(
+            matches!(outcome, MemberOperatorOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        let sends = transport.sends.lock().unwrap().clone();
+        assert_eq!(sends.len(), 2, "one send into the gap and one after it");
+        assert_eq!(
+            sends[0]["request_id"], sends[1]["request_id"],
+            "the second send carries the first one's request id"
+        );
+        assert_eq!(sends[0], sends[1], "and the identical payload");
+    }
+
+    /// A supervisor whose route stays missing ends the call as the typed
+    /// send error it ended as before, after the bounded number of sends and
+    /// no more.
+    #[tokio::test]
+    async fn a_supervisor_whose_route_stays_missing_ends_as_the_typed_send_error() {
+        let transport = RouteGapTransport::new(u32::MAX, supervisor_route_missing());
+        let error = transport
+            .forwarder()
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect_err("a supervisor that stays missing fails typed");
+        let ToolError::ExecutionFailed { message } = &error else {
+            panic!("expected the send error, got {error:?}");
+        };
+        assert_eq!(
+            *message,
+            format!(
+                "tool 'workgraph_order_accept' upcall send failed: peer not found: {}",
+                supervisor_route().peer_id
+            )
+        );
+        assert_eq!(
+            transport.sends.lock().unwrap().len(),
+            usize::try_from(SUPERVISOR_ROUTE_RESENDS).unwrap() + 1,
+            "the first send and the bounded number of sends after it"
+        );
+    }
+
+    /// Only the bound supervisor's missing route is sent again. A missing
+    /// route of another peer, and any other send error, end the call at the
+    /// first send, as before.
+    #[tokio::test]
+    async fn a_send_error_that_is_not_the_supervisors_missing_route_ends_the_call_at_once() {
+        let another_peer = meerkat_core::comms::PeerId::from_ed25519_pubkey(&[9u8; 32]);
+        for failure in [
+            SendError::PeerNotFound(another_peer.to_string()),
+            SendError::PeerOffline,
+            SendError::Transport("connection refused".to_string()),
+        ] {
+            let transport = RouteGapTransport::new(u32::MAX, failure.clone());
+            let error = transport
+                .forwarder()
+                .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+                .await
+                .expect_err("the send error ends the call");
+            let ToolError::ExecutionFailed { message } = &error else {
+                panic!("expected the send error, got {error:?}");
+            };
+            assert_eq!(
+                *message,
+                format!("tool 'workgraph_order_accept' upcall send failed: {failure}")
+            );
+            assert_eq!(
+                transport.sends.lock().unwrap().len(),
+                1,
+                "{failure}: the request is not sent again"
+            );
+        }
+    }
+
+    /// The sends after a missing route stay inside the call's budget: with
+    /// a budget shorter than the pauses the call ends as the typed send
+    /// error before the bounded number of sends is used up.
+    #[tokio::test]
+    async fn a_missing_route_is_not_sent_again_past_the_calls_budget() {
+        let transport = RouteGapTransport::new(u32::MAX, supervisor_route_missing());
+        let forwarder = MemberOperatorForwarder::with_transport(
+            supervisor_route(),
+            Arc::new(MemberUpcallBindingStamp::new(
+                7,
+                11,
+                "host-a",
+                13,
+                "member-session-a",
+            )),
+            Arc::clone(&transport) as Arc<dyn UpcallTransport>,
+            UpcallBudget {
+                attempt: Duration::from_millis(10),
+                attempts: 2,
+                total: SUPERVISOR_ROUTE_RESEND_PAUSE + SUPERVISOR_ROUTE_RESEND_PAUSE / 2,
+            },
+        );
+        let error = forwarder
+            .forward_operator_request(&AgentIdentity::from("b2"), accept_request())
+            .await
+            .expect_err("a route that stays missing fails typed");
+        assert!(
+            matches!(
+                &error,
+                ToolError::ExecutionFailed { message } if message.contains("peer not found")
+            ),
+            "{error:?}"
+        );
+        let sends = transport.sends.lock().unwrap().len();
+        assert!(
+            sends <= usize::try_from(SUPERVISOR_ROUTE_RESENDS).unwrap(),
+            "the budget ends the sends before the bound does: {sends} sends"
+        );
     }
 }

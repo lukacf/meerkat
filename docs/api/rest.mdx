@@ -228,6 +228,14 @@ exact-operation results with required `output`, `tokens_used`,
 `turns`, and `tool_calls`; `retirement_error` is present only when cleanup
 debt remains after the certified result was captured.
 
+No REST route takes a mob definition or a mob profile, and the portable
+profile of the identity adoption route has no such member, so a profile's
+`tools.placed_work_orders`
+([Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member))
+is not stated through this API. State it where a definition or a realm
+profile is written: JSON-RPC, the MCP tools, a mobpack's `definition.json`
+or an SDK's mob calls.
+
 <Note>
 Schedule endpoints return the same flattened public `Schedule` contract as
 JSON-RPC. Planning, labels, and created/updated timestamps are top-level;

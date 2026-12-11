@@ -34,9 +34,9 @@ use meerkat_core::{Config, Provider, RealmId};
 use meerkat_core::{RealmConfig, RealmSelection};
 use meerkat_mob::ForkedParticipantSourceRuntime;
 use meerkat_mob::runtime::host_actor::{
-    HostCapabilityFacts, HostDescriptorSink, MobHostActorConfig, ProviderPresenceProbe,
-    ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence, build_host_comms_runtime,
-    spawn_mob_host_actor,
+    HostCapabilityFacts, HostDescriptorSink, MobHostActorConfig, MobHostActorOptions,
+    ProviderPresenceProbe, ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence,
+    build_host_comms_runtime, spawn_mob_host_actor_with_options,
 };
 use meerkat_mob::runtime::host_materialize::{
     HostMemberSubstrate, MaterializeLlmPreflightOutcome, MaterializePreflightProbe,
@@ -61,6 +61,9 @@ pub(crate) struct MobHostArgs {
     pub identity_dir: Option<PathBuf>,
     pub descriptor_out: Option<PathBuf>,
     pub allow_remote: bool,
+    /// Declare that members placed on this host may act on work orders
+    /// offered to them. A flag only: no `[mob_host]` key sets it.
+    pub member_work_orders: bool,
     pub pairing_password: Option<String>,
     pub pairing_password_env: Option<String>,
     pub pairing_password_file: Option<PathBuf>,
@@ -76,6 +79,7 @@ impl std::fmt::Debug for MobHostArgs {
             .field("identity_dir", &self.identity_dir)
             .field("descriptor_out", &self.descriptor_out)
             .field("allow_remote", &self.allow_remote)
+            .field("member_work_orders", &self.member_work_orders)
             .field(
                 "pairing_password",
                 &self.pairing_password.as_ref().map(|_| "[REDACTED]"),
@@ -1120,6 +1124,7 @@ pub(crate) async fn run_mob_host(args: MobHostArgs, scope: &RuntimeScope) -> any
             }),
             forked_participant_sweep_interval: None,
         },
+        MobHostActorOptions::default().with_member_work_orders(args.member_work_orders),
         |actor| {
             // Publish residency to schedule tools before waiting on recovery.
             member_schedule_tools.residents_published(actor.observation_watch());
@@ -1206,6 +1211,7 @@ pub(crate) async fn run_mob_host(args: MobHostArgs, scope: &RuntimeScope) -> any
 async fn spawn_member_host_ingress(
     acceptor_config: meerkat_comms::HostAcceptorConfig,
     actor_config: impl FnOnce(String) -> MobHostActorConfig,
+    actor_options: MobHostActorOptions,
     actor_started: impl FnOnce(&meerkat_mob::runtime::host_actor::MobHostActorHandle),
 ) -> anyhow::Result<(
     meerkat_comms::HostAcceptorHandle,
@@ -1215,8 +1221,11 @@ async fn spawn_member_host_ingress(
     // while registry recovery or member revival can leave an envelope unserved.
     // A peer then gets a definite refused dial and may retry its unsent request.
     let bound = meerkat_comms::bind_host_acceptor(acceptor_config)?;
-    let mut actor =
-        spawn_mob_host_actor(actor_config(bound.advertised_address().to_string())).await?;
+    let mut actor = spawn_mob_host_actor_with_options(
+        actor_config(bound.advertised_address().to_string()),
+        actor_options,
+    )
+    .await?;
     actor_started(&actor);
     if let Err(error) = actor.wait_for_initial_revival().await {
         actor.shutdown().await;
@@ -1680,6 +1689,7 @@ mod tests {
                         forked_participant_sweep_interval: None,
                     }
                 },
+                MobHostActorOptions::default(),
                 |_| {},
             )
             .await

@@ -1503,10 +1503,8 @@ pub(crate) fn provisional_tail_stands_unforwarded(
 /// comms/injector access without per-crate bridge traits.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-// `whichever` carries these signatures to the crates whose wrappers forward
-// the trait. It rewrites a `crate::` path to name this crate there, but a
-// `super::` path would name a module of the forwarding crate, so a type in a
-// signature is spelled from `crate::`.
+// Signature types are spelled from `crate::`, not `super::`: `whichever`
+// carries the signatures to the crates that forward this trait.
 #[whichever::dispatchable]
 pub trait MobSessionService:
     SessionServiceCommsExt + SessionServiceControlExt + SessionServiceHistoryExt

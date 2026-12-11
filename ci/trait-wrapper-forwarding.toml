@@ -35,14 +35,8 @@
 #   line fails once a production impl of the trait for that type defines
 #   the method, where a written reason alone would go stale unseen.
 #
-# A wrapper written as a `whichever` partial impl block (an impl under
-# `#[whichever::dispatch(forward(..))]`) defines the methods it writes, the
-# ones it marks `#[dispatch(*)]`, and every one its `forward(..)` list names.
-# A method it marks `#[dispatch(default)]` keeps the default and needs its
-# keeps_default line here, and a keeps_default line of such a block needs
-# that mark. A block without `forward(..)` gets no credit for the methods it
-# does not show: the gate fails on each until the block lists, writes or
-# marks it.
+# A method named in the `forward(..)` list of a `#[whichever::dispatch(..)]`
+# impl block counts as defined, since the macro writes the forward.
 #
 # The gate fails on an impl missing from this file, on an entry whose impl
 # is gone, on a wrapper method neither defined nor listed, on a line whose

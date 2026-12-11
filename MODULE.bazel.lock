@@ -551,7 +551,7 @@
           "FILE:@@//crates/meerkat-session/Cargo.toml afd9e73bc4135f3c5c47bda396053b03f6a997f46c197873631b3e8364ab571d",
           "FILE:@@//crates/meerkat-providers/Cargo.toml 915dd74bf31a725925a9866f771c48d51593d9dd720fb67ce41b6b4b8bce3783",
           "FILE:@@//crates/meerkat-agent-build-authority/Cargo.toml 60ea4aff0eab73a475d3e58856bde5eb49f855fa2068df3f9cdda23768f68261",
-          "FILE:@@//crates/meerkat-cli/Cargo.toml 598cddcff167a1c71ab6784cc9323927e649c60163c6a40d7b77b968ccfd6f58",
+          "FILE:@@//crates/meerkat-cli/Cargo.toml 6b088ed1e5279b0e150d8d35ff1cd0d6d33ea6a8e3cbad9e2df798b33d1ce133",
           "FILE:@@//crates/meerkat-mob/Cargo.toml 17eea3e659f4228436d16e1311a457eecd040d728c22a77bc21d9de7e7824199",
           "FILE:@@//crates/meerkat-mob-mcp/Cargo.toml 7fbca50dc5eefa359288d0c376b16f2525be5a35b0ac0e3bf37e968b74bd7a8c",
           "FILE:@@//crates/meerkat-mob-pack/Cargo.toml 9ac2462d05c859e5b4ab523d6bebe65fe1940f619796a2356b6cd7d00ef68965",

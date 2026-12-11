@@ -133,8 +133,6 @@ chrono = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 whichever = { workspace = true }
-# The session traits name types as `meerkat_session::..`, and the wrapper
-# writes those signatures.
 meerkat-session = { workspace = true }
 reqwest = { workspace = true }
 uuid = { workspace = true }

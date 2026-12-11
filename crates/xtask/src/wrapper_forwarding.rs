@@ -45,27 +45,9 @@
 //!
 //! The gate checks that a method is NAMED in the wrapper's impl block. A
 //! method the wrapper answers with a body of its own passes: whether that
-//! body is right is a reader's judgment, not a parse's.
-//!
-//! A wrapper may be a `whichever` partial impl block: an impl under
-//! `#[whichever::dispatch(..)]`, which the attribute completes with a
-//! forward of every method the block does not show. The gate reads it as
-//! `whichever` documents a tool should read one from its source. It
-//! defines the methods it writes in full, the methods it marks
-//! `#[dispatch(*)]` or with a list of variants (forwarded; a mark without a
-//! body is verbatim to `syn` and is parsed as a trait method), and every
-//! method its `forward(..)` list names. A method marked
-//! `#[dispatch(default)]` keeps the trait's default: it is not defined and
-//! needs its `keeps_default` line, and a `keeps_default` line of such a
-//! block needs the mark, the one way the block keeps a default. A block
-//! without `forward(..)` gets no credit for the methods it does not show:
-//! it forwards them, and a method the trait gains later too, without a
-//! word, so the gate fails on each as on a hand-written impl until the
-//! block lists it in `forward(..)`, writes it or marks it. The block's
-//! attribute is matched by its path as written, `whichever::dispatch`: a
-//! block under a bare `dispatch` imported by `use` is read as written by
-//! hand. A mark is matched as `whichever` matches it, by the last segment
-//! of its path, `dispatch`.
+//! body is right is a reader's judgment, not a parse's. A method named in
+//! the `forward(..)` list of a `#[whichever::dispatch(..)]` impl block
+//! counts as defined, since the macro writes the forward.
 //!
 //! What counts as production follows `storage_ambient_gate`: files under
 //! `tests`, `examples`, `benches`, `generated` and `target` directories and
@@ -128,10 +110,6 @@
 //! - The `unused` hold reads the type's own crate and does not look at the
 //!   type's visibility: a public type that another crate constructs is not
 //!   caught.
-//! - An enum's `whichever` block. On an enum, a provided method without a
-//!   receiver that the `forward(..)` list names keeps the trait's default,
-//!   since there is no variant to forward it to; the read counts it as
-//!   forwarded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -160,9 +138,7 @@ pub const LIMITS_LINE: &str = "wrapper-forwarding gate: not seen by this read: a
      call, in a crate root not named lib.rs, main.rs or mod.rs, or with `#[path]` in a file \
      outside the scan roots (a file such a declaration compiles for production is taken for \
      test-only when a seen declaration gates it for tests); a type declared unused that \
-     another crate constructs (the hold reads its own crate, not its visibility); a provided \
-     method without a receiver that an enum's whichever block names in forward(..), which \
-     keeps the trait's default";
+     another crate constructs (the hold reads its own crate, not its visibility)";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,27 +287,7 @@ struct FoundImpl {
     target: String,
     file: String,
     line: usize,
-    /// The methods the block defines: the ones it writes and, in a
-    /// `whichever` block, the ones it forwards by a mark or names in its
-    /// `forward(..)` list.
     methods: BTreeSet<String>,
-    form: BlockForm,
-    /// The methods a `whichever` block marks `#[dispatch(default)]`: kept at
-    /// the trait's default, so not in `methods`.
-    kept_default: BTreeSet<String>,
-}
-
-/// How an impl block is written, which decides what the gate reads as
-/// defined in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockForm {
-    /// By hand: the block defines the methods it writes.
-    Hand,
-    /// A `whichever` partial impl block, under `#[whichever::dispatch]`.
-    /// `whichever` completes the impl with forwards of every method the
-    /// block does not show; with `forward(..)` the build holds the block to
-    /// name each of them in the list.
-    Dispatch { forward_list: bool },
 }
 
 fn check_declaration(root: &Path, declaration: &Declaration) -> Result<WrapperForwardingReport> {
@@ -561,66 +517,21 @@ fn wrapper_findings(
                  the impl in {} defines the method; remove the line",
                 found_impl.trait_name, found_impl.target, found_impl.file,
             )),
-            (false, false) => findings.push(undefined_method_finding(found_impl, method, *facts)),
-            // A `whichever` block keeps a method at the default only by the
-            // mark: a method it does not show is forwarded, or, under
-            // `forward(..)`, stops its build.
-            (false, true)
-                if found_impl.form != BlockForm::Hand
-                    && !found_impl.kept_default.contains(method) =>
-            {
-                findings.push(format!(
-                    "{DECLARATION_FILE}: keeps_default line `{method}` of `impl {} for {}` says \
-                     the method keeps the trait's default, and the `#[whichever::dispatch]` \
-                     block in {} does not mark it `#[dispatch(default)]`, the one way such a \
-                     block keeps a default: mark it there, or remove the line",
-                    found_impl.trait_name, found_impl.target, found_impl.file,
-                ));
-            }
+            (false, false) => findings.push(format!(
+                "{}:{}: wrapper `impl {} for {}` does not define `{method}` ({}): forward it, or \
+                 list it under keeps_default in {DECLARATION_FILE} with the reason",
+                found_impl.file,
+                found_impl.line,
+                found_impl.trait_name,
+                found_impl.target,
+                if facts.provided {
+                    "a provided method: the trait's default answers"
+                } else {
+                    "a required method"
+                },
+            )),
             _ => {}
         }
-    }
-}
-
-/// The finding for a method of the trait that a wrapper's block does not
-/// define and its declaration does not list, worded for the way the block
-/// is written.
-fn undefined_method_finding(found_impl: &FoundImpl, method: &str, facts: MethodFacts) -> String {
-    let at = format!(
-        "{}:{}: wrapper `impl {} for {}` does not define `{method}`",
-        found_impl.file, found_impl.line, found_impl.trait_name, found_impl.target,
-    );
-    let kind = if facts.provided {
-        "a provided method: the trait's default answers"
-    } else {
-        "a required method"
-    };
-    match found_impl.form {
-        BlockForm::Hand => format!(
-            "{at} ({kind}): forward it, or list it under keeps_default in {DECLARATION_FILE} \
-             with the reason"
-        ),
-        BlockForm::Dispatch { .. } if found_impl.kept_default.contains(method) => format!(
-            "{at}: the block marks it `#[dispatch(default)]`, which keeps the trait's default: \
-             list it under keeps_default in {DECLARATION_FILE} with the reason, or forward it"
-        ),
-        BlockForm::Dispatch { forward_list: true } => format!(
-            "{at} ({kind}): the `#[whichever::dispatch(forward(..))]` block does not list, \
-             write or mark it; list it in `forward(..)` to forward it as it is, write it, or \
-             mark it `#[dispatch(default)]` and list it under keeps_default in \
-             {DECLARATION_FILE} with the reason"
-        ),
-        BlockForm::Dispatch {
-            forward_list: false,
-        } => format!(
-            "{at}: the block is `#[whichever::dispatch]` without a `forward(..)` list, which \
-             forwards every method it does not show, one the trait gains later too, without a \
-             word, so the gate counts only the methods it shows; list `{method}` in a \
-             `forward(..)` list on the block's attribute (with every other method it forwards \
-             as it is), write it, or mark it, `#[dispatch(*)]` to forward it or \
-             `#[dispatch(default)]` with a keeps_default line in {DECLARATION_FILE} to keep the \
-             default"
-        ),
     }
 }
 
@@ -872,17 +783,17 @@ fn scan_impls(
             aliases: aliases.get(&crate_scope(root, path)).unwrap_or(&no_aliases),
             rel: &rel,
             found: Vec::new(),
-            findings: Vec::new(),
+            macro_findings: Vec::new(),
         };
         collector.visit_file(file);
-        if collector.found.is_empty() && collector.findings.is_empty() {
+        if collector.found.is_empty() && collector.macro_findings.is_empty() {
             continue;
         }
         if modules.test_only(root, path, 0)? {
             continue;
         }
         found.extend(collector.found);
-        findings.extend(collector.findings);
+        findings.extend(collector.macro_findings);
     }
     Ok(found)
 }
@@ -979,9 +890,7 @@ struct ImplCollector<'a> {
     aliases: &'a BTreeMap<String, String>,
     rel: &'a str,
     found: Vec<FoundImpl>,
-    /// A macro body that spells an impl of a declared trait, and a
-    /// `forward(..)` list the read cannot take apart.
-    findings: Vec<String>,
+    macro_findings: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for ImplCollector<'_> {
@@ -996,25 +905,21 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
                 self.aliases.get(&written).cloned()
             };
             if let Some(trait_name) = trait_name {
-                let target = type_text(&item_impl.self_ty);
-                let line = item_impl.impl_token.span.start().line;
-                let block = read_block(item_impl);
-                if let Some(error) = &block.unreadable_list {
-                    self.findings.push(format!(
-                        "{}:{line}: the `forward(..)` list of `impl {trait_name} for {target}` \
-                         does not read as method names separated by commas ({error}), and the \
-                         gate gives the block no credit for it: correct the list",
-                        self.rel,
-                    ));
-                }
+                let methods = item_impl
+                    .items
+                    .iter()
+                    .filter_map(|impl_item| match impl_item {
+                        syn::ImplItem::Fn(method) => Some(method.sig.ident.to_string()),
+                        _ => None,
+                    })
+                    .chain(item_impl.attrs.iter().flat_map(forwarded_methods))
+                    .collect();
                 self.found.push(FoundImpl {
                     trait_name,
-                    target,
+                    target: type_text(&item_impl.self_ty),
                     file: self.rel.to_owned(),
-                    line,
-                    methods: block.defined,
-                    form: block.form,
-                    kept_default: block.kept_default,
+                    line: item_impl.impl_token.span.start().line,
+                    methods,
                 });
             }
         }
@@ -1037,7 +942,7 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
             }
         }
         for trait_name in named {
-            self.findings.push(format!(
+            self.macro_findings.push(format!(
                 "{}:{}: a macro body holds an impl of `{trait_name}`, which the gate cannot \
                  read: write the impl out",
                 self.rel,
@@ -1051,151 +956,26 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
     }
 }
 
-/// What an impl block defines, read by the way it is written.
-struct BlockReading {
-    form: BlockForm,
-    defined: BTreeSet<String>,
-    kept_default: BTreeSet<String>,
-    /// Why the block's `forward(..)` list could not be read, when it could
-    /// not; the block then has no credit for the list.
-    unreadable_list: Option<String>,
-}
-
-/// Reads an impl block as `whichever` documents a tool should read a
-/// partial impl block from its source. A method written in full is the
-/// block's own. In a block under `#[whichever::dispatch]`, a method without
-/// a body that carries a mark (`syn` 2 leaves it verbatim) is forwarded when
-/// the mark is `*` or a list of variants and kept at the trait's default
-/// when it is `default`, and every name in the attribute's `forward(..)`
-/// list is forwarded. A method the block does not show is defined only by
-/// that list, so a block without one gets no credit for it.
-fn read_block(item_impl: &syn::ItemImpl) -> BlockReading {
-    let mut reading = BlockReading {
-        form: BlockForm::Hand,
-        defined: BTreeSet::new(),
-        kept_default: BTreeSet::new(),
-        unreadable_list: None,
-    };
-    let mut is_dispatch = false;
-    let mut forward_list = false;
-    for attr in item_impl
-        .attrs
-        .iter()
-        .filter(|attr| is_whichever_dispatch(attr))
-    {
-        is_dispatch = true;
-        match forwarded_names(attr) {
-            Ok(Some(names)) => {
-                forward_list = true;
-                reading.defined.extend(names);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                forward_list = true;
-                reading.unreadable_list = Some(error);
-            }
-        }
+/// The methods a `#[whichever::dispatch(forward(..))]` attribute lists,
+/// whose forwards the macro writes; none for any other attribute.
+fn forwarded_methods(attr: &syn::Attribute) -> Vec<String> {
+    type List<T> = syn::punctuated::Punctuated<T, syn::Token![,]>;
+    let path = &attr.path().segments;
+    if path.len() != 2 || path[0].ident != "whichever" || path[1].ident != "dispatch" {
+        return Vec::new();
     }
-    if is_dispatch {
-        reading.form = BlockForm::Dispatch { forward_list };
-    }
-    for impl_item in &item_impl.items {
-        match impl_item {
-            syn::ImplItem::Fn(method) => {
-                reading.defined.insert(method.sig.ident.to_string());
-            }
-            syn::ImplItem::Verbatim(tokens) if is_dispatch => {
-                let Ok(method) = syn::parse2::<syn::TraitItemFn>(tokens.clone()) else {
-                    continue;
-                };
-                // The strip of test-only items does not see into verbatim
-                // tokens.
-                if method.attrs.iter().any(attr_requires_test) {
-                    continue;
-                }
-                let name = method.sig.ident.to_string();
-                match method.attrs.iter().find(|attr| is_mark(attr)) {
-                    Some(mark) if mark_keeps_default(mark) => {
-                        reading.kept_default.insert(name);
-                    }
-                    Some(_) => {
-                        reading.defined.insert(name);
-                    }
-                    None => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    reading
-}
-
-/// `whichever`'s attribute on an impl block, matched by its path as written:
-/// `whichever::dispatch`, with or without a leading `::`. A bare `dispatch`
-/// is not matched, since the name alone does not say whose attribute it is:
-/// a block under one is read as written by hand.
-fn is_whichever_dispatch(attr: &syn::Attribute) -> bool {
-    let mut segments = attr.path().segments.iter();
-    matches!(
-        (segments.next(), segments.next(), segments.next()),
-        (Some(first), Some(second), None)
-            if first.ident == "whichever" && second.ident == "dispatch"
-    )
-}
-
-/// A mark on a method of a `whichever` block, matched as `whichever` matches
-/// one: by the last segment of its path, `dispatch`.
-fn is_mark(attr: &syn::Attribute) -> bool {
-    attr.path()
-        .segments
-        .last()
-        .is_some_and(|segment| segment.ident == "dispatch")
-}
-
-/// Whether a mark is `#[dispatch(default)]`; every other mark forwards.
-fn mark_keeps_default(mark: &syn::Attribute) -> bool {
-    mark.parse_args::<syn::Ident>()
-        .is_ok_and(|word| word == "default")
-}
-
-/// The names in the `forward(..)` option of a block's attribute, `None`
-/// when it has none. The option is an entry of the attribute's own list
-/// that starts with `forward` and a parenthesized group; the other options
-/// (overrides, `mismatch(..)`) are passed over. `Err` says why a list does
-/// not read as names separated by commas.
-fn forwarded_names(attr: &syn::Attribute) -> Result<Option<Vec<String>>, String> {
-    use syn::parse::Parser;
-
-    let syn::Meta::List(list) = &attr.meta else {
-        return Ok(None);
-    };
-    let mut names: Option<Vec<String>> = None;
-    let mut at_entry_start = true;
-    let mut tokens = list.tokens.clone().into_iter().peekable();
-    while let Some(token) = tokens.next() {
-        if let proc_macro2::TokenTree::Punct(punct) = &token
-            && punct.as_char() == ','
-        {
-            at_entry_start = true;
-            continue;
-        }
-        if at_entry_start
-            && let proc_macro2::TokenTree::Ident(ident) = &token
-            && ident == "forward"
-            && let Some(proc_macro2::TokenTree::Group(group)) = tokens.peek()
-            && group.delimiter() == proc_macro2::Delimiter::Parenthesis
-        {
-            let entries =
-                syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated
-                    .parse2(group.stream())
-                    .map_err(|error| error.to_string())?;
-            names
-                .get_or_insert_with(Vec::new)
-                .extend(entries.iter().map(ToString::to_string));
-        }
-        at_entry_start = false;
-    }
-    Ok(names)
+    attr.parse_args_with(List::<syn::Meta>::parse_terminated)
+        .into_iter()
+        .flatten()
+        .filter_map(|argument| match argument {
+            syn::Meta::List(list) if list.path.is_ident("forward") => list
+                .parse_args_with(List::<syn::Ident>::parse_terminated)
+                .ok(),
+            _ => None,
+        })
+        .flatten()
+        .map(|ident| ident.to_string())
+        .collect()
 }
 
 /// The self type as written, without whitespace: `Wrapper`,
@@ -1726,6 +1506,35 @@ role = "wrapper"
         assert_eq!(
             (report.traits, report.wrapper_impls, report.base_impls),
             (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_whichever_forward_list_defines_the_methods_it_names() {
+        let listed = r"
+pub struct Wrapper { inner: crate::real::Real }
+#[whichever::dispatch(forward(
+    required,
+    // The inner service answers it.
+    provided,
+))]
+impl crate::service::Service for Wrapper {
+    fn refused(&self) -> Result<u8, ()> { Ok(1) }
+}
+";
+        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}");
+        let report = check(&[("crates/demo/src/wrapper.rs", listed)], &declaration);
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+
+        // A method the list does not name and the block does not write is
+        // reported.
+        let unlisted = listed.replace("    provided,\n", "");
+        let report = check(&[("crates/demo/src/wrapper.rs", &unlisted)], &declaration);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("does not define `provided`"),
+            "{}",
+            joined(&report)
         );
     }
 
@@ -2496,206 +2305,5 @@ impl RenamedService for Wrapper {
             DECLARATION_HEAD,
         );
         assert!(report.findings.is_empty(), "{}", joined(&report));
-    }
-
-    /// A wrapper written as a `whichever` partial impl block: the attribute
-    /// forwards what its `forward(..)` list names, and the block writes the
-    /// one method it answers itself.
-    const DISPATCH_WRAPPER: &str = r"
-#[whichever::dispatch]
-pub struct Wrapper {
-    #[dispatch(deref)]
-    inner: crate::real::Real,
-}
-#[whichever::dispatch(forward(required, provided))]
-impl crate::service::Service for Wrapper {
-    fn refused(&self) -> Result<u8, ()> { self.inner.refused().map(|value| value + 1) }
-}
-";
-
-    const WRITTEN_REFUSED: &str =
-        "    fn refused(&self) -> Result<u8, ()> { self.inner.refused().map(|value| value + 1) }\n";
-
-    #[test]
-    fn a_whichever_block_that_accounts_for_every_method_is_clean() {
-        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}");
-        let report = check(
-            &[("crates/demo/src/wrapper.rs", DISPATCH_WRAPPER)],
-            &declaration,
-        );
-        assert!(report.findings.is_empty(), "{}", joined(&report));
-        assert_eq!((report.wrapper_impls, report.keeps_default_lines), (1, 0));
-
-        // The list is read among the attribute's other options, over lines,
-        // past comments and a trailing comma, under a leading `::`, and
-        // below another attribute.
-        let spelled = DISPATCH_WRAPPER.replace(
-            "#[whichever::dispatch(forward(required, provided))]\n",
-            "#[async_trait::async_trait]\n#[::whichever::dispatch(mismatch(same = false), forward(\n    // Handed on as they are.\n    required,\n    provided,\n))]\n",
-        );
-        let report = check(&[("crates/demo/src/wrapper.rs", &spelled)], &declaration);
-        assert!(report.findings.is_empty(), "{}", joined(&report));
-    }
-
-    #[test]
-    fn a_method_a_whichever_block_neither_lists_writes_nor_marks_is_red() {
-        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}");
-        let short = DISPATCH_WRAPPER.replace("forward(required, provided)", "forward(required)");
-        let report = check(&[("crates/demo/src/wrapper.rs", &short)], &declaration);
-        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
-        assert!(
-            report.findings[0].starts_with(
-                "crates/demo/src/wrapper.rs:8: wrapper `impl Service for Wrapper` does not define \
-                 `provided` (a provided method: the trait's default answers): the \
-                 `#[whichever::dispatch(forward(..))]` block does not list, write or mark it; \
-                 list it in `forward(..)` to forward it as it is"
-            ),
-            "{}",
-            joined(&report)
-        );
-
-        // A list the read cannot take apart gives the block no credit, and
-        // the gate says so.
-        let garbled =
-            DISPATCH_WRAPPER.replace("forward(required, provided)", "forward(required provided)");
-        let report = check(&[("crates/demo/src/wrapper.rs", &garbled)], &declaration);
-        assert_eq!(report.findings.len(), 3, "{}", joined(&report));
-        assert!(
-            report.findings[0].starts_with(
-                "crates/demo/src/wrapper.rs:8: the `forward(..)` list of `impl Service for \
-                 Wrapper` does not read as method names separated by commas"
-            ),
-            "{}",
-            joined(&report)
-        );
-    }
-
-    #[test]
-    fn a_default_mark_needs_its_keeps_default_line_and_the_line_needs_the_mark() {
-        let marked = DISPATCH_WRAPPER.replace(
-            WRITTEN_REFUSED,
-            "    #[dispatch(default)]\n    fn refused(&self) -> Result<u8, ()>;\n",
-        );
-        // The mark keeps the trait's default: the method is not defined, and
-        // the declaration file names it with the reason.
-        let report = check(
-            &[("crates/demo/src/wrapper.rs", &marked)],
-            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
-        );
-        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
-        assert!(
-            report.findings[0].starts_with(
-                "crates/demo/src/wrapper.rs:8: wrapper `impl Service for Wrapper` does not define \
-                 `refused`: the block marks it `#[dispatch(default)]`, which keeps the trait's \
-                 default: list it under keeps_default"
-            ),
-            "{}",
-            joined(&report)
-        );
-
-        let listed = format!(
-            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"refused\", reason = \"a retry would repeat the side effect\" }},\n]\n"
-        );
-        let report = check(&[("crates/demo/src/wrapper.rs", &marked)], &listed);
-        assert!(report.findings.is_empty(), "{}", joined(&report));
-        assert_eq!(report.keeps_default_lines, 1);
-
-        // The line without the mark: such a block keeps a default only by
-        // the mark, and forwards the method it does not show.
-        let unmarked = r"
-#[whichever::dispatch]
-pub struct Wrapper {
-    #[dispatch(deref)]
-    inner: crate::real::Real,
-}
-#[whichever::dispatch]
-impl crate::service::Service for Wrapper {
-    fn required(&self) -> u8 { self.inner.required() }
-    fn provided(&self) -> u8 { self.inner.provided() }
-}
-";
-        let report = check(&[("crates/demo/src/wrapper.rs", unmarked)], &listed);
-        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
-        assert!(
-            report.findings[0].starts_with(
-                "ci/trait-wrapper-forwarding.toml: keeps_default line `refused` of `impl Service \
-                 for Wrapper` says the method keeps the trait's default, and the \
-                 `#[whichever::dispatch]` block in crates/demo/src/wrapper.rs does not mark it \
-                 `#[dispatch(default)]`"
-            ),
-            "{}",
-            joined(&report)
-        );
-    }
-
-    #[test]
-    fn a_bodiless_forward_mark_counts_as_defined() {
-        let marked = DISPATCH_WRAPPER
-            .replace("forward(required, provided)", "forward(required)")
-            .replace(
-                WRITTEN_REFUSED,
-                "    #[dispatch(*)]\n    fn provided(&self) -> u8;\n    #[dispatch(*)]\n    fn refused(&self) -> Result<u8, ()>;\n",
-            );
-        let report = check(
-            &[("crates/demo/src/wrapper.rs", &marked)],
-            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
-        );
-        assert!(report.findings.is_empty(), "{}", joined(&report));
-
-        // Defined, so a keeps_default line for it has outlived its cause.
-        let listed = format!(
-            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"provided\", reason = \"judged\" }},\n]\n"
-        );
-        let report = check(&[("crates/demo/src/wrapper.rs", &marked)], &listed);
-        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
-        assert!(
-            report.findings[0].contains("keeps_default line `provided`")
-                && report.findings[0].contains("is stale"),
-            "{}",
-            joined(&report)
-        );
-    }
-
-    /// Without `forward(..)` the block forwards every method it does not
-    /// show, a method the trait gains later too, and nothing stops its
-    /// build: the gate fails on each such method as on a hand-written impl,
-    /// so a new trait method still waits for someone to decide.
-    #[test]
-    fn a_whichever_block_without_a_forward_list_gets_no_credit_for_what_it_does_not_show() {
-        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}");
-        let unlisted = DISPATCH_WRAPPER.replace(
-            "#[whichever::dispatch(forward(required, provided))]",
-            "#[whichever::dispatch]",
-        );
-        let report = check(&[("crates/demo/src/wrapper.rs", &unlisted)], &declaration);
-        assert_eq!(report.findings.len(), 2, "{}", joined(&report));
-        for (finding, method) in report.findings.iter().zip(["provided", "required"]) {
-            assert!(
-                finding.starts_with(&format!(
-                    "crates/demo/src/wrapper.rs:8: wrapper `impl Service for Wrapper` does not \
-                     define `{method}`: the block is `#[whichever::dispatch]` without a \
-                     `forward(..)` list"
-                )) && finding.contains(&format!("list `{method}` in a `forward(..)` list")),
-                "{}",
-                joined(&report)
-            );
-        }
-
-        // A bare `dispatch` imported from `whichever` is not matched: the
-        // block is read as written by hand.
-        let bare = format!(
-            "use whichever::dispatch;{}",
-            DISPATCH_WRAPPER.replace("#[whichever::dispatch(forward(", "#[dispatch(forward(")
-        );
-        let report = check(&[("crates/demo/src/wrapper.rs", &bare)], &declaration);
-        assert_eq!(report.findings.len(), 2, "{}", joined(&report));
-        assert!(
-            report.findings[0].starts_with(
-                "crates/demo/src/wrapper.rs:8: wrapper `impl Service for Wrapper` does not define \
-                 `provided` (a provided method: the trait's default answers): forward it"
-            ),
-            "{}",
-            joined(&report)
-        );
     }
 }

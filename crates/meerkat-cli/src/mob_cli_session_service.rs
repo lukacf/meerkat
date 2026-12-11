@@ -3,22 +3,16 @@
 //! Mob actor keep-alive behavior is defined by runtime/backend decisions.
 //! This wrapper forwards requests without rewriting keep-alive flags.
 //!
-//! Each impl block lists in `forward(..)` the methods it hands to the
-//! persistent service as they are, writes the ones it answers itself, and
-//! marks `#[dispatch(default)]` the ones it keeps at the trait's default.
-//! `whichever` writes the forwards as fully qualified calls on the inner
-//! service. A method a trait gains stops the build until the block lists,
-//! writes or marks it: a trait default refuses, answers nothing or falls
-//! back to a heavier read, so a method left to it by accident loses what
-//! the persistent service answers.
+//! Each impl block lists in `forward(..)` what it hands to the persistent
+//! service, writes what it answers itself and marks `#[dispatch(default)]`
+//! what it keeps at the trait's default. A method a trait gains stops the
+//! build until the block lists, writes or marks it.
 
 use std::sync::Arc;
 
 use meerkat::FactoryAgentBuilder;
 
-// The forwarding impls carry the traits' own signatures, which name their
-// types bare. The globs bring those types into scope, with the traits and
-// the macros `whichever` writes beside them.
+// The generated impls use the traits' signatures, which name these types bare.
 #[allow(clippy::wildcard_imports)]
 use meerkat_core::service::*;
 #[allow(clippy::wildcard_imports)]
@@ -26,8 +20,6 @@ use meerkat_core::*;
 #[allow(clippy::wildcard_imports)]
 use meerkat_mob::*;
 
-// Named one by one: two of the globs offer a `RunId` each, and the other two
-// types are in none of them.
 use meerkat_core::RunId;
 use meerkat_core::lifecycle::core_executor::CoreApplyOutput;
 use meerkat_mob::runtime::PersistedSessionAuthorityReadCost;

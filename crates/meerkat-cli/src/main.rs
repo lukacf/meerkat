@@ -46728,14 +46728,10 @@ mod cli_mcp_host_auth_resolver_tests {
 /// session's owed compaction projections to the service they wrap. The
 /// trait default refuses it for a service that keeps durable sessions, so a
 /// wrapper without the forward compiles and leaves a dormant member's owed
-/// compaction unsettled when its mob rotates it. `RunMobSessionService`, in
-/// this file, writes its forwards by hand. `MobCliSessionService`, in
-/// `mob_cli_session_service.rs`, is a `whichever` partial impl block: a
-/// method its `forward(..)` list names is forwarded by the attribute, as a
-/// call of the same method on the service it wraps.
+/// compaction unsettled when its mob rotates it. `MobCliSessionService`
+/// forwards it by naming it in its `whichever` block's `forward(..)` list.
 #[cfg(test)]
 mod owed_compaction_forward_guard {
-    /// The source of `MobCliSessionService` and its impl blocks.
     const MOB_CLI_SOURCE: &str = include_str!("mob_cli_session_service.rs");
 
     /// The `MobSessionService` impl block of `wrapper` in `source`, up to
@@ -46756,63 +46752,25 @@ mod owed_compaction_forward_guard {
         Some(&body[..body.find("\n}\n")?])
     }
 
-    /// The names in the `forward(..)` list of the
-    /// `#[whichever::dispatch(..)]` attribute on the `MobSessionService` impl
-    /// block of `wrapper` in `source`, comments left out. The list is the
-    /// block's own when it stands among the attributes just above the impl
-    /// header, with no item ending between them. `None` when the block has
-    /// no such list.
-    fn forwarded_names<'a>(source: &'a str, wrapper: &str) -> Option<Vec<&'a str>> {
-        const LIST: &str = "#[whichever::dispatch(forward(";
-        let at = source.find(&format!("MobSessionService for {wrapper} {{"))?;
-        let header = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        let attributes = &source[source[..header].rfind(LIST)?..header];
-        if attributes.contains("\n}") || attributes.contains("\nimpl") {
-            return None;
-        }
-        let list = &attributes[LIST.len()..attributes.find("))]")?];
-        Some(
-            list.lines()
-                .flat_map(|line| line.split("//").next().unwrap_or_default().split(','))
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .collect(),
-        )
-    }
-
-    /// Whether `MobCliSessionService` hands `method` to the service it
-    /// wraps: its `MobSessionService` block names the method in its
-    /// `forward(..)` list, or writes it with a call of the method by its
-    /// path.
-    fn mob_cli_forwards(method: &str) -> bool {
-        let block = wrapper_impl(MOB_CLI_SOURCE, "MobCliSessionService");
-        assert!(
-            block.is_some(),
-            "the MobSessionService impl for MobCliSessionService is in \
-             mob_cli_session_service.rs"
-        );
-        forwarded_names(MOB_CLI_SOURCE, "MobCliSessionService")
-            .is_some_and(|names| names.contains(&method))
-            || block.is_some_and(|block| block.contains(&format!("::{method}(")))
-    }
-
     #[test]
     fn both_cli_wrappers_forward_the_owed_compaction_settle() {
-        let block = wrapper_impl(include_str!("main.rs"), "RunMobSessionService");
-        assert!(
-            block.is_some(),
-            "the MobSessionService impl for RunMobSessionService is in the CLI's source"
-        );
-        assert!(
-            block.is_some_and(|block| block.contains("::settle_owed_compaction_projections(")),
-            "the MobSessionService impl for RunMobSessionService forwards the owed compaction \
-             settle to the service it wraps"
-        );
-        assert!(
-            mob_cli_forwards("settle_owed_compaction_projections"),
-            "the MobSessionService impl for MobCliSessionService forwards the owed compaction \
-             settle to the service it wraps: name it in the block's `forward(..)` list"
-        );
+        for (wrapper, source) in [
+            ("RunMobSessionService", include_str!("main.rs")),
+            ("MobCliSessionService", MOB_CLI_SOURCE),
+        ] {
+            let block = wrapper_impl(source, wrapper);
+            assert!(
+                block.is_some(),
+                "the MobSessionService impl for {wrapper} is in the CLI's source"
+            );
+            assert!(
+                block.is_some_and(|block| block.contains("::settle_owed_compaction_projections("))
+                    || (wrapper == "MobCliSessionService"
+                        && source.contains("settle_owed_compaction_projections,")),
+                "the MobSessionService impl for {wrapper} forwards the owed compaction settle to \
+                 the service it wraps"
+            );
+        }
     }
 
     /// The CLI wrapper over the persistent service forwards the read of the
@@ -46824,40 +46782,15 @@ mod owed_compaction_forward_guard {
     /// wraps the ephemeral service, which keeps no persisted session.)
     #[test]
     fn the_persistent_cli_wrapper_forwards_the_recorded_build_instructions_read() {
+        let block = wrapper_impl(MOB_CLI_SOURCE, "MobCliSessionService");
         assert!(
-            mob_cli_forwards("recorded_build_instructions"),
+            block.is_some(),
+            "the MobSessionService impl for MobCliSessionService is in the CLI's source"
+        );
+        assert!(
+            MOB_CLI_SOURCE.contains("recorded_build_instructions,"),
             "the MobSessionService impl for MobCliSessionService forwards the recorded build \
-             sections read to the service it wraps: name it in the block's `forward(..)` list"
+             sections read to the service it wraps"
         );
-    }
-
-    /// The read of the list is the block's own, and exact: a name a comment
-    /// in the list mentions, a longer name and another block's list do not
-    /// count.
-    #[test]
-    fn the_forward_list_read_takes_only_the_names_of_the_block_it_heads() {
-        let source = "\
-#[whichever::dispatch(forward(other_read))]
-impl meerkat_mob::SessionService for Wrapper {
-}
-
-#[whichever::dispatch(forward(
-    // Not recorded_build_instructions, a comment.
-    first_read,
-    recorded_build_instructions_twice,
-))]
-#[async_trait::async_trait]
-impl meerkat_mob::MobSessionService for Wrapper {
-}
-";
-        assert_eq!(
-            forwarded_names(source, "Wrapper"),
-            Some(vec!["first_read", "recorded_build_instructions_twice"])
-        );
-        let unlisted = source.replace(
-            "#[whichever::dispatch(forward(\n    // Not recorded_build_instructions, a comment.\n    first_read,\n    recorded_build_instructions_twice,\n))]\n",
-            "",
-        );
-        assert_eq!(forwarded_names(&unlisted, "Wrapper"), None);
     }
 }

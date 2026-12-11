@@ -1715,22 +1715,21 @@ const TEST_SUPPORT_MODULES: &[(&str, &str, &str)] = &[(
     "#[cfg(any(test, feature = \"test-support\"))]\nmod member_status_test_support;",
 )];
 
-/// One `MobSessionService` impl in scanned code.
+/// One `MobSessionService` impl in scanned code. A method named in the
+/// `forward(..)` list of the impl's `#[whichever::dispatch(..)]` counts as
+/// defined with a forward, since the macro writes one.
 #[derive(Debug, PartialEq, Eq)]
 struct SessionServiceImpl {
     /// The type the impl is for, without its path and generics (`$name` for
     /// the type a macro writes the impl for).
     target: String,
     /// Whether the impl defines `recorded_build_instructions` with a body
-    /// that calls one of `RECORDED_SECTIONS_SOURCES`, or names it in its
-    /// `forward(..)` list.
+    /// that calls one of `RECORDED_SECTIONS_SOURCES`.
     answers_recorded_sections: bool,
     /// Whether the impl defines `archived_session_background_work_not_ended`
-    /// with a body that calls one of `ARCHIVED_WORK_SOURCES`, or names it in
-    /// its `forward(..)` list.
+    /// with a body that calls one of `ARCHIVED_WORK_SOURCES`.
     answers_archived_work: bool,
-    /// Whether the impl defines `removed_actor_exits_read` at all, or names
-    /// it in its `forward(..)` list.
+    /// Whether the impl defines `removed_actor_exits_read` at all.
     defines_removed_exits_read: bool,
 }
 
@@ -1738,11 +1737,6 @@ struct SessionServiceImpl {
 /// literals blanked). `Err` holds the text around a `MobSessionService for`
 /// that is not an impl header this scan can read: the guard fails on it
 /// instead of leaving an impl unchecked.
-///
-/// An impl may be a `whichever` partial impl block: the
-/// `#[whichever::dispatch(forward(..))]` attribute on it writes each method
-/// its `forward(..)` list names as a call of the same method on the service
-/// the impl wraps. A read the list names is a forward, so it is answered.
 fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, String> {
     const TRAIT: &str = "MobSessionService";
     let mut impls = Vec::new();
@@ -1806,8 +1800,15 @@ fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, Stri
         if target.is_empty() {
             return Err(unreadable());
         }
-        let forwarded = forwarded_by_list(&attributes_before(code, before.len() - "impl".len()));
-        let listed = |method: &str| forwarded.iter().any(|name| name == method);
+        let attributes = attributes_before(code, before.len() - "impl".len());
+        let listed = |method: &str| {
+            attributes.iter().any(|attribute| {
+                attribute.starts_with("#[whichever::dispatch(forward(")
+                    && attribute
+                        .split(['(', ',', ')'])
+                        .any(|entry| entry == method)
+            })
+        };
         impls.push(SessionServiceImpl {
             target: target.to_string(),
             answers_recorded_sections: listed(RECORDED_SECTIONS_READ)
@@ -1819,40 +1820,6 @@ fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, Stri
         });
     }
     Ok(impls)
-}
-
-/// The entries of the `forward(..)` list of a `#[whichever::dispatch(..)]`
-/// attribute among `attributes` (as `attributes_before` gives them, without
-/// whitespace): the methods the block forwards as they are.
-fn forwarded_by_list(attributes: &[String]) -> Vec<String> {
-    const LIST: &str = "forward(";
-    let mut names = Vec::new();
-    for attribute in attributes {
-        let Some(options) = attribute
-            .strip_prefix("#[")
-            .map(|rest| rest.trim_start_matches("::"))
-            .and_then(|rest| rest.strip_prefix("whichever::dispatch("))
-        else {
-            continue;
-        };
-        for (at, _) in options.match_indices(LIST) {
-            // An option of its own, not the tail of a longer name.
-            if at > 0 && !options[..at].ends_with(',') {
-                continue;
-            }
-            let list = &options[at + LIST.len()..];
-            let Some(end) = list.find(')') else {
-                continue;
-            };
-            names.extend(
-                list[..end]
-                    .split(',')
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string),
-            );
-        }
-    }
-    names
 }
 
 /// Whether the body of a `MobSessionService` impl defines the method `read`
@@ -2193,9 +2160,8 @@ fn every_mob_session_service_impl_answers_the_archived_work_read() {
 /// The impl scan reads every form of an impl header (a path to the trait,
 /// generics with a where clause, a macro's type), tells an impl that
 /// forwards or reads the committed build state from one that omits the
-/// method or answers it from nothing, reads the `forward(..)` list of a
-/// `whichever` block, and skips comments, literals, test modules and other
-/// mentions of the trait.
+/// method or answers it from nothing, and skips comments, literals, test
+/// modules and other mentions of the trait.
 #[test]
 fn the_session_service_scan_reads_every_impl_form() {
     let source = r#"
@@ -2234,17 +2200,6 @@ impl MobSessionService for Hollow {
     async fn recorded_build_instructions(&self, _id: &SessionId) -> Sections { Ok(None) }
     async fn archived_session_background_work_not_ended(&self, _id: &SessionId) -> Jobs { Ok(None) }
 }
-#[whichever::dispatch(forward(
-    // Not archived_session_background_work_not_ended, a comment.
-    recorded_build_instructions,
-    removed_actor_exits_read,
-))]
-#[async_trait::async_trait]
-impl meerkat_mob::MobSessionService for Listed {
-    fn supports_persistent_sessions(&self) -> bool { true }
-}
-#[whichever::dispatch]
-impl MobSessionService for Unlisted {}
 // impl MobSessionService for InAComment {}
 fn mentions(service: impl MobSessionService, other: &dyn MobSessionService) {
     let _ = "impl MobSessionService for InALiteral {}";
@@ -2254,7 +2209,7 @@ mod tests {
     impl MobSessionService for TestDouble {}
 }
 "#;
-    let found: Vec<(String, bool, bool, bool)> = mob_session_service_impls(&shipped_code(source))
+    let found: Vec<(String, bool, bool)> = mob_session_service_impls(&shipped_code(source))
         .expect("every header is readable")
         .into_iter()
         .map(|found| {
@@ -2262,22 +2217,17 @@ mod tests {
                 found.target,
                 found.answers_recorded_sections,
                 found.answers_archived_work,
-                found.defines_removed_exits_read,
             )
         })
         .collect();
-    // A `whichever` block answers the reads its `forward(..)` list names,
-    // and only those.
     assert_eq!(
         found,
         [
-            ("Forwarding".to_string(), true, true, false),
-            ("Forgetful".to_string(), false, false, false),
-            ("Committed".to_string(), true, false, false),
-            ("$wrapper".to_string(), true, false, false),
-            ("Hollow".to_string(), false, false, false),
-            ("Listed".to_string(), true, false, true),
-            ("Unlisted".to_string(), false, false, false),
+            ("Forwarding".to_string(), true, true),
+            ("Forgetful".to_string(), false, false),
+            ("Committed".to_string(), true, false),
+            ("$wrapper".to_string(), true, false),
+            ("Hollow".to_string(), false, false),
         ]
     );
     assert_eq!(

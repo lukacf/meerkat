@@ -72,6 +72,30 @@ describe("the gateway strip", () => {
     expect(west.textContent).toBe("West operations");
   });
 
+  it("names each entry for a person who hears it: the gateway's name, then what the page knows of it", () => {
+    render(
+      <GatewayStrip
+        homeName="Home operations"
+        gateways={[EAST, WEST]}
+        states={{ east: { kind: "signed_in", agents: 3 }, west: { kind: "sign_in" } }}
+        shownId={null}
+        onShow={() => {}}
+      />,
+    );
+    // The two parts of an entry stand side by side with no space between
+    // them in the markup: the name a person hears keeps them apart.
+    expect(screen.getByRole("button", { name: "Home operations" })).toBe(screen.getByTestId("console-gateway-home"));
+    expect(screen.getByRole("button", { name: "East operations, 3 agents" })).toBe(screen.getByTestId("console-gateway-east"));
+    expect(screen.getByRole("button", { name: "West operations, Sign in" })).toBe(screen.getByTestId("console-gateway-west"));
+  });
+
+  it("names the gateway shown, and one the page has not read, by its name alone", () => {
+    render(<GatewayStrip homeName="Home operations" gateways={[EAST, WEST]} states={{ east: { kind: "signed_in", agents: 3 } }} shownId="east" onShow={() => {}} />);
+    expect(screen.getByRole("button", { name: "East operations" })).toBe(screen.getByTestId("console-gateway-east"));
+    expect(screen.getByRole("button", { name: "West operations" })).toBe(screen.getByTestId("console-gateway-west"));
+    expect(screen.getByTestId("console-gateway-east").getAttribute("aria-label")).toBeNull();
+  });
+
   it("asks for the gateway a person chooses: a listed one by its id, the page's own by null", () => {
     const onShow = vi.fn();
     render(<GatewayStrip homeName="Home operations" gateways={[EAST, WEST]} states={{}} shownId="east" onShow={onShow} />);

@@ -56,12 +56,17 @@ export function GatewayStrip({ homeName, gateways, states, shownId, onShow }: Ga
         const state = states[gateway.id];
         // The gateway shown says what it answers in its own views.
         const words = shown ? "" : listedGatewayStateWords(state);
+        // The name and the words stand side by side with no space between
+        // them in the markup: a person who hears the entry is told them
+        // apart.
+        const heard = words ? `${gateway.name}, ${words}` : undefined;
         return (
           <button
             key={gateway.id}
             type="button"
             className="meta-gateway-strip__entry"
             aria-current={shown ? "true" : undefined}
+            aria-label={heard}
             data-testid={`console-gateway-${gateway.id}`}
             data-state={shown ? "shown" : state?.kind ?? "loading"}
             title={gateway.baseUrl}

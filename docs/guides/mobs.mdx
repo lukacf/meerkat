@@ -4275,6 +4275,13 @@ host stays bound. Free its host by destroying the mob, or by resetting the mob
 and running `revoke-host` then. A destroy of a stopped or of a completed mob
 revokes its bound hosts first.
 
+A mob that is not running takes no new bind. `bind-host` of a host the mob has
+not bound is refused (`invalid state transition: Stopped -> Running`, or
+`Completed -> Running`) before anything is recorded or sent, and the
+descriptor's token stays unused. Resume a stopped mob, or reset a completed
+one, and bind then. Repeating the bind of a host that is already bound is
+answered on a stopped mob as on a running one.
+
 The same holds for every command a mob sends to a member host or to an
 external member: one whose send made no connection is reported as not sent. A
 spawn of an external member at such an address fails with the transport error

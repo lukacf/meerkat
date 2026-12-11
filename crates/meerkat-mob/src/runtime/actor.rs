@@ -62828,6 +62828,20 @@ impl MobActor {
             });
         }
 
+        // A bind of a host that is not bound opens the bind window or serves
+        // it again, and MobMachine takes that only while the mob runs and no
+        // lifecycle step has closed it: each of its four `BeginHostBind`
+        // arms carries those two guards. They are the conditions of
+        // MobMachine's member-operation eligibility (a mob whose destroy is
+        // admitted never gets here: it is answered at the top), so that
+        // question is asked first and its refusal is the bind's: an invalid
+        // transition to `Running`, before a binding generation is reserved
+        // and before anything is written or sent. The machine's other
+        // refusals of the input (a retry of a replacement bind at another
+        // address, for one) are not state refusals and are answered as they
+        // were.
+        self.require_member_operation_eligible()?;
+
         // BeginHostBind → RequestHostBind handoff, mirrored fail-closed.
         let binding_generation = {
             let state = self.dsl_authority.state();

@@ -7,7 +7,7 @@
  * running: its roster and every agent's session are the same before and
  * after.
  *
- * Three kinds of rows:
+ * Four kinds of rows:
  *
  * - Rows that need the gateway only (META_RPC_GATEWAY_BIN names a built
  *   rpc_gateway). A bind to an address nothing listens on is refused and
@@ -34,6 +34,14 @@
  *   agent is built without it. One runs with agent memory on: the local
  *   agent's turn is given the `memory` tool and its protocol, and the placed
  *   agent is built without either.
+ * - Rows that offer a placed agent a work order (the `describe` after it):
+ *   the gateway keeps a WorkGraph, the placed agent's profile gives its
+ *   placed agents the order tools in the mob definition, and the member host
+ *   is started with `--member-work-orders`. The host offers the placed agent
+ *   an order, the agent's own turn accepts it, and the host reads the order
+ *   accepted. A placed agent whose profile does not make that choice is
+ *   offered no order tool, and a member host started without its option is
+ *   given no agent of such a profile.
  *
  * The gateway of every row logs at `debug` into a file, and keeps its home
  * under the row's scratch directory: the rows that hand it a bootstrap token
@@ -42,7 +50,8 @@
  * No row calls a model provider. The rows that place an agent need a model
  * in both processes, and run them on a stand-in: a chat-completions endpoint
  * of this file on a loopback port, reached over the self-hosted route with
- * no credential.
+ * no credential. It answers with fixed text, and with one tool call where a
+ * row tells an agent to accept a work order.
  *
  * What these rows do not show. A candidate launch's refusal: the SDK builder
  * starts no candidate launch, so that refusal is a row of the gateway's own
@@ -73,7 +82,14 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 
-import { Meta, MobHostOutcomeUncertainError, RpcError } from "../src/index.js";
+import {
+  Meta,
+  MobHostOutcomeUncertainError,
+  RpcError,
+  WORK_ORDER_REFUSED_CODE,
+  WorkOrderRefusedError,
+  workOrderAssign,
+} from "../src/index.js";
 import type { AgentCustomizer, MetaRuntime } from "../src/index.js";
 
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
@@ -321,7 +337,9 @@ async function refused(work: Promise<unknown>): Promise<RpcError> {
  * descriptor under `home`. It listens on a loopback port of the kernel's
  * choosing, or at `address` (`tcp://host:port`) when one is given, which it
  * then also advertises, so that a row can stop it and start it again at the
- * same address.
+ * same address. With `memberWorkOrders` it is started with
+ * `--member-work-orders`: it declares that the agents placed on it may act on
+ * work orders, and builds them with the order tools they were given.
  */
 class MemberHost {
   readonly descriptorPath: string;
@@ -332,6 +350,7 @@ class MemberHost {
   constructor(
     readonly home: string,
     private readonly address?: string,
+    private readonly memberWorkOrders = false,
   ) {
     this.descriptorPath = join(home, "host-binding.json");
     this.log = join(home, "member-host.log");
@@ -417,6 +436,7 @@ class MemberHost {
           join(this.home, "host-identity"),
           "--descriptor-out",
           this.descriptorPath,
+          ...(this.memberWorkOrders ? ["--member-work-orders"] : []),
         ],
         { cwd: this.home, env: environment, stdio: ["ignore", log, log] },
       );
@@ -1381,6 +1401,71 @@ comms = true
 ${memory ? "memory = true\n" : ""}${operatorProfile}`;
 }
 
+/** The profile of the agent the work order rows place. */
+const KEEPER = "keeper";
+
+/** The order tools a placed agent is given, and no other tool of the WorkGraph. */
+const ORDER_TOOLS = [
+  "workgraph_order_accept",
+  "workgraph_order_decline",
+  "workgraph_order_get",
+  "workgraph_order_pending",
+] as const;
+
+/**
+ * The line of a profile's tool table that gives the profile's placed agents
+ * the work order tools. The one place these rows state that choice.
+ */
+const PLACED_WORK_ORDERS = "placed_work_orders = true\n";
+
+/**
+ * The mob of the work order rows: the local agent's profile, and the profile
+ * of the agent the rows place, which gives its placed agents the order tools
+ * when `given`.
+ */
+function orderMobToml(given: boolean): string {
+  const profile = `model = "${PLACED_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+skills = ["post"]
+`;
+  return `[mob]
+id = "${MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+${profile}
+[profiles.researcher.tools]
+comms = true
+
+[profiles.${KEEPER}]
+${profile}
+[profiles.${KEEPER}.tools]
+comms = true
+${given ? PLACED_WORK_ORDERS : ""}`;
+}
+
+/**
+ * The host's exchange declaration of the work order rows: one row whose
+ * acceptor is the placed agent. Applying it pins the agent's seat, and an
+ * offer to a member is admitted only for a pinned seat.
+ */
+const ORDER_EXCHANGE = `[work_order_exchange]
+revision = 1
+
+[[work_order_exchange.pair]]
+id = "desk-to-outpost"
+offerer_mob = "front-desk"
+offerer_members = ["clerk"]
+acceptor_mob = "${MOB_ID}"
+acceptor_member = "${PLACED}"
+`;
+
 /** The configuration that reaches the stand-in model: the self-hosted route, no credential. */
 function standInConfigToml(baseUrl: string): string {
   return `[self_hosted]
@@ -1421,14 +1506,56 @@ interface TurnRequest {
 }
 
 /**
+ * What a row tells an agent on the stand-in model to do with an order tool:
+ * `PENDING-ORDERS key=..`, `GET-ORDER id=.. key=..` and
+ * `ACCEPT-ORDER id=.. version=.. key=..`. The key names the one call.
+ */
+const ORDER_CALL =
+  /(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)/g;
+
+/**
  * A chat-completions endpoint on a loopback port that answers every request
  * with fixed text and keeps, of every request, the messages, as text, and
  * the names of the tools it offers.
+ *
+ * One answer is a tool call: a request whose messages end in one of the
+ * three order commands, and which offers that command's tool, is answered,
+ * once for each key, with a call of it under the call id `call-<key>`:
+ * `workgraph_order_pending`, `workgraph_order_get` with the order's id, or
+ * `workgraph_order_accept` with the id, the version and the key. The request
+ * that carries the call's result is answered with the fixed text again,
+ * which ends the turn.
  */
 class StandInModel {
   readonly requests: TurnRequest[] = [];
+  /** The keys of the order calls the model made already. */
+  private readonly called = new Set<string>();
 
   private constructor(private readonly server: HttpServer) {}
+
+  /** The tool call that answers a request, when its last order command is a new one. */
+  private orderCall(request: TurnRequest): Record<string, unknown> | null {
+    const told = [...request.text.matchAll(ORDER_CALL)];
+    if (told.length === 0) return null;
+    const [, command, orderId, version, key] = told[told.length - 1];
+    const [name, args]: [string, Record<string, unknown>] =
+      command === "PENDING-ORDERS"
+        ? ["workgraph_order_pending", {}]
+        : command === "GET-ORDER"
+          ? ["workgraph_order_get", { order_id: orderId }]
+          : [
+              "workgraph_order_accept",
+              { order_id: orderId, expected_version: Number(version), input_key: key },
+            ];
+    if (!request.tools.includes(name)) return null;
+    if (this.called.has(key)) return null;
+    this.called.add(key);
+    return {
+      id: `call-${key}`,
+      type: "function",
+      function: { name, arguments: JSON.stringify(args) },
+    };
+  }
 
   static async start(): Promise<StandInModel> {
     const server = createHttpServer();
@@ -1442,11 +1569,17 @@ class StandInModel {
           tools?: Array<{ function?: { name?: string } }>;
           stream?: boolean;
         };
-        model.requests.push({
+        const asked: TurnRequest = {
           text: JSON.stringify(body.messages ?? []),
           tools: (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
-        });
-        const message = { role: "assistant", content: "observed" };
+        };
+        model.requests.push(asked);
+        const call = model.orderCall(asked);
+        const message =
+          call === null
+            ? { role: "assistant", content: "observed" }
+            : { role: "assistant", content: null, tool_calls: [call] };
+        const finished = call === null ? "stop" : "tool_calls";
         const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
         if (body.stream) {
           const base = {
@@ -1455,10 +1588,12 @@ class StandInModel {
             created: 1,
             model: PLACED_MODEL,
           };
+          const delta =
+            call === null ? message : { role: "assistant", tool_calls: [{ index: 0, ...call }] };
           response.writeHead(200, { "Content-Type": "text/event-stream" });
           for (const chunk of [
-            { ...base, choices: [{ index: 0, delta: message, finish_reason: null }] },
-            { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+            { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
+            { ...base, choices: [{ index: 0, delta: {}, finish_reason: finished }] },
             { ...base, choices: [], usage },
           ]) {
             response.write(`data: ${JSON.stringify(chunk)}\n\n`);
@@ -1473,7 +1608,7 @@ class StandInModel {
             object: "chat.completion",
             created: 1,
             model: PLACED_MODEL,
-            choices: [{ index: 0, message, finish_reason: "stop" }],
+            choices: [{ index: 0, message, finish_reason: finished }],
             usage,
           }),
         );
@@ -1502,6 +1637,29 @@ class StandInModel {
         return asked[asked.length - 1];
       }
       assert.ok(Date.now() < deadline, `no turn asked the model with ${token}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
+  /**
+   * Wait for the model request that carries the result of the tool call
+   * `callId`, and resolve that result as the model was given it.
+   */
+  async theResultOf(callId: string): Promise<string> {
+    const deadline = Date.now() + 90_000;
+    for (;;) {
+      for (const request of this.requests) {
+        const messages = JSON.parse(request.text) as Array<Record<string, unknown>>;
+        const result = messages.find(
+          (message) => message.role === "tool" && message.tool_call_id === callId,
+        );
+        if (result !== undefined) {
+          return typeof result.content === "string"
+            ? result.content
+            : JSON.stringify(result.content);
+        }
+      }
+      assert.ok(Date.now() < deadline, `no request carried the result of ${callId}`);
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
@@ -1558,6 +1716,15 @@ interface PlacedLaunch {
   memory?: boolean;
   /** The mob has the `operator` profile, which gives its agents the mob tools. */
   operator?: boolean;
+  /**
+   * The launch of the work order rows: the mob is the one of
+   * {@link orderMobToml}, whose `keeper` profile gives its placed agents the
+   * order tools when this is `"given"`, and the gateway keeps its WorkGraph
+   * unless `workgraph` is false.
+   */
+  workOrders?: "given" | "not_given";
+  /** With `workOrders`: false switches the gateway's WorkGraph off. */
+  workgraph?: boolean;
 }
 
 /**
@@ -1575,7 +1742,9 @@ async function withGatewayAndModel(
   const mobToml = join(dir, "mob.toml");
   writeFileSync(
     mobToml,
-    placedMobToml(launch.skill, launch.memory === true, launch.operator === true),
+    launch.workOrders === undefined
+      ? placedMobToml(launch.skill, launch.memory === true, launch.operator === true)
+      : orderMobToml(launch.workOrders === "given"),
   );
   const config = join(dir, "config.toml");
   writeFileSync(config, standInConfigToml(baseUrl));
@@ -1591,6 +1760,9 @@ async function withGatewayAndModel(
   }
   if (launch.memory === true) {
     builder = builder.agentMemory(true);
+  }
+  if (launch.workOrders !== undefined) {
+    builder = builder.workgraph(launch.workgraph !== false);
   }
   const runtime = await builder.build();
   try {
@@ -1820,6 +1992,275 @@ describe("an agent placed on a bound member host", () => {
           }
         }
       });
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// A work order for an agent placed on a member host
+// ---------------------------------------------------------------------------
+//
+// The WorkGraph stays with the gateway, so an agent built on a member host
+// has none of its own. Four order tools reach it there when both sides chose
+// that: the mob definition gives the agent's profile the tools for its placed
+// agents, and the member host was started with `--member-work-orders`. A call
+// of such a tool travels to the gateway's host, which runs it as that agent.
+
+/** What a work order row is handed once its agent is declared on the bound host. */
+interface KeeperOnAHost {
+  runtime: MetaRuntime;
+  model: StandInModel;
+  /** Whether the bound host declared that it serves member work orders. */
+  hostServesOrders: boolean;
+  /** The reconcile's outcome for the placed agent. */
+  placed: { outcome?: unknown; error?: unknown };
+}
+
+/**
+ * Bind a member host to a gateway, and declare an agent of the `keeper`
+ * profile on it. `given` says whether the profile gives its placed agents the
+ * order tools, `hostServes` whether the member host was started with
+ * `--member-work-orders`, `workgraph` (true unless stated) whether the gateway
+ * keeps its WorkGraph.
+ */
+async function withAKeeperDeclaredOnAHost(
+  choice: { given: boolean; hostServes: boolean; workgraph?: boolean },
+  run: (row: KeeperOnAHost) => Promise<void>,
+): Promise<void> {
+  await inScratch(async (dir) => {
+    const model = await StandInModel.start();
+    const host = new MemberHost(join(dir, "member-host"), undefined, choice.hostServes);
+    try {
+      host.setConfig(standInConfigToml(model.baseUrl));
+      host.start();
+      const descriptor = await host.descriptor();
+      const roster = new PlacedRoster(KEEPER);
+      const launch: PlacedLaunch = {
+        skill: true,
+        workOrders: choice.given ? "given" : "not_given",
+        workgraph: choice.workgraph,
+      };
+      await withGatewayAndModel(dir, model.baseUrl, roster, launch, async (runtime) => {
+        const bound = await runtime.mobHandle().bindHost(descriptor);
+        roster.placement = bound.hostId;
+        const reconciled = (await runtime.reconcileIdentity()) as {
+          outcomes: Record<string, { outcome?: unknown; error?: unknown }>;
+        };
+        const placed = reconciled.outcomes[PLACED];
+        assert.ok(placed, JSON.stringify(reconciled));
+        await run({
+          runtime,
+          model,
+          hostServesOrders: bound.capabilities.memberWorkOrders === true,
+          placed,
+        });
+      });
+    } finally {
+      try {
+        await host.stop();
+      } finally {
+        await model.close();
+      }
+    }
+  });
+}
+
+/** The WorkGraph tools the model request of a turn offers, sorted. */
+function workGraphToolsOf(turn: TurnRequest): string[] {
+  return turn.tools.filter((tool) => tool.startsWith("workgraph_")).sort();
+}
+
+describe("a work order for an agent placed on a bound member host", () => {
+  it(
+    "a placed agent accepts a work order through its own turn",
+    { skip: skipMemberHost },
+    async () => {
+      await withAKeeperDeclaredOnAHost(
+        { given: true, hostServes: true },
+        async ({ runtime, model, hostServesOrders, placed }) => {
+          assert.equal(hostServesOrders, true);
+          assert.equal(placed.error ?? null, null, JSON.stringify(placed));
+          const mob = runtime.mobHandle();
+
+          // The placed agent's turn is offered the four order tools, and no
+          // other tool of the WorkGraph.
+          await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
+          const turn = await model.theTurnThatReports(PLACED_TOKEN);
+          assert.deepEqual(workGraphToolsOf(turn), [...ORDER_TOOLS], JSON.stringify(turn.tools));
+
+          // The host declares the placed agent an acceptor, which pins its
+          // seat, and offers it work.
+          const declared = await mob.workgraphExchangesApply(ORDER_EXCHANGE);
+          const seat = declared.members.find(
+            (member) => member.mob === MOB_ID && member.member === PLACED,
+          );
+          assert.equal(seat?.pinned, true, JSON.stringify(declared.members));
+          const offered = await mob.workgraphOrdersOffer(
+            "host-offers-1",
+            workOrderAssign(PLACED, "Review the outpost's ledger"),
+          );
+          assert.equal(offered.outcome, "committed", JSON.stringify(offered));
+          const orderId = offered.orderId;
+          assert.ok(orderId, JSON.stringify(offered));
+          const before = await mob.workgraphOrdersGet(orderId);
+          assert.equal(before.state, "offered", JSON.stringify(before));
+          assert.notEqual(before.version, null, JSON.stringify(before));
+
+          // The placed agent reads its orders with its own tools, on the
+          // member host: its pending list holds the offer and nothing else,
+          // and a get reads the order whole, with the agent as its acceptor.
+          await runtime.send(PLACED, "PENDING-ORDERS key=outpost-lists-1");
+          const pending = JSON.parse(await model.theResultOf("call-outpost-lists-1")) as {
+            rows: Array<{ id?: unknown; state?: unknown }>;
+          };
+          assert.deepEqual(
+            pending.rows.map((row) => [row.id, row.state]),
+            [[orderId, "offered"]],
+            JSON.stringify(pending),
+          );
+          await runtime.send(PLACED, `GET-ORDER id=${orderId} key=outpost-reads-1`);
+          const read = (
+            JSON.parse(await model.theResultOf("call-outpost-reads-1")) as {
+              order: {
+                id?: unknown;
+                state?: unknown;
+                version?: unknown;
+                acceptor?: { key?: { id?: unknown } };
+              };
+            }
+          ).order;
+          assert.deepEqual(
+            [read.id, read.state, read.version],
+            [orderId, "offered", before.version],
+            JSON.stringify(read),
+          );
+          assert.match(String(read.acceptor?.key?.id), new RegExp(`/agent/${PLACED}$`));
+
+          // Told to, the placed agent's own turn accepts the order at the
+          // version it read: its model calls `workgraph_order_accept` on the
+          // member host, and the call's answer says the accept committed.
+          const key = "outpost-accepts-1";
+          await runtime.send(
+            PLACED,
+            `ACCEPT-ORDER id=${orderId} version=${String(read.version)} key=${key}`,
+          );
+          const answered = await model.theResultOf(`call-${key}`);
+          const answer = JSON.parse(answered) as Record<string, unknown>;
+          assert.equal(answer.outcome, "committed", answered);
+
+          // The host reads the order accepted, and the accept is the agent's
+          // own: the order's last decision names the mob's member, not the
+          // host.
+          const after = await mob.workgraphOrdersGet(orderId);
+          assert.equal(after.state, "accepted", JSON.stringify(after));
+          const decision = after.decisions[after.decisions.length - 1] as
+            | { input?: unknown; actor?: { source?: unknown } }
+            | undefined;
+          assert.equal(decision?.input, "accept", JSON.stringify(after.decisions));
+          assert.equal(decision?.actor?.source, "mob_member", JSON.stringify(after.decisions));
+        },
+      );
+    },
+  );
+
+  it(
+    "a placed agent whose profile does not give the order tools is offered none",
+    { skip: skipMemberHost },
+    async () => {
+      await withAKeeperDeclaredOnAHost(
+        { given: false, hostServes: true },
+        async ({ runtime, model, hostServesOrders, placed }) => {
+          assert.equal(hostServesOrders, true);
+          assert.equal(placed.error ?? null, null, JSON.stringify(placed));
+          await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
+          const turn = await model.theTurnThatReports(PLACED_TOKEN);
+          assert.ok(turn.tools.length > 0, "the placed agent's turn offered no tool at all");
+          assert.deepEqual(workGraphToolsOf(turn), [], JSON.stringify(turn.tools));
+
+          // The host cannot hand such an agent work either. The exchange
+          // declaration that names it an acceptor reads its seat not pinned,
+          // and an offer to it is refused with nothing written.
+          const mob = runtime.mobHandle();
+          const declared = await mob.workgraphExchangesApply(ORDER_EXCHANGE);
+          const seat = declared.members.find(
+            (member) => member.mob === MOB_ID && member.member === PLACED,
+          );
+          assert.equal(seat?.standing, "not_pinned", JSON.stringify(declared.members));
+          assert.equal(seat?.reason, "no_live_seat", JSON.stringify(declared.members));
+          await assert.rejects(
+            mob.workgraphOrdersOffer(
+              "host-offers-1",
+              workOrderAssign(PLACED, "Review the outpost's ledger"),
+            ),
+            (error: unknown) => {
+              assert.ok(error instanceof WorkOrderRefusedError, String(error));
+              assert.equal(error.code, WORK_ORDER_REFUSED_CODE);
+              assert.equal(error.kind, "authority_not_live", JSON.stringify(error.details));
+              return true;
+            },
+          );
+        },
+      );
+    },
+  );
+
+  it(
+    "a member host started without its work order option is given no such agent",
+    { skip: skipMemberHost },
+    async () => {
+      await withAKeeperDeclaredOnAHost(
+        { given: true, hostServes: false },
+        async ({ runtime, hostServesOrders, placed }) => {
+          assert.equal(hostServesOrders, false);
+          // The placement is refused before anything is sent to the host, in
+          // the mob's own words, and the host holds no agent.
+          assert.equal(placed.outcome, "refused", JSON.stringify(placed));
+          assert.equal(
+            (placed.error as { code?: unknown } | undefined)?.code,
+            -32603,
+            JSON.stringify(placed),
+          );
+          assert.match(
+            JSON.stringify(placed.error ?? null),
+            /did not declare member work orders/,
+            JSON.stringify(placed),
+          );
+          const hosts = await runtime.mobHandle().hosts();
+          assert.equal(hosts.length, 1);
+          assert.equal(hosts[0].materializedMemberCount, 0, JSON.stringify(hosts[0]));
+        },
+      );
+    },
+  );
+
+  it(
+    "a gateway whose WorkGraph is off places no agent with the order tools",
+    { skip: skipMemberHost },
+    async () => {
+      await withAKeeperDeclaredOnAHost(
+        { given: true, hostServes: true, workgraph: false },
+        async ({ runtime, hostServesOrders, placed }) => {
+          assert.equal(hostServesOrders, true);
+          // The order tools run on the gateway's WorkGraph. A gateway whose
+          // WorkGraph is switched off refuses the placement before anything
+          // is sent to the host, in the words a local agent with WorkGraph
+          // tools is refused with there, and the host holds no agent.
+          assert.equal(placed.outcome, "refused", JSON.stringify(placed));
+          assert.equal(
+            (placed.error as { code?: unknown } | undefined)?.code,
+            -32603,
+            JSON.stringify(placed),
+          );
+          assert.match(
+            JSON.stringify(placed.error ?? null),
+            /without a host-issued namespace grant/,
+            JSON.stringify(placed),
+          );
+          const hosts = await runtime.mobHandle().hosts();
+          assert.equal(hosts.length, 1);
+          assert.equal(hosts[0].materializedMemberCount, 0, JSON.stringify(hosts[0]));
+        },
+      );
     },
   );
 });

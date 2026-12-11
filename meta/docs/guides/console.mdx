@@ -314,6 +314,24 @@ member's stored frames from the first, or fail to be run again. The read
 asks the log to count the member's frames up to where it had read, and
 scans from the first only when one of them is gone.
 
+### An agent placed on a member host
+
+An agent that its mob places on a
+[member host](/api/rpc#an-agent-placed-on-a-member-host) runs in another
+process, and the Console does not yet show it as it shows a local agent. It
+is listed, and its timeline holds the frames of its turns. On a Console
+with sign-in the timeline gives a placed agent's frames to an administrator
+only: every other person is given none of them. The Console does not show
+that the agent is placed, it does not load the agent's earlier
+conversation, it shows no inline app of the agent's tools, and its session
+is mapped to no agent there. A chat message to it is refused: the Console
+does not deliver a person's message to a placed agent yet. A schedule
+defined from its details is refused the same way each time it fires, and a
+side chat of it is refused. A host sends to it with `meta/send`. A wire
+between it and a local agent shows in the topology like any other, and the
+two cannot message each other yet. These are limits of this release, not
+the design.
+
 ## Layout
 
 The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:

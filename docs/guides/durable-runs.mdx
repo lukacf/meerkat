@@ -823,6 +823,8 @@ its own Rust code, in the process that hosts the mob:
 - `MobHandle::members_with_pending_resumed_runs()` lists locally seated
   members whose sessions either mark a run or could not be read. Each
   entry includes the member’s identity.
+  A member placed on another host is not listed: its session lives on its
+  host.
 - `MeerkatMachine::pending_resumed_run(&session_id)` checks one session.
   `MeerkatMachine::pending_resumed_runs()` checks all registered sessions
   in this process and returns entries in session ID order.

@@ -1824,6 +1824,19 @@ elif name == "archive-shape-publisher-comment-names-gh-release-upload":
         '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
         '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
     )
+elif name == "archive-shape-gh-upload-continued-after-gh":
+    # The rule reads a step's commands as joined, as well as each line as it
+    # stands: an upload written over two lines is one command.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        "          gh \\\n"
+        '            release upload "${RELEASE_TAG}" critical-release-artifacts/*.tar.gz\n'
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
 elif name == "archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command":
     # Such a line in a later step of the matrix build job writes an archive
     # after the packing step has read its own.
@@ -3807,6 +3820,11 @@ expect_fail_named archive-shape-gh-upload-on-a-hash-line-that-is-no-comment "${T
   "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
 mutate archive-shape-publisher-comment-names-gh-release-upload "${TEST_ROOT}/archive-shape-publisher-comment-names-gh-release-upload.yml"
 expect_fail_named archive-shape-publisher-comment-names-gh-release-upload "${TEST_ROOT}/archive-shape-publisher-comment-names-gh-release-upload.yml" \
+  "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
+# The rule reads a step's commands as joined too: an upload written over two
+# lines is one command, and no line of it names the subcommand alone.
+mutate archive-shape-gh-upload-continued-after-gh "${TEST_ROOT}/archive-shape-gh-upload-continued-after-gh.yml"
+expect_fail_named archive-shape-gh-upload-continued-after-gh "${TEST_ROOT}/archive-shape-gh-upload-continued-after-gh.yml" \
   "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \

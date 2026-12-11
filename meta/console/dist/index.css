@@ -17153,6 +17153,9 @@ svg[data-svg=fit],
 .composer textarea::placeholder {
   color: var(--ink-faint);
 }
+.composer__input[data-fits] textarea {
+  overflow-y: hidden;
+}
 .composer__row {
   display: flex;
   align-items: center;

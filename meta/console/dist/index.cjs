@@ -98710,12 +98710,20 @@ function stripConsoleBlobReferencesFromText(value, references = consoleBlobRefer
 // src/lib/composer-rows.ts
 var COMPOSER_MIN_ROWS = 2;
 var COMPOSER_MAX_ROWS = 10;
-function composerRows(contentHeight, lineHeight) {
+function measuredLines(contentHeight, lineHeight) {
   if (!Number.isFinite(contentHeight) || !Number.isFinite(lineHeight) || lineHeight <= 0 || contentHeight <= 0) {
-    return COMPOSER_MIN_ROWS;
+    return null;
   }
-  const lines = Math.max(1, Math.round(contentHeight / lineHeight));
+  return Math.max(1, Math.round(contentHeight / lineHeight));
+}
+function composerRows(contentHeight, lineHeight) {
+  const lines = measuredLines(contentHeight, lineHeight);
+  if (lines === null) return COMPOSER_MIN_ROWS;
   return Math.min(COMPOSER_MAX_ROWS, Math.max(COMPOSER_MIN_ROWS, lines));
+}
+function composerFits(contentHeight, lineHeight) {
+  const lines = measuredLines(contentHeight, lineHeight);
+  return lines !== null && lines <= COMPOSER_MAX_ROWS;
 }
 
 // src/panels/transcript-window.ts
@@ -100466,6 +100474,7 @@ var ComposerTextarea = import_react104.default.memo(function ComposerTextarea2({
       const entry = entries[entries.length - 1];
       if (!entry) return;
       const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
+      input.toggleAttribute("data-fits", composerFits(entry.contentRect.height, lineHeight));
       const next = composerRows(entry.contentRect.height, lineHeight);
       if (next === rows2) return;
       owed += next - rows2;
@@ -100485,6 +100494,7 @@ var ComposerTextarea = import_react104.default.memo(function ComposerTextarea2({
       observer.disconnect();
       if (settle) cancelAnimationFrame(settle);
       composer?.style.removeProperty("--composer-rows-owed");
+      input.removeAttribute("data-fits");
     };
   }, []);
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
@@ -102657,7 +102667,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "52bbab8ca7ff".trim() : "";
+  const named = true ? "4a857b4d5da1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -1225,6 +1225,14 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// is not a whole number of at least 1 is refused as an `InvalidInput` error
 /// naming the variable, before any worker starts.
 ///
+/// The runtime carries meerkat's idle memory return when
+/// `RKAT_IDLE_MEMORY_RETURN_SECS` sets a number of seconds
+/// ([`meerkat_runtime::host_stack::idle_memory_return_from_env`]): a task of
+/// this runtime that hands the memory the C library holds free back to the
+/// system once the gateway's sessions are idle. Unset or 0 starts nothing,
+/// and a value that is not a whole number of seconds is refused like a bad
+/// worker count.
+///
 /// The error is returned rather than handled: the two binaries report a
 /// build failure differently on purpose - `meta_gateway` emits a JSON-RPC
 /// init error on stdout (its parent is an SDK reading the handshake),
@@ -1232,7 +1240,17 @@ const GATEWAY_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub fn gateway_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let worker_threads = meerkat_runtime::host_stack::worker_threads_from_env()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    gateway_tokio_runtime_with(worker_threads)
+    let idle_memory_return = meerkat_runtime::host_stack::idle_memory_return_from_env()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let runtime = gateway_tokio_runtime_with(worker_threads)?;
+    if let Some(idle_memory_return) = idle_memory_return {
+        // Detached: the task ends with the runtime.
+        drop(meerkat_runtime::idle_memory_return::spawn(
+            runtime.handle(),
+            idle_memory_return,
+        ));
+    }
+    Ok(runtime)
 }
 
 /// [`gateway_tokio_runtime`] with its worker count already resolved; `None`
@@ -1259,7 +1277,12 @@ fn gateway_tokio_runtime_with(
 
 /// Default tracing filter for a gateway binary when `RUST_LOG` is unset:
 /// this crate's own targets at INFO, the binary's own target at INFO,
-/// dependencies at WARN.
+/// dependencies at WARN, and the idle memory return's own target at INFO.
+///
+/// The idle memory return is the one dependency target let through: its
+/// lines are written only by a gateway whose operator turned it on
+/// (`RKAT_IDLE_MEMORY_RETURN_SECS`), and they are the operator's only word
+/// that it is on and what it returned.
 ///
 /// The binary target is a parameter and NOT a shared constant. Collapsing
 /// the two filters into one string would silence whichever binary lost its
@@ -1268,7 +1291,7 @@ fn gateway_tokio_runtime_with(
 /// progress) report at INFO. A 2026-07 production deploy was aborted because
 /// a supervisor read a silent-but-working migration as a hang.
 pub fn default_tracing_filter(binary_target: &str) -> String {
-    format!("warn,meerkat_meta=info,{binary_target}=info")
+    format!("warn,meerkat_meta=info,{binary_target}=info,meerkat_runtime::idle_memory_return=info")
 }
 
 /// Install the gateway tracing subscriber on stderr, then the panic hook.
@@ -4456,21 +4479,68 @@ default_binding = "local"
         Ok(())
     }
 
-    /// Golden envelope for the shared filter builder: the exact strings the
-    /// two binaries carried as their own constants before this module
-    /// existed. This is a byte-level pin, not a behavioural one - each
-    /// binary keeps its own `EnvFilter`-level test proving its target
+    /// Golden envelope for the shared filter builder: the exact strings of
+    /// the two binaries, which carried them as their own constants before
+    /// this module existed. This is a byte-level pin, not a behavioural one -
+    /// each binary keeps its own `EnvFilter`-level test proving its target
     /// actually passes at INFO while dependencies stay at WARN.
     #[test]
     fn default_tracing_filter_reproduces_both_binary_constants() {
         assert_eq!(
             default_tracing_filter("rpc_gateway"),
-            "warn,meerkat_meta=info,rpc_gateway=info"
+            "warn,meerkat_meta=info,rpc_gateway=info,meerkat_runtime::idle_memory_return=info"
         );
         assert_eq!(
             default_tracing_filter("meta_gateway"),
-            "warn,meerkat_meta=info,meta_gateway=info"
+            "warn,meerkat_meta=info,meta_gateway=info,meerkat_runtime::idle_memory_return=info"
         );
+    }
+
+    /// An operator who turned the idle memory return on reads its lines with
+    /// the default filter: the line that says it is on, and each return it
+    /// reports at INFO. Its DEBUG lines (the small returns) stay out, and
+    /// nothing else of that crate is let through below WARN.
+    #[test]
+    fn default_tracing_filter_shows_the_idle_memory_returns_own_lines() {
+        use tracing_subscriber::layer::SubscriberExt;
+        for target in ["rpc_gateway", "meta_gateway"] {
+            let filter = tracing_subscriber::EnvFilter::try_new(default_tracing_filter(target))
+                .expect("default filter must parse");
+            let subscriber = tracing_subscriber::registry().with(filter);
+            // A second registered Dispatch keeps callsite interest from being
+            // cached `never` by threads without a subscriber.
+            let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    tracing::enabled!(
+                        target: "meerkat_runtime::idle_memory_return",
+                        tracing::Level::INFO
+                    ),
+                    "the idle memory return's INFO lines must pass the default filter of {target}"
+                );
+                assert!(
+                    !tracing::enabled!(
+                        target: "meerkat_runtime::idle_memory_return",
+                        tracing::Level::DEBUG
+                    ),
+                    "its DEBUG lines stay filtered for {target}"
+                );
+                assert!(
+                    !tracing::enabled!(
+                        target: "meerkat_runtime::ops_lifecycle",
+                        tracing::Level::INFO
+                    ),
+                    "the rest of that crate stays at WARN for {target}"
+                );
+                assert!(
+                    tracing::enabled!(
+                        target: "meerkat_runtime::ops_lifecycle",
+                        tracing::Level::WARN
+                    ),
+                    "dependency warnings still pass for {target}"
+                );
+            });
+        }
     }
 
     /// The filter must keep the crate's own target at INFO for every binary:

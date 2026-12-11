@@ -1051,7 +1051,10 @@ callback sees only the gateway's stderr ERROR line, which the SDKs inherit by
 default (see [Gateway logging](/sdks/python#gateway-logging-stderr)).
 `meta_gateway` installs no hook and relies on the log sink alone. Both
 binaries install a stderr `tracing` subscriber whose default filter is
-`warn,meerkat_meta=info,<binary>=info`; `RUST_LOG` overrides it.
+`warn,meerkat_meta=info,<binary>=info,meerkat_runtime::idle_memory_return=info`;
+`RUST_LOG` overrides it. The last target is the
+[idle memory return](/guides/deployment#idle-memory-return)'s own, which
+logs only on a gateway that turned it on.
 
 **Rust library hosts must install a tracing subscriber before `build()`.**
 `meerkat-meta` emits `tracing` events and installs no subscriber of its own.

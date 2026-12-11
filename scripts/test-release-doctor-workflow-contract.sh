@@ -1597,8 +1597,9 @@ elif name == "archive-shape-trailing-publisher-upload-step-env":
         "          NODE_OPTIONS: --require=./prepared-release-artifacts/preload.cjs\n",
     )
 elif name == "archive-shape-publisher-read-step-command-after-a-comment":
-    # A backslash at the end of a comment line joins nothing: the line after
-    # it is a command of the step.
+    # A comment line that ends in a backslash hides nothing after it: bash
+    # ends a comment at its line's end and runs the next line, and the check
+    # keeps the two, joined, as a command of the step.
     replace_once(
         "          set -euo pipefail\n" + CRITICAL_READ,
         "          set -euo pipefail\n"
@@ -1619,8 +1620,10 @@ elif name == "archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash":
         '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
     )
 elif name == "archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash":
-    # Equivalent: the comment is a comment, and the step is the strict mode
-    # line and the read.
+    # Such a line before the strict mode line takes that line with it: the
+    # step is no longer the strict mode line and the read. For bash this one
+    # is a comment and the step is as it was; read by lines, a script does
+    # not say so, and the check refuses.
     replace_once(
         "          set -euo pipefail\n" + CRITICAL_READ,
         "          # the archives are read here, right before the upload \\\n"
@@ -1637,11 +1640,53 @@ elif name == "archive-shape-publisher-read-with-a-comment-line-inside-it":
         "          critical-release-artifacts/*.tar.gz\n",
     )
 elif name == "archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash":
-    # Equivalent in a packing step: the comment joins nothing, and the read
-    # after it is the bare command.
+    # The same right before a packing step's read: the read's line is the
+    # joined one, and not the bare command.
     replace_once(
         HOSTED_READ,
         "            # read with the SDKs' own reader, before the stamp \\\n" + HOSTED_READ,
+    )
+elif name == "archive-shape-hosted-read-after-a-hash-line-that-is-no-comment":
+    # A line that starts with `#` and ends in a backslash takes the line
+    # after it with it, whatever bash makes of the line: the read written
+    # there is the end of another command.
+    replace_once(
+        HOSTED_READ,
+        '            note="\n'
+        '            # "; echo \\\n' + HOSTED_READ,
+    )
+elif name == "archive-shape-hosted-strict-mode-after-a-comment-that-ends-in-a-backslash":
+    # The strict mode line is the first command of a packing step: joined to
+    # a line that starts with `#` and ends in a backslash, it is not.
+    replace_once(
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        '          BINARIES=("${{ matrix.surface.bin }}")\n'
+        "          mkdir -p dist\n"
+        '          VERSION="${VERSION#v}"\n'
+        '          VERSION="${VERSION//\\//-}"\n'
+        "\n"
+        '          for bin in "${BINARIES[@]}"; do\n'
+        '            src="target/${TARGET}/release/${bin}"\n',
+        "        run: |\n"
+        "          # a failed read stops the step, by the line below \\\n"
+        "          set -euo pipefail\n"
+        '          BINARIES=("${{ matrix.surface.bin }}")\n'
+        "          mkdir -p dist\n"
+        '          VERSION="${VERSION#v}"\n'
+        '          VERSION="${VERSION//\\//-}"\n'
+        "\n"
+        '          for bin in "${BINARIES[@]}"; do\n'
+        '            src="target/${TARGET}/release/${bin}"\n',
+    )
+elif name == "archive-shape-hosted-pack-line-is-a-comment":
+    # The packing a step must do is no comment: with its packing line turned
+    # into one, the step names a packing command and packs nothing.
+    replace_once(
+        '            .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n'
+        + HOSTED_READ,
+        '            # .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n'
+        + HOSTED_READ,
     )
 elif name == "archive-shape-hosted-read-after-a-hash-line-of-a-continued-command":
     # Right after a continued line, a line that starts with `#` is the rest
@@ -1773,9 +1818,9 @@ elif name == "archive-shape-later-step-packs-on-a-hash-line-of-a-continued-comma
         "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
     )
 elif name == "archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash":
-    # Equivalent: a comment line's backslash joins nothing, so the line after
-    # it starts where a command can start and is a comment too, whatever it
-    # names.
+    # Equivalent, for the rules that read a script line by line and join
+    # nothing: a comment line continues nothing for them, so a second comment
+    # line after it is a comment line, whatever it names.
     replace_once(
         HOSTED_READ,
         "            # packed once, by the script above, and not with \\\n"
@@ -2608,6 +2653,27 @@ elif name == "archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-c
         '        note="\n'
         '        # "; SHAPE_CHECK=/dev/null\n'
         '        for bin in "${BINARIES[@]}"; do\n',
+    )
+elif name == "archive-shape-windows-strict-mode-after-a-comment-that-ends-in-a-backslash":
+    # The strict mode line of the action's packing step, joined to a line
+    # that starts with `#` and ends in a backslash, is not its first command.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "      run: |\n"
+        "        set -euo pipefail\n"
+        '        BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")\n',
+        "      run: |\n"
+        "        # a failed read stops the step, by the line below \\\n"
+        "        set -euo pipefail\n"
+        '        BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")\n',
+    )
+elif name == "archive-shape-windows-pack-line-is-a-comment":
+    # The action's packing line turned into a comment: the action names a
+    # packing command and packs nothing.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '          zip -j -q "dist/${artifact_name}" "$src"\n',
+        '          # zip -j -q "dist/${artifact_name}" "$src"\n',
     )
 elif name == "archive-shape-windows-action-steps-quoted":
     # YAML reads the quoted key as `steps`; the check finds no list to read.
@@ -3605,10 +3671,13 @@ mutate archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-sh
 expect_fail_named archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-shape-trailing-publisher-upload-step-env.yml" \
   "job \`publish_github_release\` step \`Publish release archives\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
 # A comment in a step's script ends at its line's end. Bash joins nothing to a
-# comment line that ends in a backslash, so the line after it is a command:
-# of a publisher's read step, which is then no longer the strict mode line
-# and the read, and of the rule that names `gh release upload`. Such a
-# comment before the strict mode line leaves the step as it was.
+# comment line that ends in a backslash, so the line after it is a command.
+# The check joins the two and keeps the joined line as a command: of a
+# publisher's read step, which is then no longer the strict mode line and the
+# read, and of the rule that names `gh release upload`. Read by lines, a
+# script does not say whether bash takes a line that starts with `#` for a
+# comment, so such a line before the strict mode line is kept with it too,
+# and the step is refused.
 mutate archive-shape-publisher-read-step-command-after-a-comment "${TEST_ROOT}/archive-shape-publisher-read-step-command-after-a-comment.yml"
 expect_fail_named archive-shape-publisher-read-step-command-after-a-comment "${TEST_ROOT}/archive-shape-publisher-read-step-command-after-a-comment.yml" \
   "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them" archive-shape
@@ -3616,16 +3685,30 @@ mutate archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash "${TEST_
 expect_fail_named archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-gh-upload-after-a-comment-that-ends-in-a-backslash.yml" \
   "job \`publish_critical_release_assets\` step \`Describe the prebuilt commit of an earlier commit's prebuild\` uploads with \`gh release upload\`" archive-shape
 mutate archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash.yml"
-expect_pass archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
+expect_fail_named archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-publisher-read-after-a-comment-that-ends-in-a-backslash.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them" archive-shape
 # A line that starts with `#` is stepped over only where a command can start:
 # after a continued line it is the rest of that line, as bash takes it.
 mutate archive-shape-publisher-read-with-a-comment-line-inside-it "${TEST_ROOT}/archive-shape-publisher-read-with-a-comment-line-inside-it.yml"
 expect_fail_named archive-shape-publisher-read-with-a-comment-line-inside-it "${TEST_ROOT}/archive-shape-publisher-read-with-a-comment-line-inside-it.yml" \
   "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` uploads release archives, and the step before it is not the read of them" archive-shape
 # The same in a packing step, where the read's line is held as the bare
-# command: a comment that ends in a backslash right before it joins nothing.
+# command: a line that ends in a backslash right before it is joined to it, a
+# line that starts with `#` too, whatever bash makes of that line. The strict
+# mode line of a packing step, in a build job and in the action, is its first
+# command only when no such line stands before it.
 mutate archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml"
-expect_pass archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
+expect_fail_named archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`# read with the SDKs' own reader, before the stamp python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
+mutate archive-shape-hosted-read-after-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-hosted-read-after-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-that-is-no-comment.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`# \"; echo python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
+mutate archive-shape-hosted-strict-mode-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-strict-mode-after-a-comment-that-ends-in-a-backslash.yml"
+expect_fail_named archive-shape-hosted-strict-mode-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-strict-mode-after-a-comment-that-ends-in-a-backslash.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` does not start with \`set -euo pipefail\`: a failed read must stop the step whatever follows it" archive-shape
+mutate_tree archive-shape-windows-strict-mode-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-windows-strict-mode-after-a-comment-that-ends-in-a-backslash"
+expect_tree_fail_named archive-shape-windows-strict-mode-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-windows-strict-mode-after-a-comment-that-ends-in-a-backslash" \
+  "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` does not start with \`set -euo pipefail\`: a failed read must stop the step whatever follows it" archive-shape
 # Right after a continued line, a line that starts with `#` is the rest of
 # that line, as bash takes it, and its own backslash continues it: a read
 # written after it is the end of another command.
@@ -3649,8 +3732,9 @@ expect_fail_named archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-
 mutate archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command.yml"
 expect_fail_named archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command.yml" \
   "job \`build_binaries\` packs release archives in 2 steps; expected exactly one" archive-shape
-# A comment line's backslash joins nothing, so the line after it starts where
-# a command can start: a second comment line there is a comment line.
+# The rules that read a script line by line join nothing. For them a comment
+# line continues nothing: a second comment line after one that ends in a
+# backslash is a comment line.
 mutate archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash.yml"
 expect_pass archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
 # The three rules that read a name read it on every line and step over none.
@@ -3680,6 +3764,15 @@ expect_fail_named archive-shape-later-step-packs-on-a-hash-line-that-is-no-comme
 mutate archive-shape-hosted-comment-after-the-read-names-the-pack-script "${TEST_ROOT}/archive-shape-hosted-comment-after-the-read-names-the-pack-script.yml"
 expect_fail_named archive-shape-hosted-comment-after-the-read-names-the-pack-script "${TEST_ROOT}/archive-shape-hosted-comment-after-the-read-names-the-pack-script.yml" \
   "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
+# A line that starts with `#` counts against a script there, and not for it:
+# the packing a script must do is a packing command on a line that does not
+# start with `#`, in a build job's packing step and in the action.
+mutate archive-shape-hosted-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-hosted-pack-line-is-a-comment.yml"
+expect_fail_named archive-shape-hosted-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-hosted-pack-line-is-a-comment.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` packs no archive" archive-shape
+mutate_tree archive-shape-windows-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-windows-pack-line-is-a-comment"
+expect_tree_fail_named archive-shape-windows-pack-line-is-a-comment "${TEST_ROOT}/archive-shape-windows-pack-line-is-a-comment" \
+  "\`.github/actions/build-windows-cross/action.yml\` packs no archive" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

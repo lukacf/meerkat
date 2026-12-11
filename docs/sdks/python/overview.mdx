@@ -448,6 +448,17 @@ tools. The agent-callable spawn wire also cannot declare the Rust-only
 - `await client.update_mob_profile(name, profile, expected_revision=...)`
 - `await client.delete_mob_profile(name, expected_revision=...)`
 
+A profile's tool table takes `placed_work_orders` in each form the SDK sends
+one in: `MobToolConfigInput(placed_work_orders=True)` on a profile of a
+definition given to `create_mob`, and the `tools` mapping of a realm profile
+(`MobProfileTools`). It gives the profile's members that are placed on
+another host the four work order tools; the role's profile decides, so the
+same key on a spawn's `override_profile` is sent and gives the member
+nothing. It is left out when it is not set. A server of an earlier release
+refuses a definition or a spawn's profile that states it and does not keep
+it on a realm profile. See
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+
 ### Additional wrappers
 
 The Python client also exposes:

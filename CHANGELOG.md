@@ -727,6 +727,22 @@ them.
   [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member)
   and Breaking for the Rust types that grow.
 
+- Python, TypeScript and Web SDKs: a profile's tool table takes
+  `placed_work_orders`, the definition's key of the entry above. Python: the
+  generated `MobToolConfigInput` (a profile of the definition given to
+  `create_mob`) and `WireMobToolConfig` (a spawn's `override_profile`) have
+  the member, and `MobProfileTools`, the `tools` mapping of a realm profile,
+  gains `placed_work_orders: bool`. TypeScript: the generated
+  `MobToolConfigInput` and `WireMobToolConfig` have the optional member, so a
+  profile of `createMob`'s definition, a realm profile given to
+  `createMobProfile` or `updateMobProfile`, and a spawn's `overrideProfile`
+  take it. Web: `ToolConfig` gains the optional member `placed_work_orders`;
+  the browser runtime places no member on another host, so the key changes
+  nothing there and is typed so that a definition written for a host that
+  does can be loaded as it is. In each SDK the key is left out when it is
+  not set, and on a spawn's own profile it is sent and gives the member
+  nothing: the role's profile decides.
+
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
   mapping it took before, as the TypeScript client's `presentDecision`

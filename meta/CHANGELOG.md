@@ -1211,7 +1211,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
-- Member hosts bound by a 0.9.22 or 0.9.23 gateway. Such a bind gave the mob
+- Member hosts bound by a 0.9.22 gateway. Such a bind gave the mob
   no owner of its placed agents' operations, and the mob's state holds the
   host without one: an agent placed on it stays refused. Call `bind_host`
   (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the

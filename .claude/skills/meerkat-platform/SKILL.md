@@ -677,8 +677,10 @@ registry rewrites require close + reopen, with rewrites reported as
 `refresh_transcript_rewrite_requires_reopen`.
 
 The `--live-ws` listener (`rkat-rpc --live-ws <addr>`) enables WebSocket
-bootstrap. WebRTC is non-default: build `rkat-rpc` with the `live-webrtc`
-feature and pass `--live-webrtc`. The client requests `transport: "webrtc"`,
+bootstrap. WebRTC needs an `rkat-rpc` built with the non-default `live-webrtc`
+feature (the Linux and macOS release binaries are; the Windows one and a
+`cargo install` are not) and started with `--live-webrtc`. The client
+requests `transport: "webrtc"`,
 creates a local SDP offer, calls the returned `answer_method` with the channel
 id, single-use token, and `offer_sdp`, then applies `answer_sdp`. Live methods
 are absent only when no live transport is configured. Each session keeps a

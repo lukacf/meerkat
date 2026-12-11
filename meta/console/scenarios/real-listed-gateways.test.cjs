@@ -300,6 +300,34 @@ test("the front serves the console's page and assets itself, and says so when it
   }
 });
 
+test("the front passes an event stream's headers on before its first event", async () => {
+  // A gateway answers a stream with its headers at once and its events later.
+  const quiet = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream", "access-control-allow-origin": req.headers.origin ?? "none" });
+    res.flushHeaders();
+  });
+  await new Promise((resolve, reject) => { quiet.once("error", reject); quiet.listen(0, "127.0.0.1", resolve); });
+  const front = await eastFront({ baseUrl: `http://127.0.0.1:${quiet.address().port}` });
+  const abort = new AbortController();
+  try {
+    const opened = await Promise.race([
+      fetch(`${front.loopback}/console/timeline/stream`, { headers: { origin: "http://home.gw.localhost:8000" }, signal: abort.signal }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 5_000)),
+    ]);
+    assert.ok(opened, "the page is told the stream is open though no event came yet");
+    assert.equal(opened.status, 200);
+    assert.equal(opened.headers.get("content-type"), "text/event-stream");
+    assert.equal(opened.headers.get("access-control-allow-origin"), "http://home.gw.localhost:8000");
+    assert.deepEqual(front.records.map((record) => [record.path, record.status, record.allow_origin]),
+      [["/console/timeline/stream", 200, "http://home.gw.localhost:8000"]]);
+  } finally {
+    abort.abort();
+    await front.close();
+    quiet.closeAllConnections?.();
+    await new Promise((resolve) => quiet.close(resolve));
+  }
+});
+
 test("what a front records holds no cookie value and no token", async () => {
   const upstream = await startUpstream();
   const front = await eastFront(upstream);

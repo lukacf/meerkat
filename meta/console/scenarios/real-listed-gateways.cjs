@@ -239,6 +239,9 @@ async function startFront({ name, assetsDir, upstream, mint, admitted }) {
       const allowed = incoming.headers["access-control-allow-origin"];
       record.allow_origin = typeof allowed === "string" ? allowed : null;
       res.writeHead(incoming.statusCode, incoming.headers);
+      // An event stream's answer is its headers first and its events later:
+      // the page is told the stream is open before the first event.
+      res.flushHeaders();
       incoming.on("error", (error) => res.destroy(error));
       res.on("close", () => incoming.destroy());
       incoming.pipe(res);

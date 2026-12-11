@@ -4356,6 +4356,284 @@ comms = true
         harness.teardown().await;
     }
 
+    /// A member under whose session another member is seated (a delegate or
+    /// a helper of the member: an operation of its session of kind
+    /// `MobMemberChild` that is not terminal) holds work. The member's own
+    /// seat is an operation of the same kind and status in the same
+    /// registry; the session each one's source names tells them apart. The
+    /// removal is left owed and the member's run ends as in the rows above;
+    /// then:
+    ///
+    /// - the registry of the member's session lists two operations of kind
+    ///   `MobMemberChild` in `Running`: the member's own seat, whose source
+    ///   names the member's session, and the delegate's, whose source names
+    ///   the delegate's session;
+    /// - a delivery while the delegate works asks the host for nothing and
+    ///   leaves the removal owed; the delivery is admitted, its turn
+    ///   completes on the seat with the threshold, and the delegate's
+    ///   operation is still not terminal afterwards;
+    /// - once the delegate has ended (its operation is retired), the next
+    ///   delivery takes the threshold off.
+    ///
+    /// RED before the bridge told the session's own seat from a member
+    /// seated under it: the delivery took the threshold off while the
+    /// delegate worked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_not_taken_off_at_a_delivery_while_a_delegate_of_the_member_works()
+    {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationSource, OperationSpec, OperationStatus,
+            OpsLifecycleRegistry as _,
+        };
+
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-while-delegating").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // A delegate of the member works. The registry of operations the
+        // runtime holds for the member's session gets the operation of a
+        // member seated under that session, with the fields the mob
+        // registers such a member with: of kind `MobMemberChild`, owned by
+        // the session that seats it, and its source (and child session)
+        // the seated member's own session, which is not the member's.
+        let session = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id
+            .expect("the member's session");
+        let operations = harness
+            .adapter
+            .ops_lifecycle_registry(&session)
+            .await
+            .expect("the runtime holds a registry for the member's session");
+        let delegate_session = meerkat_core::SessionId::new();
+        let delegate = OperationSpec {
+            id: OperationId::new(),
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: session.clone(),
+            display_name: "a-delegate-of-the-member".to_string(),
+            source_label: "mob_member".to_string(),
+            operation_source: Some(OperationSource::session_child(delegate_session.clone())),
+            child_session_id: Some(delegate_session.clone()),
+            expect_peer_channel: true,
+        };
+        let delegate_id = delegate.id.clone();
+        operations
+            .register_operation(delegate)
+            .expect("register the delegate's operation");
+        operations
+            .provisioning_succeeded(&delegate_id)
+            .expect("the delegate is seated");
+        let delegate_works = || {
+            operations
+                .list_operations()
+                .expect("the session's operations list")
+                .iter()
+                .any(|operation| operation.id == delegate_id && !operation.terminal)
+        };
+
+        // The registry now lists two operations of kind `MobMemberChild` in
+        // `Running`: the member's own seat and the delegate's. The session
+        // each one's source names tells them apart.
+        let seated = operations
+            .list_operations()
+            .expect("the session's operations list")
+            .into_iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::MobMemberChild
+                    && operation.status == OperationStatus::Running
+            })
+            .collect::<Vec<_>>();
+        let named_by = |named: &meerkat_core::SessionId| {
+            let source = OperationSource::session_child(named.clone());
+            seated
+                .iter()
+                .filter(|operation| operation.operation_source.as_ref() == Some(&source))
+                .map(|operation| operation.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (
+                seated.len(),
+                named_by(&session).len(),
+                named_by(&delegate_session) == [delegate_id.clone()],
+            ),
+            (2, 1, true),
+            "the registry of the member's session lists two operations of kind MobMemberChild \
+             in Running, told apart by the session their source names: (how many it lists, how \
+             many of them name the member's own session, whether the one that names the \
+             delegate's session is the delegate's operation): {seated:#?}"
+        );
+
+        // A delivery while the delegate works asks the host for nothing and
+        // leaves the owed removal as it is. Its turn runs on the seat with
+        // the threshold, and the delegate's operation runs on.
+        let while_delegating = deliver(&harness, "a delivery while a delegate works").await;
+        let turn = harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                while_delegating.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await;
+        harness
+            .wait_for_runtime_settled("after the delivery while the delegate works")
+            .await;
+        assert_eq!(
+            (
+                host.asked.load(Ordering::SeqCst),
+                registry_and_seat(&harness).await,
+                turn.is_ok(),
+                delegate_works(),
+            ),
+            (0, (Some(256), Some(256)), true, true),
+            "a delivery to a member whose delegate works: (the builds the host was asked for, \
+             (the registry's floor, the seat's threshold), whether the delivery's turn \
+             completed, whether the delegate's operation is still not terminal): {turn:?}"
+        );
+
+        // The delegate ends: its operation is retired, as the mob retires
+        // the operation of a member that ends. The end of a member's
+        // operation wakes nobody: the runtime injects no input for it, as
+        // it does for the end of a wait in the row above. So there is no
+        // wake to wait for, and the row waits until the runtime holds no
+        // input and no run for the member's session.
+        operations
+            .request_retire(&delegate_id)
+            .expect("the delegate's retirement starts");
+        operations
+            .mark_retired(&delegate_id)
+            .expect("the delegate's retirement ends");
+        assert!(
+            !delegate_works(),
+            "the session's registry lists the delegate's operation as terminal"
+        );
+        harness
+            .wait_for_runtime_settled("after the delegate has ended")
+            .await;
+
+        // The first delivery after the delegate has ended finds the member
+        // without work and takes the threshold off.
+        let admission = deliver(&harness, "the first delivery after the delegate").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery after the delegate has ended: ((the registry's floor, the \
+             seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        harness.teardown().await;
+    }
+
     /// An admission of the maintenance turn that admits nothing and answers
     /// a refusal that is certain: the turn was not admitted and will not
     /// run.

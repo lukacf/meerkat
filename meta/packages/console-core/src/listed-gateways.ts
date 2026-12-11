@@ -169,8 +169,15 @@ export type ListedGatewayState =
   | { kind: "refused" }
   | { kind: "unreachable" };
 
-/** The kind of a member's row in an experience document; a module's row is of another kind. */
-const MEMBER_ROW_KIND = "mob_agent";
+/** The kind of a module's row in an experience document. Every other row
+ * that names a kind is an agent's; a row without a kind is read as a
+ * module's, as the roster reads it. */
+const MODULE_ROW_KIND = "module_agent";
+
+function isAgentRow(row: unknown): boolean {
+  const kind = record(row)?.kind;
+  return typeof kind === "string" && kind !== "" && kind !== MODULE_ROW_KIND;
+}
 
 /**
  * The state an answered experience document says: `sign_in` when the gateway
@@ -184,7 +191,7 @@ export function listedGatewayStateOfExperience(experience: unknown): ListedGatew
     return { kind: "sign_in" };
   }
   const rows = record(record(document?.agent_sidebar)?.live_snapshot)?.agents;
-  const agents = Array.isArray(rows) ? rows.filter((row) => record(row)?.kind === MEMBER_ROW_KIND).length : 0;
+  const agents = Array.isArray(rows) ? rows.filter(isAgentRow).length : 0;
   return { kind: "signed_in", agents };
 }
 
@@ -209,4 +216,42 @@ export function listedGatewayStateOfFailure(failure: unknown): ListedGatewayStat
 /** The address of a listed gateway's own Console, where its front signs a person in. */
 export function listedGatewayConsoleUrl(gateway: ListedGateway): string {
   return `${gateway.baseUrl}/console`;
+}
+
+/**
+ * The members of a listed gateway's `console_config` that name a script, a
+ * module or a path of that gateway's own page: its panel modules, its MCP
+ * Apps sandbox, its sign-out link and its attention sources. In this page
+ * such a path would name this page's origin, and such a script would run in
+ * it, so none of them is taken.
+ */
+const LISTED_CONSOLE_CONFIG_MEMBERS_LEFT_OUT = ["panel_modules", "mcp_apps_sandbox_url", "sign_out", "attention"] as const;
+
+/**
+ * The experience document of a listed gateway as this page takes it: the
+ * document it answered, without the members that are particular to that
+ * gateway's own page. Left out: the four members of `console_config` above,
+ * the address of its brand's logo, its voice door (the live route is not
+ * part of the cross-origin answer) and its own list of gateways (a list is
+ * followed from the page's own gateway only). Everything else is the
+ * gateway's answer, unchanged. The document given is not changed.
+ */
+export function experienceOfListedGateway<T>(experience: T): T {
+  const document = record(experience);
+  if (!document) return experience;
+  const taken: Record<string, unknown> = { ...document };
+  delete taken[CONSOLE_GATEWAYS_FIELD];
+  delete taken.voice;
+  const config = record(document.console_config);
+  if (config) {
+    const kept: Record<string, unknown> = { ...config };
+    for (const member of LISTED_CONSOLE_CONFIG_MEMBERS_LEFT_OUT) delete kept[member];
+    const brand = record(config.brand);
+    if (brand && "logo_url" in brand) {
+      const { logo_url: _address, ...words } = brand;
+      kept.brand = words;
+    }
+    taken.console_config = kept;
+  }
+  return taken as T;
 }

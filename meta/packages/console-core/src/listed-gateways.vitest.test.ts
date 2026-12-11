@@ -4,6 +4,7 @@ import { CONSOLE_GATEWAYS_LIMIT, CONSOLE_REMOTE_REACH_REFUSAL } from "./contract
 import {
   consoleRequestCredentials,
   consoleRequestUrl,
+  experienceOfListedGateway,
   gatewayOrigin,
   isRemoteReachRefusal,
   listedGatewayConsoleUrl,
@@ -183,10 +184,12 @@ describe("a listed gateway's refusal while its access control is off", () => {
 });
 
 describe("what the page knows of a listed gateway", () => {
+  // Two agents, a module, and a row that names no kind (read as a module's).
   const rows = [
     { kind: "mob_agent", identity: "planner" },
-    { kind: "mob_agent", identity: "ops/reviewer" },
-    { kind: "module", identity: "scheduler" },
+    { kind: "member", identity: "ops/reviewer" },
+    { kind: "module_agent", identity: "scheduler" },
+    { identity: "unnamed" },
   ];
 
   it("an answered read with a named person is signed in, with the agents the document lists", () => {
@@ -224,5 +227,57 @@ describe("what the page knows of a listed gateway", () => {
 
   it("a sign-in happens at the gateway's own Console", () => {
     expect(listedGatewayConsoleUrl(EAST)).toBe("https://east.example.test/console");
+  });
+});
+
+describe("the document of a listed gateway as this page takes it", () => {
+  const answered = {
+    contract_version: "0.6.0",
+    runtime_id: "east-runtime",
+    gateways: [{ id: "north", name: "North", base_url: "https://north.example.test" }],
+    voice: { available: false, readiness_method: "meta/console/voice/readiness" },
+    access: { available: true, enabled: true, subject: "ada@example.test" },
+    console_config: {
+      title: "East operations",
+      panel_modules: ["/console/assets/east-panels.js"],
+      mcp_apps_sandbox_url: "https://sandbox.east.example.test/",
+      sign_out: { href: "/oauth2/sign_out", method: "post" },
+      attention: { sources: [{ id: "tickets", href: "/attention/tickets.json" }] },
+      brand: { label: "East", logo_url: "/console/assets/east.svg", logo_alt: "East" },
+      agent_list: { group_by: "team" },
+      actions: { show_retire: false },
+    },
+    agent_sidebar: { live_snapshot: { agents: [{ kind: "mob_agent", identity: "planner" }] } },
+  };
+
+  it("leaves out what names a script, a module or a path of that gateway's own page, its voice door and its own list", () => {
+    const taken = experienceOfListedGateway(answered) as Record<string, any>;
+    expect(taken.gateways).toBeUndefined();
+    expect(taken.voice).toBeUndefined();
+    expect(taken.console_config.panel_modules).toBeUndefined();
+    expect(taken.console_config.mcp_apps_sandbox_url).toBeUndefined();
+    expect(taken.console_config.sign_out).toBeUndefined();
+    expect(taken.console_config.attention).toBeUndefined();
+    expect(taken.console_config.brand).toEqual({ label: "East", logo_alt: "East" });
+  });
+
+  it("keeps everything else as the gateway answered it, and does not change the document given", () => {
+    const before = JSON.stringify(answered);
+    const taken = experienceOfListedGateway(answered) as Record<string, any>;
+    expect(taken.contract_version).toBe("0.6.0");
+    expect(taken.runtime_id).toBe("east-runtime");
+    expect(taken.access).toBe(answered.access);
+    expect(taken.agent_sidebar).toBe(answered.agent_sidebar);
+    expect(taken.console_config.title).toBe("East operations");
+    expect(taken.console_config.agent_list).toEqual({ group_by: "team" });
+    expect(taken.console_config.actions).toEqual({ show_retire: false });
+    expect(JSON.stringify(answered)).toBe(before);
+  });
+
+  it("takes a document without those members as it is, and anything that is no document unchanged", () => {
+    expect(experienceOfListedGateway({ contract_version: "0.6.0" })).toEqual({ contract_version: "0.6.0" });
+    expect(experienceOfListedGateway({ console_config: { title: "East" } })).toEqual({ console_config: { title: "East" } });
+    expect(experienceOfListedGateway(null)).toBeNull();
+    expect(experienceOfListedGateway("text")).toBe("text");
   });
 });

@@ -1,0 +1,295 @@
+import React from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ConsoleApp } from "../ConsoleApp";
+import { CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
+import { noteListedGateways } from "../../../packages/console-core/src/listed-gateways";
+import { createTwoRootGateway, ensureAbortSignalAny, type TwoRootGateway } from "./fixtures/two-root-gateway";
+
+// One console page, two gateways (contract v0.6.0, #/listed_gateways).
+//
+// The page's own gateway (the address the page was loaded from) lists a
+// second gateway, EAST, of another origin. The page asks each gateway
+// directly: its own as before, EAST with the browser's own credentials for
+// EAST. Each row drives the whole console over two scripted gateways and
+// reads what the page sent to each and what it shows.
+
+vi.mock("./use-voice-controller", () => ({
+  useVoiceController: vi.fn(() => ({ voice: null, state: { phase: "idle", target: null, microphoneMuted: false, speakerMuted: false, error: null, notice: null } })),
+}));
+const nativeHost = vi.hoisted(() => ({ created: 0 }));
+vi.mock("../mcp-apps/native-host", () => ({
+  createNativeMcpAppsHost: vi.fn(() => { nativeHost.created += 1; return { sandboxProxyUrl: "https://sandbox.test/sandbox.html", resolve: async () => null }; }),
+}));
+
+const EAST = "https://east.example.test";
+const EAST_ENTRY = { id: "east", name: "East operations", base_url: EAST };
+
+/** A request the page sent: to which gateway, for what, with which credentials mode. */
+interface Sent { gateway: "home" | "east"; path: string; credentials: unknown }
+
+/** What EAST answers: a scripted gateway, or one answer for every request. */
+type East = TwoRootGateway | (() => Response);
+
+/** Routes the page's requests to the two gateways by their address, and records each. */
+function twoGateways(home: TwoRootGateway, east: East): Sent[] {
+  const sent: Sent[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    if (url.startsWith(EAST)) {
+      const path = url.slice(EAST.length);
+      sent.push({ gateway: "east", path, credentials: init.credentials });
+      return typeof east === "function" ? east() : east.fetch(path, init);
+    }
+    sent.push({ gateway: "home", path: url, credentials: init.credentials });
+    return home.fetch(input, init);
+  });
+  return sent;
+}
+
+const homeGateway = (experience: Record<string, unknown> = { gateways: [EAST_ENTRY] }) =>
+  createTwoRootGateway({ addressing: false, experience });
+
+/** EAST as a gateway of its own: one more member than the page's own gateway has. */
+const eastGateway = (experience: Record<string, unknown> = {}) => createTwoRootGateway({
+  addressing: false,
+  moreLaunchMembers: ["east-only"],
+  experience: { access: { available: true, enabled: true, subject: "ada@example.test" }, ...experience },
+});
+
+const json = (body: unknown, status: number) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const settle = (ms = 300) => act(async () => { await new Promise((resolve) => window.setTimeout(resolve, ms)); });
+
+/** The console of the page's own gateway is up: its first agent's composer is there. */
+const homeIsShown = () => screen.findByTestId("chat-composer:planner");
+
+async function show(entry: "home" | "east") {
+  await act(async () => { fireEvent.click(await screen.findByTestId(`console-gateway-${entry}`)); });
+  await settle();
+}
+
+let restoreAbortSignal = () => {};
+beforeEach(() => {
+  restoreAbortSignal = ensureAbortSignalAny();
+  nativeHost.created = 0;
+  vi.stubGlobal("localStorage", window.localStorage);
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+  let pending = Promise.resolve();
+  Object.defineProperty(navigator, "locks", { configurable: true, value: { request: (_key: string, callback: () => unknown) => {
+    const next = pending.then(callback); pending = next.then(() => {}, () => {}); return next;
+  } } });
+});
+afterEach(async () => {
+  await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 20)); });
+  cleanup(); vi.unstubAllGlobals(); restoreAbortSignal();
+  // The list is the page's: a later test starts as a page that was told none.
+  noteListedGateways([]);
+});
+
+describe("a console whose host lists no gateway", () => {
+  it("shows no strip and sends nothing to another origin", async () => {
+    const sent = twoGateways(homeGateway({}), eastGateway());
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await settle(500);
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    expect(sent.filter((request) => request.gateway === "east")).toEqual([]);
+    expect(sent.every((request) => request.credentials === undefined || request.credentials === "same-origin")).toBe(true);
+  });
+});
+
+describe("a console whose host lists a second gateway", () => {
+  it("names both in a strip, its own first, and says what it knows of the listed one", async () => {
+    const east = eastGateway();
+    const sent = twoGateways(homeGateway(), east);
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    const strip = await screen.findByTestId("console-gateway-strip");
+    // The page's own gateway is named by its console's title, and is the one shown.
+    const home = screen.getByTestId("console-gateway-home");
+    expect(home.textContent).toBe("Operations");
+    expect(home.getAttribute("aria-current")).toBe("true");
+    // The listed gateway: its name, and how many agents this person sees there.
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+    const agents = (await east.fetch("/console/experience").then((response) => response.json())).agent_sidebar.live_snapshot.agents.length;
+    expect(screen.getByTestId("console-gateway-east").textContent).toBe(`East operations${agents} agents`);
+    expect(strip.querySelectorAll("button")).toHaveLength(2);
+    // What the page asked of the listed gateway so far: its experience alone,
+    // with the browser's credentials for it. Its own gateway is asked as before.
+    const toEast = sent.filter((request) => request.gateway === "east");
+    expect(toEast.length).toBeGreaterThan(0);
+    expect(toEast.every((request) => request.path === "/console/experience" && request.credentials === "include")).toBe(true);
+    expect(sent.filter((request) => request.gateway === "home").every((request) => request.credentials !== "include")).toBe(true);
+    // The listed gateway's agents are not in the roster of the page's own gateway.
+    expect(screen.queryByTestId("sidebar-agent:east-only")).toBeNull();
+  });
+
+  it("shows the listed gateway when a person chooses it, asks it for everything with the browser's credentials, and goes back", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    // The console is the listed gateway's now: its roster, with its own agent.
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(screen.getByTestId("console-gateway-east").getAttribute("aria-current")).toBe("true");
+    expect(screen.getByTestId("console-gateway-home").getAttribute("aria-current")).toBeNull();
+    await settle(500);
+    const toEast = sent.filter((request) => request.gateway === "east");
+    // Every door the console opened there: who it is, the document, the modules, the RPC door, the stream.
+    for (const door of ["/console/experience", "/console/modules", "/console/rpc", "/console/timeline/stream"]) {
+      expect(toEast.some((request) => request.path.replace(/\?.*$/, "") === door), `the listed gateway was asked ${door}`).toBe(true);
+    }
+    expect(toEast.every((request) => request.credentials === "include")).toBe(true);
+    // While the listed gateway is shown, the page's own is asked nothing new.
+    const homeRequests = home.requests.length;
+    await settle(500);
+    expect(home.requests.length).toBe(homeRequests);
+
+    await show("home");
+    await homeIsShown();
+    expect(screen.queryByTestId("sidebar-agent:east-only")).toBeNull();
+    expect(screen.getByTestId("console-gateway-home").getAttribute("aria-current")).toBe("true");
+    expect(sent.filter((request) => request.gateway === "home").every((request) => request.credentials !== "include")).toBe(true);
+  });
+
+  it("takes nothing from the listed gateway that names a script, a module or a path of that gateway's own page", async () => {
+    const east = eastGateway({
+      voice: { readiness_method: "meta/console/voice/readiness" },
+      gateways: [{ id: "north", name: "North operations", base_url: "https://north.example.test" }],
+      console_config: {
+        title: "East operations",
+        panel_modules: ["/console/assets/east-panels.js"],
+        mcp_apps_sandbox_url: "https://sandbox.east.example.test/sandbox.html",
+        sign_out: { href: "/oauth2/sign_out", method: "post" },
+        attention: { sources: [{ id: "tickets", label: "Tickets", href: "/attention/tickets.json" }] },
+      },
+    });
+    const sent = twoGateways(homeGateway(), east);
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(800);
+    // No panel module was loaded (a failed load would say so), no MCP Apps
+    // host was made for it, and its attention source was not asked.
+    expect(screen.queryByText(/Custom panels could not load/)).toBeNull();
+    expect(nativeHost.created).toBe(0);
+    expect(sent.some((request) => request.path.includes("/attention/") || request.path.includes("east-panels"))).toBe(false);
+    expect(sent.some((request) => request.gateway === "east" && /voice/.test(request.path))).toBe(false);
+    // The listed gateway's own list is not followed: the strip is the page's own gateway's.
+    expect(screen.queryByTestId("console-gateway-north")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip").querySelectorAll("button")).toHaveLength(2);
+    expect(sent.some((request) => request.path.includes("north.example.test"))).toBe(false);
+  });
+});
+
+describe("a listed gateway that asks for a sign-in", () => {
+  it("says so in the strip, and shown it offers that gateway's own sign-in and nothing of it", async () => {
+    let signedIn = false;
+    const east = eastGateway();
+    const sent = twoGateways(homeGateway(), east);
+    // Until the person signs in at EAST, EAST's front answers 401 to every request.
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input).startsWith(EAST) && !signedIn) {
+        sent.push({ gateway: "east", path: String(input).slice(EAST.length), credentials: init.credentials });
+        return json({ error: "unauthorized", message: "sign in" }, 401);
+      }
+      return routed(input, init);
+    })(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("sign_in"));
+    expect(screen.getByTestId("console-gateway-east").textContent).toBe("East operationsSign in");
+
+    await show("east");
+    const state = await screen.findByTestId("console-sign-in");
+    expect(state.textContent).toContain("Sign in at East operations");
+    // The sign-in is the listed gateway's own, at its own address, in a tab of its own.
+    const link = screen.getByTestId("console-gateway-sign-in") as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe(`${EAST}/console`);
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    // Nothing of either gateway's views is shown, and the strip stays above the state.
+    expect(screen.queryByTestId("meerkat-console")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+
+    // The person signed in there and comes back to this tab: the gateway is read again.
+    signedIn = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await screen.findByTestId("sidebar-agent:east-only");
+
+    await show("home");
+    await homeIsShown();
+  });
+
+  it("goes back to the page's own gateway from the sign-in state", async () => {
+    twoGateways(homeGateway(), () => json({ error: "unauthorized", message: "sign in" }, 401));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("console-sign-in");
+    await show("home");
+    await homeIsShown();
+    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+  });
+});
+
+describe("a listed gateway whose access control is off", () => {
+  const refusal = () => json({ error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: CONSOLE_REMOTE_REACH_REFUSAL.reason, message: "words" }, CONSOLE_REMOTE_REACH_REFUSAL.status);
+
+  it("says so in the strip, and shown it says why and shows nothing of it", async () => {
+    twoGateways(homeGateway(), refusal);
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("refused"));
+    expect(screen.getByTestId("console-gateway-east").textContent).toBe("East operationsAccess control is off there");
+
+    await show("east");
+    const state = await screen.findByTestId("console-reach-refused");
+    expect(state.getAttribute("data-reason")).toBe("access_control_off");
+    expect(state.textContent).toContain("East operations does not answer this console");
+    expect(screen.queryByTestId("meerkat-console")).toBeNull();
+    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+
+    await show("home");
+    await homeIsShown();
+    expect(screen.queryByTestId("console-reach-refused")).toBeNull();
+  });
+
+  it("is read again when the person comes back, and shown once its host switched access control on", async () => {
+    let on = false;
+    const east = eastGateway();
+    twoGateways(homeGateway(), east);
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      (String(input).startsWith(EAST) && !on ? refusal() : routed(input, init)))(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("console-reach-refused");
+    on = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(screen.queryByTestId("console-reach-refused")).toBeNull();
+  });
+});
+
+describe("a listed gateway the page cannot read", () => {
+  it("is not reachable in the strip, and the page's own gateway is untouched", async () => {
+    const home = homeGateway();
+    twoGateways(home, eastGateway());
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input).startsWith(EAST)) throw new TypeError("Failed to fetch");
+      return routed(input, init);
+    })(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("unreachable"));
+    expect(screen.getByTestId("console-gateway-east").textContent).toBe("East operationsNot reachable");
+    expect(screen.getByTestId("meerkat-console")).toBeTruthy();
+    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+  });
+});

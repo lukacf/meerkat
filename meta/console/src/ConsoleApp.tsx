@@ -140,6 +140,9 @@ import {
   type MetaConsoleTransport,
 } from "./lib/headless";
 import { announceConsoleCaller, consoleCallerFailure, createConsoleInstanceCaller, subscribeConsoleCaller } from "./lib/console-caller";
+import { useListedGatewayStates } from "./lib/use-listed-gateway-states";
+import { GatewayStrip } from "./panels/GatewayStrip";
+import { consolePageOrigin, listedGatewayConsoleUrl, listedGatewaysOf, noteListedGateways, type ListedGateway } from "../../packages/console-core/src/listed-gateways";
 import { adoptSharedSectionPreferences, rememberPreferenceScope, useBrowserPreference } from "./lib/preference-scope";
 import {
   WORKGRAPH_CONFLICT_CODE,
@@ -1041,11 +1044,58 @@ function emptyWorkGraphPanelData(): WorkGraphPanelData {
   };
 }
 
+/** What the console's authority and instance know of the gateways the host lists. */
+interface ConsoleGatewayScope {
+  /** The strip of gateways, or null when the host lists none. */
+  strip: React.ReactNode;
+  /** The listed gateway this console shows; null for the page's own gateway. */
+  listed: ListedGateway | null;
+  /** The page's own gateway named its host's list, and its own name. */
+  onListed: (gateways: readonly ListedGateway[], homeName: string) => void;
+}
+
+/** The name of the page's own gateway in the strip when its host gave it none. */
+const HOME_GATEWAY_NAME = "This gateway";
+
 export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
+  // The gateways the host lists beside the page's own, as the page's own
+  // gateway last named them, and the one this page shows. The choice is the
+  // page's alone and is kept for as long as the page stays loaded.
+  const [listing, setListing] = React.useState<{ gateways: readonly ListedGateway[]; homeName: string }>({ gateways: [], homeName: "" });
+  const [shownId, setShownId] = React.useState<string | null>(null);
+  // A gateway that left the list is no longer shown: the page is its own gateway's again.
+  const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
+  const onListed = React.useCallback((gateways: readonly ListedGateway[], homeName: string) => {
+    // From here on a request to one of these gateways carries the browser's
+    // own credentials for it (see listed-gateways).
+    noteListedGateways(gateways);
+    setListing((current) => (
+      current.homeName === homeName
+      && current.gateways.length === gateways.length
+      && current.gateways.every((gateway, index) => gateway.id === gateways[index].id && gateway.name === gateways[index].name && gateway.baseUrl === gateways[index].baseUrl)
+        ? current
+        : { gateways, homeName }
+    ));
+  }, []);
+  const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
+  const strip = listing.gateways.length > 0 ? (
+    <GatewayStrip
+      homeName={listing.homeName || HOME_GATEWAY_NAME}
+      gateways={listing.gateways}
+      states={gatewayStates}
+      shownId={shown?.id ?? null}
+      onShow={setShownId}
+    />
+  ) : null;
+  // A listed gateway is shown by this same console, pointed at that gateway.
+  // What the host gave the page for its own gateway (its panels and their
+  // service, its MCP Apps host, its storage scope, a test transport) is not
+  // the listed gateway's, and none of it is handed on.
+  const scope: ConsoleAppProps = shown ? { baseUrl: shown.baseUrl, markdownUrlPolicy: props.markdownUrlPolicy } : props;
   // All authorized state belongs to one host authority and transport lifetime.
   // A keyed instance clears it in the same commit as the host scope change.
-  const instanceKey = React.useMemo(() => createConsoleId("console-instance"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
-  return <ConsoleAppAuthority key={instanceKey} {...props} />;
+  const instanceKey = React.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
+  return <ConsoleAppAuthority key={instanceKey} {...scope} gateway={{ strip, listed: shown, onListed }} />;
 }
 
 /** How an instance tells its authority what it learned about its caller. */
@@ -1060,6 +1110,8 @@ interface ConsoleCallerHandlers {
   onSignInRequired: () => void;
   /** The gateway serves another caller than this instance acts for. */
   onCallerChanged: () => void;
+  /** A gateway the host lists refuses this page while its access control is off. */
+  onRemoteReachRefused: () => void;
   /** The person signs out (the identity chip's Sign out). Settles once this
    * browser forgot their data; the browser then goes to the host's sign-out. */
   onSignOut: () => Promise<void>;
@@ -1080,7 +1132,7 @@ interface ConsoleCallerHandlers {
  * before it leaves for the host's sign-out anyway. */
 const SIGN_OUT_PURGE_WAIT_MS = 1_500;
 
-function ConsoleAppAuthority(props: ConsoleAppProps): React.JSX.Element {
+function ConsoleAppAuthority(props: ConsoleAppProps & { gateway: ConsoleGatewayScope }): React.JSX.Element {
   const observedScope = React.useRef<{ value: string | undefined } | null>(null);
   const [generation, setGeneration] = React.useState(0);
   // Why the console shows no views: the login ended (a 401 or a sign-in
@@ -1088,6 +1140,9 @@ function ConsoleAppAuthority(props: ConsoleAppProps): React.JSX.Element {
   const [signedOut, setSignedOut] = React.useState<"ended" | "signed_out" | null>(null);
   const signedOutRef = React.useRef(signedOut);
   signedOutRef.current = signedOut;
+  // A gateway the host lists refused this page while its access control is
+  // off: no view of it is shown until a read of it answers.
+  const [reachRefused, setReachRefused] = React.useState(false);
   // The caller of the current instance, and the last one any instance knew.
   const callerRef = React.useRef<string | undefined>(undefined);
   const lastCallerRef = React.useRef<string | undefined>(undefined);
@@ -1135,6 +1190,7 @@ function ConsoleAppAuthority(props: ConsoleAppProps): React.JSX.Element {
     observedScope.current = null;
     signingOutRef.current = false;
     setSignedOut(null);
+    setReachRefused(false);
     setGeneration(current => current + 1);
   }, [retireInstance]);
   const observeScope = React.useCallback((value: string | undefined): boolean => {
@@ -1175,6 +1231,10 @@ function ConsoleAppAuthority(props: ConsoleAppProps): React.JSX.Element {
       setSignedOut("ended");
     },
     onCallerChanged: () => restart(true),
+    onRemoteReachRefused: () => {
+      retireInstance();
+      setReachRefused(true);
+    },
     onSignOut: () => {
       // Bounded, so a stalled IndexedDB cannot hold the sign-out.
       const purged = Promise.race([
@@ -1220,23 +1280,74 @@ function ConsoleAppAuthority(props: ConsoleAppProps): React.JSX.Element {
     }
     if (announcement.caller !== callerRef.current) restart(true);
   }), [forgetSignedOutUser, props.baseUrl, restart]);
-  // While signed out, coming back to the tab tries the login again.
+  // While signed out, coming back to the tab tries the login again. A
+  // listed gateway that refused the page is read again the same way: its
+  // host may have switched its access control on.
   React.useEffect(() => {
-    if (!signedOut) return undefined;
+    if (!signedOut && !reachRefused) return undefined;
     const retry = () => { if (document.visibilityState !== "hidden") restart(false); };
     window.addEventListener("focus", retry);
     return () => window.removeEventListener("focus", retry);
-  }, [signedOut, restart]);
-  if (signedOut) return <ConsoleSignInState reason={signedOut} onRetry={() => restart(false)} />;
+  }, [signedOut, reachRefused, restart]);
+  const listed = props.gateway.listed;
+  if (reachRefused && listed) return <ConsoleReachRefusedState gateway={listed} strip={props.gateway.strip} onRetry={() => restart(false)} />;
+  if (signedOut) return <ConsoleSignInState reason={signedOut} onRetry={() => restart(false)} gateway={listed} strip={props.gateway.strip} />;
   return <ConsoleAppInstance key={generation} {...props} callerHandlers={handlers} />;
+}
+
+/** The frame of a listed gateway's state: the strip stays above it, so the
+ * person can go back to their own gateway. */
+function ConsoleGatewayStateFrame({ strip, testId, reason, children }: { strip: React.ReactNode; testId: string; reason: string; children: React.ReactNode }): React.JSX.Element {
+  const display = useConsoleDisplay({}, null);
+  return (
+    <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
+      {strip}
+      <div className="console-sign-in" data-testid={testId} data-reason={reason} role="alert">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** A gateway the host lists refuses pages of other origins while its access
+ * control is off. Nothing of it is shown; its host decides when it is on. */
+function ConsoleReachRefusedState({ gateway, strip, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; onRetry: () => void }): React.JSX.Element {
+  return (
+    <ConsoleGatewayStateFrame strip={strip} testId="console-reach-refused" reason="access_control_off">
+      <h1 className="console-sign-in__title">{gateway.name} does not answer this console</h1>
+      <p className="console-sign-in__text">
+        Its access control is off, and a gateway answers another gateway&apos;s console only while its own access rules decide what each person sees. Nothing of {gateway.name} is shown here until its host switches access control on.
+      </p>
+      <div className="console-sign-in__actions">
+        <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
+      </div>
+    </ConsoleGatewayStateFrame>
+  );
 }
 
 /** The one sign-in state: the login ended (an expired login, a sign-out in
  * another tab, a front's sign-in redirect), so no view of it stays. */
-function ConsoleSignInState({ reason, onRetry }: { reason: "ended" | "signed_out"; onRetry: () => void }): React.JSX.Element {
+function ConsoleSignInState({ reason, onRetry, gateway, strip }: { reason: "ended" | "signed_out"; onRetry: () => void; gateway: ListedGateway | null; strip: React.ReactNode }): React.JSX.Element {
   // No caller is signed in: the display choices of the last user of this
   // browser's console stand in.
   const display = useConsoleDisplay({}, null);
+  // A listed gateway signs a person in at its own address, in a tab of its
+  // own; coming back to this tab reads it again. This page holds no
+  // credential of that gateway and cannot sign in for the person.
+  if (gateway) {
+    return (
+      <ConsoleGatewayStateFrame strip={strip} testId="console-sign-in" reason={reason}>
+        <h1 className="console-sign-in__title">Sign in at {gateway.name}</h1>
+        <p className="console-sign-in__text">
+          {gateway.name} is another gateway with its own sign-in, and it shows you what its own access rules give you. Sign in there, then come back to this tab.
+        </p>
+        <div className="console-sign-in__actions">
+          <a className="cc-btn cc-btn--primary" data-testid="console-gateway-sign-in" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer">Sign in at {gateway.name}</a>
+          <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
+        </div>
+      </ConsoleGatewayStateFrame>
+    );
+  }
   return (
     <div
       className="cc-theme-scope console-sign-in"
@@ -1260,8 +1371,12 @@ function ConsoleSignInState({ reason, onRetry }: { reason: "ended" | "signed_out
   );
 }
 
-function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers }: ConsoleAppProps & { callerHandlers: ConsoleCallerHandlers }): React.JSX.Element {
+function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }: ConsoleAppProps & { callerHandlers: ConsoleCallerHandlers; gateway: ConsoleGatewayScope }): React.JSX.Element {
   countRender("ConsoleApp");
+  // Read where it is used, so that a new strip does not start anything again.
+  const gatewayRef = React.useRef(gateway);
+  gatewayRef.current = gateway;
+  const listedGateway = gateway.listed !== null;
   const observeScope = callerHandlers.observeScope;
   const callerHandlersRef = React.useRef(callerHandlers);
   callerHandlersRef.current = callerHandlers;
@@ -1284,12 +1399,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const failure = consoleCallerFailure(error);
     if (failure === "sign_in") callerHandlersRef.current.onSignInRequired();
     else if (failure === "caller_changed") callerHandlersRef.current.onCallerChanged();
+    else if (failure === "remote_reach_refused") callerHandlersRef.current.onRemoteReachRefused();
   }, []);
   const consoleConnection = React.useMemo(
     () => {
       const source = transport ?? createHttpConsoleTransport({
         baseUrl,
         fetchTimeoutMs: () => consoleFetchTimeoutMsRef.current,
+        listedGateway,
       });
       const current = (generation = lifetimeRef.current.generation) => {
         if (!lifetimeRef.current.active || lifetimeRef.current.generation !== generation) {
@@ -1361,7 +1478,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       };
       return { transport: scoped, caller };
     },
-    [baseUrl, transport, reportCallerFailure],
+    [baseUrl, transport, reportCallerFailure, listedGateway],
   );
   const consoleTransport = consoleConnection.transport;
   const instanceCaller = consoleConnection.caller;
@@ -3524,6 +3641,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         : [];
       const nextAgents = normalizeAgents(experienceJson, loadedModules);
       setExperience(experienceJson);
+      // The page's own gateway names the gateways its host lists. A listed
+      // gateway's own list is not followed (its transport leaves it out).
+      if (!gatewayRef.current.listed) {
+        gatewayRef.current.onListed(
+          listedGatewaysOf(experienceJson, consolePageOrigin()),
+          experienceJson.console_config?.title?.trim() || "",
+        );
+      }
       // Whether this roster lists every mob is decided here, as the page
       // takes it, for as long as the page shows it.
       const addressing = consoleTransport.mobAddressing;
@@ -8353,6 +8478,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       data-testid="meerkat-console"
     >
       <SpriteSheet />
+      {gateway.strip}
       {panelState.errors.length > 0 ? <div className="meta-action-error" role="alert">
         Custom panels could not load: {panelState.errors.join("; ")}
       </div> : null}

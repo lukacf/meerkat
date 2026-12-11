@@ -211,6 +211,48 @@
   font-size: 12px;
 }
 
+/* === The gateways the host lists, and which one this page shows ===
+   The strip also stands above a listed gateway's sign-in state, outside the
+   console's own root, so it reads the theme's tokens and not the shell's
+   short names. */
+.meta-gateway-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 6px 14px;
+  background: var(--_cc-surface-card);
+  color: var(--_cc-foreground);
+  border-bottom: 1px solid var(--_cc-border-soft);
+  font-size: 12px;
+  overflow-x: auto;
+}
+.meta-gateway-strip__entry {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.meta-gateway-strip__entry:hover { border-color: var(--_cc-border-soft); }
+.meta-gateway-strip__entry[aria-current="true"] {
+  background: var(--_cc-surface-canvas);
+  border-color: var(--_cc-border-strong);
+  font-weight: 600;
+}
+.meta-gateway-strip__state { color: var(--_cc-foreground-muted); font-weight: 400; }
+
+/* A listed gateway that asks for a sign-in or refuses the page: the strip
+   stays above the state, so the person can go back to their own gateway. */
+.console-gateway-state { display: flex; flex-direction: column; height: 100%; }
+.console-gateway-state > .console-sign-in { flex: 1; min-height: 0; }
+
 /* === One sign-in state: the login ended, or this browser signed out === */
 .console-sign-in {
   display: flex;

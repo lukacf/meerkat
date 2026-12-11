@@ -2030,7 +2030,7 @@ them.
   was refused first and hid that cause. The mobs guide said these surfaces
   place members; it now says they do not, and which hosts do. The refusal
   has no data member on the wire: its message is its only carrier. By source
-  the earlier refusal is in 0.8.42 through 0.9.22.
+  the earlier refusal is in 0.8.0 through 0.9.22.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at

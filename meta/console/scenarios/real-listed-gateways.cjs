@@ -490,7 +490,16 @@ async function runListedGateways() {
     await book.run("fixture:three-gateways", async () => {
       const read = {};
       for (const name of Object.keys(GATEWAYS)) {
-        const answer = await direct(name, "/console/experience");
+        // A gateway's console lists a member a moment after the member is
+        // ready: its document is read until it lists the agents it shows
+        // the person, and the read that stands is judged below either way.
+        const listedToHer = GATEWAYS[name].access === "on" ? GATEWAYS[name].shown : GATEWAYS[name].agents;
+        const lists = async () => {
+          const answered = await direct(name, "/console/experience");
+          return answered.status === 200 && rosterFault(agentsOf(answered.json), listedToHer) === null ? answered : null;
+        };
+        const answer = await eventually(lists, `${name}'s experience lists the agents it shows her`, 30_000)
+          .catch(() => direct(name, "/console/experience"));
         assert.equal(answer.status, 200, `${name}: its own caller reads its experience: HTTP ${answer.status}`);
         read[name] = {
           runtime_id: answer.json.runtime_id ?? null,

@@ -1908,7 +1908,11 @@ def reviewed_original_catalog_policy(proposal, catalog, session_id, prior_raw, *
 
 
 def original_tool_notice(content, operation):
-    """Recognize only the selected Core's complete two-line display forms.
+    """Recognize only the selected Core's complete display forms.
+
+    A boundary notice states its change once; a Core before 0.9.23 adds a
+    second line that repeats the status of the first. Both are complete
+    forms, and nothing between them is.
 
     Display recognition supplies no authority. Actual reviewed catalog scope,
     original-session receipts and the offered operation remain separate checks.
@@ -1917,7 +1921,7 @@ def original_tool_notice(content, operation):
         return None
     match = re.fullmatch(r"Tool configuration changed at turn boundary: "
         r"(boundary_applied\(base_changed=(true|false),visible_changed=(true|false),revision=(0|[1-9][0-9]*)\))"
-        r"\nTool configuration changed: \1", content)
+        r"(?:\nTool configuration changed: \1)?", content)
     if match and len(match[4]) <= 20 and int(match[4]) <= (1 << 64) - 1 and "true" in match.group(2, 3):
         return "boundary"
     for kind, text, added, removed in (

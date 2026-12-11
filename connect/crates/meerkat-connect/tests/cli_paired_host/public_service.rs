@@ -1758,12 +1758,11 @@ fn public_finalization_notice_parser_ignores_malformed_unrelated_and_non_user_te
 #[test]
 fn fresh_public_request_accepts_only_one_business_input_and_canonical_boundary_notice() {
     let notice = tool_scope_projection(true, false, 0);
+    // The notice states its change once: its typed block carries the same
+    // change and adds no second line to the text.
     assert_eq!(
         notice,
-        concat!(
-            "Tool configuration changed at turn boundary: boundary_applied(base_changed=true,visible_changed=false,revision=0)\n",
-            "Tool configuration changed: boundary_applied(base_changed=true,visible_changed=false,revision=0)"
-        )
+        "Tool configuration changed at turn boundary: boundary_applied(base_changed=true,visible_changed=false,revision=0)"
     );
     let user = |content: &str| json!({"role":"user","content":content});
     let base = vec![

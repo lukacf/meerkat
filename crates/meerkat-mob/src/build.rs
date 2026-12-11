@@ -4409,6 +4409,171 @@ pub(crate) mod tests {
         );
     }
 
+    fn preloaded_skill_names(config: &AgentBuildConfig) -> Vec<String> {
+        config
+            .preload_skills
+            .as_ref()
+            .expect("preload_skills should be set")
+            .iter()
+            .map(|key| key.skill_name.as_str().to_string())
+            .collect()
+    }
+
+    /// R1: a member without WorkGraph tools is given the mob communication
+    /// text without its WorkGraph passages, and not the full text.
+    #[tokio::test]
+    async fn test_build_agent_config_without_workgraph_preloads_mob_communication_core() {
+        let def = sample_definition();
+        for profile_name in ["lead", "worker"] {
+            let mut profile = def.profiles[&ProfileName::from(profile_name)]
+                .as_inline()
+                .unwrap()
+                .clone();
+            profile.tools.workgraph = false;
+            for builtins in [false, true] {
+                profile.tools.builtins = builtins;
+                let config = build_agent_config(BuildAgentConfigParams {
+                    mob_id: &def.id,
+                    profile_name: &ProfileName::from(profile_name),
+                    agent_identity: &AgentIdentity::from("member-1"),
+                    profile: &profile,
+                    definition: &def,
+                    realm_profile_store: None,
+                    external_tools: None,
+                    compaction_curator_override: None,
+                    context: None,
+                    labels: None,
+                    additional_instructions: None,
+                    shell_env: None,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                    tool_access_policy: None,
+                    inherited_tool_filter: None,
+                    system_prompt_override: None,
+                })
+                .await
+                .expect("build_agent_config");
+
+                let names = preloaded_skill_names(&config);
+                assert_eq!(
+                    names.first().map(String::as_str),
+                    Some("mob-communication-core"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must be \
+                     given the core mob communication text first: {names:?}"
+                );
+                assert!(
+                    !names.iter().any(|name| name == "mob-communication"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must not be \
+                     given the WorkGraph-naming mob communication text: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// R2: a member with WorkGraph tools is given exactly the skill keys it
+    /// was given before the core text existed (the full text's file is not
+    /// changed, so its rendered section is byte-equal).
+    #[tokio::test]
+    async fn test_build_agent_config_with_workgraph_keeps_the_full_mob_communication_text() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = true;
+        for builtins in [false, true] {
+            lead.tools.builtins = builtins;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+
+            assert_eq!(
+                preloaded_skill_names(&config),
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string()
+                ],
+                "a WorkGraph member's preloaded skills must be unchanged (builtins {builtins})"
+            );
+        }
+    }
+
+    /// R3: a resumed member keeps the skill keys it was built with: a member
+    /// built before the core text existed keeps the full text's key.
+    #[tokio::test]
+    async fn test_build_resumed_agent_config_keeps_the_recorded_mob_communication_key() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = false;
+        let session_id = SessionId::new();
+        let mut resumed_session = resumed_session_with_metadata(session_id.clone());
+        let mut metadata = resumed_session
+            .session_metadata()
+            .expect("fixture session metadata");
+        let recorded = vec![
+            builtin_skill_key("mob-communication"),
+            builtin_skill_key("task-workflow"),
+        ];
+        metadata.tooling.active_skills = Some(recorded.clone());
+        resumed_session
+            .set_session_metadata(metadata)
+            .expect("session metadata");
+
+        let config = build_resumed_agent_config(BuildResumedAgentConfigParams {
+            base: BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            },
+            expected_session_id: &session_id,
+            resume_from_role: None,
+            resumed_session,
+        })
+        .await
+        .expect("build_resumed_agent_config");
+
+        assert_eq!(
+            config.preload_skills,
+            Some(recorded),
+            "a resumed member keeps the skill keys recorded at its build"
+        );
+    }
+
     #[tokio::test]
     async fn test_build_agent_config_preloads_task_workflow_when_workgraph_absent() {
         let def = sample_definition();

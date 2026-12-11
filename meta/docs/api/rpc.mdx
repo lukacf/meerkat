@@ -60,7 +60,10 @@ From 0.9.15 a gateway that is ready while Core holds members of its mob
 Broken says so: the result then carries `broken_members`, those members at
 that moment, each with its reason. The field is absent when there are none.
 A member whose start is owed a retry, or whose custody restore was deferred,
-is not Broken and is not in the list: read it from its member status. See
+is not Broken and is not in the list: read it from its member status. From
+0.9.23 a member whose last wake ended for a cause that clears on its own is
+named in `retrying_members`, with the kind of that end; the field is absent
+when there is none. See
 [`meta/status`](#meta%2Fstatus), which carries the same entries whenever it is
 asked.
 
@@ -11087,7 +11090,8 @@ while no capacity is free breaks no member from 0.9.22, unless the member
 owes boot work a start left it (such a member is recorded broken, as at a
 start): it is answered `-32052` (`identity_wake_retryable`), nothing of it
 was delivered, and the same delivery, sent again once a turn has ended,
-wakes the member. One member can be recorded broken after that answer: a
+wakes the member. From 0.9.23 `retrying_members` names that member until a
+wake of it ends live. One member can be recorded broken after that answer: a
 member that is wired to a member placed on another host (the section
 linked below says why). Up to 0.9.21 such a wake left the member broken,
 and its later sends in that process were refused too, also once capacity
@@ -11105,6 +11109,44 @@ warning in the gateway's log. A tracked turn then reports `failed` at once
 | `member_id` | `string` | The member's id. For a member the member list shows, the id that list names |
 | `error` | `string` | Core's reason |
 | `code` | `string?` | From 0.9.15. Core's stable refusal code, present only when the failure was a refusal that named one, at a restore or at a wake. Two families exist: a refused runtime binding carries the runtime route's error code, and the host's refusal of the member's registration carries `host_refused_registration.` followed by the refused step (`select_destination`, `select_agent_mandate`, `prepare_member_surface`, `verify_member_surface`). A gateway that installs no registration hook, the stock `rpc_gateway` included, never reports the second family. Advisory: most causes have none, and the vocabulary may grow, so tolerate a value you do not know |
+</Accordion>
+
+`retrying_members` (from 0.9.23) is present only when the last wake of a
+member ended for a cause that clears on its own and the member has not
+come up since: a session store, a runtime authority or a provider
+credential that could not be had at that moment, work still in flight on
+its session, the session limit at a delivery's wake, a wake that did not
+finish within Core's bound for it, or the host's request to prepare the
+member's build later. Such a member is not broken, and it serves nothing
+until a wake of it ends live. Core tries the wake again itself where it
+owes the member its start (a member an eager restore builds, say); a
+member that is owed none is woken by its next delivery. An entry names the
+member and the kind of that end, never the failure's text: Core's warning
+in the gateway's log, written when the wake ended, carries the cause.
+
+The entry goes when a wake of the member ends live, when the member is
+recorded broken (`broken_members` then names it) or when it is retired. A
+new process starts without it and records what its own wakes meet. Entries
+name the mob's agents (its identity entries); a member spawned for one
+task is not named. The
+`meta/init` result carries the same field under the same rule, for the
+moment the gateway became ready, and the gateway logs one warning at ready
+with the count and the names of up to 8 of them. When Core cannot list the
+entries, the result says so in `retrying_members_error` and carries no
+list: an absent field with no error means none. The SDKs' typed status
+carries both: `StatusResult.retrying_members` in Python (a list of
+`RetryingMember`, empty when the gateway names none) with
+`retrying_members_error` (`None` unless the gateway said the list is
+unknown), and `StatusResult.retryingMembers` with `retryingMembersError`
+in TypeScript (each absent unless the gateway wrote it). An entry carries
+the member's id and the kind as the gateway wrote it. An empty or absent
+list beside an error text is an unknown list, not an empty one.
+
+<Accordion title="retrying_members entries">
+| Field | Type | Description |
+|-------|------|-------------|
+| `member_id` | `string` | The member's id, as `broken_members` names it |
+| `kind` | `string` | How the member's last wake ended: `resume_gate_unavailable` (its session, the store, a runtime authority or a credential could not serve the wake then; the session limit at a delivery's wake reads so too), `wake_timed_out` (the wake did not finish within Core's bound), `build_preparation_refused` (the host asked to prepare the member's build later) or `hosting_claim_held` (reserved: no wake ends so today). The vocabulary may grow, so tolerate a value you do not know |
 </Accordion>
 
 `unreadable_identities` is present only when the mob holds agents whose

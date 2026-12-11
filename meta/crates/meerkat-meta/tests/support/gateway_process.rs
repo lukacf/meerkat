@@ -8,8 +8,10 @@
 //! - The loopback model ([`start_model`]): a chat-completions server that
 //!   records every request and answers `ok`, or one tool call where a user
 //!   message the request ends on asks for it with [`CALL_TOOL`], or the same
-//!   call twice in one answer where it asks with [`CALL_TOOL_TWICE`]. No
-//!   provider is called and no provider key reaches the gateway.
+//!   call twice in one answer where it asks with [`CALL_TOOL_TWICE`]. The
+//!   first request that ends on a message with [`SLOW_ANSWER`] is answered
+//!   only after a long wait, so a row can meet a run while it waits for its
+//!   model. No provider is called and no provider key reaches the gateway.
 //! - The host configuration that binds a mob's realm to that model
 //!   ([`host_config_text`]).
 //!
@@ -20,6 +22,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,6 +35,9 @@ pub const RPC_TIMEOUT: Duration = Duration::from_mins(1);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_mins(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(3);
 const EXIT_TIMEOUT: Duration = Duration::from_mins(1);
+/// The thread that reads the gateway's standard error keeps this many lines
+/// and drops the ones after them.
+const STDERR_LINES_KEPT: usize = 4_000;
 
 /// Every request the loopback model received, in arrival order.
 pub type ModelLog = Arc<Mutex<Vec<Value>>>;
@@ -213,16 +219,39 @@ fn scripted_calls(request: &Value) -> Vec<(String, Value)> {
     }
 }
 
+/// A user message that holds this marker makes the model wait
+/// [`SLOW_ANSWER_DELAY`] before it answers the first request that ends on
+/// that message; a later request that ends on the same message is answered
+/// at once. The request is logged when it arrives, so a row can end a
+/// gateway while a member's run waits for its model, and the run can end
+/// under the next gateway.
+pub const SLOW_ANSWER: &str = "SLOW-ANSWER";
+
+/// How long the model waits before it answers a request that asks for a slow
+/// answer: longer than any row keeps a gateway that waits for it.
+const SLOW_ANSWER_DELAY: Duration = Duration::from_mins(10);
+
 async fn chat_completions(
     axum::extract::State(log): axum::extract::State<ModelLog>,
     axum::Json(request): axum::Json<Value>,
 ) -> impl axum::response::IntoResponse {
     let calls = scripted_calls(&request);
-    let number = {
+    let asked = trailing_user_texts(&request);
+    let (number, slow) = {
         let mut log = log.lock().unwrap();
+        // Slow only the first time a request ends on the message.
+        let slow = asked.iter().any(|text| {
+            text.contains(SLOW_ANSWER)
+                && !log
+                    .iter()
+                    .any(|earlier| trailing_user_texts(earlier).contains(text))
+        });
         log.push(request);
-        log.len()
+        (log.len(), slow)
     };
+    if slow {
+        tokio::time::sleep(SLOW_ANSWER_DELAY).await;
+    }
     let payload = if calls.is_empty() {
         concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
@@ -323,6 +352,9 @@ pub struct Launch<'a> {
     /// Whether the launch is a candidate: one that does not speak for the
     /// composition (`runtime_options.mob_composition.authority`).
     pub candidate: bool,
+    /// More members of `runtime_options`, laid over the launch's own; `None`
+    /// for none.
+    pub runtime_options: Option<Value>,
 }
 
 pub struct Gateway {
@@ -331,9 +363,13 @@ pub struct Gateway {
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// Set by the thread that reads the gateway's standard error when the
+    /// stream has ended: `stderr` then holds every line it will keep.
+    stderr_ended: Arc<AtomicBool>,
     next_id: u64,
     roster: Vec<Value>,
     http_base_url: String,
+    init_result: Value,
 }
 
 impl Gateway {
@@ -376,14 +412,20 @@ impl Gateway {
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
+        let stderr_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&stderr_ended);
         thread::spawn(move || {
             for line in BufReader::new(child_stderr).lines() {
-                let Ok(line) = line else { break };
-                let Ok(mut sink) = sink.lock() else { break };
-                if sink.len() < 4_000 {
+                // A line that cannot be read ends the reading without the
+                // mark below: the lines held are then not all the process
+                // wrote.
+                let Ok(line) = line else { return };
+                let Ok(mut sink) = sink.lock() else { return };
+                if sink.len() < STDERR_LINES_KEPT {
                     sink.push(line);
                 }
             }
+            ended.store(true, Ordering::Release);
         });
         Self {
             label: label.to_string(),
@@ -391,9 +433,11 @@ impl Gateway {
             stdin: Some(stdin),
             lines: rx,
             stderr,
+            stderr_ended,
             next_id: 0,
             roster,
             http_base_url: String::new(),
+            init_result: Value::Null,
         }
     }
 
@@ -416,6 +460,11 @@ impl Gateway {
         if launch.candidate {
             runtime_options["mob_composition"] = json!({ "authority": "candidate" });
         }
+        if let Some(Value::Object(more)) = launch.runtime_options {
+            for (key, value) in more {
+                runtime_options[key.as_str()] = value;
+            }
+        }
         let response = gateway.request(
             "meta/init",
             json!({
@@ -437,7 +486,77 @@ impl Gateway {
             .expect("HTTP base URL")
             .trim_end_matches('/')
             .to_string();
+        gateway.init_result = response["result"].clone();
         gateway
+    }
+
+    /// The result of the launch's `meta/init`.
+    pub fn init_result(&self) -> &Value {
+        &self.init_result
+    }
+
+    /// The lines of the gateway's standard error so far that hold `needle`.
+    pub fn stderr_lines_with(&self, needle: &str) -> Vec<String> {
+        let Ok(sink) = self.stderr.lock() else {
+            return Vec::new();
+        };
+        sink.iter()
+            .filter(|line| line.contains(needle))
+            .cloned()
+            .collect()
+    }
+
+    /// The lines of the gateway's standard error that hold `needle`, read
+    /// once `count` of them are there or `deadline` has passed. A line the
+    /// gateway wrote before an answer can arrive here after that answer:
+    /// the two travel on different pipes, each read by a thread of its own.
+    /// The gateway's callbacks are answered meanwhile.
+    pub fn stderr_lines_with_at_least(
+        &mut self,
+        needle: &str,
+        count: usize,
+        deadline: Duration,
+    ) -> Vec<String> {
+        let sink = Arc::clone(&self.stderr);
+        self.eventually(deadline, || {
+            sink.lock().is_ok_and(|lines| {
+                lines.iter().filter(|line| line.contains(needle)).count() >= count
+            })
+        });
+        self.stderr_lines_with(needle)
+    }
+
+    /// Every line of the gateway's standard error that holds `needle`, read
+    /// after the stream has ended, so the lines are all the process wrote.
+    /// The stream ends when the process has ended: call it after
+    /// [`Self::shutdown_and_reap`]. Panics when the stream has not been read
+    /// to its end within `deadline`, and when as many lines were kept as are
+    /// kept at most: the process may then have written lines that were
+    /// dropped.
+    pub fn whole_stderr_lines_with(&self, needle: &str, deadline: Duration) -> Vec<String> {
+        let start = Instant::now();
+        while !self.stderr_ended.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < deadline,
+                "[{}] the gateway's standard error did not end within {deadline:?}, or a line \
+                 of it could not be read\n{}",
+                self.label,
+                self.stderr_tail()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let kept = self
+            .stderr
+            .lock()
+            .expect("the standard error lines are readable")
+            .len();
+        assert!(
+            kept < STDERR_LINES_KEPT,
+            "[{}] {kept} lines of the gateway's standard error were kept, the limit; later \
+             ones may have been dropped, so the whole stream cannot be counted",
+            self.label
+        );
+        self.stderr_lines_with(needle)
     }
 
     fn send(&mut self, value: &Value) {

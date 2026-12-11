@@ -148,7 +148,7 @@ pub fn rest_path_catalog() -> Vec<RestPathDescriptor> {
                     "post",
                     "Create and run a new session",
                     "RestCreateSessionRequest",
-                    "WireRunResult",
+                    "WireRunAnswer",
                 ),
             ],
         ),
@@ -222,7 +222,7 @@ pub fn rest_path_catalog() -> Vec<RestPathDescriptor> {
                 "post",
                 "Continue session with new message",
                 "RestContinueSessionRequest",
-                "WireRunResult",
+                "WireRunAnswer",
             )],
         ),
         RestPathDescriptor::new(

@@ -732,6 +732,44 @@ frozen to the transcript prefix observed before the delegation offset; the
 resulting delegated transcript is a Meerkat-derived fact. Transcript
 boundaries never prove playback completed.
 
+A channel records one user turn as open at a time, and it stays open across a
+stop of the member's runtime. The end of a turn that arrives while the runtime
+is stopped is refused and is not sent again. When a new user turn then starts
+on a channel that still records an earlier turn as open, the new turn takes
+its place: the earlier turn is abandoned, its end is refused if it still
+arrives, and one warning in the log names the channel. An earlier turn that
+had already handed off a request is not replaced: the new turn's start is
+refused instead.
+
+The voice model can delegate at a pause in the middle of the user's sentence.
+The rest of that sentence then joins the delegated request: it is passed to
+the request's work while that runs, or held for work that has not started.
+Only the same sentence does, and the measure is the provider's transcript: it
+gives each piece of the user's speech a position, in steps of 0.2 s, that in
+recordings marks where the piece ends, and a piece positioned more than 2.2 s
+after the previous one is a new turn, which the voice model answers or
+delegates as a request of its own; nothing of it reaches the earlier
+request's work. The ends of two such pieces are about 2.5 s apart: room for
+an audible pause of up to about 1.6 s before words that take up to about
+0.8 s to say. Two requests spoken less than that apart are therefore joined
+into one, and a longer pause inside one request splits it. A turn joins a
+request whole or not at all: when the voice model has said nothing since the
+rest of the sentence and the user then speaks again after such a gap, both
+parts are one turn, and neither joins the request.
+
+A delegation the voice model creates with nothing spoken since its previous
+one is handed the previous spoken request again, which is right while the
+conversation is still about that request. A turn typed in the text chat ends
+that: the spoken request before it was asked once, so a delegation created
+after the typed turn is refused when the user has spoken nothing since the
+previous delegation, like one on a channel that has heard no request (nothing
+runs for it and the call continues), and a request spoken after the typed
+turn is delegated once, as always. The typed turn retires the earlier request
+only, not the words spoken since it: words the user spoke after the previous
+delegation and before the typed turn are still the request of a delegation
+created after the typed turn, whether the voice model answered them itself or
+they joined the earlier request as the rest of its sentence.
+
 Assistant output may begin on a fresh channel from startup context or later
 canonical updates, without microphone input. Generated runtime authority keeps
 an existing foreground correlation when present; otherwise it admits a fresh

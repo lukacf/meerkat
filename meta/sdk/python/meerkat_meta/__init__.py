@@ -30,6 +30,7 @@ from .runtime import (
 from .identities import (
     AGENT_SEATS,
     AGENT_TOOL_REASONS,
+    DISPLAY_GROUP_LABEL,
     IDENTITY_CHANGES,
     IDENTITY_OUTCOMES,
     INSTRUCTION_NEXT_SESSION_REASONS,
@@ -347,8 +348,9 @@ from .work_orders import (
     work_order_member,
     work_order_reason,
 )
-# What a stop observed for a gateway process
-from ._transport import TransportTermination
+# What a stop observed for a gateway process, and one startup phase a gateway
+# names while its init runs (MetaBuilder.on_init_progress)
+from ._transport import InitProgress, TransportTermination
 # A gateway child the host started and keeps, adopted without a spawn
 from ._adopted_gateway import (
     AdoptedGatewayChild,
@@ -537,12 +539,16 @@ from .types import (
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
+    RetryingMember,
     MemberProgressSnapshot,
     RichMemberSnapshot,
     RoutingResolution,
     RuntimeCapabilities,
     RuntimeRouteResult,
     SendMessageResult,
+    KICKOFF_NOTICES,
+    KickoffNotices,
+    ProfileMemberSpawnResult,
     SpawnMemberResult,
     SpawnResult,
     StatusResult,
@@ -583,6 +589,13 @@ from .events import (
     TurnStarted,
     TurnUsage,
     UnknownEvent,
+    MODEL_FALLBACK_SKIP_REASONS,
+    ModelFallbackCommitted,
+    ModelFallbackEvent,
+    ModelFallbackModel,
+    ModelFallbackSkipped,
+    ModelFallbackStaged,
+    ModelFallbackTargetFailed,
 )
 
 # Config modules (importable as meerkat_meta.auth, etc.)
@@ -600,8 +613,8 @@ from .tool_content import (
 # The original requester a callback names.
 from .tool_requester import RequesterPrincipal, ToolCallRequester
 
-# One call of a host tool: its time limit, and its cut.
-from .host_tool_call import HostToolCall, HostToolCallCut
+# One call of a host tool: its time limit, its cut, and its dedupe key.
+from .host_tool_call import HostToolCall, HostToolCallCut, ToolCallDedupeKey
 
 __all__ = [
     # Builder + Runtime
@@ -615,6 +628,7 @@ __all__ = [
     "IdentitiesHandle",
     "AGENT_SEATS",
     "AGENT_TOOL_REASONS",
+    "DISPLAY_GROUP_LABEL",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
@@ -726,9 +740,10 @@ __all__ = [
     # The original requester a callback names
     "RequesterPrincipal",
     "ToolCallRequester",
-    # One call of a host tool: its time limit, and its cut
+    # One call of a host tool: its time limit, its cut, and its dedupe key
     "HostToolCall",
     "HostToolCallCut",
+    "ToolCallDedupeKey",
     # Data models
     "DiscoverySpec",
     "PreSpawnData",
@@ -757,6 +772,7 @@ __all__ = [
     "GatewayCleanup",
     "GatewayStartupCleanupError",
     "TransportTermination",
+    "InitProgress",
     "AdoptedGatewayChild",
     "AdoptedGatewayTransport",
     "GatewayChildExit",
@@ -902,6 +918,7 @@ __all__ = [
     "TurnWaitTimeoutError",
     # Typed return models
     "StatusResult",
+    "RetryingMember",
     "CapabilitiesResult",
     "LIVE_EXECUTION_IDENTITY_V1",
     "LIVE_EXECUTION_FUNCTION_BRIDGE_V1",
@@ -936,6 +953,9 @@ __all__ = [
     "ReconcileResult",
     "SpawnResult",
     "SpawnMemberResult",
+    "ProfileMemberSpawnResult",
+    "KickoffNotices",
+    "KICKOFF_NOTICES",
     "SendMessageResult",
     "SubscribeResult",
     "KeepAliveConfig",
@@ -1148,6 +1168,13 @@ __all__ = [
     "ToolExecutionStarted",
     "ToolExecutionCompleted",
     "UnknownEvent",
+    "MODEL_FALLBACK_SKIP_REASONS",
+    "ModelFallbackEvent",
+    "ModelFallbackModel",
+    "ModelFallbackStaged",
+    "ModelFallbackSkipped",
+    "ModelFallbackCommitted",
+    "ModelFallbackTargetFailed",
     # Config modules
     "auth",
     "event_log",

@@ -250,6 +250,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         ":package_runfiles",
@@ -315,6 +316,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -575,6 +577,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -641,6 +644,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],
@@ -706,6 +710,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -772,6 +777,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
     ],

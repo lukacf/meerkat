@@ -726,6 +726,27 @@ impl WorkGraphService {
             Some(member) => member,
             None => WorkOwnerKey::session(session_id.to_string())?,
         };
+        self.for_caller_in_session(caller, session_id).await
+    }
+
+    /// A copy of this service bound to `caller` for a call dispatched in the
+    /// session `session_id`, where the host itself states whose call it is:
+    /// [`Self::for_caller`], with the session held as the session of the
+    /// call, as [`Self::for_session_caller`] holds it. Nothing is asked of
+    /// the installed resolver ([`Self::with_attention_realm_resolver`]) and
+    /// no session is read.
+    ///
+    /// Host code only. `caller` is the host's own fact about the agent the
+    /// call is dispatched for, never a value read from a request: a tool
+    /// surface a host built for one agent states it
+    /// ([`crate::WorkGraphToolSurface::with_caller`]). The copy is what
+    /// [`Self::for_session_caller`] answers for a session whose resolved
+    /// caller is `caller`.
+    pub async fn for_caller_in_session(
+        &self,
+        caller: WorkOwnerKey,
+        session_id: &SessionId,
+    ) -> Result<Self, WorkGraphError> {
         let mut bound = self.for_caller(caller).await?;
         bound.call_session = Some(session_id.clone());
         Ok(bound)
@@ -3538,7 +3559,17 @@ impl WorkGraphService {
     /// has passed), then the timer arms the
     /// deadline under the id the wait will have, and only then is the wait
     /// recorded. A store without a timer, and a timer that does not arm,
-    /// open no wait. [`Self::open_wait`] stays for an embedder that observes
+    /// open no wait.
+    ///
+    /// A timer has one run, and one that became due before the wait was
+    /// recorded ran without finding it. So once the wait is recorded its
+    /// deadline is judged once more, by the store's clock: a wait that
+    /// counts as due by then ([`crate::WorkWait::due_at`]) is observed at
+    /// once, in a commit of the store, and the timer is told that a wake
+    /// may be owed. The receipt then holds the wait as that observation
+    /// left it. The timer is armed for the instant the wait counts as due,
+    /// so a wait that is not due once it is recorded has a timer that has
+    /// not run. [`Self::open_wait`] stays for an embedder that observes
     /// deadlines by itself.
     pub async fn open_wait_with_timer(
         &self,
@@ -3595,12 +3626,73 @@ impl WorkGraphService {
         // fires once, finds no wait under its id, and the host completes it
         // quietly; nothing is owed for it.
         let wait = self.store.insert_wait(wait).await?;
+        // The timer was armed before this row existed. If it became due
+        // meanwhile, its one run is spent: the deadline is judged here.
+        let wait = self
+            .judge_a_recorded_wait_that_is_due(wait, timer.as_ref())
+            .await;
         Ok(crate::wait_host::WorkWaitReceipt {
             wait,
             timer_schedule_id: armed.timer_schedule_id,
             waiter_wake: armed.waiter_wake,
             delivered_recipient_kinds: armed.delivered_recipient_kinds,
         })
+    }
+
+    /// The last step of [`Self::open_wait_with_timer`]: a wait that counts
+    /// as due once it is recorded is observed at once, because its timer
+    /// may have run before the wait's row was written and a timer has one
+    /// run. The store's clock decides, as it decided that the deadline lay
+    /// ahead when the open began. The observation is the store's own
+    /// commit over the wait and its item, so a wait whose condition is met
+    /// by then ends by its condition, as at any observation.
+    ///
+    /// The wait is recorded and its timer armed whatever happens here. A
+    /// clock that cannot be read, or an observation that fails, is logged
+    /// and leaves the wait as a wait whose timer was lost is left: to the
+    /// host's next observation of the due waits.
+    async fn judge_a_recorded_wait_that_is_due(
+        &self,
+        wait: crate::wait::WorkWait,
+        timer: &dyn crate::wait_host::WorkWaitTimer,
+    ) -> crate::wait::WorkWait {
+        let now = match self.store.get_store_time_utc().await {
+            Ok(now) => now,
+            Err(error) => {
+                tracing::warn!(
+                    wait_id = %wait.wait_id,
+                    %error,
+                    "the store's time could not be read once a work wait was recorded; its deadline is not judged again by the open"
+                );
+                return wait;
+            }
+        };
+        if now < wait.due_at() {
+            return wait;
+        }
+        match self
+            .store
+            .observe_wait_deadline_atomically(&wait.realm_id, &wait.namespace, &wait.wait_id, now)
+            .await
+        {
+            Ok(Some(observation)) => {
+                // What this observation left owed is the host's to deliver.
+                // A wait something else ended meanwhile was told by that.
+                if observation.outcome.ended_the_wait() {
+                    timer.wakes_may_be_owed();
+                }
+                observation.wait
+            }
+            Ok(None) => wait,
+            Err(error) => {
+                tracing::warn!(
+                    wait_id = %wait.wait_id,
+                    %error,
+                    "a work wait recorded at or after its deadline could not be observed by the open"
+                );
+                wait
+            }
+        }
     }
 
     /// Trusted host seam for a Schedule-owned wait deadline. No timer is
@@ -7055,6 +7147,69 @@ mod tests {
             Some(&session),
             "and the copy holds the session of the call"
         );
+    }
+
+    /// The host's fact for a session cannot be had, and how often it was
+    /// asked for.
+    struct NoAnswerFor(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl super::AttentionTargetRealmResolver for NoAnswerFor {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<WorkOwnerKey>, crate::WorkGraphError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::WorkGraphError::Store(
+                "the host cannot say whose session this is".to_string(),
+            ))
+        }
+    }
+
+    /// A HOST THAT STATES WHOSE CALL IT IS GETS THE COPY THE RESOLVER'S
+    /// ANSWER WOULD HAVE MADE, AND THE RESOLVER IS NOT ASKED. The copy is
+    /// bound to the stated caller and holds the session of the call; the
+    /// value it was made from is left as it was. The resolver of this row
+    /// cannot answer: the resolved copy for the same session is refused, and
+    /// the stated one is made all the same.
+    #[tokio::test]
+    async fn a_stated_caller_in_a_session_is_bound_without_the_resolver() {
+        let key = WorkOwnerKey::agent("mob/rows/agent/caller").expect("a member's key");
+        let session = meerkat_core::SessionId::new();
+        let no_answer = Arc::new(NoAnswerFor(std::sync::atomic::AtomicUsize::new(0)));
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()))
+            .with_attention_realm_resolver(no_answer.clone());
+
+        let stated = service
+            .for_caller_in_session(key.clone(), &session)
+            .await
+            .expect("the copy for the stated caller");
+        assert_eq!(stated.caller(), Some(&key));
+        assert_eq!(stated.call_session.as_ref(), Some(&session));
+        assert_eq!(
+            service.call_session, None,
+            "the value the copy was made from is left as it was"
+        );
+        assert_eq!(
+            no_answer.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the resolver is not asked where the host states the caller"
+        );
+        assert!(
+            service.for_session_caller(&session).await.is_err(),
+            "the resolved copy for the same session is refused: the resolver cannot answer"
+        );
+        assert_eq!(no_answer.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Where the resolver gives the session to that member, the resolved
+        // copy is the stated one: the same caller, the same session.
+        let resolved = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()))
+            .with_attention_realm_resolver(Arc::new(EverySessionOf(key.clone())))
+            .for_session_caller(&session)
+            .await
+            .expect("the copy for the call");
+        assert_eq!(resolved.caller(), stated.caller());
+        assert_eq!(resolved.call_session, stated.call_session);
     }
 
     #[test]

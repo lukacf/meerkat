@@ -274,6 +274,7 @@ export type {
   SystemPromptVersionIdentity,
   SessionToolResult,
   SkillQuarantineDiagnostic,
+  SkillResolutionFailure,
   SkillRuntimeDiagnostics,
   SkillKey,
   SkillRef,
@@ -467,10 +468,13 @@ export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
 export { CONTRACT_VERSION } from "./generated/types.js";
 export {
+  AUTH_REAUTH_REQUIRED_REASON,
   WIRE_AUTH_ERROR_DETAILS,
   WIRE_AUTH_ERROR_REASONS,
   authErrorDetail,
   authErrorReason,
+  signInRequired,
+  type SignInRequired,
 } from "./auth-errors.js";
 export type { WireAuthErrorDetail, WireAuthErrorReason } from "./generated/types.js";
 export { INSTRUCTION_SET_ERROR_CODES, instructionSetCode } from "./instructions.js";
@@ -829,6 +833,7 @@ export type {
   WireMobDestroyIncompleteData,
   WireMobDestroyMemberRefusal,
   WireMobDestroyReport,
+  WireMobKickoffNotices,
   WireMobMemberStatus,
   WireMobProfile,
   WireMobRuntimeMode,
@@ -921,6 +926,12 @@ export type {
   ExternalToolDeltaPhase,
   MalformedEvent,
   UnknownEvent,
+  ModelFallbackEvent,
+  ModelFallbackStagedEvent,
+  ModelFallbackSkippedEvent,
+  ModelFallbackCommittedEvent,
+  ModelFallbackTargetFailedEvent,
+  ModelFallbackSkipReason,
   ProviderTokenAccounting,
   StopReason,
   ToolCallArguments,
@@ -940,4 +951,11 @@ export {
   isExtractionSucceeded,
   isExtractionFailed,
   isRunFailed,
+  isSkillResolutionFailed,
+  MODEL_FALLBACK_SKIP_REASONS,
+  isModelFallbackEvent,
+  isModelFallbackStaged,
+  isModelFallbackSkipped,
+  isModelFallbackCommitted,
+  isModelFallbackTargetFailed,
 } from "./events.js";

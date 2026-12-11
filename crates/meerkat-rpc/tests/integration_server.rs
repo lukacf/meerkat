@@ -1637,6 +1637,13 @@ mod tcp_callback_ownership {
             tool: &'static str,
             call_id: &'static str,
         },
+        /// A load the model emits once `gate` opens: the request for this
+        /// answer was built before, and the answer is held back meanwhile.
+        LoadWhen {
+            tool: &'static str,
+            call_id: &'static str,
+            gate: Arc<Semaphore>,
+        },
         Call {
             tool: &'static str,
             call_id: &'static str,
@@ -1728,6 +1735,11 @@ mod tcp_callback_ownership {
             Box::pin(async_stream::stream! {
                 let stop_reason = match step {
                     Step::Load { tool, call_id } => {
+                        yield Ok(LlmEvent::ToolCallComplete { id: call_id.into(), name: "tool_catalog_load".into(), args: json!({"names":[tool]}), meta: None });
+                        StopReason::ToolUse
+                    }
+                    Step::LoadWhen { tool, call_id, gate } => {
+                        gate.acquire().await.unwrap().forget();
                         yield Ok(LlmEvent::ToolCallComplete { id: call_id.into(), name: "tool_catalog_load".into(), args: json!({"names":[tool]}), meta: None });
                         StopReason::ToolUse
                     }
@@ -2107,6 +2119,7 @@ mod tcp_callback_ownership {
                 13 => mob_created_in_process_is_not_claimable_case(&mut h).await,
                 #[cfg(feature = "mob")]
                 14 => host_mints_a_claim_token_for_a_tokenless_mob_case(&mut h).await,
+                15 => registered_mid_turn_case(&mut h).await,
                 _ => unreachable!(),
             }
             h.exhausted();
@@ -2248,6 +2261,97 @@ mod tcp_callback_ownership {
         assert_eq!(
             owner, "A",
             "A's real callback arrived on B's TCP connection: {callback}"
+        );
+    }
+    /// A client registers a callback tool while its turn runs. The server
+    /// reads the registry as it stands, so the tool is in the catalog at
+    /// once, while the session's tool visibility backs the names its last
+    /// model request mounted. A model that loads the new name in the answer
+    /// it was writing is told `temporarily_unavailable` and the turn goes
+    /// on; the same load in its next answer is accepted, the tool is sent,
+    /// its call reaches the registering connection, and the turn completes.
+    async fn registered_mid_turn_case(h: &mut Harness) {
+        let answer = Arc::new(Semaphore::new(0));
+        h.provider.plan(
+            "late-tool",
+            [
+                Step::LoadWhen {
+                    tool: "late_lookup",
+                    call_id: "load-early",
+                    gate: answer.clone(),
+                },
+                Step::Load {
+                    tool: "late_lookup",
+                    call_id: "load-again",
+                },
+                Step::Call {
+                    tool: "late_lookup",
+                    call_id: "call-late",
+                },
+                finish(),
+            ],
+        );
+        let (_, mut a) = h.connect().await;
+        a.register("a_lookup").await;
+        let session = a.create().await;
+        a.start(&session, "late-tool").await;
+        let initial = h.seen("late-tool").await;
+        assert!(
+            initial.tools.iter().any(|name| name == "tool_catalog_load"),
+            "{initial:?}"
+        );
+        assert!(
+            !initial.tools.iter().any(|name| name == "late_lookup"),
+            "{initial:?}"
+        );
+
+        // The model is writing its answer; the client registers the tool.
+        a.register("late_lookup").await;
+        answer.add_permits(1);
+
+        let after_early = tokio::select! {
+            seen = h.seen("late-tool") => seen,
+            frame = a.next_significant() => {
+                panic!("the turn ended on the load that came before the boundary: {frame}")
+            }
+        };
+        let early: Vec<_> = after_early
+            .results
+            .iter()
+            .filter(|result| result.tool_use_id == "load-early")
+            .collect();
+        assert_eq!(early.len(), 1, "{after_early:?}");
+        assert!(!early[0].is_error, "{after_early:?}");
+        let payload: Value = serde_json::from_str(&early[0].text_content()).unwrap();
+        assert_eq!(
+            payload["resolutions"],
+            json!([{
+                "name": "late_lookup",
+                "accepted": false,
+                "rejected_reason": "temporarily_unavailable"
+            }]),
+            "the name that is not backed yet is put off: {payload}"
+        );
+        assert!(
+            !after_early.tools.iter().any(|name| name == "late_lookup"),
+            "{after_early:?}"
+        );
+
+        let after_again = h.seen("late-tool").await;
+        assert_catalog_load(&after_again, "load-again", "late_lookup");
+        assert!(
+            after_again.tools.iter().any(|name| name == "late_lookup"),
+            "the load after the boundary sends the tool: {after_again:?}"
+        );
+        let callback = a.next_significant().await;
+        assert_eq!(callback["params"]["name"], "late_lookup", "{callback}");
+        assert_eq!(callback["params"]["tool_use_id"], "call-late", "{callback}");
+        a.answer(&callback, "late-synthetic-result").await;
+        a.response(4).await;
+        assert_result(
+            &h.seen("late-tool").await,
+            "call-late",
+            "late-synthetic-result",
         );
     }
     /// `require_completion_after_eof` additionally asserts that A's accepted
@@ -2392,6 +2496,10 @@ mod tcp_callback_ownership {
     #[tokio::test]
     async fn tcp_callback_for_new_a_session_never_routes_to_b() {
         run_case(1).await;
+    }
+    #[tokio::test]
+    async fn tcp_callback_registered_while_a_turn_runs_is_loaded_after_the_next_boundary() {
+        run_case(15).await;
     }
     #[tokio::test]
     async fn tcp_callback_disconnect_and_reused_id_keep_old_work_isolated() {

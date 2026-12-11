@@ -181,6 +181,7 @@ from ._transport import (
     InitWatch,
     PersistentTransport,
     TransportTermination,
+    checked_init_progress_handler,
 )
 from .models import DiscoverySpec
 from .types import (
@@ -247,8 +248,11 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    KICKOFF_NOTICES,
+    KickoffNotices,
     PendingMemoryPromotion,
     PendingMemoryPromotionsResult,
+    ProfileMemberSpawnResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -1829,6 +1833,8 @@ class MetaRuntime:
         # Resolve the builder before anything is spawned: a refusal here costs
         # nothing to clean up.
         session_builder = self._session_builder_to_register()
+        # The same for an init progress observer a config was given directly.
+        checked_init_progress_handler(getattr(self._config, "init_progress_handler", None))
         if self._gateway_configured():
             transport = self._make_gateway_transport()
             self._transport = transport
@@ -1933,6 +1939,11 @@ class MetaRuntime:
         params["init_id"] = init_id
         watch = transport.open_init_watch(init_id)
         try:
+            # The observer is attached to the watch the transport returned,
+            # before the request is written: no phase can precede it.
+            progress_handler = getattr(self._config, "init_progress_handler", None)
+            if progress_handler is not None:
+                watch.observe_progress(progress_handler)
             return await self._init_with_watch(transport, watch, params)
         finally:
             transport.close_init_watch(watch)
@@ -2054,6 +2065,10 @@ class MetaRuntime:
             runtime_options["member_comms_address"] = self._config.member_comms_address
         if self._config.provider_credentials_root:
             runtime_options["provider_credentials_root"] = self._config.provider_credentials_root
+        if self._config.session_identity_config_root:
+            runtime_options["session_identity_config_root"] = (
+                self._config.session_identity_config_root
+            )
         if self._config.native_realm is not None:
             runtime_options["native_realm"] = self._config.native_realm.to_wire()
         if self._config.member_auth_binding is not None:
@@ -2657,12 +2672,14 @@ class MetaRuntime:
         addressability and health. This is the supported identity -> session
         map.
 
-        ``labels`` are display data. ``labels["role"]`` keeps whatever the
-        roster provider supplied (often human role prose) and falls back to
-        the profile name only when the provider set none; it is not the
-        member's profile or instruction authority. A member's instructions
-        come from the mob definition the runtime was started with (its
-        profiles and skills) and the projected roster, not from labels.
+        ``labels`` are display data, as the Console shows them. Under
+        ``labels["role"]`` it lists the member's role in its mob (the name
+        of its profile), whatever label named ``role`` the member carries;
+        an agent with no live member is listed with its profile there,
+        unless its declared labels name a role. It is not the member's
+        profile or instruction authority. A member's instructions come from
+        the mob definition the runtime was started with (its profiles and
+        skills) and the projected roster, not from labels.
 
         Served over the gateway's console HTTP surface, so it requires
         ``rust_http_base_url`` (available once the gateway is started).
@@ -4718,6 +4735,51 @@ class MobHandle:
         """Spawn a mob member by module ID."""
         raw = await self._runtime._rpc("meta/spawn_member", {"module_id": module_id})
         return SpawnResult.from_dict(raw)
+
+    async def spawn_profile_member(
+        self,
+        profile: str,
+        meerkat_id: str,
+        *,
+        initial_message: str | None = None,
+        kickoff_notices: KickoffNotices | None = None,
+    ) -> ProfileMemberSpawnResult:
+        """Spawn a member from one of the mob's profiles.
+
+        This is the member form of ``meta/spawn_member``: ``profile`` names a
+        profile of the mob's definition, ``meerkat_id`` names the member, and
+        ``initial_message`` is the member's first message, when it has one.
+        The member is not a roster agent: nothing is declared, and the member
+        is gone once it is retired.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers. ``"wired_peers"`` is what a spawn that
+        states nothing does. ``"off"`` tells them nothing and changes nothing
+        else: the first message is recorded and run once as before, and the
+        member's own status holds the kickoff's phase. The option is per
+        spawn and is recorded with the member. A value outside the two raises
+        ``ValueError`` before anything is sent. A gateway of 0.9.22 or
+        earlier does not read the option: the notices are sent there.
+
+        Args:
+            profile: Profile name from the mob's definition.
+            meerkat_id: Identity of the member to spawn.
+            initial_message: Optional first message for the member.
+            kickoff_notices: ``"wired_peers"``, ``"off"``, or ``None`` to
+                state nothing.
+        """
+        params: dict[str, Any] = {"profile": profile, "meerkat_id": meerkat_id}
+        if initial_message is not None:
+            params["initial_message"] = initial_message
+        if kickoff_notices is not None:
+            if kickoff_notices not in KICKOFF_NOTICES:
+                raise ValueError(
+                    "kickoff_notices: expected 'wired_peers' or 'off', "
+                    f"got {kickoff_notices!r}"
+                )
+            params["kickoff_notices"] = kickoff_notices
+        raw = await self._runtime._rpc("meta/spawn_member", params)
+        return ProfileMemberSpawnResult.from_dict(raw)
 
     async def reconcile(self, modules: list[str]) -> ReconcileResult:
         """Reconcile the mob to match the given module list."""

@@ -635,6 +635,22 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
         Ok(None)
     }
 
+    /// Which identity the session of a session target is the session of,
+    /// as this host's own record of that session says: for a session that
+    /// is a mob member's, the member's identity target with the binding's
+    /// action; `None` for a session whose record names no such identity.
+    ///
+    /// The schedule driver asks it for a schedule's session target whose
+    /// session it does not find, and delivers to the identity it answers.
+    /// The wait host asks it for the holder a claim names by a session
+    /// owner key, with a resumable session target of that session: a holder
+    /// whose session is a mob member's is woken as that member, by the
+    /// member's mob host and in the realm of the member's mob alone, and
+    /// not as a session. What decides is this host's record, never what a
+    /// caller wrote.
+    ///
+    /// The default states nothing: the sessions of such a host are woken
+    /// as sessions.
     async fn recover_session_target_identity(
         &self,
         binding: &SessionTargetBinding,
@@ -932,6 +948,14 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     /// of the key's own mob, inside the fired occurrence that would deliver
     /// the wake and before that delivery, and for nothing else: a waiter
     /// named by such a key is not asked for.
+    ///
+    /// The wait host asks the same of a holder that a claim names by a
+    /// session owner key, where the session host's record of that session
+    /// says it is the session of a member of this mob
+    /// ([`SurfaceScheduleSessionHost::recover_session_target_identity`]):
+    /// `member_id` is then the id that record names, the three answers mean
+    /// what they mean for a member owner key, and a wake that is delivered
+    /// goes to the member and not to the session the key names.
     ///
     /// A host that answers states whom it wakes as a holder under the id.
     /// [`MobMemberNamed::Member`]: a member, and the wake is then delivered
@@ -2062,6 +2086,15 @@ impl SharedScheduleTargetAdapter {
         }
     }
 
+    /// For how many owed wakes the wait host remembers the member of the
+    /// holder's session; `None` when this adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn workgraph_wait_holders_members_remembered(&self) -> Option<usize> {
+        self.workgraph_waits
+            .as_ref()
+            .map(|waits| waits.holders_members_remembered())
+    }
+
     /// One pass as a timer's run makes it: observe the waits due at
     /// `observed_at`, then deliver what the store owes; `None` when this
     /// adapter serves no waits.
@@ -2303,6 +2336,30 @@ impl SharedScheduleTargetAdapter {
                         materialized_session_id: Some(bound),
                     });
                 }
+                // The stored spec is judged where its session would be
+                // built, whoever wrote it and whenever: a member no writer
+                // may write, a label this host keeps for itself, or a realm
+                // that is not the schedule's own (the realm this host's
+                // schedule service stands in), builds no session. The
+                // occurrence fails naming the member, and the schedule
+                // stays for its writer to change.
+                let own_realm = self.schedule_service.realm();
+                if let Some(refusal) = create
+                    .fire_refusal(own_realm.as_ref())
+                    .or_else(|| self.schedule_service.reserved_session_label_in(create))
+                {
+                    return Err(immediate_delivery_failure(
+                        occurrence,
+                        format!("no session is created for this schedule: {refusal}"),
+                        DeliveryFailureReason::TargetMaterializationFailed,
+                        Some(delivery_identity.correlation_id.clone()),
+                        None,
+                    ));
+                }
+                // The spec is handed to the session host as it is stored. A
+                // realm it names is the schedule's own, or the fire was
+                // refused above; where it names none, the session host
+                // places the session.
                 match self
                     .session_host
                     .materialize_session(occurrence, create)
@@ -11133,6 +11190,283 @@ mod tests {
         assert_eq!(binding.identity(), "domain:security");
     }
 
+    /// A schedule whose resumable session target is missing goes on planning
+    /// its occurrences, and an occurrence that fires once the session host's
+    /// recovery names the member whose session the target was is delivered
+    /// to that member, whatever the earlier occurrences ended as. Under each
+    /// missing-target policy: an occurrence fires while the recovery names
+    /// nobody and ends as the policy says; the recovery then names a member;
+    /// a later occurrence is probed by the member's identity and delivered by
+    /// the mob host; and the session host is asked for no delivery at any
+    /// time.
+    #[tokio::test]
+    async fn an_occurrence_after_missing_ones_is_delivered_to_the_member_the_recovery_then_names() {
+        struct GoneSessionHost {
+            names_member: Arc<std::sync::atomic::AtomicBool>,
+            identity: String,
+            deliveries: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl SurfaceScheduleSessionHost for GoneSessionHost {
+            async fn probe_session_target(
+                &self,
+                _binding: &SessionTargetBinding,
+            ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+                Ok(TargetProbeOutcome::Missing {
+                    detail: Some("session not found".to_string()),
+                })
+            }
+
+            async fn recover_session_target_identity(
+                &self,
+                binding: &SessionTargetBinding,
+            ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+                if !self.names_member.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(IdentityTargetBinding::resumable(
+                    self.identity.clone(),
+                    binding.action().clone(),
+                )))
+            }
+
+            async fn materialize_session(
+                &self,
+                _occurrence: &Occurrence,
+                _create: &SessionMaterializationSpec,
+            ) -> Result<SessionId, ScheduleDomainError> {
+                panic!("a resumable session target materializes no session")
+            }
+
+            async fn deliver_prompt(
+                &self,
+                _session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                _dispatch: ScheduledPromptDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.deliveries.fetch_add(1, Ordering::SeqCst);
+                Ok(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                ))
+            }
+
+            async fn deliver_event(
+                &self,
+                _session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                _dispatch: ScheduledEventDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.deliveries.fetch_add(1, Ordering::SeqCst);
+                Ok(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                ))
+            }
+        }
+
+        struct MemberMobHost {
+            probes: Arc<AtomicUsize>,
+            delivered_to: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl SurfaceScheduleMobHost for MemberMobHost {
+            async fn probe_mob_target(
+                &self,
+                _binding: &MobTargetBinding,
+            ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+                panic!("this row schedules no mob target")
+            }
+
+            async fn deliver_mob_target(
+                &self,
+                _occurrence: &Occurrence,
+                _identity: &ScheduleDeliveryIdentity,
+                _binding: &MobTargetBinding,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                panic!("this row schedules no mob target")
+            }
+
+            async fn probe_identity_target(
+                &self,
+                _binding: &IdentityTargetBinding,
+            ) -> Result<Option<TargetProbeOutcome>, ScheduleDomainError> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(TargetProbeOutcome::Ready))
+            }
+
+            async fn deliver_identity_target(
+                &self,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                binding: &IdentityTargetBinding,
+            ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+                self.delivered_to
+                    .lock()
+                    .expect("delivered lock")
+                    .push(binding.identity().to_string());
+                Ok(Some(immediate_completed_dispatch(
+                    occurrence,
+                    Some(identity.correlation_id.clone()),
+                )))
+            }
+        }
+
+        let member = mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        for (policy, ends_as, with_class) in [
+            (
+                meerkat_schedule::MissingTargetPolicy::Skip,
+                OccurrencePhase::Skipped,
+                None,
+            ),
+            (
+                meerkat_schedule::MissingTargetPolicy::MarkMisfired,
+                OccurrencePhase::Misfired,
+                Some(OccurrenceFailureClass::TargetMissing),
+            ),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store.clone());
+            let schedule = service
+                .create(meerkat_schedule::CreateScheduleRequest {
+                    name: Some("a-members-session".to_string()),
+                    description: None,
+                    trigger: meerkat_schedule::TriggerSpec::Interval(
+                        meerkat_schedule::IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 1,
+                            end_at_utc: None,
+                        },
+                    ),
+                    target: TargetBinding::session(SessionTargetBinding::ResumableSession {
+                        session_id: SessionId::new(),
+                        action: ScheduledSessionAction::Prompt {
+                            prompt: ContentInput::Text("a scheduled note".to_string()),
+                            system_prompt: None,
+                            render_metadata: None,
+                            skill_refs: Vec::new(),
+                            additional_instructions: Vec::new(),
+                        },
+                    }),
+                    // Every occurrence fires, however late a loaded host's
+                    // tick is: none ends for lateness in this row.
+                    misfire_policy: meerkat_schedule::MisfirePolicy::CatchUpWithin {
+                        window_seconds: 600,
+                    },
+                    overlap_policy: meerkat_schedule::OverlapPolicy::SkipIfRunning,
+                    missing_target_policy: policy,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                })
+                .await
+                .expect("schedule create should succeed");
+            let names_member = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let session_deliveries = Arc::new(AtomicUsize::new(0));
+            let identity_probes = Arc::new(AtomicUsize::new(0));
+            let delivered_to = Arc::new(Mutex::new(Vec::new()));
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(GoneSessionHost {
+                names_member: Arc::clone(&names_member),
+                identity: member.clone(),
+                deliveries: Arc::clone(&session_deliveries),
+            });
+            let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(MemberMobHost {
+                probes: Arc::clone(&identity_probes),
+                delivered_to: Arc::clone(&delivered_to),
+            });
+            let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+                service.clone(),
+                session_host,
+                mob_host,
+            ));
+            let driver = host_runnable_driver(service.clone(), store.clone(), adapter);
+
+            let started = std::time::Instant::now();
+            let ended_missing = loop {
+                driver.tick_once().await.expect("driver tick");
+                let ended = service
+                    .list_occurrences(&schedule.schedule_id)
+                    .await
+                    .expect("list occurrences")
+                    .into_iter()
+                    .find(|occurrence| occurrence_phase_is_terminal(occurrence.phase));
+                if let Some(occurrence) = ended {
+                    break occurrence;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "no occurrence ended while the target was missing"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(
+                ended_missing.phase, ends_as,
+                "the occurrence ends as its schedule's missing-target policy says"
+            );
+            if with_class.is_some() {
+                assert_eq!(ended_missing.failure_class, with_class);
+            }
+            assert_eq!(
+                (
+                    identity_probes.load(Ordering::SeqCst),
+                    delivered_to.lock().expect("delivered lock").len(),
+                    session_deliveries.load(Ordering::SeqCst),
+                ),
+                (0, 0, 0),
+                "while the recovery names nobody, no member is asked for and nothing is delivered"
+            );
+
+            names_member.store(true, Ordering::SeqCst);
+            let delivered = loop {
+                driver.tick_once().await.expect("driver tick");
+                let occurrences = service
+                    .list_occurrences(&schedule.schedule_id)
+                    .await
+                    .expect("list occurrences");
+                if let Some(occurrence) = occurrences
+                    .iter()
+                    .find(|occurrence| occurrence.phase == OccurrencePhase::Completed)
+                {
+                    break occurrence.clone();
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(40),
+                    "no occurrence was delivered once the recovery named the member: {:?}",
+                    occurrences
+                        .iter()
+                        .map(|occurrence| (occurrence.phase, occurrence.failure_class))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_ne!(delivered.occurrence_id, ended_missing.occurrence_id);
+            assert_eq!(delivered.failure_class, None);
+            let delivered_to = delivered_to.lock().expect("delivered lock").clone();
+            assert!(
+                !delivered_to.is_empty() && delivered_to.iter().all(|identity| *identity == member),
+                "the occurrence is delivered to the member the recovery names: {delivered_to:?}"
+            );
+            assert!(
+                identity_probes.load(Ordering::SeqCst) >= 1,
+                "the occurrence is probed by the member's identity"
+            );
+            assert_eq!(
+                session_deliveries.load(Ordering::SeqCst),
+                0,
+                "the session the target names is asked for no delivery"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // HostRunnable targets
     // -----------------------------------------------------------------------
@@ -12047,6 +12381,394 @@ mod tests {
             terminal.detail,
             materialize_calls.load(Ordering::SeqCst),
         )
+    }
+
+    /// `occurrence` as the adapter is handed it from a store that holds a
+    /// create spec written before a write was held to the spec's rules: the
+    /// spec of its target, changed by `write`. A write through the service
+    /// refuses such a spec, so it is put on the occurrence itself.
+    fn with_stored_create_spec(
+        mut occurrence: Occurrence,
+        write: impl FnOnce(&mut SessionMaterializationSpec),
+    ) -> Occurrence {
+        let TargetBinding::Session(binding) = &mut occurrence.target_snapshot else {
+            panic!("expected a session target binding");
+        };
+        let SessionTargetBinding::MaterializeOnDemandSession { create, .. } = binding.as_mut()
+        else {
+            panic!("expected a session created on demand");
+        };
+        write(create);
+        occurrence
+    }
+
+    /// THE STORED SPEC IS JUDGED AT THE FIRE, WHOEVER WROTE IT. A fire
+    /// builds no session from a stored create spec that carries a label, a
+    /// peer-metadata label or an app-context key the host reserves, a comms
+    /// name of a mob member's form, or a realm where the host states none
+    /// of its own. The occurrence ends `DeliveryFailed` as
+    /// `target_materialization_failed`, its detail names the member, the
+    /// session host is not asked to build anything, and the schedule
+    /// stays. A stored spec with members of its own (a plain comms name,
+    /// ordinary labels, peer metadata and app context) builds as before.
+    #[tokio::test]
+    async fn a_fire_builds_no_session_from_a_stored_spec_with_a_reserved_member() {
+        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 10] = [
+            ("the label mob_id", "mob_id", |spec| {
+                spec.labels.insert("mob_id".into(), "ops".into());
+            }),
+            ("the label agent_identity", "agent_identity", |spec| {
+                spec.labels.insert("agent_identity".into(), "w1".into());
+            }),
+            ("a reserved label in another letter case", "Role", |spec| {
+                spec.labels.insert("Role".into(), "worker".into());
+            }),
+            ("the label profile_name", "profile_name", |spec| {
+                spec.labels.insert("profile_name".into(), "worker".into());
+            }),
+            (
+                "the peer-metadata label profile_name in another letter case",
+                "Profile_Name",
+                |spec| {
+                    spec.peer_meta = Some(
+                        meerkat_core::PeerMeta::default().with_label("Profile_Name", "worker"),
+                    );
+                },
+            ),
+            (
+                "a label of the reserved namespace",
+                "meerkat.runtime_id",
+                |spec| {
+                    spec.labels
+                        .insert("meerkat.runtime_id".into(), "r-1".into());
+                },
+            ),
+            ("a reserved peer-metadata label", "meerkat_id", |spec| {
+                spec.peer_meta =
+                    Some(meerkat_core::PeerMeta::default().with_label("meerkat_id", "w1"));
+            }),
+            (
+                "an app-context key of the reserved namespace",
+                "meerkat.runtime_id",
+                |spec| {
+                    spec.app_context = Some(serde_json::json!({ "meerkat.runtime_id": "r-1" }));
+                },
+            ),
+            (
+                "a comms name of a mob member's form",
+                "comms_name",
+                |spec| {
+                    spec.comms_name = Some("ops/worker/w1".into());
+                },
+            ),
+            (
+                "a realm, where the host states none of its own",
+                "realm_id",
+                |spec| {
+                    spec.realm_id = Some("another".into());
+                },
+            ),
+        ];
+        for (case, member, write) in cases {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned.clone(), write);
+
+            let (phase, reason, detail, materialized) =
+                deliver_under_host_agent(service.clone(), None, &occurrence).await;
+
+            assert_eq!(
+                (phase, reason),
+                (
+                    OccurrencePhase::DeliveryFailed,
+                    Some(DeliveryFailureReason::TargetMaterializationFailed)
+                ),
+                "{case}: {detail:?}"
+            );
+            assert!(
+                detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(member)),
+                "{case}: the detail names the member: {detail:?}"
+            );
+            assert_eq!(materialized, 0, "{case}: no session is built");
+            let schedule = service
+                .get(&planned.schedule_id)
+                .await
+                .expect("the schedule stays");
+            assert_ne!(
+                schedule.phase,
+                meerkat_schedule::SchedulePhase::Deleted,
+                "{case}: the schedule is not deleted"
+            );
+        }
+
+        // Members of its own: built as before.
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let planned = planned_commissioned_occurrence(&service).await;
+        let occurrence = with_stored_create_spec(planned, |spec| {
+            spec.comms_name = Some("scheduled-worker".into());
+            spec.labels.insert("team".into(), "infra".into());
+            spec.peer_meta = Some(meerkat_core::PeerMeta::default().with_label("lang", "rust"));
+            spec.app_context = Some(serde_json::json!({ "client_ref": "r-1" }));
+        });
+        let (phase, reason, detail, materialized) =
+            deliver_under_host_agent(service, None, &occurrence).await;
+        assert_eq!(
+            (phase, reason, materialized),
+            (OccurrencePhase::Completed, None, 1),
+            "a spec with members of its own builds: {detail:?}"
+        );
+    }
+
+    /// THE SESSION A SCHEDULE CREATES STANDS IN THE SCHEDULE'S OWN REALM:
+    /// the realm the host's schedule service stands in. A stored spec that
+    /// names another realm builds no session, whoever wrote it; one that
+    /// names that realm, and one that names none, build as before. Where
+    /// the host states no realm, a spec that names none still builds, and
+    /// one that names any is not built: nothing shows it to be the
+    /// schedule's own.
+    #[tokio::test]
+    async fn a_fire_builds_a_session_only_in_the_schedules_own_realm() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        for (case, stated, named, built) in [
+            ("none named, a realm stated", Some("home"), None, true),
+            (
+                "the schedule's own realm named",
+                Some("home"),
+                Some("home"),
+                true,
+            ),
+            ("another realm named", Some("home"), Some("another"), false),
+            ("none named, none stated", None, None, true),
+            ("a realm named, none stated", None, Some("home"), false),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            service.stand_in_realm(stated.map(realm));
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned.clone(), |spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+
+            let (phase, reason, detail, materialized) =
+                deliver_under_host_agent(service.clone(), None, &occurrence).await;
+
+            if built {
+                assert_eq!(
+                    (phase, reason, materialized),
+                    (OccurrencePhase::Completed, None, 1),
+                    "{case}: {detail:?}"
+                );
+            } else {
+                assert_eq!(
+                    (phase, reason, materialized),
+                    (
+                        OccurrencePhase::DeliveryFailed,
+                        Some(DeliveryFailureReason::TargetMaterializationFailed),
+                        0
+                    ),
+                    "{case}: {detail:?}"
+                );
+                assert!(
+                    detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("realm_id")),
+                    "{case}: the detail names the member: {detail:?}"
+                );
+                assert!(
+                    service.get(&planned.schedule_id).await.is_ok(),
+                    "{case}: the schedule stays"
+                );
+            }
+        }
+    }
+
+    /// A session host that keeps the realm of each create spec it is asked
+    /// to build a session from.
+    struct RealmKeepingHost {
+        asked: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for RealmKeepingHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(create.realm_id.clone());
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+    }
+
+    /// A SPEC IS HANDED ON AS STORED. The session host is asked to build
+    /// from the create spec as the schedule stores it. A spec that names no
+    /// realm reaches it naming none, whether or not the service states a
+    /// realm: what such a session is built with stays the session host's to
+    /// say, as before, and the schedule's realm is not written into the
+    /// spec. A spec that names the schedule's own realm reaches it naming
+    /// that realm.
+    #[tokio::test]
+    async fn a_spec_that_names_no_realm_is_handed_on_as_stored() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        for (case, stated, named, handed) in [
+            ("none named, a realm stated", Some("home"), None, None),
+            (
+                "the schedule's own realm named",
+                Some("home"),
+                Some("home"),
+                Some("home"),
+            ),
+            ("none named, none stated", None, None, None),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            service.stand_in_realm(stated.map(realm));
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned, |spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RealmKeepingHost {
+                asked: Arc::clone(&asked),
+            });
+            let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+                "mob targets unsupported in this test",
+            ));
+            let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+
+            let dispatch = adapter
+                .deliver_occurrence(&occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+            let terminal = dispatch.completion.await.expect("delivery completion");
+
+            assert_eq!(
+                terminal.phase,
+                OccurrencePhase::Completed,
+                "{case}: {:?}",
+                terminal.detail
+            );
+            assert_eq!(
+                *asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                vec![handed.map(str::to_string)],
+                "{case}: the realm the session host is asked to build in"
+            );
+        }
+    }
+
+    /// A LABEL THE HOST KEEPS BUILDS NO SESSION AT THE FIRE. A stored create
+    /// spec that carries a label the host's schedule service keeps for
+    /// itself, as a label or as a label of the peer metadata, in any letter
+    /// case, builds no session: the occurrence ends `DeliveryFailed` as
+    /// `target_materialization_failed`, its detail names the key as the
+    /// spec writes it, and the session host is not asked to build anything.
+    /// On a host that kept no label the same spec builds.
+    #[tokio::test]
+    async fn a_fire_builds_no_session_from_a_stored_spec_with_a_label_the_host_keeps() {
+        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 3] = [
+            ("the kept label", "desk.owner", |spec| {
+                spec.labels.insert("desk.owner".into(), "someone".into());
+            }),
+            (
+                "the kept label in another letter case",
+                "Desk.Owner",
+                |spec| {
+                    spec.labels.insert("Desk.Owner".into(), "someone".into());
+                },
+            ),
+            (
+                "the kept label among the peer metadata's labels",
+                "desk.owner",
+                |spec| {
+                    spec.peer_meta =
+                        Some(meerkat_core::PeerMeta::default().with_label("desk.owner", "someone"));
+                },
+            ),
+        ];
+        for (case, key, write) in cases {
+            for kept in [true, false] {
+                let store = Arc::new(meerkat_schedule::MemoryScheduleStore::new())
+                    as Arc<dyn ScheduleStore>;
+                let service = ScheduleService::new(store);
+                let planned = planned_commissioned_occurrence(&service).await;
+                if kept {
+                    service.reserve_session_label("desk.owner");
+                }
+                let occurrence = with_stored_create_spec(planned, write);
+
+                let (phase, reason, detail, materialized) =
+                    deliver_under_host_agent(service, None, &occurrence).await;
+
+                if kept {
+                    assert_eq!(
+                        (phase, reason, materialized),
+                        (
+                            OccurrencePhase::DeliveryFailed,
+                            Some(DeliveryFailureReason::TargetMaterializationFailed),
+                            0
+                        ),
+                        "{case}: {detail:?}"
+                    );
+                    assert!(
+                        detail.as_deref().is_some_and(|detail| detail.contains(key)),
+                        "{case}: the detail names the key: {detail:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        (phase, reason, materialized),
+                        (OccurrencePhase::Completed, None, 1),
+                        "{case}, on a host that kept no label: {detail:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

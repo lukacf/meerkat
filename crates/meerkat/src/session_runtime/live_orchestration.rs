@@ -928,9 +928,7 @@ mod orchestrator {
         LiveAdapterCommand, LiveAudioConfig, LiveContinuityMode, LiveInputChunk,
         LiveProjectionSnapshot, LiveResponseModality, LiveTransportBootstrap,
     };
-    use meerkat_core::service::{
-        CreateSessionRequest, InitialTurnPolicy, SessionError, SessionService,
-    };
+    use meerkat_core::service::{CreateSessionRequest, InitialTurnPolicy, SessionError};
     use meerkat_core::types::{ContentInput, SessionId};
     use meerkat_core::{
         DeferredPromptPolicy, RealtimeOpenProjectionAdmission, SessionLlmIdentity,
@@ -3450,13 +3448,10 @@ mod orchestrator {
             {
                 return Ok(true);
             }
-            // `list()` instead of `read()`: non-blocking watch receivers, so
-            // presence never blocks on an in-flight turn.
-            let summaries = self.service.list(Default::default()).await?;
-            if summaries
-                .iter()
-                .any(|summary| summary.session_id == *session_id)
-            {
+            // The session's own summary instead of `read()` or a listing:
+            // presence never blocks on an in-flight turn, and reads no other
+            // session.
+            if self.service.session_summary(session_id).await?.is_some() {
                 return Ok(true);
             }
             Ok(self.staged_sessions.contains(session_id).await)

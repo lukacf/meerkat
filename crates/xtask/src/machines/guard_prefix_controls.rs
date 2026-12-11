@@ -3,8 +3,11 @@
 use crate::private_machine_codegen::{
     MachineGuardPrefixAdmission, MachineVerificationArtifacts,
     render_machine_guard_prefix_admission, render_machine_verification_artifacts,
+    render_typed_machine_guard_prefix_admission, render_typed_machine_verification_artifacts,
 };
-use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, dsl_schedule_lifecycle_machine};
+use meerkat_machine_schema::catalog::dsl::{
+    dsl_schedule_lifecycle_machine, dsl_typed_meerkat_machine,
+};
 use meerkat_machine_schema::identity::{FieldId, InputVariantId, MachineId, TransitionId};
 use meerkat_machine_schema::{
     Expr, FieldDisclosure, FieldInit, FieldSchema, Guard, MachineSchema, TriggerMatch, TypeRef,
@@ -405,9 +408,9 @@ fn every_changed_input_preserves_original_companion() {
 
 #[test]
 fn deep_hotspot_has_closed_domains_and_canonical_defaults_stay_original() {
-    let schema = dsl_meerkat_machine();
-    let files = render_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
-    let admission = render_machine_guard_prefix_admission(
+    let schema = dsl_typed_meerkat_machine();
+    let files = render_typed_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
+    let admission = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,
@@ -708,4 +711,380 @@ fn quantified_guard_shadowing_keeps_outer_domain_dependencies() {
         &admission.model,
         Some(&admission),
     );
+}
+
+fn map_fixture() -> MachineSchema {
+    let mut schema = fixture();
+    schema.inputs.variants[0].fields[1].ty =
+        TypeRef::Map(Box::new(TypeRef::Bool), Box::new(TypeRef::U64));
+    // The domain contains only empty and singleton maps. The scalar triple
+    // (present, key, value) is injective on that domain, including empty versus
+    // false->0 and false->0 versus true->0. No map payload is projected away.
+    schema.state.fields = vec![
+        field("seen_x", TypeRef::U64),
+        field("seen_y_present", TypeRef::Bool),
+        field("seen_y_key", TypeRef::Bool),
+        field("seen_y_value", TypeRef::U64),
+    ];
+    schema.state.init.fields = [
+        ("seen_x", Expr::U64(0)),
+        ("seen_y_present", Expr::Bool(false)),
+        ("seen_y_key", Expr::Bool(false)),
+        ("seen_y_value", Expr::U64(0)),
+    ]
+    .into_iter()
+    .map(|(name, expr)| FieldInit {
+        field: FieldId::parse(name).expect("state field"),
+        expr,
+    })
+    .collect();
+    let has = |key| Expr::MapContainsKey {
+        map: Box::new(Expr::Binding("y".into())),
+        key: Box::new(Expr::Bool(key)),
+    };
+    let value = |key| Expr::MapValue {
+        map: Box::new(Expr::Binding("y".into())),
+        key: Box::new(Expr::Bool(key)),
+    };
+    schema.transitions[0].updates = [
+        ("seen_x", Expr::Binding("x".into())),
+        ("seen_y_present", Expr::Or(vec![has(false), has(true)])),
+        ("seen_y_key", has(true)),
+        (
+            "seen_y_value",
+            Expr::IfElse {
+                condition: Box::new(has(true)),
+                then_expr: Box::new(value(true)),
+                else_expr: Box::new(Expr::IfElse {
+                    condition: Box::new(has(false)),
+                    then_expr: Box::new(value(false)),
+                    else_expr: Box::new(Expr::U64(0)),
+                }),
+            },
+        ),
+    ]
+    .into_iter()
+    .map(|(name, expr)| Update::Assign {
+        field: FieldId::parse(name).expect("state field"),
+        expr,
+    })
+    .collect();
+    schema
+}
+
+#[test]
+fn map_reading_prefix_binds_map_before_ordered_lookup_and_keeps_checked_arguments() {
+    let mut schema = map_fixture();
+    schema.transitions[0].guards = vec![
+        guard(Expr::MapContainsKey {
+            map: Box::new(Expr::Binding("y".into())),
+            key: Box::new(Expr::Bool(false)),
+        }),
+        // The preceding membership guard must remain before this partial read.
+        guard(Expr::Eq(
+            Box::new(Expr::MapValue {
+                map: Box::new(Expr::Binding("y".into())),
+                key: Box::new(Expr::Bool(false)),
+            }),
+            Box::new(Expr::U64(0)),
+        )),
+        guard(x_is_zero()),
+    ];
+    let files = render_machine_verification_artifacts(&schema).expect("map-read fixture");
+    let admission = render_machine_guard_prefix_admission(
+        &schema,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+    )
+    .expect("map-read admission calculation")
+    .expect("canonical scalar map domains admitted");
+    assert_eq!(
+        admission.transitions["PickZero"],
+        ["0..2", "MapBoolU64Values"]
+    );
+    assert_eq!(admission.binding_orders["PickZero"], ["y", "x"]);
+    assert_eq!(
+        next_text(&files.exclusivity_model),
+        r#"    \/ (phase = "Active") /\ \E x \in 0..2 : \E y \in MapBoolU64Values : Checked_PickZero(x, y)"#
+    );
+    assert_eq!(
+        next_text(&admission.model),
+        r#"    \/ (phase = "Active") /\ \E y \in MapBoolU64Values : (GuardPrefix_PickZero_0(y)) /\ (GuardPrefix_PickZero_1(y)) /\ \E x \in 0..2 : Checked_PickZero(x, y)"#
+    );
+    assert!(admission.model.contains(concat!(
+        "    /\\ GuardPrefix_PickZero_0(y)\n",
+        "    /\\ GuardPrefix_PickZero_1(y)\n"
+    )));
+    for operator in [
+        "GuardPrefix_PickZero_0(y) ==",
+        "GuardPrefix_PickZero_1(y) ==",
+    ] {
+        assert_eq!(admission.model.matches(operator).count(), 1);
+    }
+    let fresh = render_machine_verification_artifacts(&schema).expect("unchanged defaults");
+    assert_eq!(files.model, fresh.model);
+    assert_eq!(files.exclusivity_model, fresh.exclusivity_model);
+    assert_eq!(files.exclusivity_deep_cfg, fresh.exclusivity_deep_cfg);
+    // Native source/scheduling control only. No TLC graph-equivalence result
+    // is claimed, and no new case is silently added to a fixed runner inventory.
+}
+
+#[test]
+fn scalar_map_schedule_preserves_full_payload_and_checked_arguments() {
+    let schema = map_fixture();
+    let files = render_machine_verification_artifacts(&schema).expect("map fixture");
+    let admission = render_machine_guard_prefix_admission(
+        &schema,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+    )
+    .expect("Deep fixture decision")
+    .expect("scalar maps admitted");
+    assert_eq!(
+        admission.transitions["PickZero"],
+        ["0..2", "MapBoolU64Values"]
+    );
+    assert_eq!(
+        next_text(&admission.model),
+        "    \\/ (phase = \"Active\") /\\ \\E x \\in 0..2 : (GuardPrefix_PickZero_0(x)) /\\ \\E y \\in MapBoolU64Values : Checked_PickZero(x, y)"
+    );
+    assert_eq!(
+        admission.domain_recipes["model:MapBoolU64Values"],
+        "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in BOOLEAN, v \\in NatValues }"
+    );
+    assert_eq!(admission.domain_recipes["cfg:NatValues"], "{0, 1, 2}");
+    export(
+        "scalar_map_graph",
+        "pass",
+        "",
+        true,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+        &admission.model,
+        Some(&admission),
+    );
+
+    // Actual graph-negative control: erase the map at the Checked call in the
+    // candidate Next only. The original model/updates and reference are intact.
+    let original_next = next_text(&admission.model);
+    assert_eq!(original_next.matches("Checked_PickZero(x, y)").count(), 1);
+    let changed_next = original_next.replace(
+        "Checked_PickZero(x, y)",
+        "Checked_PickZero(x, [z \\in {} |-> None])",
+    );
+    let changed = admission.model.replacen(original_next, &changed_next, 1);
+    export(
+        "scalar_map_erased_payload",
+        "pass",
+        "",
+        true,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+        &changed,
+        Some(&admission),
+    );
+    if let Some(root) = std::env::var_os("MEERKAT_GUARD_PREFIX_CONTROLS") {
+        let case = std::path::PathBuf::from(root).join("scalar_map_erased_payload");
+        std::fs::write(
+            case.join("control.tsv"),
+            "scalar_map_erased_payload\tpass\t\tdifferent\n",
+        )
+        .expect("named graph-negative expectation");
+        let side = case.join("candidate");
+        std::fs::write(
+            side.join("pristine-optimized-exclusivity.tla"),
+            &admission.model,
+        )
+        .expect("pristine admitted output");
+        let receipt = std::fs::read_to_string(side.join("decision.json")).expect("decision");
+        let receipt = receipt.replacen('{', "{\"post_generation_mutation\":\"only Next Checked map argument replaced by empty function after admission\",", 1);
+        std::fs::write(side.join("decision.json"), receipt).expect("mutation provenance");
+    }
+}
+
+#[test]
+fn empty_map_component_domains_still_explore_the_empty_function() {
+    for (name, ty, domain) in [
+        (
+            "empty_map_keys_graph",
+            TypeRef::Map(Box::new(TypeRef::String), Box::new(TypeRef::U64)),
+            "MapStringU64Values",
+        ),
+        (
+            "empty_map_values_graph",
+            TypeRef::Map(Box::new(TypeRef::Bool), Box::new(TypeRef::String)),
+            "MapBoolStringValues",
+        ),
+    ] {
+        let mut schema = map_fixture();
+        schema.inputs.variants[0].fields[1].ty = ty;
+        schema
+            .deep_domain_overrides
+            .insert("StringValues".into(), 0);
+        // The entire admitted map domain is now the one empty function.
+        // Preserve its observable presence flag and x; key/value defaults are
+        // injective on this singleton domain and never perform a missing read.
+        schema.transitions[0].updates = [
+            ("seen_x", Expr::Binding("x".into())),
+            (
+                "seen_y_present",
+                Expr::Gt(
+                    Box::new(Expr::Len(Box::new(Expr::MapKeys(Box::new(Expr::Binding(
+                        "y".into(),
+                    )))))),
+                    Box::new(Expr::U64(0)),
+                ),
+            ),
+            ("seen_y_key", Expr::Bool(false)),
+            ("seen_y_value", Expr::U64(0)),
+        ]
+        .into_iter()
+        .map(|(field, expr)| Update::Assign {
+            field: FieldId::parse(field).expect("state field"),
+            expr,
+        })
+        .collect();
+        let files =
+            render_machine_verification_artifacts(&schema).expect("empty map component fixture");
+        let admission = render_machine_guard_prefix_admission(
+            &schema,
+            &files.model,
+            &files.exclusivity_model,
+            &files.exclusivity_deep_cfg,
+        )
+        .expect("Deep empty-component decision")
+        .expect("one empty map remains");
+        assert_eq!(admission.transitions["PickZero"], ["0..2", domain]);
+        assert_eq!(admission.domain_recipes["cfg:StringValues"], "{}");
+        export(
+            name,
+            "pass",
+            "",
+            true,
+            &files.model,
+            &files.exclusivity_model,
+            &files.exclusivity_deep_cfg,
+            &admission.model,
+            Some(&admission),
+        );
+    }
+}
+
+#[test]
+fn scalar_map_prefix_preserves_first_guard_error_before_later_false() {
+    let mut schema = map_fixture();
+    schema.transitions[0].guards = vec![
+        guard(Expr::FieldAccess {
+            base: Box::new(Expr::None),
+            field: FieldId::parse("map_first_missing").expect("field"),
+        }),
+        guard(Expr::Bool(false)),
+    ];
+    let files = render_machine_verification_artifacts(&schema).expect("map error fixture");
+    let admission = admit(&schema, &files);
+    assert!(next_text(&admission.model).contains("GuardPrefix_PickZero_0"));
+    export(
+        "scalar_map_first_guard_error",
+        "error",
+        "map_first_missing",
+        false,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_ci_cfg,
+        &admission.model,
+        Some(&admission),
+    );
+}
+
+#[test]
+fn live_context_map_hotspot_retains_thirteen_domains_and_uses_six_binding_prefix() {
+    let schema = dsl_typed_meerkat_machine();
+    let files = render_typed_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
+    let admission = render_typed_machine_guard_prefix_admission(
+        &schema,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+    )
+    .expect("Deep decision")
+    .expect("map hotspot admitted");
+    let expected = [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "LiveContextAppendObservationValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues",
+    ];
+    for phase in ["Idle", "Attached", "Running"] {
+        let name = format!("ResolveLiveContextBootstrapAppend{phase}");
+        assert_eq!(admission.transitions[&name], expected);
+        let line = next_text(&admission.model)
+            .lines()
+            .find(|line| line.contains(&format!("Checked_{name}(")))
+            .expect("hotspot Next arm");
+        let prefix = format!(
+            "GuardPrefix_{name}_0(arg_session_id, channel_id, lease_id, append_id, content_digest, reserved_cursor)"
+        );
+        assert!(
+            line.find(&prefix).expect("six-binding prefix")
+                < line.find("\\E observation").expect("observation suffix")
+        );
+        assert!(line.contains(&format!("Checked_{name}(arg_session_id, channel_id, lease_id, append_id, content_digest, reserved_cursor, observation, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)")));
+    }
+    assert!(!files.exclusivity_model.contains("GuardPrefix_"));
+    let fresh = render_typed_machine_verification_artifacts(&schema).expect("unchanged defaults");
+    assert_eq!(files.model, fresh.model);
+    assert_eq!(files.exclusivity_model, fresh.exclusivity_model);
+    assert_eq!(files.exclusivity_deep_cfg, fresh.exclusivity_deep_cfg);
+}
+
+#[test]
+fn partial_map_domains_keep_original_enumeration_before_false_guard() {
+    let schema = map_fixture();
+    let config = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for (name, keys, values, diagnostic) in [
+        (
+            "partial_map_key_suffix",
+            "{[ok |-> 0].map_key_missing}",
+            "{0}",
+            "map_key_missing",
+        ),
+        (
+            "partial_map_value_suffix",
+            "{\"key\"}",
+            "{[ok |-> 0].map_value_missing}",
+            "map_value_missing",
+        ),
+        (
+            "lazy_partial_map_value_suffix",
+            "{\"key\"}",
+            "{v \\in SUBSET {0} : IF v = {} THEN TRUE ELSE [ok |-> 0].lazy_map_missing}",
+            "lazy_map_missing",
+        ),
+    ] {
+        let model = format!(
+            "---- MODULE model ----\nEXTENDS Naturals, FiniteSets\nVARIABLE seen\nNone == [tag |-> \"none\", value |-> \"none\"]\nSome(v) == [tag |-> \"some\", value |-> v]\nKeys == {keys}\nValues == {values}\nMaps == {{[x \\in {{}} |-> None]}} \\cup {{ [x \\in {{k}} |-> v] : k \\in Keys, v \\in Values }}\nInit == seen = 0\nNext == \\E first \\in {{0}} : \\E suffix \\in Maps : FALSE /\\ seen' = first\n====\n"
+        );
+        let companion = "---- MODULE exclusivity ----\nEXTENDS model\n====\n";
+        assert!(
+            render_machine_guard_prefix_admission(&schema, &model, companion, config)
+                .expect("noncanonical partial map fallback")
+                .is_none()
+        );
+        export(
+            name, "error", diagnostic, false, &model, companion, config, companion, None,
+        );
+    }
 }

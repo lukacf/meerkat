@@ -42,6 +42,28 @@ Fields:
 - `extraction_error: ExtractionError | None`
 - `schema_warnings: list[SchemaWarning] | None`
 - `skill_diagnostics: SkillRuntimeDiagnostics | None`
+- `skill_resolution_failures: list[SkillResolutionFailure] | None`
+
+`skill_resolution_failures` (since 0.9.23) lists the preloaded skills the
+session's build left out: each entry has the `skill_key` that was asked for
+and the typed `reason` it did not resolve, the two members of the
+`skill_resolution_failed` event. The session was created without those
+skills and the run went on, so a result that lists them is still a completed
+run. You read it in one place whichever way you called:
+
+- A call that does not stream (`session.turn()`, `client.create_session()`,
+  `deferred.start_turn()`) fills it from the answer's
+  `skill_resolution_failures` member.
+- A call that streams fills it from the `skill_resolution_failed` events the
+  stream delivered, so iterate the stream before reading `events.result`.
+  The stream still yields each event itself.
+
+`None` means nothing was reported. That is the answer for a run whose build
+left no skill out, for every turn after the one that carried the list (the
+first turn after the build that ends with a result), and for a call that does
+not stream against a server before 0.9.23, which never reports there. It is
+never an empty list. See
+[A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
 
 ### `SessionSummary`
 
@@ -666,8 +688,8 @@ own build is refused for the level in its profile, is answered the generic
 agent error (`-32013`) with a message and no `reasoning_effort_refused` data.
 
 **A Copilot account that needs a new sign-in.** When a GitHub Copilot device
-sign-in has to be renewed, a call fails in one of two typed forms. Both mean
-that a person has to sign in again:
+sign-in has to be renewed, a call fails in one of three typed forms. All
+three mean that a person has to sign in again:
 
 - **The level refusal with its cause.** `reasoning_effort_refusal(error)`
   returns a refusal whose `cause` is
@@ -690,18 +712,34 @@ that a person has to sign in again:
   (GitHub refused the Copilot token exchange without naming a reason): it
   may pass by itself, and if it keeps coming back a person signs in again
   or checks the account's access.
+- **The failed turn that names the binding.** A turn of a live session that
+  reaches its provider request on such a sign-in fails there on
+  authentication. `error.code` is `"-32010"`, as for every provider failure
+  of a turn, and `error.details["error"]` is the turn's error: `kind`
+  `"llm_failure"`, `retryable` false, and a `reason` whose `reason_type` is
+  `meerkat.AUTH_REAUTH_REQUIRED_REASON` (`"auth_reauth_required"`).
+  `sign_in_required(error)` returns a `SignInRequired` (`binding_key`, the
+  session's binding as `<realm>/<binding>`, and `message`), or `None` for
+  any other error. This form is not specific to Copilot: a turn on any
+  sign-in kept in the managed store answers it. A credential the provider
+  refuses while Meerkat still holds it as usable (a rejected API key, for
+  one) keeps the reason `llm_auth_error`, and a server from an earlier
+  release answers that reason in every case: `sign_in_required(error)`
+  returns `None` for both.
 
 ```python
 from meerkat import (
     REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
     MeerkatError,
     reasoning_effort_refusal,
+    sign_in_required,
 )
 
 try:
     result = await session.turn("Continue")
 except MeerkatError as error:
     refusal = reasoning_effort_refusal(error)
+    sign_in = sign_in_required(error)
     details = error.details if isinstance(error.details, dict) else {}
     if refusal is not None and refusal.cause == REASONING_CAUSE_NEW_SIGN_IN_REQUIRED:
         ...  # a live session's level was judged: ask the person to sign in again
@@ -710,6 +748,8 @@ except MeerkatError as error:
         and details.get("kind") == "user_reauth_required"
     ):
         ...  # no client could be built: ask the person to sign in again
+    elif sign_in is not None:
+        ...  # a provider request failed: sign in again for sign_in.binding_key
     else:
         raise
 ```
@@ -742,7 +782,9 @@ The provider-auth failure is not a reason: no `reason_type` names it, and
 a failed turn's error holds the failure's sentence in `detail`, not typed
 data. The typed failure is the error of the request that waits on the turn
 (a `MeerkatError` whose `details` hold `cause: "provider_auth"`, `kind` and
-`provider`), as for a session build.
+`provider`), as for a session build. The failed turn that names the binding
+is read from the request's error too: the run's failed event names the
+failure's cause kind and does not carry `auth_reauth_required`.
 
 A turn that would change the model identity of a session that has unfinished
 work is not queued behind that work (the rule of the JSON-RPC turn requests:
@@ -1034,8 +1076,10 @@ an optional `http_url`; create an SDP offer and pass it to
 `live_webrtc_answer`. Do not assume every transport has a URL.
 
 WebRTC requires `connect(live_webrtc=True)` and an `rkat-rpc` binary compiled
-with its non-default `live-webrtc` Cargo feature. The 0.8.24 auto-downloaded
-release binary does not include that feature. Add an audio track or the
+with its non-default `live-webrtc` Cargo feature. The release binaries for
+Linux and macOS are compiled with it; the Windows `rkat-rpc.exe` is not and
+serves the WebSocket transport only (see the warning under
+[Live channel APIs](/sdks/python/overview#live-channel-apis)). Add an audio track or the
 `meerkat.live` data channel, set the browser peer's local description, wait for
 ICE gathering to complete, then send `peer.localDescription.sdp`. The protocol
 has no candidate-trickle RPC. Install the returned `answer_sdp` as the browser
@@ -1061,8 +1105,15 @@ payload in `event.data`. A missing event type or a malformed payload for a
 handwritten parser class is preserved as `UnknownEvent` with
 `type="malformed_event"`.
 
-The current inventory includes `server_tool_content`, all four
-`model_fallback_*` events, `transcript_rewrite_audit_receipt_committed`,
+The contract version check at connect accepts every patch release of the
+same minor, and patch releases add event types. A client of an older release
+that is pointed at a newer runtime therefore ends its event stream with
+`UNKNOWN_EVENT_TYPE` at the first event of a type it does not know. The
+stock pairing, the SDK with the `rkat-rpc` of its own release, never meets
+it.
+
+The current inventory includes `server_tool_content`,
+`transcript_rewrite_audit_receipt_committed`,
 `boundary_append_applied`, and `boundary_appends_discarded`. These currently
 use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `reasoning_complete`, `assistant_image_appended`,
@@ -1072,6 +1123,42 @@ use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `tool_results_bounded_for_request`, `requested_compaction_skipped`, and
 `operator_instructions_applied`. See the
 [RPC event reference](/api/rpc#notifications) for their wire contracts.
+
+From 0.9.23 the four `model_fallback_*` events arrive as typed classes that
+are subclasses of `UnknownEvent`, with the common base `ModelFallbackEvent`:
+
+| Class | Fields |
+|-------|--------|
+| `ModelFallbackSkipped` | `target`, `reason`, `context`, `attempt` |
+| `ModelFallbackStaged` | `previous`, `target`, `attempt` |
+| `ModelFallbackCommitted` | `previous`, `target`, `attempt` |
+| `ModelFallbackTargetFailed` | `previous`, `target`, `error` (the failure's message), `error_report` (its typed report) |
+
+`previous` and `target` are `ModelFallbackModel` values (`provider`,
+`model`). `attempt` is the number of the failed attempt the step belongs to;
+it is `None` on `ModelFallbackTargetFailed`, which carries no retry.
+`reason` is one of `MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a
+reason this SDK version does not list; `context` is the context estimate of
+a `context_fit` skip. What the events and the reasons mean is under
+[What a fallback reports](/concepts/providers#what-a-fallback-reports).
+
+Code written against `UnknownEvent` reads these events unchanged:
+`isinstance(event, UnknownEvent)` holds, `event.type` and `event.data` are
+what they were, and such an event compares equal to the plain
+`UnknownEvent` of the same type and data. A payload the SDK cannot type
+arrives as the plain `UnknownEvent`, as before.
+
+```python
+from meerkat import ModelFallbackCommitted, ModelFallbackSkipped
+
+async with session.stream("Summarize the incident") as events:
+    async for event in events:
+        match event:
+            case ModelFallbackSkipped(target=target, reason=reason):
+                print(f"skipped {target.provider}:{target.model}: {reason}")
+            case ModelFallbackCommitted(previous=previous, target=target):
+                print(f"now on {target.model} (was {previous.model})")
+```
 
 From 0.9.15, `request_reasoning_effort_resolved` has a handwritten parser
 class and arrives as a typed `RequestReasoningEffortResolved` event:
@@ -1216,8 +1303,15 @@ cached binary, or `None` for a download), `expected_sha256` and
 and platform (a source or git install), so it will not download one; its
 message names the exact release asset URL. `BINARY_DOWNLOAD_FAILED` is a
 transport fault (a detected cut-off body included): a transport fault the SDK
-can detect is never reported as tamper. `BINARY_DOWNLOAD_TOO_LARGE` is an archive over
-256 MiB. See
+can detect is never reported as tamper. It is also the code for a downloaded
+archive that matched its pinned digest but does not hold the one `rkat-rpc`
+binary at its root and nothing else, or could not be read, and for a download
+or a binary that could not be written (a full disk): the message then names
+the file and the cause. In each case nothing is
+installed. `BINARY_DOWNLOAD_TOO_LARGE` is an archive over
+256 MiB. `UNSUPPORTED_PLATFORM` means no release binary exists for this
+operating system and CPU, or this Linux host has musl or a glibc older than
+2.31; nothing is downloaded and the message says what to do. See
 [The rkat-rpc binary](/sdks/python/overview#the-rkat-rpc-binary).
 
 When the `rkat-rpc` child exits by itself (a crash, for example), pending and

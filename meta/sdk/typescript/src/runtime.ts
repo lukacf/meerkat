@@ -194,6 +194,7 @@ import {
   PersistentTransport,
   type TransportTermination,
   buildJsonRpcRequest,
+  checkedInitProgressHandler,
 } from "./transport.js";
 import { parseSseStream, type SseEvent } from "./sse.js";
 import {
@@ -242,6 +243,8 @@ import {
   parseCapabilitiesResult,
   parseReconcileResult,
   parseSpawnResult,
+  parseProfileMemberSpawnResult,
+  KICKOFF_NOTICES,
   parseSubscribeResult,
   parseSendMessageResult,
   parseRoutingResolution,
@@ -309,6 +312,7 @@ import {
   eventQueryToDict,
   parseIdentityStatus,
   parseIdentityInspection,
+  parseConsoleIdentityRecord,
   parseOptionalCompletionCursor,
   parseIdentityBootstrapStatus,
   type IdentityBootstrapStatus,
@@ -356,6 +360,8 @@ import {
   type CapabilitiesResult,
   type ReconcileResult,
   type SpawnResult,
+  type ProfileMemberSpawnOptions,
+  type ProfileMemberSpawnResult,
   type SubscribeResult,
   type SendMessageResult,
   type RoutingResolution,
@@ -422,6 +428,7 @@ import {
   type EventQuery,
   type IdentityStatus,
   type IdentityInspection,
+  type ConsoleIdentityRecord,
   type AwaitedTurn,
   type SendResult,
   type KeyedSendResult,
@@ -1922,6 +1929,58 @@ function rpcErrorFromPayload(
 }
 
 /**
+ * The result of a JSON-RPC call made over the gateway's Console HTTP route
+ * (`POST /console/rpc`), read from the route's answer. `what` names the call
+ * in a failure's sentence.
+ *
+ * A JSON-RPC error in the body is the SDK's typed error whatever the HTTP
+ * status: the route refuses a caller it does not admit with a status and
+ * such a body. Every other answer that is no result is a
+ * {@link TransportError}. The multipart call reads its answer in this order
+ * too.
+ */
+async function consoleRouteResult(
+  response: Response,
+  what: string,
+  id: string,
+  method: string,
+): Promise<unknown> {
+  const responseText = await response.text();
+  let body: Record<string, unknown> | null = null;
+  if (responseText.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch {
+      if (!response.ok) {
+        throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+      }
+      throw new TransportError(`${what} returned non-JSON response`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      if (!response.ok) {
+        throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+      }
+      throw new TransportError(`${what} returned a response that is no JSON object`);
+    }
+    body = parsed as Record<string, unknown>;
+  }
+  if (!response.ok && body === null) {
+    throw new TransportError(`${what} failed (status=${response.status}): ${response.statusText}`);
+  }
+  if (body === null) {
+    throw new TransportError(`${what} returned an empty response`);
+  }
+  if ("error" in body) {
+    throw rpcErrorFromPayload(body.error as Record<string, unknown>, id, method);
+  }
+  if (!response.ok) {
+    throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+  }
+  return body.result;
+}
+
+/**
  * Options of {@link MetaRuntime.grantTool}: exactly one of `tool` and
  * `family`, and exactly one of `durationMs` and `expiresAtMs`.
  */
@@ -2136,6 +2195,9 @@ export class MetaRuntime {
   }
 
   private async _bootstrap(): Promise<void> {
+    // An init progress observer a config was given directly is refused here,
+    // before anything is spawned: a refusal costs nothing to clean up.
+    checkedInitProgressHandler(this._config.initProgressHandler);
     if (this._config.gatewayBin) {
       const transport = this._makeGatewayTransport(this._config.gatewayBin);
       this._transport = transport;
@@ -2250,6 +2312,10 @@ export class MetaRuntime {
     params.init_id = initId;
     const watch = transport.openInitWatch(initId);
     try {
+      // The observer is attached to the watch the transport returned, before
+      // the request is written: no phase can precede it.
+      const progressHandler = this._config.initProgressHandler ?? null;
+      if (progressHandler !== null) watch.observeProgress(progressHandler);
       return await this._initWithWatch(transport, watch, params);
     } finally {
       transport.closeInitWatch(watch);
@@ -2411,6 +2477,10 @@ export class MetaRuntime {
     if (this._config.providerCredentialsRoot) {
       runtimeOptions.provider_credentials_root =
         this._config.providerCredentialsRoot;
+    }
+    if (this._config.sessionIdentityConfigRoot) {
+      runtimeOptions.session_identity_config_root =
+        this._config.sessionIdentityConfigRoot;
     }
     if (this._config.nativeRealm) {
       runtimeOptions.native_realm = nativeRealmToWire(this._config.nativeRealm);
@@ -3644,6 +3714,74 @@ export class MetaRuntime {
     return this.waitForCompletion(identity, baseline, options);
   }
 
+  /**
+   * The roster as the Console lists it (`meta/console/list_identities`):
+   * one {@link ConsoleIdentityRecord} per member, with its current session
+   * binding, its labels, its addressability and its health. This is the
+   * supported identity to session map.
+   *
+   * `labels` are display data, as the Console shows them: under `role` the
+   * member's role in its mob (the name of its profile), whatever label
+   * named `role` the member carries. No label is instruction authority.
+   *
+   * The gateway serves it on its Console HTTP route alone, so the call
+   * needs `rustHttpBaseUrl` (set once the gateway is started) and throws
+   * {@link NotConnectedError} without it. The call carries no token, so
+   * only a Console the host opened (`consoleAuthRequired(false)`) answers
+   * it. A Console that requires a signed-in caller, which is the default,
+   * refuses it with the gateway's error (an {@link RpcError}, `-32600`,
+   * data `kind` `unauthenticated`).
+   *
+   * The listing is a read model, and for a moment after a change it can
+   * lag: an answer can predate an agent created a moment before, or hold
+   * only that agent's member record (its name in place of its display name
+   * and of its runtime id, and no `memberId`). A caller that lists right
+   * after a create reads again until the record names its `memberId`. Call
+   * it outside build and tool callbacks, once around a start or a
+   * reconcile, not per member build.
+   */
+  async listIdentities(): Promise<ConsoleIdentityRecord[]> {
+    const raw = await this._consoleRpc("meta/console/list_identities", {});
+    const listed =
+      typeof raw === "object" && raw !== null
+        ? (raw as Record<string, unknown>).identities
+        : undefined;
+    return (Array.isArray(listed) ? listed : [])
+      .filter((record) => typeof record === "object" && record !== null)
+      .map(parseConsoleIdentityRecord);
+  }
+
+  /**
+   * One JSON-RPC call over the gateway's Console HTTP route
+   * (`POST /console/rpc`), for a method that route alone serves.
+   *
+   * @internal
+   */
+  async _consoleRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const baseUrl = this.rustHttpBaseUrl;
+    if (baseUrl === null) {
+      throw new NotConnectedError(
+        `${method} is served over the Console HTTP route and requires rustHttpBaseUrl: ` +
+          "start the gateway or call runtime.setRustHttpBase(...)",
+      );
+    }
+    const id = nextRequestId(method);
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl.replace(/\/$/, "")}/console/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(buildJsonRpcRequest(id, method, params)),
+      });
+    } catch (error) {
+      throw new TransportError(
+        `console RPC ${method} failed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+    return consoleRouteResult(response, `console RPC ${method}`, id, method);
+  }
+
   /** Subscribe to events for an identity. */
   async subscribe(identity: string): Promise<unknown> {
     return this._rpc("meta/subscribe", { identity });
@@ -4270,11 +4408,12 @@ async function addressedParams(
  * A runtime as one mob of its host sees it: every request names the mob.
  *
  * The view of `runtime` for the mob `mobId` sends through the runtime's own
- * paths and adds `mob_id` on each of them: the JSON-RPC requests, the
- * multipart upload and the event streams. Before the first of them it has
- * the runtime read the gateway's `mob_addressing` capability (once per
- * started transport) and refuses, typed, without it. A request that names a
- * mob already (a method's own `mobId`) is sent as the caller wrote it.
+ * paths and adds `mob_id` on each of them: the JSON-RPC requests, the JSON
+ * call on the Console route, the multipart upload and the event streams.
+ * Before the first of them it has the runtime read the gateway's
+ * `mob_addressing` capability (once per started transport) and refuses,
+ * typed, without it. A request that names a mob already (a method's own
+ * `mobId`) is sent as the caller wrote it.
  *
  * It holds no state: everything it reads is the runtime's, live (the runtime
  * is its prototype), and it is frozen, so it refuses every write. It is how
@@ -4290,6 +4429,12 @@ function mobView(runtime: MetaRuntime, mobId: string): MetaRuntime {
         options: { transportTimeoutMs?: number } = {},
       ): Promise<unknown> =>
         runtime._rpc(method, await addressedParams(runtime, mobId, method, params), options),
+    },
+    // No call of a handle takes this path today. The view answers for it all
+    // the same, so that a call which takes it later names its mob.
+    _consoleRpc: {
+      value: async (method: string, params: Record<string, unknown>): Promise<unknown> =>
+        runtime._consoleRpc(method, await addressedParams(runtime, mobId, method, params)),
     },
     sseBridge: { value: (): SseBridge => new SseBridge(runtime, mobId) },
   }) as MetaRuntime;
@@ -4579,6 +4724,46 @@ export class MobHandle {
   async spawnMember(moduleId: string): Promise<SpawnResult> {
     return parseSpawnResult(
       await this._runtime._rpc("meta/spawn_member", { module_id: moduleId }),
+    );
+  }
+
+  /**
+   * Spawn a member from one of the mob's profiles.
+   *
+   * This is the member form of `meta/spawn_member`: `profile` names a
+   * profile of the mob's definition, `meerkatId` names the member, and
+   * `options.initialMessage` is the member's first message, when it has
+   * one. The member is not a roster agent: nothing is declared, and the
+   * member is gone once it is retired.
+   *
+   * `options.kickoffNotices` says whether the phases of the member's kickoff
+   * are told to its wired peers. `"wired_peers"` is what a spawn that states
+   * nothing does. `"off"` tells them nothing and changes nothing else: the
+   * first message is recorded and run once as before, and the member's own
+   * status holds the kickoff's phase. The option is per spawn and is
+   * recorded with the member. A value outside the two throws a `TypeError`
+   * before anything is sent. A gateway of 0.9.22 or earlier does not read
+   * the option: the notices are sent there.
+   */
+  async spawnProfileMember(
+    profile: string,
+    meerkatId: string,
+    options: ProfileMemberSpawnOptions = {},
+  ): Promise<ProfileMemberSpawnResult> {
+    const params: Record<string, unknown> = { profile, meerkat_id: meerkatId };
+    if (options.initialMessage !== undefined) {
+      params.initial_message = options.initialMessage;
+    }
+    if (options.kickoffNotices !== undefined) {
+      if (!KICKOFF_NOTICES.includes(options.kickoffNotices)) {
+        throw new TypeError(
+          `kickoffNotices: expected "wired_peers" or "off", got ${JSON.stringify(options.kickoffNotices)}`,
+        );
+      }
+      params.kickoff_notices = options.kickoffNotices;
+    }
+    return parseProfileMemberSpawnResult(
+      await this._runtime._rpc("meta/spawn_member", params),
     );
   }
 

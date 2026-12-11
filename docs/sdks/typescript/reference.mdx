@@ -185,6 +185,7 @@ interface RunResult {
   readonly extractionError?: ExtractionError;
   readonly schemaWarnings?: readonly SchemaWarning[];
   readonly skillDiagnostics?: SkillRuntimeDiagnostics;
+  readonly skillResolutionFailures?: readonly SkillResolutionFailure[];
 }
 ```
 
@@ -201,6 +202,29 @@ interface RunResult {
 | `extractionError` | `ExtractionError \| undefined` | Extraction failure details (`lastOutput`, `attempts`, `reason`) when schema extraction failed after a completed main run |
 | `schemaWarnings` | `SchemaWarning[] \| undefined` | Warnings emitted when structured output didn't fully match the schema |
 | `skillDiagnostics` | `SkillRuntimeDiagnostics \| undefined` | Runtime diagnostics from the skill subsystem |
+| `skillResolutionFailures` | `SkillResolutionFailure[] \| undefined` | The preloaded skills the session's build left out (since 0.9.23) |
+
+`skillResolutionFailures` lists the preloaded skills the session's build left
+out. Each entry is a `SkillResolutionFailure`: the `skillKey` that was asked
+for and the typed `reason` it did not resolve, the two members of the
+`skill_resolution_failed` event. The session was created without those skills
+and the run went on, so a result that lists them is still a completed run.
+You read it in one place whichever way you called:
+
+- A call that does not stream (`session.turn()`, `client.createSession()`,
+  `deferred.startTurn()`) fills it from the answer's
+  `skill_resolution_failures` member.
+- A call that streams fills it from the `skill_resolution_failed` events the
+  stream delivered, so consume the stream before reading `stream.result`. The
+  stream still yields each event itself; `isSkillResolutionFailed(event)`
+  narrows it.
+
+The property is absent when nothing was reported. That is the answer for a
+run whose build left no skill out, for every turn after the one that carried
+the list (the first turn after the build that ends with a result), and for a
+call that does not stream against a server before 0.9.23, which never reports
+there. It is never an empty array. See
+[A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
 
 ### Session
 
@@ -322,8 +346,10 @@ to complete, and send `peer.localDescription.sdp`. The 0.8.24
 `answerLiveWebrtcOffer(...)` helper does not perform that wait and sends the
 original offer SDP, so use direct `client.liveWebrtcAnswer(...)` for the
 canonical browser exchange. WebRTC also requires an `rkat-rpc` binary compiled
-with the non-default `live-webrtc` Cargo feature. The 0.8.24 release binary
-does not include that feature, so `liveWebrtc: true` requires a custom binary.
+with the non-default `live-webrtc` Cargo feature. The release binaries for
+Linux and macOS are compiled with it; the Windows `rkat-rpc.exe` is not and
+serves the WebSocket transport only (see the warning under
+[Live channel helper](/sdks/typescript/overview#live-channel-helper)).
 
 The direct helper has the same required identity:
 `client.liveSendInputImage(channelId, idempotencyKey, mime, dataBase64)`.
@@ -613,6 +639,7 @@ type AgentEvent =
   | BackgroundJobCompletedEvent
   | LiveChannelClosedEvent
   | TranscriptRewriteCommittedEvent
+  | ModelFallbackEvent // from 0.9.23: the four model_fallback_* events
   | MalformedEvent
   | UnknownEvent;
 ```
@@ -625,8 +652,18 @@ the complete payload as fields on the event. A missing event type or a malformed
 payload for a handwritten parser case is preserved as `MalformedEvent`
 (`type: "malformed_event"`).
 
-The current inventory includes `server_tool_content`, all four
-`model_fallback_*` events, `transcript_rewrite_audit_receipt_committed`,
+`@rkat/web` refuses the same case with the same code. `Session.pollEvents()`,
+`Session.subscribe()`, a member's `subscribe()`, `Mob.subscribeMemberEvents()`
+and `Mob.subscribeEvents()` throw its `MeerkatError` with code
+`UNKNOWN_EVENT_TYPE` for a `type` outside the inventory. Before 0.9.23 they
+threw a plain `Error` with the same message. `@rkat/web` hands every type of
+the inventory on as the generated event, so it has no `UnknownEvent` and no
+`MalformedEvent`. An event without a `type`, and a `skills_resolved` or
+`skill_resolution_failed` event whose payload fails its structural checks,
+still throw a plain `Error` without a code.
+
+The current inventory includes `server_tool_content`,
+`transcript_rewrite_audit_receipt_committed`,
 `boundary_append_applied`, and `boundary_appends_discarded`. These currently
 use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `reasoning_complete`, `assistant_image_appended`,
@@ -636,6 +673,41 @@ use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `tool_results_bounded_for_request`, `requested_compaction_skipped`, and
 `operator_instructions_applied`. See the
 [RPC event reference](/api/rpc#notifications) for their wire contracts.
+
+From 0.9.23 the four `model_fallback_*` events are typed members of the
+`AgentEvent` union: `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+`ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent`
+(`ModelFallbackEvent` is any of the four). The parser hands out the same
+object as before, the wire payload with its `type`, so code that reads such
+an event as an `UnknownEvent` keeps working unchanged; the types and the
+guards `isModelFallbackSkipped`, `isModelFallbackStaged`,
+`isModelFallbackCommitted`, `isModelFallbackTargetFailed` and
+`isModelFallbackEvent` describe it. A guard answers `false` for a payload
+it cannot type, and that event is still delivered.
+
+```typescript
+import { isModelFallbackCommitted, isModelFallbackSkipped } from "@rkat/sdk";
+
+for await (const event of session.stream("Summarize the incident")) {
+  if (isModelFallbackSkipped(event)) {
+    const { identity, reason } = event.target;
+    console.log(`skipped ${identity.provider}:${identity.model}: ${reason}`);
+  }
+  if (isModelFallbackCommitted(event)) {
+    console.log(`now on ${event.target.model} (was ${event.previous.model})`);
+  }
+}
+```
+
+The fields are the wire's: `retry` (`retry.plan.attempt` is the number of
+the failed attempt), `previous` and `target` (`provider`, `model`), and on a
+skipped event `target.identity`, `target.reason` and `target.context`.
+`target.reason` is one of `MODEL_FALLBACK_SKIP_REASONS` (typed
+`ModelFallbackSkipReason`), or the wire string of a reason this SDK version
+does not list. `ModelFallbackTargetFailedEvent` carries `previous`, `target`
+and the failure's report as `error`, and no `retry`. What the events and the
+reasons mean is under
+[What a fallback reports](/concepts/providers#what-a-fallback-reports).
 
 `live_channel_closed` has a handwritten parser and arrives as a typed
 `LiveChannelClosedEvent`: `sessionId`, `channelId`, `reason` and
@@ -1035,8 +1107,10 @@ class BinaryIntegrityError extends MeerkatError {
 | `BINARY_NOT_FOUND` | `rkat-rpc` not found and auto-download failed |
 | `BINARY_DIGEST_UNAVAILABLE` | The package pins no `rkat-rpc` digest for its version and platform (a source or git install), so it will not download one |
 | `BINARY_INTEGRITY_MISMATCH` | `BinaryIntegrityError`: a downloaded or cached `rkat-rpc` does not match its pinned digest |
-| `BINARY_DOWNLOAD_FAILED` | The release download failed (a transport fault or a cut-off body), or redirected to a non-HTTPS URL |
+| `BINARY_DOWNLOAD_FAILED` | The release download failed (a transport fault or a cut-off body), redirected to a non-HTTPS URL, or could not be written to its staging file (a full disk; the message names the file and the cause) |
 | `BINARY_DOWNLOAD_TOO_LARGE` | The release archive is over 256 MiB, far above any `rkat-rpc` release archive |
+| `BINARY_DOWNLOAD_EXTRACT_FAILED` | The downloaded archive matched its pinned digest but does not hold the one `rkat-rpc` binary at its root and nothing else, or could not be read, or its binary could not be written (the message names the file and the cause); nothing is installed |
+| `UNSUPPORTED_PLATFORM` | No release binary exists for this operating system and CPU, or this Linux host has musl or a glibc older than 2.31; nothing is downloaded and the message says what to do |
 | `UNKNOWN_EVENT_TYPE` | Streamed event `type` not in the generated known-event inventory |
 | `PROCESS_EXITED` | The `rkat-rpc` child exited before replying (a crash, for example). Since 0.9.4 pending requests fail with it at most about a second after the exit, even while a process the child started still holds its pipes |
 | `PROTOCOL_ERROR` | A reply line was not JSON, so the stream can no longer be trusted. Since 0.9.4 the client then stops the child the way `close()` does. A write to the child's input or a read of its output that failed while the child kept running is reported the same way, about a second later |
@@ -1187,6 +1261,8 @@ console.log(CONTRACT_VERSION);  // "0.9.22"
 - From `1.0.0` onwards, standard semver applies: major versions must match.
 
 Version checking happens automatically during `connect()`. A `MeerkatError` with code `VERSION_MISMATCH` is thrown if versions are incompatible.
+
+The check accepts every patch release of the same minor, and patch releases add event types. A client of an older release that is pointed at a newer runtime therefore ends its event stream with `UNKNOWN_EVENT_TYPE` at the first event of a type it does not know (see [AgentEvent union](#agentevent-union)). The stock pairing, the SDK with the `rkat-rpc` of its own release, never meets it.
 
 ---
 

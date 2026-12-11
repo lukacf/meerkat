@@ -18,6 +18,7 @@ import {
   RpcError,
   TransportError,
   ContractMismatchError,
+  KICKOFF_NOTICES,
 } from "../dist/index.js";
 import type { AgentEvent } from "../dist/index.js";
 import { runtimeConfig } from "./runtime-config.js";
@@ -476,6 +477,29 @@ describe("MetaRuntime", () => {
     const params = (rt as any)._buildInitParams();
 
     assert.equal("provider_credentials_root" in params.runtime_options, false);
+  });
+
+  it("builds session_identity_config_root runtime option", () => {
+    const { rt } = createMockRuntime();
+    (rt as any)._config.sessionIdentityConfigRoot = "/srv/meta/volume";
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      params.runtime_options.session_identity_config_root,
+      "/srv/meta/volume",
+    );
+  });
+
+  it("omits session_identity_config_root runtime option when unset", () => {
+    const { rt } = createMockRuntime();
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      "session_identity_config_root" in params.runtime_options,
+      false,
+    );
   });
 
   it("builds native_realm and member_auth_binding runtime options", () => {
@@ -1248,6 +1272,95 @@ describe("MobHandle.spawnMember()", () => {
     assert.equal(result.moduleId, "mod-y");
     assert.equal(result.agentIdentity, null);
     assert.equal(result.role, null);
+  });
+});
+
+describe("MobHandle.spawnProfileMember()", () => {
+  it("sends the member form alone when the spawn states nothing", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ accepted: true, meerkat_id: "worker-1" }));
+
+    const result = await handle.spawnProfileMember("worker", "worker-1");
+
+    assert.equal(calls[0].method, "meta/spawn_member");
+    assert.deepEqual(calls[0].params, {
+      profile: "worker",
+      meerkat_id: "worker-1",
+    });
+    assert.deepEqual(result, { accepted: true, meerkatId: "worker-1" });
+  });
+
+  it("sends the kickoff notices it states", async () => {
+    for (const stated of ["wired_peers", "off"] as const) {
+      const { handle, calls, setResponse } = createMockRuntime();
+      setResponse(() => ({ accepted: true, meerkat_id: "worker-1" }));
+
+      await handle.spawnProfileMember("worker", "worker-1", {
+        initialMessage: "start",
+        kickoffNotices: stated,
+      });
+
+      assert.deepEqual(calls[0].params, {
+        profile: "worker",
+        meerkat_id: "worker-1",
+        initial_message: "start",
+        kickoff_notices: stated,
+      });
+    }
+  });
+
+  it("refuses a kickoffNotices value outside the two before anything is sent", async () => {
+    for (const stated of ["OFF", "sometimes", "", true, 0]) {
+      const { handle, calls } = createMockRuntime();
+
+      await assert.rejects(
+        handle.spawnProfileMember("worker", "worker-1", {
+          kickoffNotices: stated as never,
+        }),
+        (error: unknown) =>
+          error instanceof TypeError &&
+          error.message.startsWith("kickoffNotices: "),
+      );
+      assert.equal(calls.length, 0);
+    }
+  });
+
+  it("names the member the gateway seated", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({ accepted: true, meerkat_id: "seated-as" }));
+
+    const result = await handle.spawnProfileMember("worker", "asked-for");
+
+    assert.equal(result.meerkatId, "seated-as");
+  });
+
+  it("has two values for the option", () => {
+    assert.deepEqual(KICKOFF_NOTICES, ["wired_peers", "off"]);
+  });
+});
+
+describe("MobHandle.memberStatus() kickoff", () => {
+  it("carries the member's kickoff state", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      status: "active",
+      tokens_used: 0,
+      is_final: false,
+      kickoff: { phase: "started" },
+    }));
+
+    const status = await handle.memberStatus("worker-1");
+
+    assert.equal(calls[0].method, "meta/member_status");
+    assert.deepEqual(calls[0].params, { member_id: "worker-1" });
+    assert.deepEqual(status.kickoff, { phase: "started" });
+  });
+
+  it("is null for a member that has no kickoff", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({ status: "active", tokens_used: 0, is_final: false }));
+
+    assert.equal((await handle.memberStatus("worker-1")).kickoff, null);
   });
 });
 

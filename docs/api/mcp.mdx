@@ -1348,7 +1348,15 @@ extraction calls.
   session names a binding; after a call created its session the data also
   names the session). Tell the two apart by the data: a refused level has
   `kind: "reasoning_effort_refused"`, and the sign-in failure has
-  `cause: "provider_auth"`, where `kind` is the auth kind. For both: sign
+  `cause: "provider_auth"`, where `kind` is the auth kind. A plain
+  `meerkat_resume` of a live session whose level is not refused, or that
+  holds none, reaches its provider request and fails there: it answers
+  `-32603` with the text such a failed turn always had, and with the data
+  `{"error": {...}}`, the turn error JSON-RPC carries as `data.error`:
+  `kind: "llm_failure"`, `retryable: false`, and `reason` with
+  `reason_type: "auth_reauth_required"`, `binding_key` (the session's
+  binding, as `<realm>/<binding>`) and `message` (earlier releases answered
+  the text only). For all three: sign
   in again, then send the same call. A running server takes a sign-in made
   in another process (`rkat auth login copilot` in a terminal); see
   [A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).
@@ -1663,6 +1671,23 @@ fields below; callback-pending control results use the distinct shape above.
 
 <ResponseField name="schema_warnings" type="array | null">
   Schema compatibility warnings.
+</ResponseField>
+
+<ResponseField name="skill_resolution_failures" type="array (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was built without them and the run went on, so the
+  tool call still succeeds. Present only when the build left a skill out, on
+  the answer of the first turn after that build that ends with a result (a
+  `meerkat_run`, or a `meerkat_resume` that built the session again), and
+  only for a call that did not take the turn's events. A call took them when
+  it asked for `stream` and its transport can deliver notifications: it reads
+  the same from the `skill_resolution_failed` event notification. Any other
+  call reads it here, a call that asked for `stream` where no notification
+  can be delivered included. A call that ends in an error does not use the
+  list up: the next call that ends with a result carries it. Unlike the
+  fields above it is absent, not `null`, when there is nothing to say. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
 </ResponseField>
 
 The main turn can successfully return committed text in `content` even if

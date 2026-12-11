@@ -47,9 +47,9 @@ Toolchain and native requirements:
   gate rejects binaries that link one.
 - `cmake` is needed only by the optional `live-webrtc` feature of the
   `meerkat` facade and `meerkat-rpc` crates (meerkat-live `webrtc`, bundled
-  Opus through `audiopus_sys`). `rkat` has no such feature, and no shipped
-  binary enables it by default, so a `cargo install` of any of them never
-  compiles it.
+  Opus through `audiopus_sys`). `rkat` has no such feature, and no crate
+  enables it by default, so a `cargo install` of any of them never compiles
+  it. The published Linux and macOS `rkat-rpc` archives are built with it.
 
 ## Build Cost
 
@@ -366,6 +366,124 @@ runtime stays stopped; a current-thread runtime is in that position with a
 single wait. A process logs one warning that names the hook the first time it
 makes such a wait on a multi-thread runtime without it.
 
+## Idle Memory Return
+
+A host that runs many sessions frees most of what a burst of turns allocates,
+but its resident memory stays near the peak of the burst: the C library
+(glibc) keeps freed memory inside its arenas and gives little of it back by
+itself. The idle memory return hands that memory back to the system while
+the host's sessions are idle.
+
+It is off unless you turn it on. `RKAT_IDLE_MEMORY_RETURN_SECS=<seconds>`
+turns it on for every host binary; unset or `0` leaves it off, and a value
+that is not a whole number of seconds is refused with exit code 2 rather than
+guessed at. The recommended value is `60`.
+
+With it on, the host looks at its sessions every `<seconds>`. The sessions
+are idle when two successive looks find the same sessions, none of them
+changed in between and none in a run. Work that only stands does not count
+against that: a background job that is still open, or an input that has been
+admitted and not taken up, allocates nothing while it stands, so a host with
+such work returns memory too. Its arrival and its end are changes, like every
+other step of a session. The host then asks the C library to return what it
+holds free (`malloc_trim`), on a blocking thread and not on a worker of the
+runtime. So memory goes back between one and two periods after the last
+activity.
+
+Idle sessions are not an idle process. After a burst the host goes on for a
+while with work the burst left behind, and that work takes part of the
+returned memory back (the figures are below). So a later look of the same
+idle stretch returns memory again when the resident anonymous memory of the
+process has grown, since the last return, by an eighth of what that return
+left and by 64 MiB at least. The share is there for a large host at rest: it
+touches a little of the returned memory again every minute and is not asked
+for that. Growth is counted from what the last return left, so growth that
+does not stop still adds up to a return. Two returns are never less than a
+minute apart, and a host that cannot read its resident memory returns once
+per idle stretch.
+
+A look changes nothing, and it does not wait behind a registration or behind
+I/O: it reads each session under a lock that is held for single steps of that
+session only, and where a registration holds a machine's map of sessions it
+counts that as activity and reads on. A machine whose last handle is dropped
+while a look reads it is torn down, and its store's execution custody
+released, when that read ends, microseconds later.
+
+The feature logs under the target `meerkat_runtime::idle_memory_return`, and
+only on a host that turned it on. One line at INFO says that it is on, at the
+latest five seconds after the start (`idle memory return is on`, with
+`period_secs`). Each return of 64 MiB or more is one line at INFO (`idle
+memory return: free memory returned to the system`, with `returned_mib` and
+`took_ms`); a smaller return is logged at DEBUG, so a small host shows the
+first line and not each return. Where the lines show with `RUST_LOG` unset:
+`rkat-rest` and the Meta gateways show the target at INFO, `rkat-rpc` and
+`rkat-mcp` log at INFO as a whole, `rkat` shows it with `run -v`, and
+`rkat-mob-mcp` installs no log subscriber and shows nothing. A `RUST_LOG` of
+your own replaces a default filter: add
+`meerkat_runtime::idle_memory_return=info` to it.
+
+What to expect, measured on x86_64 Linux on a release build of the Meta
+gateway whose members answer from a local stand-in for the model, with the
+variable at `60`. The memory is the resident anonymous memory of the process
+(`RssAnon`):
+
+| Sessions | Before the first return | Held free by the C library | First return | Time |
+|----------|-------------------------|----------------------------|--------------|------|
+| 4 | 262 MiB | 144 MiB | 52 MiB (36%) | 16 ms |
+| 128 | 2,895 MiB | 1,695 MiB | 981 MiB (58%) | 215 ms |
+
+- Between a third and three fifths of what the C library holds free comes
+  back at the first return. The rest is free memory inside pages that still
+  hold live data.
+- The call takes about 0.2 ms per MiB returned (0.17 to 0.32 in these runs).
+  By that arithmetic, which was not run, a host with 17 GiB held free gets
+  6 to 10 GiB back in one and a quarter to two seconds.
+- With 4 sessions that return was the only one: the level stood at 215 MiB
+  after 600 idle seconds.
+- With 128 sessions the gateway went on working for eight minutes after its
+  last reply, on what the burst had left behind (in these runs its Console
+  projection catching up), and each minute that work touched about 500 MiB
+  of the returned memory again. The idle return handed it back each minute:
+  seven returns, 4,107 MiB in all, the level swinging between 1,808 and
+  1,970 MiB after a return and between 2,341 and 2,370 MiB before the next.
+  A build that returned once per idle stretch left 2,001 MiB, saw the level
+  climb to 2,660 MiB during that work and kept it there.
+- When that work had ended, the level rose by 189 MiB within eight minutes
+  and then stood at 1,997 MiB to the end of the 1,200 idle seconds. That is
+  less than an eighth of the 1,808 MiB the last return had left, so memory
+  was not returned again: a large host at rest is left alone. A build that
+  returned again after 64 MiB of growth whatever the size made a return of
+  68 to 95 MiB there about once a minute.
+- The next burst takes the memory back within a few turns: after two rounds
+  the level was at 2,691 to 3,006 MiB again in six runs, and after ten it
+  stood where the first burst had ended. Count on a lower level between
+  bursts, not on a lower peak.
+- A host that is never idle never returns memory: one on which some session
+  is always in a run, or on which something changes inside every period.
+- A burst that starts while a return is running is not held up for long. In
+  two runs with 128 sessions its first round took 6.6 s and 5.8 s, against
+  4.2 s for the same round without a return: 1.4 to 1.6 times. That is two
+  runs of a workload whose rounds ranged from 3.5 s to 9.3 s by themselves,
+  7 of 60 of them longer than 5.8 s. The rounds after it were unaffected,
+  and a burst that starts after the return has finished pays nothing
+  measurable (3.9 s).
+- A return ten seconds after a burst landed in the middle of the gateway's
+  own work, which touched 22 to 25 MiB of the returned memory again at
+  once. Nothing between 10 and 60 seconds was measured: keep the period at
+  60 or more.
+
+glibc only. On musl, macOS and Windows the variable is accepted and
+validated, the host logs once that its allocator has no such call, and
+nothing is returned. Not measured: arm64, a container under a memory limit,
+a hosted model with tool-heavy turns, and a heap backed by transparent huge
+pages.
+
+A Rust host that builds its own Tokio runtime applies the same setting, once
+per process: `meerkat_runtime::host_stack::idle_memory_return_from_env()`
+returns the validated setting, or `None` for off, and
+`meerkat_runtime::idle_memory_return::spawn(runtime.handle(), setting)`
+starts the task.
+
 ## Shell Process Limits
 
 A host process bounds the shell processes of the sessions it serves with four
@@ -503,23 +621,33 @@ Notes on that file:
 
 If you do not need to compile at all, the runtime stage alone can unpack a
 prebuilt Linux release archive. `debian:bookworm-slim` ships glibc 2.36, above
-the 2.31 floor the release binaries are built against (next section):
+the 2.31 floor the release binaries are built against (next section). The
+archive is checked against the release's `checksums.sha256` before it is
+unpacked, and only its one member, `rkat`, is taken out of it:
 
 ```dockerfile
 FROM debian:bookworm-slim
-ARG RKAT_VERSION=0.8.32
+# Set to a released version, x.y.z without the leading v.
+ARG RKAT_VERSION
 ARG RKAT_TARGET=x86_64-unknown-linux-gnu
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://github.com/lukacf/meerkat/releases/download/v${RKAT_VERSION}/rkat-${RKAT_VERSION}-${RKAT_TARGET}.tar.gz" \
-       | tar -xz -C /usr/local/bin \
+    && test -n "${RKAT_VERSION}" \
+    && cd /tmp \
+    && base="https://github.com/lukacf/meerkat/releases/download/v${RKAT_VERSION}" \
+    && archive="rkat-${RKAT_VERSION}-${RKAT_TARGET}.tar.gz" \
+    && curl -fsSLO "${base}/${archive}" \
+    && curl -fsSLO "${base}/checksums.sha256" \
+    && sha256sum --ignore-missing --check --strict checksums.sha256 \
+    && tar -xzf "${archive}" -C /usr/local/bin rkat \
+    && rm "${archive}" checksums.sha256 \
     && rkat --version
 ```
 
-Verify the download against the release's `checksums.sha256` (and, if you use
-the GitHub CLI, its build provenance attestation; see below) before trusting it
-in production.
+Build it with `--build-arg RKAT_VERSION=<version>`. If you use the GitHub CLI,
+also verify the archive's build provenance attestation (see below) before
+trusting it in production.
 
 Not covered by the prebuilt binaries: Alpine and other musl-based images. No
 musl target is published, and the glibc binaries are not tested under

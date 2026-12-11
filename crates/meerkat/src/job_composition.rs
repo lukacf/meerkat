@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use meerkat_core::ops::OperationResult;
 use meerkat_core::ops_lifecycle::{
     OperationKind, OperationSource, OperationSpec, OperationStatus, OperationTerminalOutcome,
-    OpsLifecycleError, OpsLifecycleRegistry,
+    OpsLifecycleError, OpsLifecycleRegistry, OpsOwnerAdmission,
 };
 use meerkat_core::{OperationId, SessionId, ToolCredentialContextRef};
 use meerkat_jobs::{
@@ -42,6 +42,18 @@ pub enum JobCompositionError {
     Corrupt(String),
     #[error("failed to encode detached job composition data: {0}")]
     Encode(String),
+    /// The operations registry a job's end was to be told to is no longer
+    /// its session's: the registration it belonged to was unregistered
+    /// ([`OpsOwnerAdmission::Retired`]), or was discarded or removed without
+    /// an unregister ([`OpsOwnerAdmission::Sealed`]). Nothing was told to a
+    /// wait, so nothing may be acknowledged for one: the wait, if the
+    /// session still has it, is in the registry of the registration the
+    /// session has now.
+    #[error(
+        "the operations registry of the session is no longer live ({admission:?}); a job's end \
+         is told to the registry of the session's registration now"
+    )]
+    RegistryNotLive { admission: OpsOwnerAdmission },
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +338,52 @@ pub struct JobAwaitActivity {
     pub job_ids: Vec<meerkat_jobs::JobId>,
 }
 
+/// What [`JobAwaitCoordinator::reconcile_waits`] found for the running waits
+/// of one session.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct JobWaitReconciliation {
+    /// The jobs that had ended: the wait on each now holds its job's end.
+    pub ended: Vec<meerkat_jobs::JobId>,
+    /// The jobs that have not ended: the wait on each runs on.
+    pub running: Vec<meerkat_jobs::JobId>,
+    /// The waits the pass could not decide. Each is left running, and the
+    /// next pass asks its job again.
+    pub undecided: Vec<JobWaitLeftRunning>,
+}
+
+/// A running wait [`JobAwaitCoordinator::reconcile_waits`] could not decide,
+/// and why. The wait is left running.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct JobWaitLeftRunning {
+    /// The wait.
+    pub operation_id: OperationId,
+    /// Why the pass could not decide it: the job's record could not be read
+    /// ([`JobCompositionError::Job`]), the wait does not name a job as a
+    /// wait of its session does ([`JobCompositionError::Corrupt`]), or the
+    /// job's end could not be told to the wait.
+    pub error: JobCompositionError,
+}
+
+// The one caller is a session-owned build's pass, which no wasm32 build has.
+#[cfg(not(target_arch = "wasm32"))]
+impl JobWaitReconciliation {
+    /// One warning for each wait the pass left undecided, for a caller that
+    /// has nobody to hand this answer to.
+    pub(crate) fn warn_of_undecided(&self, session_id: &SessionId) {
+        for left in &self.undecided {
+            tracing::warn!(
+                session_id = %session_id,
+                operation_id = %left.operation_id,
+                error = %left.error,
+                "a running wait on a detached job could not be decided and is left running; the \
+                 session's next build asks its job again"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct JobAwaitCoordinator {
     realm_id: Arc<str>,
@@ -354,6 +412,12 @@ impl JobAwaitCoordinator {
         }
     }
 
+    /// Record that `session_id` waits for the job `reference` names, in this
+    /// coordinator's registry, and answer once the registry holds the wait.
+    ///
+    /// A job that has already ended ends the wait at once. No other wait of
+    /// the session is asked for its job here: [`Self::reconcile_waits`] is
+    /// the pass that asks them.
     pub async fn await_job(
         &self,
         session_id: &SessionId,
@@ -390,6 +454,128 @@ impl JobAwaitCoordinator {
         })
     }
 
+    /// Ask every running wait `session_id` holds on a detached job, in this
+    /// coordinator's registry, for its job.
+    ///
+    /// A job's end is told to the wait by the job's delivery, once. A
+    /// delivery applied while the session has no registration is told to no
+    /// registry, and the session's stored operations row keeps the wait as
+    /// running: the registration the session has next recovers a wait that
+    /// no delivery will end. This pass reads the job of each running wait
+    /// and decides it:
+    ///
+    /// - the job has ended: the wait is told the end exactly as a delivery
+    ///   tells it, and holds it afterwards;
+    /// - the job has not ended: the wait runs on;
+    /// - the pass cannot tell (the job's record cannot be read, or the end
+    ///   cannot be told): the wait is left running and listed in
+    ///   [`JobWaitReconciliation::undecided`] with the typed cause. Nothing
+    ///   is remembered about it, so the next pass asks its job again.
+    ///
+    /// Each wait is asked under the realm its own source names, whatever
+    /// this coordinator's realm: a wait is its session's own, the read is
+    /// authorized for that session in the wait's realm, and a build does not
+    /// know under which realm a host awaited (a mob member is built under
+    /// its mob's realm).
+    ///
+    /// Every session-owned build through
+    /// [`FactoryAgentBuilder`](crate::FactoryAgentBuilder) with a job store
+    /// and a realm makes this pass over the registry of the registration it
+    /// builds on. A host that builds session agents with a builder of its
+    /// own calls it when it builds an agent on a registration.
+    ///
+    /// # Errors
+    /// The registry could not list its operations. No wait was asked.
+    pub async fn reconcile_waits(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<JobWaitReconciliation, JobCompositionError> {
+        let mut found = JobWaitReconciliation::default();
+        for wait in self.operations.list_operations()? {
+            if wait.kind != OperationKind::DetachedJobWait
+                || wait.status != OperationStatus::Running
+                || &wait.owner_session_id != session_id
+            {
+                continue;
+            }
+            match self.ask_the_job_of(session_id, &wait).await {
+                Ok((job_id, true)) => found.ended.push(job_id),
+                Ok((job_id, false)) => found.running.push(job_id),
+                Err(error) => found.undecided.push(JobWaitLeftRunning {
+                    operation_id: wait.id,
+                    error,
+                }),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Read the job the running wait `wait` of `session_id` names. Answers
+    /// the job and whether it had ended; a job that had ended has been told
+    /// to the wait.
+    async fn ask_the_job_of(
+        &self,
+        session_id: &SessionId,
+        wait: &meerkat_core::ops_lifecycle::OperationLifecycleSnapshot,
+    ) -> Result<(meerkat_jobs::JobId, bool), JobCompositionError> {
+        let Some(OperationSource::DetachedJob { realm_id, job_id }) = &wait.operation_source else {
+            return Err(JobCompositionError::Corrupt(format!(
+                "running detached job wait {} has no typed job source",
+                wait.id
+            )));
+        };
+        let job_id = meerkat_jobs::JobId::new(job_id.clone())?;
+        let reference = JobReference::new(realm_id.clone(), job_id.clone())?;
+        // A wait is bound under the identity its session, realm and job
+        // give. One held under another identity was not bound by an await.
+        if wait.id
+            != OperationId::for_detached_job_wait(session_id, reference.realm_id(), job_id.as_str())
+        {
+            return Err(JobCompositionError::Corrupt(format!(
+                "operation {} conflicts with detached job wait identity",
+                wait.id
+            )));
+        }
+        let job = self
+            .jobs
+            .get_authorized_for_session(&reference, session_id)
+            .await?;
+        let Some(terminal) = &job.terminal_result else {
+            return Ok((job_id, false));
+        };
+        self.apply_terminal_to_operation(&wait.id, terminal)?;
+        Ok((job_id, true))
+    }
+
+    /// [`Self::reconcile_waits`] for a session's build, which has nobody to
+    /// hand the answer to: every wait the pass leaves undecided, and a
+    /// registry that cannot list its operations, is a warning. No wasm32
+    /// build makes that pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn ask_running_waits(&self, session_id: &SessionId) {
+        match self.reconcile_waits(session_id).await {
+            Ok(found) => found.warn_of_undecided(session_id),
+            Err(error) => tracing::warn!(
+                session_id = %session_id,
+                error = %error,
+                "the running waits of the session on detached jobs could not be listed; none \
+                 was asked, and the session's next build asks again"
+            ),
+        }
+    }
+
+    /// Tell the end of a job to the wait the session has on it in this
+    /// coordinator's registry.
+    ///
+    /// `Ok` says one of two things: the wait holds the job's end (now, or
+    /// already), or the session's registration has no wait on the job, so
+    /// the delivery has nothing to tell here. Neither is said by a registry
+    /// that is no longer its session's. Such a registry refuses the end, and
+    /// what it holds or does not hold says nothing about a wait the session
+    /// has now: the answer is [`JobCompositionError::RegistryNotLive`], and
+    /// the caller tells the end to the registry of the session's
+    /// registration now ([`JobAwaitDeliverySink::with_registration_now`]
+    /// does).
     pub async fn apply_terminal(
         &self,
         session_id: &SessionId,
@@ -409,8 +595,20 @@ impl JobAwaitCoordinator {
         let Some(operation) = self.operations.snapshot(&operation_id)? else {
             // Terminal delivery and notification subscription are independent
             // from explicit awaiting. Ordinary subscribed delivery must not
-            // require the target session to own the job.
-            return Ok(());
+            // require the target session to own the job. That is the answer
+            // of the session's own registry. One whose registration was
+            // unregistered, discarded or removed holds no wait the session
+            // registered since, and is not asked.
+            return match self.operations.owner_admission() {
+                Ok(OpsOwnerAdmission::Open) => Ok(()),
+                Ok(admission @ (OpsOwnerAdmission::Sealed | OpsOwnerAdmission::Retired)) => {
+                    Err(JobCompositionError::RegistryNotLive { admission })
+                }
+                // A registry that keeps no owner admission has none to lose:
+                // it answers as it always did.
+                Err(OpsLifecycleError::Unsupported(_)) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
         };
         validate_wait_operation(&operation, session_id, &expected_source)?;
         let job = self
@@ -572,9 +770,29 @@ impl JobAwaitCoordinator {
             {
                 return Ok(());
             }
+            // The registry refused the end because its registration left the
+            // session, and it holds the wait as that registration left it.
+            // Nothing was told: the end belongs to the registry of the
+            // session's registration now.
+            if error == OpsLifecycleError::OwnerRetired
+                && let Ok(admission @ (OpsOwnerAdmission::Sealed | OpsOwnerAdmission::Retired)) =
+                    self.operations.owner_admission()
+            {
+                return Err(JobCompositionError::RegistryNotLive { admission });
+            }
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// This coordinator over another operations registry of the same realm
+    /// and job service.
+    fn over(&self, operations: Arc<dyn OpsLifecycleRegistry>) -> Self {
+        Self {
+            realm_id: Arc::clone(&self.realm_id),
+            jobs: self.jobs.clone(),
+            operations,
+        }
     }
 }
 
@@ -650,17 +868,185 @@ fn wait_outcome_accepts_job_terminal(
     }
 }
 
+/// Answers the operations registry of the registration a session has now.
+///
+/// A delivery is routed with the registry of the session's registration at
+/// that moment. When that registration has left the session by the time the
+/// delivery is applied, the registry it was routed with is no longer the
+/// session's, and [`JobAwaitDeliverySink`] asks this source for the one that
+/// is.
+#[async_trait]
+pub trait SessionOperationsSource: Send + Sync {
+    /// The registry of the session's registration at this moment, or `None`
+    /// while the session has no registration.
+    async fn operations_now(&self, session_id: &SessionId)
+    -> Option<Arc<dyn OpsLifecycleRegistry>>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait]
+impl SessionOperationsSource for meerkat_runtime::MeerkatMachine {
+    async fn operations_now(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<Arc<dyn OpsLifecycleRegistry>> {
+        let registry: Arc<dyn OpsLifecycleRegistry> =
+            self.ops_lifecycle_registry(session_id).await?;
+        Some(registry)
+    }
+}
+
+/// The most times one delivery asks for the registry of the session's
+/// registration now.
+///
+/// A registration that ends between an ask and the end being told is short
+/// lived by design: a predecessor settlement publishes a registration of its
+/// own and removes it when its drain ends, a retried settlement publishes
+/// another, and only then is the session's lasting registration published.
+/// Three asks pass two such registrations and reach the lasting one. A
+/// delivery that still meets a registry that is not live is not
+/// acknowledged: it stays pending, and its owner applies it again at its
+/// next pass over it, through a route built then.
+const REGISTRATION_ASKS: usize = 3;
+
+/// Tells a job's end to the wait its recipient session has on the job, then
+/// hands the delivery to `downstream`.
+///
+/// Nothing is acknowledged that was not told to the session's own registry:
+/// a registry that is no longer its session's
+/// ([`JobCompositionError::RegistryNotLive`]) is answered with
+/// [`JobDeliveryApplyError::Infrastructure`], which leaves the delivery
+/// pending, unless the sink can ask for the registry of the session's
+/// registration now ([`Self::with_registration_now`]) and tells the end
+/// there.
 #[derive(Clone)]
 pub struct JobAwaitDeliverySink {
     coordinator: JobAwaitCoordinator,
+    registration_now: Option<Arc<dyn SessionOperationsSource>>,
     downstream: Arc<dyn JobDeliverySink>,
 }
 
 impl JobAwaitDeliverySink {
+    /// A sink over the one registry `coordinator` was built on. A delivery
+    /// that meets that registry after its registration left the session
+    /// stays pending.
     pub fn new(coordinator: JobAwaitCoordinator, downstream: Arc<dyn JobDeliverySink>) -> Self {
         Self {
             coordinator,
+            registration_now: None,
             downstream,
+        }
+    }
+
+    /// As [`Self::new`], for a host that can answer the registry of the
+    /// session's registration now.
+    ///
+    /// A delivery that meets the routed registry after its registration left
+    /// the session asks `registration_now` and tells the job's end to the
+    /// registry it answers, at most three times (the reason for the number
+    /// is at `REGISTRATION_ASKS`).
+    ///
+    /// When the session shows no other registry (it has no registration
+    /// now, or the one that refused is still what it shows), the answer
+    /// follows from how the routed registration left:
+    ///
+    /// - It was unregistered. Its registry holds no running wait, because
+    ///   the unregister ended each one: there is no wait to tell there, and
+    ///   the delivery goes on to `downstream`.
+    /// - It was sealed (discarded, or removed without an unregister). The
+    ///   stored operations row is the authority, and the registration the
+    ///   session has next recovers the wait from it. This application is not
+    ///   acknowledged, which leaves the delivery pending with its owner. The
+    ///   owner keeps no sink: at its next pass over the delivery it applies
+    ///   it through a route built then. A registration the session has by
+    ///   then is told the job's end through that route. For a session that
+    ///   still has none, the route is whatever its host builds for a session
+    ///   without a registration, and that route's answer stands: nothing
+    ///   here keeps the delivery pending longer than that one pass.
+    ///
+    /// Pending therefore does not mean "until the session registers". The
+    /// delivery owner has no timer for a delivery it left pending, and a
+    /// registration alone starts no pass. It takes the delivery up again
+    /// when an executor attachment is committed as serving, or the runtime
+    /// signals that a run may have ended (after each iteration and each
+    /// exit of a runtime loop), for any session of the runtime; when its
+    /// continuation sources or the continuations it owes change; at a
+    /// reconcile; and when another delivery is committed for the same
+    /// session's runtime. In a process where other sessions run, that is
+    /// within one loop iteration of any of them.
+    pub fn with_registration_now(
+        coordinator: JobAwaitCoordinator,
+        registration_now: Arc<dyn SessionOperationsSource>,
+        downstream: Arc<dyn JobDeliverySink>,
+    ) -> Self {
+        Self {
+            coordinator,
+            registration_now: Some(registration_now),
+            downstream,
+        }
+    }
+
+    /// Tell `terminal` to the wait `session_id` has on the job, in the
+    /// registry of the session's registration.
+    async fn tell_the_wait(
+        &self,
+        session_id: &SessionId,
+        reference: &JobReference,
+        terminal: &JobTerminalResult,
+    ) -> Result<(), JobDeliveryApplyError> {
+        let mut told = self
+            .coordinator
+            .apply_terminal(session_id, reference, terminal)
+            .await;
+        let mut refused_by = Arc::clone(&self.coordinator.operations);
+        let mut asks = 0;
+        loop {
+            let admission = match told {
+                Ok(()) => return Ok(()),
+                Err(JobCompositionError::RegistryNotLive { admission }) => admission,
+                Err(error) => return Err(JobDeliveryApplyError::Infrastructure(error.to_string())),
+            };
+            let pending = |why: &str| {
+                JobDeliveryApplyError::Infrastructure(format!(
+                    "the end of job {} was not told to session {session_id}: its operations \
+                     registry is no longer live ({admission:?}) and {why}; the delivery stays \
+                     pending",
+                    reference.job_id()
+                ))
+            };
+            let Some(registration_now) = self.registration_now.as_ref() else {
+                return Err(pending(
+                    "this sink cannot ask for the registry of the session's registration now",
+                ));
+            };
+            if asks == REGISTRATION_ASKS {
+                return Err(pending(
+                    "the session's registration changed under every ask for its registry",
+                ));
+            }
+            asks += 1;
+            let other = registration_now
+                .operations_now(session_id)
+                .await
+                .filter(|operations| !Arc::ptr_eq(operations, &refused_by));
+            let Some(operations) = other else {
+                // The session shows no other registry: it has no
+                // registration now, or the one that refused is still what it
+                // shows (an unregister or a discard in flight), and asking
+                // again now is answered the same.
+                return match admission {
+                    OpsOwnerAdmission::Retired => Ok(()),
+                    OpsOwnerAdmission::Sealed | OpsOwnerAdmission::Open => Err(pending(
+                        "the session shows no other registration to tell it to",
+                    )),
+                };
+            };
+            told = self
+                .coordinator
+                .over(Arc::clone(&operations))
+                .apply_terminal(session_id, reference, terminal)
+                .await;
+            refused_by = operations;
         }
     }
 }
@@ -676,10 +1062,7 @@ impl JobDeliverySink for JobAwaitDeliverySink {
             let reference =
                 JobReference::new(self.coordinator.realm_id.to_string(), job_id.clone())
                     .map_err(|error| JobDeliveryApplyError::Infrastructure(error.to_string()))?;
-            self.coordinator
-                .apply_terminal(session_id, &reference, terminal)
-                .await
-                .map_err(|error| JobDeliveryApplyError::Infrastructure(error.to_string()))?;
+            self.tell_the_wait(session_id, &reference, terminal).await?;
         }
         self.downstream.apply(application).await
     }

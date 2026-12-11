@@ -174,6 +174,21 @@ def selected_guide_gateway():
     return selected.gateway.path if type(selected) is SelectedGuideRuntime else None
 
 
+def public_guide_runtime():
+    """What Forge reports of the runtime selected for its own agents; None without a selection.
+
+    The Meta and Core versions of the selection and, for a selected gateway file, its digest. Never the
+    gateway's path, a source revision or the model route: those stay in host custody.
+    """
+    from . import guide_sdk
+
+    selected = selected_guide_runtime()
+    if selected is None:
+        return None
+    return {"sdk": guide_sdk.DISTRIBUTION, "version": selected.version, "core_version": selected.core_version,
+            "gateway_sha256": selected.gateway.sha256 if type(selected) is SelectedGuideRuntime else None}
+
+
 def export_selected_guide_context():
     """Capture private parent-owned worker control, never model-visible input."""
     selected = selected_guide_runtime()

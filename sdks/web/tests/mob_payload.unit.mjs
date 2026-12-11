@@ -91,6 +91,22 @@ function makeDirectSession(pollEvents) {
   );
 }
 
+// What a reader throws for an event whose `type` is outside the generated
+// inventory: the SDK's typed error with the code the Python and TypeScript
+// SDKs give the same case, and the message the reader gave before the code.
+function unknownEventType(type) {
+  return (error) => {
+    assert.ok(error instanceof MeerkatError, `expected a MeerkatError, got ${error}`);
+    assert.equal(error.code, 'UNKNOWN_EVENT_TYPE');
+    assert.equal(error.name, 'MeerkatError');
+    assert.ok(
+      error.message.endsWith(`unknown event type "${type}"`),
+      `unexpected message: ${error.message}`,
+    );
+    return true;
+  };
+}
+
 async function runtimeWithMobList(payload) {
   return MeerkatRuntime.init(
     {
@@ -264,6 +280,46 @@ test('Mob.spawn strips legacy generation and projects typed wasm spawn rows', as
       },
     ],
   });
+});
+
+test('Mob.spawn sends kickoff_notices only for a spec that states it', async () => {
+  let captured;
+  const mob = new Mob('mob-web-unit', {
+    async mob_spawn(_mobId, specsJson) {
+      captured = JSON.parse(specsJson);
+      return JSON.stringify(
+        captured.map(spec => ({
+          status: 'spawned',
+          result: {
+            agent_identity: spec.agent_identity,
+            member_ref: `ref-${spec.agent_identity}`,
+          },
+        })),
+      );
+    },
+  });
+
+  await mob.spawn([
+    {
+      profile: 'worker',
+      agent_identity: 'quiet',
+      initial_message: 'start',
+      kickoff_notices: 'off',
+    },
+    { profile: 'worker', agent_identity: 'stated', kickoff_notices: 'wired_peers' },
+    { profile: 'worker', agent_identity: 'plain' },
+  ]);
+
+  assert.deepEqual(captured, [
+    {
+      profile: 'worker',
+      agent_identity: 'quiet',
+      initial_message: 'start',
+      kickoff_notices: 'off',
+    },
+    { profile: 'worker', agent_identity: 'stated', kickoff_notices: 'wired_peers' },
+    { profile: 'worker', agent_identity: 'plain' },
+  ]);
 });
 
 test('Mob.spawn rejects malformed typed wasm result envelopes', async () => {
@@ -510,10 +566,63 @@ test('Mob.subscribeMemberEvents rejects envelopes with unknown payload event typ
   const mob = makeSubscriptionMob(() => JSON.stringify([envelope]));
 
   const subscription = await mob.subscribeMemberEvents('worker-1');
-  assert.throws(
-    () => subscription.poll(),
-    /unknown event type "totally_unknown_event"/,
+  assert.throws(() => subscription.poll(), unknownEventType('totally_unknown_event'));
+});
+
+test('Mob.subscribeEvents rejects attributed envelopes with unknown payload event types', async () => {
+  const envelope = canonicalEnvelope();
+  envelope.payload = { type: 'totally_unknown_event', x: 1 };
+  const mob = makeSubscriptionMob(() =>
+    JSON.stringify([
+      { source: { identity: 'worker-runtime', generation: 0 }, role: 'worker', envelope },
+    ]),
   );
+
+  const subscription = await mob.subscribeEvents();
+  assert.throws(() => subscription.poll(), unknownEventType('totally_unknown_event'));
+});
+
+test('The refusal of an unknown event type keeps its message text and is an Error', async () => {
+  // The typed code is an addition. A caller that catches `Error` or reads
+  // the message sees what it saw before the refusal carried a code.
+  const unknown = { type: 'totally_unknown_event', x: 1 };
+  const envelope = canonicalEnvelope({ payload: unknown });
+  const session = makeDirectSession(() => JSON.stringify([unknown]));
+  const mob = makeSubscriptionMob((handle) =>
+    JSON.stringify([
+      handle === 'stream-1'
+        ? envelope
+        : { source: { identity: 'worker-runtime', generation: 0 }, role: 'worker', envelope },
+    ]),
+  );
+  const memberSubscription = await mob.subscribeMemberEvents('worker-1');
+  const mobSubscription = await mob.subscribeEvents();
+
+  const refusals = [
+    [
+      () => session.pollEvents(),
+      'Invalid session event: unknown event type "totally_unknown_event"',
+    ],
+    [
+      () => session.subscribe().poll(),
+      'Invalid session event: unknown event type "totally_unknown_event"',
+    ],
+    [
+      () => memberSubscription.poll(),
+      'Invalid mob member subscription event[0]: unknown event type "totally_unknown_event"',
+    ],
+    [
+      () => mobSubscription.poll(),
+      'Invalid mob attributed subscription event[0]: envelope: unknown event type "totally_unknown_event"',
+    ],
+  ];
+  for (const [read, message] of refusals) {
+    assert.throws(read, (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, message);
+      return true;
+    });
+  }
 });
 
 test('Mob subscriptions reject source-id-only EventEnvelope payloads', async () => {
@@ -669,11 +778,8 @@ test('Session direct polling fails closed on an unknown event type instead of ca
     JSON.stringify([{ type: 'totally_unknown_event', payload: { x: 1 } }]),
   );
 
-  assert.throws(() => session.pollEvents(), /unknown event type "totally_unknown_event"/);
-  assert.throws(
-    () => session.subscribe().poll(),
-    /unknown event type "totally_unknown_event"/,
-  );
+  assert.throws(() => session.pollEvents(), unknownEventType('totally_unknown_event'));
+  assert.throws(() => session.subscribe().poll(), unknownEventType('totally_unknown_event'));
 });
 
 test('Session direct polling surfaces a lag gap as the generated stream_truncated event', () => {
@@ -701,6 +807,13 @@ test('Session direct polling fails closed on a structurally invalid skills_resol
   const session = makeDirectSession(() => JSON.stringify([{ type: 'skills_resolved' }]));
 
   assert.throws(() => session.pollEvents(), /unknown event type "skills_resolved"/);
+  // The code `UNKNOWN_EVENT_TYPE` means a type outside the inventory. This
+  // type is in it and its payload is what is refused, so the refusal stays
+  // a plain `Error` without a code.
+  assert.throws(
+    () => session.pollEvents(),
+    (error) => !(error instanceof MeerkatError) && error.code === undefined,
+  );
 });
 
 test('Session destroy does not cache lifecycle state in the browser handle', async () => {

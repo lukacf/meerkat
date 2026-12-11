@@ -9,7 +9,7 @@
 import { normalizeStatusWord, type Tone } from "../../../packages/console-components/src/panel-kit/tone";
 import { agentDisplayName, type AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { humanizeEnum } from "../../../packages/console-components/src/panel-kit/format";
-import { memberKickoffNotice, memberKickoffPhaseLabel } from "../../../packages/console-core/src/member-kickoff";
+import { MEMBER_KICKOFF_FRAME_KIND, memberKickoffNotice, memberKickoffPhaseLabel, memberKickoffRecord } from "../../../packages/console-core/src/member-kickoff";
 import { memberReferenceKeys } from "../../../packages/console-core/src/member-ref";
 import { skillResolutionFailureWords } from "../../../packages/console-core/src/skill-resolution-failure";
 import { stripPeerTransportScaffold } from "./adapters";
@@ -79,6 +79,12 @@ export interface ClassifiedFrame {
    * counting: two frames with the same key are one event.
    */
   eventKey: string;
+  /**
+   * A second-hand copy of its event: a peer's notice of a member's kickoff,
+   * whose first-hand copy is the member's own record. A list that holds both
+   * under one event key shows the first-hand one.
+   */
+  secondHand?: true;
   /** Plumbing frames (snapshots, deltas, updates): no panel lists them. */
   internal: boolean;
 }
@@ -205,6 +211,31 @@ function snippetOf(value: string): string | undefined {
   const text = plainSnippetText(stripPeerTransportScaffold(value)).replace(/\s+/g, " ").trim();
   if (!text || /^You have been spawned as\b/i.test(text)) return undefined;
   return text.length > SNIPPET_MAX ? `${text.slice(0, SNIPPET_MAX - 3).trimEnd()}...` : text;
+}
+
+/** `provider:model` for a model a model-fallback event names, or the part it has. */
+function fallbackModelName(value: unknown): string {
+  const identity = recordOf(value);
+  const provider = textValue(identity.provider);
+  const model = textValue(identity.model);
+  return provider && model ? `${provider}:${model}` : model || provider;
+}
+
+/**
+ * What a model-fallback frame says below its sentence: the models the event
+ * names and, for a target that was skipped, the reason in plain words.
+ */
+function modelFallbackWords(event: string, data: Data): string {
+  if (event === "model_fallback_skipped") {
+    const target = recordOf(data.target);
+    const reason = textValue(target.reason);
+    return [fallbackModelName(target.identity), reason ? humanizeEnum(reason).toLowerCase() : ""]
+      .filter(Boolean)
+      .join(": ");
+  }
+  const previous = fallbackModelName(data.previous);
+  const target = fallbackModelName(data.target);
+  return previous && target ? `${previous} to ${target}` : target || previous;
 }
 
 /** Model providers by the name a failure gives them. */
@@ -338,6 +369,7 @@ interface Parts {
   span?: FrameSpan;
   durationMs?: number;
   eventKey?: string;
+  secondHand?: true;
   internal?: boolean;
 }
 
@@ -751,6 +783,39 @@ function commsBlocks(data: Data): Data[] {
   return blocks;
 }
 
+/**
+ * One phase of one member's kickoff, whichever copy says it: the member's own
+ * record, or the notice each wired peer got. The copies share no id (a
+ * notice names neither the record nor the kickoff), so the member, the phase
+ * and the minute name the event. The cost: the same phase of a member that
+ * was started twice within one minute lists once, and a notice stamped in
+ * the minute after its record's lists beside it.
+ */
+function kickoffEventKey(member: string, phase: string, frame: ConsoleFrame): string {
+  return `kickoff:${member}:${phase}:${frame.timestampMs ? Math.floor(frame.timestampMs / 60_000) : frame.id}`;
+}
+
+/** The member's own record of its kickoff: the kickoff's words, under the member. */
+function classifyMemberKickoff(frame: ConsoleFrame, data: Data, who: FrameSegment, directory: AgentDirectory | undefined): Parts | null {
+  const kickoff = memberKickoffRecord(data);
+  // A phase this console does not name: the frame names itself.
+  if (!kickoff) return null;
+  const agent = frameAgent(frame) ?? "";
+  const failed = kickoff.phase === "failed";
+  const phase = memberKickoffPhaseLabel(kickoff.phase).toLowerCase();
+  return {
+    family: "lifecycle",
+    tone: failed ? "warn" : "neutral",
+    title: `Kickoff ${phase}`,
+    verb: `kickoff ${phase}`,
+    segments: [who, `'s kickoff ${phase}`],
+    // Why it failed, where the record says; else the member's role.
+    snippet: (failed && kickoff.error ? snippetOf(kickoff.error) : undefined) ?? (kickoff.role ? humanizeEnum(kickoff.role) : undefined),
+    // The member as its peers' notices name it, so the copies are one event.
+    eventKey: kickoffEventKey(peerKey(agent, directory) || agent, kickoff.phase, frame),
+  };
+}
+
 function classifySystemNotice(frame: ConsoleFrame, data: Data, who: FrameSegment, directory: AgentDirectory | undefined): Parts | null {
   const blocks = commsBlocks(data);
   if (blocks.length === 0) {
@@ -779,9 +844,10 @@ function classifySystemNotice(frame: ConsoleFrame, data: Data, who: FrameSegment
       actor: member,
       snippet: kickoff.role ? humanizeEnum(kickoff.role) : undefined,
       // Every peer of the member gets its own copy of one kickoff notice, and
-      // the copies share no id: the member, the phase, the member's comms
-      // peer id and the minute name the kickoff, so it lists once.
-      eventKey: `kickoff:${member}:${kickoff.phase}:${kickoff.peerIdentity ?? ""}:${frame.timestampMs ? Math.floor(frame.timestampMs / 60_000) : frame.id}`,
+      // the member's own record is a frame beside them: all of them are the
+      // one event the key names.
+      eventKey: kickoffEventKey(member, kickoff.phase, frame),
+      secondHand: true,
     };
   }
   const block = blocks.find((candidate) => textValue(candidate.kind) !== "lifecycle" && textValue(candidate.kind) !== "response_progress");
@@ -1027,17 +1093,32 @@ function classifySystem(frame: ConsoleFrame, data: Data, who: FrameSegment): Par
     };
   }
   if (event === "model_fallback_target_failed" || event === "operation_observation_failed") {
+    // A failed fallback target is named before its failure. Its event
+    // carries the failure as a typed report under `error`.
+    const targetFailed = event === "model_fallback_target_failed";
+    const report = targetFailed && data.error && typeof data.error === "object" ? { error_report: data.error } : data;
+    const failure = describeFailure(report, "") || textOf(data.reason);
+    const model = targetFailed ? fallbackModelName(data.target) : "";
     return {
       family: "system",
       tone: "warn",
       title: humanizeEnum(event),
       verb: humanizeEnum(event).toLowerCase(),
       segments: [who, `: ${humanizeEnum(event).toLowerCase()}`],
-      snippet: snippetOf(describeFailure(data, "") || textOf(data.reason)),
+      snippet: snippetOf([model, failure].filter(Boolean).join(": ")),
     };
   }
   if (event.startsWith("model_fallback_")) {
-    return { family: "system", tone: "info", title: humanizeEnum(event), verb: humanizeEnum(event).toLowerCase(), segments: [who, `: ${humanizeEnum(event).toLowerCase()}`] };
+    // Which model, and for a skip why: the event names them, so the frame
+    // does too. An event of this family that names nothing keeps its title.
+    return {
+      family: "system",
+      tone: "info",
+      title: humanizeEnum(event),
+      verb: humanizeEnum(event).toLowerCase(),
+      segments: [who, `: ${humanizeEnum(event).toLowerCase()}`],
+      snippet: snippetOf(modelFallbackWords(event, data)),
+    };
   }
   if (event === "flow_started" || event === "flow_completed" || event === "flow_failed" || event === "flow_canceled" || event === "step_target_failed") {
     const failed = event === "flow_failed" || event === "step_target_failed";
@@ -1099,6 +1180,7 @@ function classifyUncached(frame: ConsoleFrame, directory: AgentDirectory | undef
   const event = frame.event;
   let parts: Parts | null = null;
   if (event === "system_notice") parts = classifySystemNotice(frame, data, who, directory);
+  else if (event === MEMBER_KICKOFF_FRAME_KIND) parts = classifyMemberKickoff(frame, data, who, directory);
   else if (event === "gating_decision") parts = classifyApproval(data, who);
   else if (event.startsWith("memory.")) parts = classifyMemory(frame, data, who);
   parts ??= classifyTurn(frame, data, who)
@@ -1121,6 +1203,7 @@ function classifyUncached(frame: ConsoleFrame, directory: AgentDirectory | undef
     ...(parts.span ? { span: parts.span } : {}),
     ...(parts.durationMs !== undefined ? { durationMs: parts.durationMs } : {}),
     eventKey: parts.eventKey ?? `frame:${frame.id || `${event}:${frame.identity ?? ""}:${frame.timestampMs ?? ""}`}`,
+    ...(parts.secondHand ? { secondHand: true as const } : {}),
     internal,
   };
 }

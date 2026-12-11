@@ -987,21 +987,33 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         }),
         "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
     );
-    assert_eq!(
-        machine_verify
-            .get("timeout-minutes")
-            .and_then(serde_json::Value::as_u64),
-        Some(90),
-        "cargo.yml's machine-verify job has nightly.yml's limit for the same step"
-    );
-    assert_eq!(
-        machine_verify
-            .get("env")
-            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
-            .and_then(serde_json::Value::as_str),
-        Some("1800"),
-        "cargo.yml's machine-verify job has nightly.yml's per-run TLC cap for the same sweep"
-    );
+    // The limit and the per-run cap are nightly.yml's: both jobs are read
+    // here, so a change of one workflow without the other fails. 150 minutes
+    // and 2400 s are sized for the slower kind of hosted runner (the
+    // readings are in nightly.yml's job).
+    let nightly = read_workflow(&workflow_yml_path("nightly.yml"));
+    let nightly_machine_verify = nightly
+        .pointer("/jobs/machine-verify")
+        .and_then(serde_json::Value::as_object)
+        .expect("nightly.yml's machine-verify job");
+    for (workflow, job) in [
+        ("cargo.yml", machine_verify),
+        ("nightly.yml", nightly_machine_verify),
+    ] {
+        assert_eq!(
+            job.get("timeout-minutes")
+                .and_then(serde_json::Value::as_u64),
+            Some(150),
+            "{workflow}'s machine-verify job has the limit of the sweep's step, the same in cargo.yml and nightly.yml"
+        );
+        assert_eq!(
+            job.get("env")
+                .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+                .and_then(serde_json::Value::as_str),
+            Some("2400"),
+            "{workflow}'s machine-verify job has the sweep's per-run TLC cap, the same in cargo.yml and nightly.yml"
+        );
+    }
 
     // The lane's audit shards run one per job, as ci.yml's tlc-audits job
     // runs them, from a matrix the changes job reads out of the lane script.
@@ -1218,18 +1230,21 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         .collect();
     // Together with the per-push cargo lane this must cover the complete
     // `make ci` target set — these are the targets deliberately moved off
-    // the hot path, not dropped. Each is a whole step command.
+    // the hot path, not dropped. Each is a whole step command. Three lanes
+    // whose build took a hosted runner's memory, and the runner with it, run
+    // through scripts/run-memory-limited: its label, then the lane's own
+    // command, which the script runs unchanged inside a memory limit.
     for lane in [
-        "make lint",
+        "bash scripts/run-memory-limited \"Clippy\" make lint",
         "make lint-feature-matrix",
         "make test-feature-matrix",
         "make test-minimal",
         "make test-surface-modularity",
         "make e2e-system",
         "make test-sdk-web",
-        "make check-rust-release-packaging",
+        "bash scripts/run-memory-limited \"Release packaging\" make check-rust-release-packaging",
         // Moved off the PR hot path by the Cargo-only PR CI.
-        "make test-unit",
+        "bash scripts/run-memory-limited \"Workspace unit tests\" make test-unit",
         // `make test-int` as rows: its one build of every test harness no
         // longer fits a hosted runner's disk, so the rows job runs the
         // same selection a few harnesses at a time, each row as this whole
@@ -1273,6 +1288,163 @@ fn nightly_covers_the_deferred_heavy_lanes() {
             .and_then(serde_json::Value::as_str),
         Some("full-fresh"),
         "nightly runs the whole Bazel graph in full-fresh mode"
+    );
+}
+
+#[test]
+fn nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly() {
+    // Three nightly lanes run inside a memory limit
+    // (scripts/run-memory-limited). The limit holds what runs inside the
+    // script's control group: a compile that an sccache server left by an
+    // earlier step runs is outside it and nothing says so, so each step
+    // stops the server first, and a stop that fails (no server, no sccache)
+    // must not fail the step. The lane is the step's last command, under the
+    // runner's own shell, so its status is the step's, and neither the step
+    // nor its job may continue on error or carry a condition of its own that
+    // could skip the lane.
+    //
+    // A step is such a lane's when any command of its `run` names the
+    // script, however it is spelled, so that a new step cannot run inside
+    // the limit in another form. What follows the script's name on the
+    // lane's own line (a `|| true`, a pipe, another make target) is held by
+    // `nightly_covers_the_deferred_heavy_lanes`, which names each lane's
+    // whole line.
+    const STOP: &str = "sccache --stop-server >/dev/null 2>&1 || true";
+    const LANE: &str = "bash scripts/run-memory-limited ";
+    const SCRIPT: &str = "run-memory-limited";
+    const STRICT: &str = "set -euo pipefail";
+    let nightly_yml = workflow_yml_path("nightly.yml");
+    let doc = read_workflow(&nightly_yml);
+    assert!(
+        doc.get("defaults").is_none(),
+        "nightly sets no workflow default shell: a memory-limited step runs under the runner's"
+    );
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_json::Value::as_object)
+        .expect("nightly jobs mapping");
+    let mut limited = Vec::new();
+    for (name, job) in jobs {
+        let steps = job
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for step in steps {
+            let all_lines: Vec<&str> = step
+                .get("run")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            if !all_lines.iter().any(|line| line.contains(SCRIPT)) {
+                continue;
+            }
+            limited.push(name.as_str());
+            // The shell's strict mode may stand first: it cannot fail and
+            // it weakens neither the stop nor the lane.
+            let lines = all_lines
+                .strip_prefix(&[STRICT])
+                .unwrap_or(all_lines.as_slice());
+            assert_eq!(
+                lines.first().copied(),
+                Some(STOP),
+                "{name}: the step of a memory-limited lane first stops the sccache server, \
+                 and cannot fail on that: {all_lines:?}"
+            );
+            let lane = lines.iter().position(|line| line.contains(SCRIPT));
+            assert_eq!(
+                lane,
+                Some(lines.len() - 1),
+                "{name}: the memory-limited lane is its step's last command, and the only \
+                 one that names the script: {all_lines:?}"
+            );
+            let lane = lines.len() - 1;
+            assert!(
+                lines[lane].starts_with(LANE),
+                "{name}: the lane runs the script as `{LANE}...`: {all_lines:?}"
+            );
+            // Only the packaging lane's own line may stand between the two.
+            assert!(
+                lines
+                    .get(1..lane)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|line| *line == "unset CARGO_TARGET_DIR"),
+                "{name}: nothing but `unset CARGO_TARGET_DIR` stands between the stop and \
+                 the lane: {all_lines:?}"
+            );
+            for (what, holder) in [("step", step), ("job", job)] {
+                // Written out as `false` it says what its absence says; any
+                // other value, an expression included, can continue.
+                assert!(
+                    matches!(
+                        holder.get("continue-on-error"),
+                        None | Some(serde_json::Value::Bool(false))
+                    ),
+                    "{name}: the {what} of a memory-limited lane must not continue on error"
+                );
+            }
+            assert!(
+                step.get("if").is_none(),
+                "{name}: the step of a memory-limited lane has no condition of its own: a \
+                 skipped lane leaves its job green"
+            );
+            assert!(
+                step.get("shell").is_none() && job.get("defaults").is_none(),
+                "{name}: a memory-limited step runs under the runner's own shell"
+            );
+        }
+    }
+    limited.sort_unstable();
+    assert_eq!(
+        limited,
+        ["clippy-full", "release-packaging", "workspace-unit"],
+        "the nightly jobs whose lane runs inside the memory limit"
+    );
+
+    // The docs mirror lag check reads main's tree, not the run's commit (a
+    // run's own commit cannot hold the mirror that was made of it), and is
+    // told the publication workflow's state, under which a lag is a notice
+    // while that workflow is disabled.
+    let lag = jobs
+        .get("meta-docs-lag")
+        .and_then(|job| job.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("nightly's meta-docs-lag job has steps");
+    let checkout = lag
+        .iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .expect("the docs lag job checks the repository out");
+    assert_eq!(
+        checkout
+            .pointer("/with/ref")
+            .and_then(serde_json::Value::as_str),
+        Some("main"),
+        "the docs lag job reads main's tree"
+    );
+    assert_eq!(
+        checkout
+            .pointer("/with/fetch-depth")
+            .and_then(serde_json::Value::as_u64),
+        Some(0),
+        "the docs lag job needs the whole history to place the mirrored commit"
+    );
+    let lag_commands: Vec<&str> = lag
+        .iter()
+        .filter_map(|step| step.get("run").and_then(serde_json::Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .collect();
+    assert!(
+        lag_commands.contains(&"--publication-state \"${state:-unknown}\""),
+        "the docs lag check is told the publication workflow's state: {lag_commands:?}"
     );
 }
 
@@ -1380,7 +1552,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
         ),
         ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
-        ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
+        ("session_document", 80, 1, 709.41 + 145.0 + 10.0 + 15.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
@@ -1568,6 +1740,10 @@ if [ -n "${MEERKAT_GUARD_PERMUTATION_CONTROLS:-}" ]; then
     mkdir -p "$MEERKAT_GUARD_PERMUTATION_CONTROLS"
     printf 'exported fixture bytes\n' > "$MEERKAT_GUARD_PERMUTATION_CONTROLS/fixture.txt"
 fi
+if [ -n "${MEERKAT_DEAD_BINDING_CONTROLS:-}" ]; then
+    mkdir -p "$MEERKAT_DEAD_BINDING_CONTROLS"
+    printf 'exported fixture bytes\n' > "$MEERKAT_DEAD_BINDING_CONTROLS/fixture.txt"
+fi
 if [ -n "$FAIL_CONTROL" ]; then
     case "$*" in *"$FAIL_CONTROL"*) exit 42 ;; esac
 fi
@@ -1625,6 +1801,11 @@ if failure and failure in line:
                         .expect("name")
                         .to_string_lossy()
                         .starts_with("meerkat-guard-permutation-controls.")
+                    || path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .starts_with("meerkat-dead-binding-controls.")
             })
             .collect::<std::collections::BTreeSet<_>>()
     };
@@ -1640,6 +1821,7 @@ if failure and failure in line:
             .env("TMPDIR", root)
             .env_remove("MEERKAT_GUARD_PREFIX_CONTROLS")
             .env_remove("MEERKAT_GUARD_PERMUTATION_CONTROLS")
+            .env_remove("MEERKAT_DEAD_BINDING_CONTROLS")
             .env("CALLS", &calls_path)
             .env("FAIL_CONTROL", fail_control)
             .env("FAIL_TLC", if fail_tlc { "1" } else { "0" })
@@ -1654,8 +1836,12 @@ if failure and failure in line:
         let after = roots();
         let retained = after.difference(&before).collect::<Vec<_>>();
         let expected_status = match fail_control {
-            "--lib guard_prefix_controls::" | "--lib guard_permutation_controls::" => Some(42),
-            "--suite guard-prefix" | "--suite guard-permutation" => Some(44),
+            "--lib guard_prefix_controls::"
+            | "--lib guard_permutation_controls::"
+            | "--lib guard_dead_binding_controls::" => Some(42),
+            "--suite guard-prefix" | "--suite guard-permutation" | "--suite dead-binding" => {
+                Some(44)
+            }
             _ => None,
         };
         if let Some(status) = expected_status {
@@ -1694,9 +1880,13 @@ if failure and failure in line:
     let mut structural_enum_calls = 0;
     let mut guard_permutation_exports = 0;
     let mut guard_permutation_drivers = 0;
+    let mut dead_binding_exports = 0;
+    let mut dead_binding_drivers = 0;
     let mut guard_prefix_exports = 0;
     let mut guard_prefix_drivers = 0;
     let mut guard_prefix_parsers = 0;
+    let mut operation_source_calls = 0;
+    let mut session_llm_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1709,6 +1899,9 @@ if failure and failure in line:
     let mut live_token_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
+    let mut deep_handoff_calls = 0;
+    let mut deep_source_calls = 0;
+    let mut deep_overlay_calls = 0;
     let mut finite_approval_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
@@ -1756,6 +1949,13 @@ if failure and failure in line:
         );
         guard_permutation_exports += permutation_exports;
         guard_permutation_drivers += permutation_drivers;
+        let dead_exports = calls.matches("--lib guard_dead_binding_controls::").count();
+        let dead_drivers = calls
+            .matches("python verify-exclusivity-guard-prefix.py --suite dead-binding ")
+            .count();
+        assert_eq!((dead_exports, dead_drivers), (expected, expected));
+        dead_binding_exports += dead_exports;
+        dead_binding_drivers += dead_drivers;
         if name == "workgraph" {
             let chain = [
                 "--lib workgraph_claim_witness_tlc_controls",
@@ -1764,6 +1964,29 @@ if failure and failure in line:
                 "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
                 "--lib guard_permutation_controls::",
                 "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+                "--lib guard_dead_binding_controls::",
+                "python verify-exclusivity-guard-prefix.py --suite dead-binding ",
+            ];
+            let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
+            assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        let operation_sources = calls
+            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count();
+        assert_eq!(operation_sources, usize::from(name == "session_document"));
+        operation_source_calls += operation_sources;
+        let session_llms = calls
+            .matches("--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls")
+            .count();
+        assert_eq!(session_llms, usize::from(name == "session_document"));
+        session_llm_calls += session_llms;
+        if name == "session_document" {
+            let chain = [
+                "--test artifacts_semantic_model exclusivity_",
+                "--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure",
+                "--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure",
+                "--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls",
+                "--lib exclusivity_tlc_oom_is_a_visible_failure",
             ];
             let offsets = chain.map(|marker| calls.find(marker).expect("control in chain"));
             assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
@@ -1824,6 +2047,21 @@ if failure and failure in line:
         let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
         assert_eq!(handoffs, usize::from(name == "meerkat"));
         handoff_calls += handoffs;
+        let deep_handoffs = calls
+            .matches("--lib deep_handoff_domain_tlc_controls")
+            .count();
+        assert_eq!(deep_handoffs, usize::from(name == "meerkat"));
+        deep_handoff_calls += deep_handoffs;
+        let deep_sources = calls
+            .matches("--lib deep_operation_source_tlc_controls")
+            .count();
+        assert_eq!(deep_sources, usize::from(name == "meerkat"));
+        deep_source_calls += deep_sources;
+        let deep_overlays = calls
+            .matches("--lib deep_peer_overlay_tlc_controls")
+            .count();
+        assert_eq!(deep_overlays, usize::from(name == "meerkat"));
+        deep_overlay_calls += deep_overlays;
         let finite_approvals = calls
             .matches("--lib finite_switch_approval_tlc_controls")
             .count();
@@ -1873,26 +2111,40 @@ if failure and failure in line:
         (guard_permutation_exports, guard_permutation_drivers),
         (1, 1)
     );
+    assert_eq!((dead_binding_exports, dead_binding_drivers), (1, 1));
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 18);
+    assert_eq!(all.matches("nextest run").count(), 24);
     for marker in [
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
         "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
         "python verify-exclusivity-guard-prefix.py --suite guard-permutation ",
+        "--lib guard_dead_binding_controls::",
+        "python verify-exclusivity-guard-prefix.py --suite dead-binding ",
     ] {
         assert_eq!(all.matches(marker).count(), 1, "no-group control {marker}");
     }
     assert_eq!(
         all.matches("python verify-exclusivity-guard-prefix.py ")
             .count(),
-        2
+        3
     );
     assert_eq!(
         all.matches("python test_exclusivity_guard_prefix.py ")
             .count(),
         1
+    );
+    assert_eq!(operation_source_calls, 1);
+    assert_eq!(session_llm_calls, 1);
+    assert_eq!(
+        all.matches("--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls")
+            .count(),
+        1
+    );
+    assert_eq!(
+        (deep_handoff_calls, deep_source_calls, deep_overlay_calls),
+        (1, 1, 1)
     );
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
@@ -1902,6 +2154,9 @@ if failure and failure in line:
     run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
+    run("meerkat", "deep_handoff_domain_tlc_controls", false);
+    run("meerkat", "deep_operation_source_tlc_controls", false);
+    run("meerkat", "deep_peer_overlay_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);
@@ -1913,31 +2168,71 @@ if failure and failure in line:
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "test_exclusivity_guard_prefix.py", false);
     assert!(!failed.contains("--lib guard_prefix_controls::"));
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--lib guard_prefix_controls::", false);
     assert!(!failed.contains("verify-exclusivity-guard-prefix.py"));
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--suite guard-prefix", false);
     assert!(!failed.contains("--lib guard_permutation_controls::"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--lib guard_permutation_controls::", false);
     assert!(failed.contains("--suite guard-prefix"));
     assert!(!failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
     let failed = run("workgraph", "--suite guard-permutation", false);
     assert!(failed.contains("--lib guard_permutation_controls::"));
     assert!(failed.contains("--suite guard-prefix"));
+    assert!(!failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(!failed.contains("--suite dead-binding"));
+    let failed = run("workgraph", "--lib guard_dead_binding_controls::", false);
+    assert!(failed.contains("--suite guard-permutation"));
+    assert!(!failed.contains("--suite dead-binding"));
+    let failed = run("workgraph", "--suite dead-binding", false);
+    assert!(failed.contains("--lib guard_dead_binding_controls::"));
+    assert!(failed.contains("--suite guard-permutation"));
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
+    assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("structural_enum_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
+    assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     assert!(!failed.contains("--lib guard_prefix_controls::"));
+    let failed = run(
+        "session_document",
+        "operation_source_domains_validate_complete_records_and_reject_field_erasure",
+        false,
+    );
+    assert!(!failed.contains("session_llm_generated_helpers_and_malformed_shape_controls"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    assert!(!failed.contains("--lib guard_prefix_controls::"));
+    let failed = run(
+        "session_document",
+        "session_llm_generated_helpers_and_malformed_shape_controls",
+        false,
+    );
+    assert_eq!(
+        failed
+            .matches("operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count(),
+        1
+    );
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
         "session_document",
         "exclusivity_tlc_oom_is_a_visible_failure",

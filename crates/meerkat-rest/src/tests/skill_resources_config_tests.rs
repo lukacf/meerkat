@@ -25,13 +25,13 @@ const RESOURCE_TOOLS: [&str; 2] = ["skill_list_resources", "skill_read_resource"
 /// A plugin directory: the skills `alpha` and `beta` in
 /// `<plugin>/skills/<skill>/`, each with one reference of its own, and one
 /// document beside them.
-struct Plugin {
+pub(super) struct Plugin {
     _temp: TempDir,
     root: std::path::PathBuf,
 }
 
 impl Plugin {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap().join("plugin");
         for skill in ["alpha", "beta"] {
@@ -49,7 +49,7 @@ impl Plugin {
         Self { _temp: temp, root }
     }
 
-    fn key(skill: &str) -> Value {
+    pub(super) fn key(skill: &str) -> Value {
         json!({ "source_uuid": SOURCE, "skill_name": skill })
     }
 
@@ -66,16 +66,21 @@ impl Plugin {
         })
     }
 
+    /// The plugin's skills as a configured filesystem repository.
+    pub(super) fn repository(&self) -> Value {
+        json!({
+            "name": "team",
+            "source_uuid": SOURCE,
+            "type": "filesystem",
+            "path": self.root.join("skills"),
+        })
+    }
+
     /// The `skills` section that configures the plugin's repository and
     /// declares `resources`.
     fn skills_section(&self, resources: Value) -> Value {
         json!({
-            "repositories": [{
-                "name": "team",
-                "source_uuid": SOURCE,
-                "type": "filesystem",
-                "path": self.root.join("skills"),
-            }],
+            "repositories": [self.repository()],
             "resources": resources,
         })
     }
@@ -86,7 +91,7 @@ impl Plugin {
 /// every other request with the text "ok". It records the tool names each
 /// request offers and every tool result it is sent.
 #[derive(Default)]
-struct RecordingCallScript {
+pub(super) struct RecordingCallScript {
     offered: std::sync::Mutex<Vec<Vec<String>>>,
     results: std::sync::Mutex<Vec<(bool, String)>>,
 }
@@ -210,7 +215,7 @@ impl LlmClient for RecordingCallScript {
 }
 
 /// A server state over a realm document on disk whose model is `llm`.
-async fn rest_state(temp: &TempDir, llm: &Arc<RecordingCallScript>) -> AppState {
+pub(super) async fn rest_state(temp: &TempDir, llm: &Arc<RecordingCallScript>) -> AppState {
     let mut state = load_rest_state(temp, "")
         .await
         .expect("the server state loads");
@@ -218,7 +223,7 @@ async fn rest_state(temp: &TempDir, llm: &Arc<RecordingCallScript>) -> AppState 
     state
 }
 
-fn json_request(method: &str, uri: &str, body: &Value) -> Request<Body> {
+pub(super) fn json_request(method: &str, uri: &str, body: &Value) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -228,7 +233,7 @@ fn json_request(method: &str, uri: &str, body: &Value) -> Request<Body> {
 }
 
 /// The JSON answer of a request that must succeed.
-async fn ok(state: &AppState, request: Request<Body>) -> Value {
+pub(super) async fn ok(state: &AppState, request: Request<Body>) -> Value {
     let answer = send(state, request).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     serde_json::from_str(&answer.body).expect("a JSON answer")

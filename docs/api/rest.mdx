@@ -597,11 +597,25 @@ Create and run a new session.
   Schema compatibility warnings per provider. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on, so the
+  answer is still a 200. Written only on the answers of the first turn after
+  a build that ends with a run result, and only when the build left a skill
+  out; a turn answered with an error does not use the list up. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful response can contain committed `text` even if post-turn
 structured-output extraction fails. Inspect both `structured_output` and
 `extraction_error`; missing structured output does not prove extraction was
 never requested. These optional REST fields are omitted when absent, not
 filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### GET /sessions/\{id\}/history
 
@@ -704,7 +718,9 @@ List sessions. Supports optional label filters via query parameters.
 
 Each row is a `WireSessionSummary`. `created_at` and `updated_at` are Unix
 seconds. `is_active` is the reported session activity flag, not a full
-runtime-state enum; use the status endpoint for runtime state. Optional
+runtime-state enum; use the status endpoint for runtime state. It is `true`
+while this process runs a turn of the session and `false` otherwise, also
+for a session that another process runs. Optional
 `session_ref` and non-empty `labels` may also be present. The separate
 `GET /sessions/{id}` detail response retains its RFC3339 timestamp strings.
 
@@ -833,7 +849,10 @@ Continue an existing session.
 
 #### Response fields
 
-Same shape as `POST /sessions`.
+Same shape as `POST /sessions`. A message the server answers by building the
+session again (it does not hold the session live, for one) is the first turn
+after that build, so its answer carries `skill_resolution_failures` when the
+rebuild left a stored skill out.
 
 ### POST /sessions/\{id\}/interrupt
 
@@ -1918,7 +1937,12 @@ session's client before the turn, so a turn's own error never carries this
 data. A turn of a session the server holds live that fails at its provider
 request's authorization on such an account is a failed turn: it answers
 `TURN_ABANDONED` with the typed turn error as `details.error`, whose
-`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+`retryable` is `false` and whose `reason` names the binding to sign in to:
+`reason_type` `auth_reauth_required`, `binding_key` (the session's binding,
+as `<realm>/<binding>`) and `message`. Earlier releases answered
+`reason_type` `llm_auth_error` there; a credential the provider refuses
+while Meerkat still holds it as usable keeps that reason. The status and the
+code are unchanged.
 An input that is abandoned before its turn completes (the runtime's other
 abandoned outcome) answers `INTERNAL_ERROR` with the text
 `turn abandoned: <reason>` and no `details`: from that outcome's turn error

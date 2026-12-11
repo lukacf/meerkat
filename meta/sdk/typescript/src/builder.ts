@@ -31,7 +31,8 @@ import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
 import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
-import type { GatewayTransportFactory } from "./transport.js";
+import { checkedInitProgressHandler } from "./transport.js";
+import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
 import type {
   RosterProvider,
   AgentCustomizer,
@@ -178,6 +179,8 @@ export interface MetaBuilderConfig {
   meerkatConfigPath: string | null;
   /** `runtime_options.provider_credentials_root`; absent or `null` sends nothing. */
   providerCredentialsRoot?: string | null;
+  /** `runtime_options.session_identity_config_root`; absent or `null` sends nothing. */
+  sessionIdentityConfigRoot?: string | null;
   /** `runtime_options.native_realm`; absent or `null` sends nothing. */
   nativeRealm?: NativeRealm | null;
   /** `runtime_options.member_auth_binding`; absent or `null` sends nothing. */
@@ -228,6 +231,12 @@ export interface MetaBuilderConfig {
    * fails. Running out throws `InitOutcomeUnknownError`.
    */
   initDeadlineMs: number | null;
+  /**
+   * Observer of the gateway's startup phases (`onInitProgress()`): called
+   * with one `InitProgress` per `meta/init_progress` line. `null` or absent
+   * observes nothing.
+   */
+  initProgressHandler?: InitProgressHandler | null;
   /** The `meta/init` parameter `shutdown_in_flight_drain_ms`; `null` sends nothing. */
   shutdownInFlightDrainMs: number | null;
   modules: unknown[];
@@ -254,6 +263,7 @@ function defaultConfig(): MetaBuilderConfig {
     accessConfigPath: null,
     meerkatConfigPath: null,
     providerCredentialsRoot: null,
+    sessionIdentityConfigRoot: null,
     nativeRealm: null,
     memberAuthBinding: null,
     httpListen: null,
@@ -280,6 +290,7 @@ function defaultConfig(): MetaBuilderConfig {
     gatewayTimeoutMs: null,
     gatewayBin: null,
     initDeadlineMs: null,
+    initProgressHandler: null,
     shutdownInFlightDrainMs: null,
     modules: [],
     persistentState: null,
@@ -512,6 +523,48 @@ export class MetaBuilder {
       throw new Error("providerCredentialsRoot path must not be empty");
     }
     this._config.providerCredentialsRoot = rootPath;
+    return this;
+  }
+
+  /**
+   * Keep the members' comms key pairs under `rootPath`.
+   *
+   * Emitted as `runtime_options.session_identity_config_root`. A member on
+   * in-process comms has a key pair of its own, one directory per session.
+   * With this root the gateway keeps them under
+   * `<rootPath>/.rkat/session_comms_identity` and looks nowhere else. Without
+   * it they are under the per-user default of the account that runs the
+   * gateway: `$XDG_STATE_HOME/meerkat/session_comms_identity` (else
+   * `~/.local/state/meerkat/session_comms_identity`) on Linux,
+   * `~/Library/Application Support/meerkat/session_comms_identity` on macOS.
+   *
+   * A restored member's comms endpoint must match the one its state recorded,
+   * so a start that does not find the key pairs brings every restored member
+   * up broken. Keep the root on storage that survives a restart and moves
+   * with the state directory, and pass the same root on every reopen: a start
+   * on another host with that state and that root then recovers as a restart
+   * on the same host does. Turning the root on, or changing it, for members
+   * whose key pairs are elsewhere marks each of them broken at the next
+   * start: copy their per-session directories into
+   * `<rootPath>/.rkat/session_comms_identity` first.
+   *
+   * The same root is the user-global convention root of the agents the
+   * gateway builds, which Meerkat consults when it resolves skill
+   * repositories. Pass an absolute path: the gateway takes the path as it is
+   * given and does not check that the directory exists. A relative path is
+   * not refused: it resolves against the working directory of the gateway
+   * process, which is this host's own when the SDK starts the gateway, so a
+   * host started from another directory looks for the key pairs in another
+   * place. Opt-in: without this call the gateway keeps the per-user default
+   * as before. Mirrors the Python builder's
+   * `session_identity_config_root(path)` and the Rust builder's
+   * `session_identity_config_root`.
+   */
+  sessionIdentityConfigRoot(rootPath: string): this {
+    if (!rootPath.trim()) {
+      throw new Error("sessionIdentityConfigRoot path must not be empty");
+    }
+    this._config.sessionIdentityConfigRoot = rootPath;
     return this;
   }
 
@@ -1402,13 +1455,55 @@ export class MetaBuilder {
    * reader failing. Set a deadline only when the host has its own startup
    * budget: running out throws `InitOutcomeUnknownError`, because the gateway
    * may already have changed native state, and the gateway is asked to shut
-   * down.
+   * down. The deadline is noticed on this process's event loop: if the loop
+   * is busy when it passes, an init that has settled by the time the loop is
+   * free again is reported as it settled.
    */
   initDeadline(ms: number | null): this {
     if (ms !== null && (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)) {
       throw new TypeError("initDeadline must be a positive finite number of milliseconds or null");
     }
     this._config.initDeadlineMs = ms;
+    return this;
+  }
+
+  /**
+   * Observe the gateway's startup phases while `connect()` waits.
+   *
+   * A gateway that accepted `meta/init` names each startup phase as it enters
+   * it (`storage` ... `restore` ... `serve`, and `cleanup` before a failed
+   * settlement). `handler` is called once per phase with an `InitProgress`
+   * (`initId` and `phase`, as the gateway sent them), in the gateway's order.
+   * Every call happens before `connect()` resolves or rejects, and none after
+   * it:
+   *
+   * ```ts
+   * const rt = await Meta.builder()
+   *   .mob("mob.toml")
+   *   .onInitProgress((progress) => console.log(`gateway: ${progress.phase}`))
+   *   .build();
+   * ```
+   *
+   * If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+   * is the last phase the handler was given.
+   *
+   * The handler only observes. Its return value is ignored; what it throws,
+   * or a promise it returns that rejects, is reported with `console.warn` and
+   * dropped, and the init goes on. `null` removes it. An older gateway that
+   * answers `meta/init` with one final response sends no phases, so the
+   * handler is never called.
+   *
+   * Keep it short. The gateway asks for no answer to a progress line, so it
+   * never waits for the handler itself. A handler that blocks does hold up
+   * this process's event loop, which also runs the provider callbacks the
+   * gateway makes during startup (one that arrives meanwhile starts only
+   * when the handler returns, while the gateway's bound on it keeps running)
+   * and notices `initDeadline` (a deadline that passes meanwhile is noticed
+   * when the handler returns, and an init that has settled by then is
+   * reported as it settled).
+   */
+  onInitProgress(handler: InitProgressHandler | null): this {
+    this._config.initProgressHandler = checkedInitProgressHandler(handler);
     return this;
   }
 

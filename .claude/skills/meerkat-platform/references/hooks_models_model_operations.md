@@ -133,11 +133,20 @@ recent_turn_budget = 4             # recent complete turns kept verbatim
 max_summary_tokens = 4096          # max_tokens of the summary call
 min_turns_between_compactions = 3  # model calls between token-triggered runs
 history_retained_rewrites = 4      # older pre-compaction bodies are retired
+# near_notice = false              # do not tell a session a compaction is near
 ```
 
 - Included in the stock `rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp` and web
   runtime builds; Rust embedders need the `session-compaction` feature. All
   values must be greater than 0.
+- A session whose context nears a compaction is told once, by a system
+  notice that names `memory_handover`. `near_notice = false` switches that
+  notice off for a host that asks for the handover itself; the tool stays
+  offered and a recorded handover is still carried through every
+  compaction. This key is inherited by itself down a realm chain (the
+  section's other keys are replaced together), is read when a session's
+  agent is built, and is the host's: an agent, a mob profile and a mobpack
+  cannot set it.
 - Checked before every model call except a session's first, so it can run
   between tool rounds. It triggers when the last reported input tokens, the
   estimated history or the forecast request reaches the threshold, or when
@@ -408,11 +417,22 @@ auth_binding = { realm = "global", binding = "openai_oauth" }
   (the target's route does not accept the session's `reasoning_effort`
   level; a target that accepts it keeps the level for the attempt and for
   later turns), `request_unsupported`, `admission_unavailable`.
+- A target the session's build already found unusable (another provider's
+  model without `cross_provider`, or no usable credential) is reported the
+  same way at the first failure that consults the chain, not at the build.
+  `auth_unavailable` covers every credential condition and does not say
+  which. Only the event stream says which targets were skipped: a turn's
+  result and a failed turn's error do not.
+- `rkat run -v` and `rkat run --stream` print one line per fallback event
+  (from 0.9.23), for example
+  `↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)`.
 - A switch emits `model_fallback_staged` and `model_fallback_committed`, adds
   a `model_fallback` system notice (models, reason, limits, hidden tools) to
   the transcript, re-applies the output schema for the new provider, and runs
-  the retry on the new model. `model_fallback_target_failed` reports a later
-  failure of that target.
+  the retry on the new model. A staged target that is not switched to is
+  followed by `model_fallback_skipped` (from 0.9.23 also when the store
+  refused the switch: `admission_unavailable`). `model_fallback_target_failed`
+  reports a later failure of that target.
 - The switch is sticky: later turns stay on the fallback model; nothing
   switches back automatically. On resume the fallback target is re-checked;
   if it no longer fits or its credential is gone the run fails with

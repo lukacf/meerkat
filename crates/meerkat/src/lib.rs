@@ -297,8 +297,8 @@ mod job_composition;
 pub use job_composition::{
     JobAwaitActivity, JobAwaitCoordinator, JobAwaitDeliverySink, JobAwaitReceipt,
     JobCompositionError, JobTerminalEvidenceKind, JobTerminalEvidenceProjection,
-    JobTerminalEvidenceProjector, JobWorkGraphLink, ScheduledDurableJobRunnable,
-    ScheduledJobTemplate,
+    JobTerminalEvidenceProjector, JobWaitLeftRunning, JobWaitReconciliation, JobWorkGraphLink,
+    ScheduledDurableJobRunnable, ScheduledJobTemplate, SessionOperationsSource,
 };
 mod job_surface;
 pub use job_surface::{project_job_cancel_cause, project_job_description, project_job_receipt};

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
-from ._transport import PersistentTransport
+from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
 from .errors import GatewayStartupCleanupError, GatewayTransportConflictError, RpcError
 from .identity_first_models import IdentityBootstrapMode, RoleMigrationDeclaration
 from .live import ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig
@@ -52,6 +52,8 @@ class MetaBuilderConfig:
     # ``runtime_options.member_comms_address``; ``None`` sends nothing.
     member_comms_address: str | None = None
     provider_credentials_root: str | None = None
+    # ``runtime_options.session_identity_config_root``; ``None`` sends nothing.
+    session_identity_config_root: str | None = None
     # ``runtime_options.native_realm``; ``None`` sends nothing.
     native_realm: NativeRealm | None = None
     # ``runtime_options.member_auth_binding``; ``None`` sends nothing.
@@ -106,6 +108,10 @@ class MetaBuilderConfig:
     experimental_live_config: ExperimentalLiveGatewayConfig | None = None
     openai_live_config: OpenAiLiveGatewayConfig | None = None
     console_voice_config: OpenAiLiveGatewayConfig | None = None
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing. Last, so that it moves no earlier field's place.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
 
 
 class MetaBuilder:
@@ -374,6 +380,47 @@ class MetaBuilder:
         if not text.strip():
             raise ValueError("provider_credentials_root path must not be empty")
         self._config.provider_credentials_root = text
+        return self
+
+    def session_identity_config_root(self, path: str | Path) -> MetaBuilder:
+        """Keep the members' comms key pairs under ``path``.
+
+        Emitted as ``runtime_options.session_identity_config_root``. A member
+        on in-process comms has a key pair of its own, one directory per
+        session. With this root the gateway keeps them under
+        ``<path>/.rkat/session_comms_identity`` and looks nowhere else.
+        Without it they are under the per-user default of the account that
+        runs the gateway: ``$XDG_STATE_HOME/meerkat/session_comms_identity``
+        (else ``~/.local/state/meerkat/session_comms_identity``) on Linux,
+        ``~/Library/Application Support/meerkat/session_comms_identity`` on
+        macOS.
+
+        A restored member's comms endpoint must match the one its state
+        recorded, so a start that does not find the key pairs brings every
+        restored member up broken. Keep the root on storage that survives a
+        restart and moves with the state directory, and pass the same root on
+        every reopen: a start on another host with that state and that root
+        then recovers as a restart on the same host does. Turning the root
+        on, or changing it, for members whose key pairs are elsewhere marks
+        each of them broken at the next start: copy their per-session
+        directories into ``<path>/.rkat/session_comms_identity`` first.
+
+        The same root is the user-global convention root of the agents the
+        gateway builds, which Meerkat consults when it resolves skill
+        repositories. Pass an absolute path: the gateway takes the path as it
+        is given and does not check that the directory exists. A relative
+        path is not refused: it resolves against the working directory of
+        the gateway process, which is this host's own when the SDK starts
+        the gateway, so a host started from another directory looks for the
+        key pairs in another place. Opt-in: without this call the gateway
+        keeps the per-user default as before. Mirrors the TypeScript
+        builder's ``sessionIdentityConfigRoot`` and the Rust builder's
+        ``session_identity_config_root``.
+        """
+        text = str(path)
+        if not text.strip():
+            raise ValueError("session_identity_config_root path must not be empty")
+        self._config.session_identity_config_root = text
         return self
 
     def native_realm(
@@ -1252,7 +1299,10 @@ class MetaBuilder:
         exiting, or the reader failing. Set a deadline only when the host has
         its own startup budget: running out raises
         ``InitOutcomeUnknownError``, because the gateway may already have
-        changed native state, and the gateway is asked to shut down.
+        changed native state, and the gateway is asked to shut down. The
+        deadline is noticed on the event loop that runs ``connect()``: if
+        that loop is busy when it passes, an init that has settled by the
+        time the loop is free again is reported as it settled.
         """
         if seconds is not None and (
             isinstance(seconds, bool)
@@ -1262,6 +1312,48 @@ class MetaBuilder:
         ):
             raise ValueError("init_deadline must be a positive finite number of seconds or None")
         self._config.init_deadline = None if seconds is None else float(seconds)
+        return self
+
+    def on_init_progress(
+        self, handler: Callable[[InitProgress], None] | None
+    ) -> MetaBuilder:
+        """Observe the gateway's startup phases while ``connect()`` waits.
+
+        A gateway that accepted ``meta/init`` names each startup phase as it
+        enters it (``storage`` ... ``restore`` ... ``serve``, and ``cleanup``
+        before a failed settlement). ``handler`` is called once per phase
+        with an :class:`InitProgress` (``init_id`` and ``phase``, as the
+        gateway sent them), in the gateway's order, on the event loop that
+        runs ``connect()``. Every call happens before ``connect()`` returns
+        or raises, and none after it::
+
+            def started(progress: InitProgress) -> None:
+                print(f"gateway: {progress.phase}")
+
+            rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
+
+        If the wait ends with ``InitOutcomeUnknownError``, the error's
+        ``last_phase`` is the last phase the handler was given.
+
+        The handler only observes. Its return value is ignored; an exception
+        it raises is logged as a warning and dropped, and the init goes on.
+        It must be a plain function: a coroutine function, or an object whose
+        ``__call__`` is one, is refused, since nothing would await it, and a
+        coroutine that a plain function returns is closed without running,
+        with a warning. ``None`` removes it. An older gateway that answers
+        ``meta/init`` with one final response sends no phases, so the handler
+        is never called.
+
+        Keep it short. The gateway asks for no answer to a progress line, so
+        it never waits for the handler itself. A handler that blocks does
+        hold up the event loop it runs on, which also runs the provider
+        callbacks the gateway makes during startup (one that arrives
+        meanwhile starts only when the handler returns, while the gateway's
+        bound on it keeps running) and notices ``init_deadline`` (a deadline
+        that passes meanwhile is noticed when the handler returns, and an
+        init that has settled by then is reported as it settled).
+        """
+        self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self
 
     def modules(self, module_specs: list[dict[str, Any]]) -> MetaBuilder:

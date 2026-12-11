@@ -562,11 +562,11 @@ async fn a_launchs_create_of_a_second_mob_ends_the_schedules_under_its_id() {
     shut_down(&host, &[&second_id]).await;
 }
 
-/// A candidate launch declares its schedules and never binds their release:
-/// its create of a mob beside the launch mob is refused, no mob stands
-/// under the id, and the schedules are as they were. The host is answered
-/// a refused create with the one sentence of a failed release; why the
-/// release was not made is in the host's log.
+/// A candidate launch declares its schedules and never binds their release,
+/// and it creates no mob: its create of a mob beside the launch mob is
+/// refused in the candidate launch's own words before the release of what
+/// the host keeps under the id is asked, no mob stands under the id, and the
+/// schedules are as they were.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_candidate_launchs_create_of_a_second_mob_is_refused_and_ends_no_schedule() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -585,9 +585,11 @@ async fn a_candidate_launchs_create_of_a_second_mob_is_refused_and_ends_no_sched
         matches!(
             &created,
             Err(error) if meerkat_mob_mcp::MobMcpState::is_create_refusal(error)
-                && error.to_string().contains(crate::private_owners::CREATE_RELEASE_FAILED)
+                && error
+                    .to_string()
+                    .contains(crate::mob_handle_runtime::CANDIDATE_LAUNCH_CREATES_NO_MOB)
         ),
-        "a candidate launch's create of a second mob is refused: {:?}",
+        "a candidate launch's create of a second mob is refused as a candidate's: {:?}",
         created.as_ref().map(|_| "created")
     );
     assert!(

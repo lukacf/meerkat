@@ -162,6 +162,22 @@ default_model = "my-deployment"     # the Azure deployment name
   kind that clears on its own (a mob member whose first wake meets it stays
   dormant and the next delivery wakes it). An exchange 401, or a 403 that
   asks for an account action, still needs a new sign-in.
+- Device sign-in whose GitHub token expires: it is renewed with its refresh
+  token when due. While that renewal gets no answer (a timeout or network
+  failure before any answer, HTTP 408, 429 or 5xx from GitHub's token
+  endpoint), turns keep the Copilot token already minted until it expires;
+  the renewal is tried again after 30 s, and once no valid token is left a
+  turn fails with a retryable error the agent loop retries. A refused
+  renewal needs a new sign-in and keeps no token serving; a build during
+  the outage fails as `source_unavailable`.
+- A failed turn that needs a new sign-in (any managed sign-in, not only
+  Copilot): when the provider request fails on authentication and the
+  sign-in's lease is `reauth_required`, the turn error's `reason` is
+  `auth_reauth_required` with `binding_key` (`<realm>/<binding>`) and
+  `message`; kind `llm_failure`, `retryable: false` and the surface's code
+  are unchanged. Readers: `sign_in_required(error)` (Python),
+  `signInRequired(error)` (TypeScript, Web); `rkat run` prints a line that
+  names the binding. A refused API key keeps `llm_auth_error`.
 - `bedrock_aws_sigv4`, `vertex_google_auth` and `foundry_azure_ad` are
   compiled only with the `meerkat-anthropic` features `bedrock`, `vertex` and
   `foundry`, and `adc` / `compute_adc` only with `meerkat-gemini/adc`; the
@@ -181,10 +197,16 @@ default_model = "my-deployment"     # the Azure deployment name
   `--user-config-root` moves that config, not the token store.
 - The OS keychain is opt-in for embedders: build with the `native-keyring`
   feature and open `TokenStoreBackend::default_keyring_auto()` (service
-  `meerkat-auth`). It keeps an existing file credential per key and writes new
-  keys to the keychain; it falls back to the file only when the platform
-  reports no credential store. `TokenStoreBackend::default_auto()` is the
-  stock file profile.
+  `meerkat-auth`). Where the keychain answers, it keeps an existing file
+  credential per key and writes new keys to the keychain. It falls back to
+  the file only when the platform reports no credential store, which only
+  Windows does. On Linux it uses the kernel keyring through the session
+  keyring of its process: a process that cannot use its session keyring (a
+  revoked one, as a long-running background process on a headless host can
+  have) gets `keyring credential store failed: ...` from every load, save
+  and clear, a credential the file holds included, so such a host stays on
+  the file profile. `TokenStoreBackend::default_auto()` is the stock file
+  profile, and every stock surface uses it on every platform.
 - Keychain access never blocks callers. Status never reads the keychain and
   reports `credential_observation` (`not_observed`, `owner_busy`, `pending`,
   `denied`, `interaction_required`, `unavailable`), never a false absence.
@@ -204,6 +226,8 @@ default_model = "my-deployment"     # the Azure deployment name
 - OAuth tokens refresh automatically, starting 60 seconds before expiry
   (lock files in `credentials/refresh-locks` serialize refresh across
   processes). A permanent failure leaves `reauth_required`: log in again.
+  A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as that refusal.
   The resolve that ran a failed refresh answers AuthMachine's verdict:
   `source_unavailable` for a transient failure and `user_reauth_required`
   for a permanent one. A refresh that fails on the host's own side where

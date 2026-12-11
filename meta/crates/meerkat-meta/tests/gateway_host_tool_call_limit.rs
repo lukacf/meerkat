@@ -40,7 +40,10 @@
 //!   the first. It gets the slot when the first is cut, and its own time is
 //!   used up by then: it is not sent to the host. Behind a call cut at the
 //!   gateway's limit (two more rows that wait the real limit) and behind a
-//!   call cut at an operator's tool timeout.
+//!   call cut at an operator's tool timeout;
+//! - a call that is in flight when the gateway is killed is sent to the host
+//!   again by the start that resumes the member's run. Both requests carry
+//!   the call's dedupe key, and it is the same key.
 
 #![allow(
     clippy::expect_used,
@@ -52,6 +55,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -101,6 +105,13 @@ const EXIT_TIMEOUT: Duration = Duration::from_mins(1);
 /// gateway without the limit on a path ends that call at its 130-second
 /// wire deadline, and the row reads what the agent was told then.
 const LIMIT_ROW_WAIT: Duration = Duration::from_secs(LIMIT_MS / 1_000 + 60);
+/// How long a row waits for a log line the gateway has already written to
+/// reach this process, and for the gateway's standard error to end once the
+/// process has exited.
+const LOG_LINE_WAIT: Duration = Duration::from_secs(30);
+/// The thread that reads the gateway's standard error keeps this many lines
+/// and drops the ones after them.
+const STDERR_LINES_KEPT: usize = 20_000;
 
 fn mob_config() -> String {
     format!(
@@ -147,6 +158,9 @@ struct Host {
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// Set by the thread that reads the gateway's standard error when the
+    /// stream has ended: `stderr` then holds every line it will keep.
+    stderr_ended: Arc<AtomicBool>,
     registration: Registration,
     /// The host's answer to a call of its tool; `None` withholds it.
     tool_answer: Option<&'static str>,
@@ -203,14 +217,20 @@ impl Host {
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
+        let stderr_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&stderr_ended);
         thread::spawn(move || {
             for line in BufReader::new(child_stderr).lines() {
-                let Ok(line) = line else { break };
-                let Ok(mut sink) = sink.lock() else { break };
-                if sink.len() < 20_000 {
+                // A line that cannot be read ends the reading without the
+                // mark below: the lines held are then not all the process
+                // wrote.
+                let Ok(line) = line else { return };
+                let Ok(mut sink) = sink.lock() else { return };
+                if sink.len() < STDERR_LINES_KEPT {
                     sink.push(line);
                 }
             }
+            ended.store(true, Ordering::Release);
         });
         let mut host = Self {
             label,
@@ -218,6 +238,7 @@ impl Host {
             stdin: Some(stdin),
             lines: rx,
             stderr,
+            stderr_ended,
             registration,
             tool_answer,
             tool_calls: Vec::new(),
@@ -312,6 +333,52 @@ impl Host {
             .filter(|line| line.contains(needle))
             .cloned()
             .collect()
+    }
+
+    /// The gateway's standard error lines that hold `needle`, read once
+    /// `count` of them are there or `deadline` has passed. A line the
+    /// gateway wrote before an answer can arrive here after that answer:
+    /// the two travel on different pipes, each read by a thread of its own.
+    /// The gateway is served meanwhile.
+    fn stderr_lines_with_at_least(
+        &mut self,
+        needle: &str,
+        count: usize,
+        deadline: Duration,
+    ) -> Vec<String> {
+        self.serve_until(deadline, |host| {
+            host.stderr_lines_with(needle).len() >= count
+        });
+        self.stderr_lines_with(needle)
+    }
+
+    /// Every line of the gateway's standard error that holds `needle`, read
+    /// after the stream has ended, so the lines are all the process wrote.
+    /// The stream ends when the process has ended: call it after
+    /// [`Self::shutdown_and_reap`]. Panics when the stream has not been read
+    /// to its end within `deadline`, and when as many lines were kept as are
+    /// kept at most: the process may then have written lines that were
+    /// dropped.
+    fn whole_stderr_lines_with(&self, needle: &str, deadline: Duration) -> Vec<String> {
+        let start = Instant::now();
+        while !self.stderr_ended.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < deadline,
+                "[{}] the gateway's standard error did not end within {deadline:?}, or a line \
+                 of it could not be read\n{}",
+                self.label,
+                self.stderr_tail()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let kept = self.stderr.lock().unwrap().len();
+        assert!(
+            kept < STDERR_LINES_KEPT,
+            "[{}] {kept} lines of the gateway's standard error were kept, the limit; later \
+             ones may have been dropped, so the whole stream cannot be counted",
+            self.label
+        );
+        self.stderr_lines_with(needle)
     }
 
     /// Serve one message of the gateway as the SDK host: answer its
@@ -835,9 +902,15 @@ fn expect_the_host_was_told(findings: &mut Findings, host: &Host, reason: &str, 
 }
 
 /// The gateway's one log line about the cut: a warning that names the tool,
-/// the bound and the reason.
-fn expect_the_cut_was_logged(findings: &mut Findings, host: &Host, reason: &str, bound_ms: u64) {
-    let lines = host.stderr_lines_with(CUT_LOG);
+/// the bound and the reason. The gateway wrote it before the agent was
+/// answered, on another pipe than its answers, so the row waits for it.
+fn expect_the_cut_was_logged(
+    findings: &mut Findings,
+    host: &mut Host,
+    reason: &str,
+    bound_ms: u64,
+) {
+    let lines = host.stderr_lines_with_at_least(CUT_LOG, 1, LOG_LINE_WAIT);
     findings.expect(lines.len() == 1, || {
         format!(
             "the gateway logged {} lines with {CUT_LOG:?}, not one: {lines:?}",
@@ -896,7 +969,7 @@ fn a_tool_that_outlasts_the_limit_is_cut_logged_and_told(
 
     expect_time_limit_on_the_call(&mut findings, &host, LIMIT_MS);
     expect_the_host_was_told(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
-    expect_the_cut_was_logged(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
+    expect_the_cut_was_logged(&mut findings, &mut host, REASON_GATEWAY_LIMIT, LIMIT_MS);
     // The gateway's own cut keeps the execution facts of a tool timeout.
     expect_the_timeout_on_the_event_stream(&mut findings, &mut host, &events, LIMIT_MS);
 
@@ -928,6 +1001,7 @@ fn a_tool_that_outlasts_the_limit_is_cut_logged_and_told(
         format!("the host's tool was called {} times", host.tool_calls.len())
     });
     host.shutdown_and_reap();
+    expect_cut_lines_in_all(&mut findings, &host, 1, 1);
     findings.assert_none(&host);
 }
 
@@ -988,7 +1062,7 @@ fn a_tool_cut_at_the_operators_tool_timeout_is_logged_and_told(
     );
     expect_the_cut_was_logged(
         &mut findings,
-        &host,
+        &mut host,
         REASON_TOOL_TIMEOUT,
         OPERATOR_TIMEOUT_MS,
     );
@@ -1016,6 +1090,7 @@ fn a_tool_cut_at_the_operators_tool_timeout_is_logged_and_told(
         format!("the turn ended {ended}, not completed")
     });
     host.shutdown_and_reap();
+    expect_cut_lines_in_all(&mut findings, &host, 1, 1);
     findings.assert_none(&host);
 }
 
@@ -1078,6 +1153,7 @@ fn an_answered_call_names_its_time_limit_and_is_not_cut(
     });
     expect_no_timeout_on_the_event_stream(&mut findings, &mut host, &events);
     host.shutdown_and_reap();
+    expect_cut_lines_in_all(&mut findings, &host, 0, 0);
     findings.assert_none(&host);
 }
 
@@ -1135,15 +1211,32 @@ fn expect_one_call_reached_the_host(
     expect_the_host_was_told(findings, host, reason, bound_ms);
 }
 
+/// After the gateway has exited: its whole standard error holds between
+/// `least` and `most` lines about a cut. A count read while the gateway runs
+/// cannot hold that, since a line can be written, or can arrive, after it.
+fn expect_cut_lines_in_all(findings: &mut Findings, host: &Host, least: usize, most: usize) {
+    let lines = host.whole_stderr_lines_with(CUT_LOG, LOG_LINE_WAIT);
+    findings.expect((least..=most).contains(&lines.len()), || {
+        format!(
+            "the gateway's whole log holds {} lines with {CUT_LOG:?}, not {least} to {most}: \
+             {lines:?}",
+            lines.len()
+        )
+    });
+}
+
 /// The gateway's log lines about cuts, and how many of them say the host was
-/// told. Every line names the tool, `bound_ms` and `reason`.
+/// told. Every line names the tool, `bound_ms` and `reason`. The gateway
+/// wrote the lines before the agent was answered, on another pipe than its
+/// answers, so the read waits until `wanted` of them are there.
 fn cut_lines(
     findings: &mut Findings,
-    host: &Host,
+    host: &mut Host,
     reason: &str,
     bound_ms: u64,
+    wanted: usize,
 ) -> (Vec<String>, usize) {
-    let lines = host.stderr_lines_with(CUT_LOG);
+    let lines = host.stderr_lines_with_at_least(CUT_LOG, wanted, LOG_LINE_WAIT);
     for line in &lines {
         for field in [
             format!("tool={HOST_TOOL}"),
@@ -1214,7 +1307,7 @@ fn a_call_queued_behind_a_cut_at_the_limit_is_not_sent(
 
     // One line for the call the host was told of, and one for the call that
     // was not sent.
-    let (lines, told) = cut_lines(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
+    let (lines, told) = cut_lines(&mut findings, &mut host, REASON_GATEWAY_LIMIT, LIMIT_MS, 2);
     findings.expect(lines.len() == 2 && told == 1, || {
         format!(
             "the log does not hold one line for the cut call and one for the call that was not \
@@ -1227,6 +1320,7 @@ fn a_call_queued_behind_a_cut_at_the_limit_is_not_sent(
         format!("the turn ended {ended}, not completed")
     });
     host.shutdown_and_reap();
+    expect_cut_lines_in_all(&mut findings, &host, 2, 2);
     findings.assert_none(&host);
 }
 
@@ -1308,9 +1402,10 @@ fn a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
     // gateway did not send.
     let (lines, told) = cut_lines(
         &mut findings,
-        &host,
+        &mut host,
         REASON_TOOL_TIMEOUT,
         OPERATOR_TIMEOUT_MS,
+        1,
     );
     findings.expect(told == 1 && lines.len() <= 2, || {
         format!(
@@ -1324,6 +1419,7 @@ fn a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
         format!("the turn ended {ended}, not completed")
     });
     host.shutdown_and_reap();
+    expect_cut_lines_in_all(&mut findings, &host, 1, 2);
     findings.assert_none(&host);
 }
 
@@ -1339,6 +1435,150 @@ fn a_session_builder_call_queued_behind_an_operator_cut_is_not_sent() {
 fn an_agent_customizer_call_queued_behind_an_operator_cut_is_not_sent() {
     a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
         "customizer-queued-operator",
+        Registration::AgentCustomizer,
+    );
+}
+
+/// What is wrong with the `dedupe_key` of a `callback/call_tool` request,
+/// each fault in a few words; nothing when it is the key Core makes for the
+/// call: the run, the round, the call's id, and Core's digest of the tool's
+/// name and the call's arguments.
+fn dedupe_key_faults(params: &Value) -> Vec<String> {
+    let Some(key) = params.get("dedupe_key") else {
+        return vec!["the request carries no `dedupe_key`".to_string()];
+    };
+    let mut faults = Vec::new();
+    if key["run_id"].as_str().is_none_or(str::is_empty) {
+        faults.push("`run_id` is no string".to_string());
+    }
+    if key["round"].as_u64().is_none() {
+        faults.push("`round` is no whole number".to_string());
+    }
+    if key["call_id"].as_str().is_none_or(str::is_empty) {
+        faults.push("`call_id` is no string".to_string());
+    }
+    let arguments = serde_json::value::RawValue::from_string(params["arguments"].to_string())
+        .expect("the request's arguments are JSON");
+    let digest = meerkat_core::tool_call_digest(HOST_TOOL, &arguments)
+        .expect("Core digests the tool's name and the call's arguments");
+    if key["call_digest"] != json!(digest) {
+        faults.push(format!(
+            "`call_digest` is not Core's digest of the tool and its arguments, {digest}"
+        ));
+    }
+    faults
+}
+
+/// A call of the host's tool is in flight when the gateway is killed: the
+/// row of both registrations. The start after the kill resumes the member's
+/// run and sends the call to the host again, because delivery is at least
+/// once. Both requests carry the call's dedupe key, and it is the same key:
+/// the host can tell that the second request is the first call sent again,
+/// and a tool whose effect must not happen twice can skip it.
+fn a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+    killed: &'static str,
+    resumed: &'static str,
+    registration: Registration,
+) {
+    let scratch = scratch("");
+    let mut findings = Findings::default();
+
+    // The launch that is killed: the member calls the host's tool and the
+    // host does not answer.
+    let mut old = Host::boot(killed, registration, None, &scratch);
+    old.send_tool_calling_turn();
+    let called = old.serve_until(Duration::from_mins(2), |host| !host.tool_calls.is_empty());
+    assert!(
+        called,
+        "[{killed}] the host's tool was not called within two minutes\n{}",
+        old.stderr_tail()
+    );
+    let first = old.tool_calls[0].1["params"].clone();
+    // Dropping the host kills its gateway process, with the call in flight.
+    drop(old);
+
+    // The start after the kill: the host answers its tool from now on.
+    let mut new = Host::boot(resumed, registration, Some(HOST_ANSWER), &scratch);
+    let sent_again = new.serve_until(Duration::from_mins(2), |host| !host.tool_calls.is_empty());
+    assert!(
+        sent_again,
+        "[{resumed}] the call was not sent again within two minutes of the start after the \
+         kill\n{}",
+        new.stderr_tail()
+    );
+    let again = new.tool_calls[0].1["params"].clone();
+
+    let faults = dedupe_key_faults(&first);
+    findings.expect(faults.is_empty(), || {
+        format!(
+            "the first request does not carry its call's dedupe key ({}): {first}",
+            faults.join("; ")
+        )
+    });
+    let faults = dedupe_key_faults(&again);
+    findings.expect(faults.is_empty(), || {
+        format!(
+            "the request sent again does not carry its call's dedupe key ({}): {again}",
+            faults.join("; ")
+        )
+    });
+    findings.expect(
+        first.get("dedupe_key").is_some() && first.get("dedupe_key") == again.get("dedupe_key"),
+        || {
+            format!(
+                "the request sent again does not carry the first request's dedupe key: first \
+                 {}, again {}",
+                first.get("dedupe_key").unwrap_or(&Value::Null),
+                again.get("dedupe_key").unwrap_or(&Value::Null)
+            )
+        },
+    );
+
+    // The run goes on with the host's answer to the call sent again.
+    let log = Arc::clone(&scratch.log);
+    let answered = new.serve_until(Duration::from_mins(1), |_| {
+        tool_answers_given_to_the_model(&log)
+            .iter()
+            .any(|answer| answer.contains(HOST_ANSWER))
+    });
+    findings.expect(answered, || {
+        format!(
+            "the member's model was not given the host's answer to the call sent again: {:?}",
+            tool_answers_given_to_the_model(&scratch.log)
+        )
+    });
+    // A later turn of the member ends: the run that was resumed is over by
+    // then, and it sent the host the one call.
+    let ticket = new.send_tracked_turn("answer in one word".to_string());
+    let ended = new.turn_end(&ticket);
+    findings.expect(ended == json!("completed"), || {
+        format!("a turn after the resumed run ended {ended}, not completed")
+    });
+    findings.expect(new.tool_calls.len() == 1, || {
+        format!(
+            "the start after the kill sent the host {} calls of the tool, not one",
+            new.tool_calls.len()
+        )
+    });
+
+    new.shutdown_and_reap();
+    findings.assert_none(&new);
+}
+
+#[test]
+fn a_session_builder_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key() {
+    a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+        "builder-killed",
+        "builder-resumed",
+        Registration::SessionBuilder,
+    );
+}
+
+#[test]
+fn an_agent_customizer_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key() {
+    a_call_in_flight_at_a_kill_is_sent_again_under_the_same_dedupe_key(
+        "customizer-killed",
+        "customizer-resumed",
         Registration::AgentCustomizer,
     );
 }

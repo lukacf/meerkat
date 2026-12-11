@@ -461,7 +461,14 @@ is already in the agent's record.
   how it runs, `runtime_mode_override` (`autonomous_host` or `turn_driven`;
   left out, as its profile says): the members and values of a
   [roster row](/concepts/roster), with the same meaning. `get` and `list`
-  read both back, each only when it is not the default.
+  read both back, each only when it is not the default. An agent may also
+  name its display group, the section the Console lists it in:
+  `display_group` in Python, `displayGroup` in TypeScript, read back by
+  `get`. It writes the label `group`: a host whose access rules select
+  agents by that label reads a display group as an access attribute too.
+  Apart from that it is display only, and a `console_group` that the host's
+  declaration gives an agent wins in the Console
+  (see [Well-known labels](/guides/console#well-known-labels)).
 - **Update.** `set` names what changes; a member left out is unchanged.
   `instructions` and `context` are replaced whole. `labels` sets the keys it
   names, and `labels_remove` removes keys. A reserved label the agent
@@ -476,8 +483,13 @@ is already in the agent's record.
   with until it is next released; a broken agent whose labels have changed
   since it was last seated is seated again by its next update
   (see
-  [Changing labels](/guides/agents-create-agents#changing-labels)). A `profile`
-  change moves the agent
+  [Changing labels](/guides/agents-create-agents#changing-labels)). The
+  SDKs' `display_group` sets the agent's display group and
+  `clear_display_group` takes it off (`displayGroup` and
+  `clearDisplayGroup` in TypeScript): the label `group`, set and removed
+  as any label is. The raw label still takes an empty value; the Console
+  reads a `group` that is empty after trimming as no display group. A
+  `profile` change moves the agent
   to that profile's model and tools on the same conversation. The move
   seats the agent again, and so does a change of `runtime_mode_override`:
   an agent that created mobs with its own tools goes on listing and
@@ -683,3 +695,51 @@ shown; nothing reads it for a decision.
 - [Identity policy](/reference/identity-policy)
 - [Agent changes](/api/rpc#agent-changes): the host methods behind the calls
 - [Durable decisions](/reference/decisions)
+
+## Provision a team without starting a turn
+
+Suppose you want a reader and an editor. They should appear together in the Console, the editor should be able to message the reader, and editing the brief later should not start a conversation. Use the identity APIs of the **intended mob**, not two unscoped spawn calls.
+
+**Choose the scope.** For the launch mob, use `runtime.identities`. For a separate mob, first check that the host advertises `hosted_mobs` and that the intended mob supports addressing and identity changes. List with `await runtime.mobs.list()`. Only if a new mob is authorized and the ID is unused, call `await runtime.mobs.create(mob_toml)` with its reviewed TOML definition; this starts the mob but does not create its agents. Use `runtime.mob(mob_id).identities` for every subsequent read, plan and write. If the host does not serve that target, do not retry in the launch mob. Changing an existing mob definition is a separate operation: `meta/mobs/redefine` needs a stopped, eligible hosted mob and its observed `expected_revision`. It is not an online profile edit.
+
+**Preview the team.** This Python fragment uses the `researcher` and `writer` profiles from [example 006](https://github.com/lukacf/meerkat/tree/main/meta/examples/006-long-term-agents). It assumes an authorized runtime, an unused pair of names and a Console configured to group by `labels.team_category`. `team_category` is an application label allowed in this example; use a selector and writable key your host actually supports. A group is not a permission grant.
+
+```python
+from meerkat_meta import AgentSet, AgentSpec
+from meerkat_meta.identities import CreateAgents, UpdateAgent
+
+ids = runtime.identities  # or runtime.mob(mob_id).identities
+agents = [
+    AgentSpec("reader", "researcher", labels={"team_category": "Review"}),
+    AgentSpec("editor", "writer", labels={"team_category": "Review"},
+              instructions=["Edit."], peers=["reader"]),
+]
+create = CreateAgents(agents, request_id="review-create-v1")
+plan = await ids.plan("create", create)
+print(plan.outcome, plan.rendering)
+```
+
+Review the profile's model and tool set, peer wiring and group before applying. A plan is advisory; it creates no member and grants no authority. For this initial create, once authorized, call `await ids.create(agents, request_id=create.request_id)` and inspect its outcome. Only `done` confirms the write. A held operation needs the authorized decision; pending preparation needs the host. Do not repeat the create under new names or IDs. Neither agent has a `first_message`; no send or schedule is needed.
+
+**Update in place; repeat without writing.** This fragment changes only the editor's brief. Inspect any required decision before applying the previewed request.
+
+```python
+record = await ids.get("editor")
+wanted = ["Edit for clarity."]
+if list(record.instructions) != wanted:
+    change = UpdateAgent("editor", record.spec_digest, "review-edit-v2",
+                         AgentSet(instructions=wanted))
+    preview = await ids.plan("update", change)
+    print(preview.outcome, preview.rendering)
+    # Apply only the reviewed payload, with authority to make this change.
+    if preview.outcome == "allow":
+        result = await ids.update("editor", expected_spec_digest=change.expected_spec_digest,
+                                  request_id=change.request_id, set=change.set)
+        print(result.outcome)
+```
+
+The request ID identifies **this** operation; a later, different change needs a different ID. After `stale_spec`, read again and review the new difference. On a repeat of the provisioning task, first read both records: do not create an existing name, and do not send an update for matching fields. For a changed peer edge use `peers_add` or `peers_remove`; do not replace unrelated edges. Instructions are replaced as a whole.
+
+**Check the result after restart.** Reopen the same persistent state and repeat `ids.get` for both agents. Compare the profile, labels, peers, instruction text and digest; inspect `await ids.tools("editor")` for intended versus mounted tools. The 0.9.22 Python identity builder reads the tool choices but does not write `tool_overrides`; use a supported authorized Console or RPC surface for that change, or mark it pending. Do not infer a grant or an effective model change from the stored spec. Read [instruction status](/api/rpc#operator-instructions) for a member that has a session; an edit may wait for its next fresh run or conversation. Do not interrupt active work to make that happen.
+
+With Meta 0.9.22 on Linux, both shared and dedicated runs of this example kept the editor at revision 2 with the same digest after restart. Both members stayed dormant. The shared Console showed **Review** with Editor and Reader; **Mob** grouping showed two members under the dedicated mob and zero in its launch mob. The repeated comparison made no write. This did not exercise a live provider, a tool grant, migration of active work or a cross-agent transaction. In a running system, compare existing session IDs and work before and after; if a move requires disruption, leave it pending.

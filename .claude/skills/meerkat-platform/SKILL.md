@@ -7,6 +7,8 @@ description: "Build on the Meerkat agent platform (0.9 line). Covers every shipp
 
 Meerkat (`rkat`) is a library-first agent runtime exposed through multiple surfaces. One execution pipeline, realm-scoped state, runtime-backed semantics by default. This guide is task-oriented; deeper schemas live under `references/`.
 
+For team creation or roster updates, use the [team provisioning skill](https://github.com/lukacf/meerkat/blob/main/.claude/skills/meerkat-team-provisioning/SKILL.md): preview the changes, apply with the current spec digest, then check effective state and Console placement.
+
 ## Where to find details
 
 This guide is an overview. The reference documents below carry the detail; read the matching one before answering a detailed question. On a help surface (`rkat help`, JSON-RPC `help/ask`, REST `POST /help`, MCP `meerkat_help`), read a reference with the `skill_read_resource` tool, passing this skill's `source_uuid` and `skill_name` and the reference path as `path`; `skill_list_resources` lists them.
@@ -421,9 +423,12 @@ surface, not the old live-adapter/docs-refresh snapshot:
   remains independent; Azure, Copilot, and custom support are not implied),
   Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
   Gemini API tiers only; `gemini-4-hydrogen`, in the catalog from 0.9.15, is
-  Google's fast Gemini 4 model and is also on the free tier;
+  Google's fast Gemini 4 model and is also on the free tier, and from 0.9.23
+  takes `xhigh` through `reasoning_effort` on the Gemini API and on Vertex AI
+  (for Vertex AI: documented for the model on Google Cloud's model page; not
+  confirmed by a live request);
   `gemini-4-neon` has low/medium/high
-  thinking (provider default high; Meerkat does not yet send xhigh);
+  thinking (provider default high; Meerkat does not send xhigh for it);
   `gemini-3.8-flash` is the recommended Flash model,
   the free-tier choice, and the `rkat auth login google` / Copilot Gemini route
   default).
@@ -672,8 +677,10 @@ registry rewrites require close + reopen, with rewrites reported as
 `refresh_transcript_rewrite_requires_reopen`.
 
 The `--live-ws` listener (`rkat-rpc --live-ws <addr>`) enables WebSocket
-bootstrap. WebRTC is non-default: build `rkat-rpc` with the `live-webrtc`
-feature and pass `--live-webrtc`. The client requests `transport: "webrtc"`,
+bootstrap. WebRTC needs an `rkat-rpc` built with the non-default `live-webrtc`
+feature (the Linux and macOS release binaries are; the Windows one and a
+`cargo install` are not) and started with `--live-webrtc`. The client
+requests `transport: "webrtc"`,
 creates a local SDP offer, calls the returned `answer_method` with the channel
 id, single-use token, and `offer_sdp`, then applies `answer_sdp`. Live methods
 are absent only when no live transport is configured. Each session keeps a
@@ -1672,7 +1679,7 @@ names) and `read_only`, but no `allow`; the `[tools]` config section has no
   - `AgentBuildConfig.wait_for_mcp: bool` field for programmatic surface control
 - **Scoped tool grants** (0.9.9) - a build gates built-in tool families and tool names (`grant_gated_tools` on `SessionBuildOptions`, `AgentBuildConfig` or RPC `session/create`): they are mounted hidden and refused at dispatch (`policy_denied`, code `tool_grant_required`) until a live grant opens them for a bounded window (at most 24 hours by default): `MeerkatMachine::grant_tool`, RPC `tool_grants/grant|revoke|list|audit`, Python `grant_tool`, TypeScript `grantTool`. A host can instead ask for a grant a person approves (0.9.11): RPC `tool_grants/request`, Python `request_tool_grant`, TypeScript `requestToolGrant`; a gated build's agent asks through its `request_tool_grant` tool. A gate that covers `web_search` turns the provider's native tools off. Details: `references/mcp_tools_skills_tools.md`.
 - **Composition** — most-restrictive wins (allow-lists intersect, deny-lists union, deny beats allow).
-- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
+- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed at turn boundary: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only, and so does a change that an agent finds before one of its model requests has been answered (a session that is resumed meets its tools in its next request). Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
 
 Surface availability:
 

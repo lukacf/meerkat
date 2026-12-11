@@ -151,7 +151,7 @@ Use `rkat models` for every supported ID and its current limits.
     | `gemini-4-carbon` | 1M (shared by input, thinking, and output) | 64K | Google's strongest Gemini 4 reasoning model; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
     | `gemini-4-argon` | 1M (shared by input, thinking, and output) | 64K | Gemini default from 0.9.1 through 0.9.17; still selectable in 0.9.18; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
     | `gemini-4-neon` | 1M (shared by input, thinking, and output) | 64K | Meerkat catalog entry and Gemini default from 0.9.18; stable upstream; paid Gemini API tiers; Meerkat thinking levels `low`/`medium`/`high` (Google defaults to `high`; `xhigh` is not yet supported by Meerkat) |
-    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`) |
+    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`), and from 0.9.23 `xhigh` through [`reasoning_effort`](#reasoning-effort) |
     | `gemini-3.8-flash` | 1M | 64K | Recommended Flash model; also available on the free tier |
     | `gemini-3.7-flash` | 1M | 64K | Deprecated upstream; Google serves it with `gemini-3.8-flash` |
     | `gemini-3.6-flash` | 1M | 64K | Supported previous Flash generation |
@@ -457,7 +457,12 @@ exactly one source:
 
 - the model catalog, on routes that forward to the provider's own API and
   validation (the OpenAI, Anthropic and Gemini APIs and the cloud routes that
-  serve them); the levels a model's catalog row lists;
+  serve them); the levels a model's catalog row lists. One level of a row is
+  narrower than the row: `xhigh` on `gemini-4-hydrogen` is taken on the
+  Gemini API and on Vertex AI (the Gemini tab of
+  [Provider Parameters](#provider-parameters) says what Google documents
+  for each), and not on the Code Assist backend, whose `supported` is `low`,
+  `medium` and `high`;
 - the account's model list, on GitHub Copilot: the levels the account's list
   states for the model. Meerkat reads the list it already fetched for the
   account and ships no table of its own, so the same model can accept
@@ -657,14 +662,16 @@ none.
 A GitHub Copilot device sign-in can come to need renewing (the auth guide's
 [Log in](/guides/auth#log-in) section says when). From then on a person has
 to sign in again, and Meerkat says so in typed data instead of text. A caller
-gets one of two typed answers, and both mean "sign in again". Which one
-depends on whether the request is judged on a client the session already
-has, or has to build a client first.
+gets one of three typed answers, and all three mean "sign in again". Which
+one depends on where the request meets the sign-in: where a level is judged
+on a client the session already has, where a client has to be built first,
+or at the provider request of a turn.
 
 | The request | The answer |
 |---|---|
 | A live session's level is judged (at the start of a run and before each provider request in it) while the account holds no model list and its device sign-in requires a new sign-in. A plain turn of a live session that holds a level is this case. | The level refusal, with its cause: `reason: "supported_levels_unavailable"`, `cause: "new_sign_in_required"`, `retryable: false`. Its text ends "Sign in again before making a new request." |
 | The request has to build a client on that account first: creating a session, a turn that sets or changes the level (or changes the model, the provider or the auth binding), and any turn of a stored session that is not live. | The provider-auth failure, with no level refusal: `cause: "provider_auth"`, `kind: "user_reauth_required"`, the `provider`, and `realm_id` and `binding_id` when the session names a binding. The build fails before a level is judged. A turn that failed for it after its input was stored is answered with the same typed data over JSON-RPC only, to the request that waits on the turn; the turn's stored error, a later read of its receipt, the CLI's failed-turn document and the MCP server's answer of a failed live turn hold the failure's sentence, not the typed data. |
+| A turn of a live session reaches its provider request on that account: the session holds no level, or its level was not refused. | A failed turn whose typed reason names the binding: `kind: "llm_failure"`, `retryable: false`, and `reason` with `reason_type: "auth_reauth_required"`, `binding_key` (the session's binding, as `<realm>/<binding>`) and `message` (the sentence the provider-auth failure has for that binding). |
 | Any other state of the account: its list is only not loaded yet, the account was logged out, or the route uses an operator token (`github_copilot_token`) and not the device sign-in. | No `cause`. A level refused because the list is not loaded keeps the released answer, `retryable: true`. |
 
 The level refusal with its cause:
@@ -699,11 +706,53 @@ The provider-auth failure (read `cause` and `kind`):
 }
 ```
 
+The failed turn's error (read `reason.reason_type`; JSON-RPC and the MCP
+server carry it as `data.error`, REST and the CLI's failure document as
+`details.error`):
+
+```json
+{
+  "kind": "llm_failure",
+  "terminal": true,
+  "outcome": "failed",
+  "detail": "Terminal failure: Failed (LlmFailure): ...",
+  "provider": "openai",
+  "retryable": false,
+  "reason": {
+    "reason_type": "auth_reauth_required",
+    "binding_key": "global/copilot_openai",
+    "message": "provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai"
+  }
+}
+```
+
 The cause is read from the account's sign-in state as it stands when the
 level is judged. Reading it sends nothing and changes nothing. A turn of a
 live session whose level is not refused, and that reaches its provider
 request on such an account, fails at that request on authentication: a
-failed turn that is not retryable, with no level refusal.
+failed turn that is not retryable, with no level refusal. Its reason is
+`auth_reauth_required` when Meerkat's own record of the sign-in says that a
+new one is required: the record is read once the request has failed on
+authentication, which sends nothing and changes nothing. The reason names
+the session's binding and holds none of the provider's words; those stay in
+`detail`. It is not specific to Copilot: a turn on any sign-in kept in the
+managed store answers it. A credential the provider refuses while that
+record still holds it as usable (a rejected API key, for one) keeps the
+reason `llm_auth_error`, and so does a session whose host keeps no such
+record. A session that runs on a [model fallback](#model-fallback) target
+answers the reason for the target's binding. That holds also for a turn
+that starts on such a target after the target's sign-in was refused: the
+turn sends nothing and answers as a request refused for that cause does, a
+failed turn that is not retryable, with `auth_reauth_required` and the
+target's binding. A target whose credential is due for a refresh, or is
+being refreshed, is admitted, and its turn meets the refresh at the
+request, as a session on its own binding does. A turn is held with the
+reason `model_fallback_resume_held` (`reason: "auth_unavailable"`, with the
+target's `provider` and `model`) only while the host holds no credential
+for the target (a sign-out released it, or none was ever taken). That hold
+ends once a credential is there, or when the session's model is set
+explicitly. The run's failed event is unchanged: it names the failure's
+cause kind, not this reason.
 
 **What to do.** Have a person sign in again. For the device sign-in that is
 `rkat auth login copilot`. Then send the request again. Do not repeat it
@@ -922,15 +971,50 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
 
     Google also documents a fourth level, `xhigh`, for `gemini-4-hydrogen`
     and [Gemini 4 Neon](https://aistudio.google.com/docs/whats-new-gemini-4-neon).
-    Meerkat does not send it: a `reasoning_effort` of `xhigh` on
-    either model is [refused](#reasoning-effort) as `unsupported_level` with
+
+    On `gemini-4-hydrogen`, from 0.9.23, choose it with
+    [`reasoning_effort`](#reasoning-effort): a level of `xhigh` is sent as
+    `thinkingLevel: "xhigh"` on the Gemini API, for which Google's thinking
+    guide lists it, and on Vertex AI (documented for the model on Google
+    Cloud's model page, while the API reference's list of the field's
+    values does not name it; not confirmed by a live request). If Google
+    Cloud does not take the value, it answers the request with an HTTP 400,
+    which ends the turn as a provider error that is not retried:
+    `llm_failure` (`-32010` on JSON-RPC) with the reason
+    `llm_provider_error`, `provider_error_kind` `invalid_request` and
+    Google's message; choosing `high` avoids it. On the Code Assist
+    backend, for which Google publishes no thinking levels, `xhigh` is
+    [refused](#reasoning-effort) as `unsupported_level` with `supported`
+    `low`, `medium` and `high`. On GitHub Copilot it is never sent: the
+    refusal's reason and list come from the account's entry for the model,
+    as for every level on that route (`unsupported_level` with the levels
+    the entry states among `low`, `medium` and `high`;
+    `supported_levels_unknown` or `supported_levels_unavailable` when the
+    entry states none or the account's list is not loaded). A turn
+    reasoning preference of `xhigh` is applied on the same two routes and
+    recorded as not applied elsewhere. A turn that prefers `xhigh` and
+    falls back to `gemini-4-hydrogen` is judged on the target's own route
+    from the retry itself on: on those two routes the retry carries
+    `xhigh`, and the requests that follow on the target, in the same turn
+    and in later ones, are judged the same way. The Gemini
+    `provider_tag` is not the way to choose the level: its `thinking_level`
+    keeps the values `minimal`, `low`, `medium` and `high`, so a request
+    whose tag names `xhigh` is rejected when it is read, and the model's
+    parameter schema lists no `xhigh` for the tag. Releases before 0.9.23
+    refuse the level on this model, so a session or a mob profile that
+    holds it is refused there when it is built or resumed (on Google's own
+    routes as `unsupported_level`); change or clear the level before a
+    rollback.
+
+    On `gemini-4-neon` Meerkat does not send it: a `reasoning_effort` of
+    `xhigh` is [refused](#reasoning-effort) as `unsupported_level` with
     `supported` `low`, `medium` and `high`, wherever a level is checked
     (when the session is created or resumed, on a turn that changes the
     level or the model, and before a provider request), and the Gemini
-    `provider_tag` has no such value, so a request whose tag names it is
-    rejected when it is read. An unsupported turn reasoning preference is
-    instead recorded as not applied, preserving the request's existing level
-    or the provider default; it does not change this strict parameter contract.
+    `provider_tag` has no such value. An unsupported turn reasoning
+    preference is instead recorded as not applied, preserving the request's
+    existing level or the provider default; it does not change this strict
+    parameter contract.
   </Tab>
 </Tabs>
 
@@ -1116,6 +1200,107 @@ for precedence and deferred migration boundaries.
 Ordinary same-model retry is separate. Genuinely unknown provider failures now
 consume the existing bounded retry budget, while explicit terminal classes
 remain non-retryable.
+
+### What a fallback reports
+
+Each step of a fallback is a typed event of the session (wire shapes in the
+[RPC event reference](/api/rpc#notifications)):
+
+| Event | What it says |
+|-------|--------------|
+| `model_fallback_skipped` | A target of the chain was passed over. `target.identity` names its provider and model, `target.reason` says why (see the reasons below), and `target.context` holds the context estimate when the reason is `context_fit`. |
+| `model_fallback_staged` | A target passed selection. `previous` and `target` name the two models. Nothing has changed yet. |
+| `model_fallback_committed` | The session now runs on `target`. Only this event confirms a switch. |
+| `model_fallback_target_failed` | A model call failed on the fallback target the session runs on. It carries `previous`, `target` and the failure as a typed `error`. |
+
+The first three carry `retry`, the retry the step belongs to
+(`retry.plan.attempt` is the number of the failed attempt).
+
+No model fallback event is emitted for a turn that is refused or held at
+its start on a fallback target (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)):
+`model_fallback_target_failed` reports a failed model call, and none was
+made.
+
+The events are the carrier. A caller that reads the session's event stream is
+told which targets were skipped and why; a caller that reads only the turn's
+result is not. A failed turn's error names the failure that ended the retries
+and no skipped target, and a successful turn's result names no fallback.
+
+**Where the events show.** `rkat run -v` and `rkat run --stream` print one
+line for each of the four events (from 0.9.23). `--stream` prints:
+
+```text
+↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)
+↪ Model fallback staged: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback committed: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback target failed: openai:gpt-5.4: <the failure's message>
+```
+
+`-v` prints the same four lines, each behind two spaces.
+
+The Python and TypeScript SDKs give typed access to the four events (see the
+[Python](/sdks/python/reference#event-compatibility-note) and
+[TypeScript](/sdks/typescript/reference#agentevent-union) references), and so
+do the Meta SDKs. The Console's frame for such an event names the models and
+the skip reason.
+
+**Skip reasons.** `target.reason` is one of eleven values:
+
+| Reason | The target was skipped because |
+|--------|--------------------------------|
+| `provider_boundary` | it is another provider's model and `cross_provider` is off |
+| `auth_unavailable` | no credential can be used for it at that moment |
+| `context_fit` | the request does not fit its context window with `min_context_headroom` to spare, or is over its input limit (`target.context` holds the estimate) |
+| `context_unknown` | the request's size on it could not be estimated |
+| `output_budget` | the request reserves more output than its output limit, or that limit is not known |
+| `tool_parity` | it cannot take a tool the request offers or the native search the request uses (while `require_tool_parity` is on), or it cannot carry the request's structured-output schema |
+| `modality_parity` | the request holds images or video it does not accept |
+| `request_unsupported` | it cannot carry the request as the caller made it: it does not keep a sampling setting or a provider parameter of the request, it cannot place the request's operator instructions, or its own parameters do not resolve |
+| `tool_choice_unsupported` | it cannot honour the request's forced tool choice |
+| `reasoning_effort_unsupported` | its route does not accept the session's `reasoning_effort` level |
+| `admission_unavailable` | the check could not be completed: its profile or its credential authority could not be read, its client gave no size for the request, or the store refused the switch after it was staged |
+
+`auth_unavailable` stands for every credential condition and does not say
+which: no credential is configured or can be resolved for the target, a
+sign-in is missing or has to be made again, a refresh is pending, or the
+credential may not be used at that moment. A required sign-in itself is typed
+where a turn fails or is held for it (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)).
+
+**When a skip is reported.** A skip is reported when a failure consults the
+chain, never earlier. A target that the session's build already found
+unusable (another provider's model while `cross_provider` is off, or a target
+without a usable credential) is not reported when the session is built: it is
+reported as `model_fallback_skipped`, with its reason, at the first failure
+that consults the chain, and again at each later one.
+
+**Which failures consult the chain.** Only a failed model call that is
+retried can reach the chain: its failed attempt is the
+`trigger_after_attempts`-th of the call or a later one, the failed call has
+shown no text or reasoning, and its class is in `triggers`:
+
+| Trigger | The failed call | Default |
+|---------|-----------------|---------|
+| `capacity` | a rate limit, or a retryable provider error of kind `server_overloaded` | on |
+| `provider_unavailable` | a retryable provider error of kind `server_error` | on |
+| `transport` | a retryable provider error of kind `connection_reset` | off |
+| `empty_output` | a retryable provider error of kind `incomplete_response` | off |
+
+These never fall back, whatever `triggers` holds:
+
+- An authentication failure and an invalid model. They are not retried, so
+  the chain is never consulted and the turn fails with the failure.
+- A network timeout, the call timeout and a stalled stream. They are retried
+  on the same model.
+- A request that does not fit the model's context.
+- A provider error of any other kind: `invalid_request`,
+  `request_too_large`, `quota_exhausted`, `content_filtered`, `policy_stop`,
+  `stream_parse_error`, `unknown`, and a request the authorization owner
+  refused or could not judge. Where such a failure is retried, it is retried
+  on the same model.
+- A failure of a call that has already shown text or reasoning.
+- A failure that is not a model call's: a tool, a hook or the store.
 
 ## Image Generation
 

@@ -175,16 +175,16 @@ class Inventory(unittest.TestCase):
                     'admission': 'original_reference' if side == 'reference' else 'fallback',
                     'admitted_transitions': {}, 'domain_recipes': {}}))
 
-    def test_exact_nineteen_named_pairs(self):
-        self.assertEqual(len(driver.load_inventory(self.root)), 19)
-        self.assertEqual(sum(v[0] == 'pass' for v in driver.EXPECTED_CASES.values()), 12)
+    def test_exact_twenty_seven_named_pairs(self):
+        self.assertEqual(len(driver.load_inventory(self.root)), 27)
+        self.assertEqual(sum(v[0] == 'pass' for v in driver.EXPECTED_CASES.values()), 16)
         self.assertEqual(sum(v[0] == 'deadlock' for v in driver.EXPECTED_CASES.values()), 1)
-        self.assertEqual(sum(v[0] == 'error' for v in driver.EXPECTED_CASES.values()), 4)
+        self.assertEqual(sum(v[0] == 'error' for v in driver.EXPECTED_CASES.values()), 8)
         self.assertEqual(sum(v[0] == 'invariant' for v in driver.EXPECTED_CASES.values()), 2)
 
     def test_missing_case_is_not_silently_omitted(self):
         (self.root / 'quantified_outer_domain/control.tsv').unlink()
-        with self.assertRaisesRegex(AssertionError, 'nineteen'):
+        with self.assertRaisesRegex(AssertionError, 'twenty-seven'):
             driver.load_inventory(self.root)
 
     def test_changed_negative_expectation_is_rejected(self):
@@ -506,12 +506,12 @@ class PermutationInventory(unittest.TestCase):
         path = self.root / 'permutation_graph/candidate/decision.json'
         data = json.loads(path.read_text()); update(data); path.write_text(json.dumps(data))
 
-    def test_exact_nine_and_default_nineteen_remains_separate(self):
+    def test_exact_nine_and_default_twenty_seven_remains_separate(self):
         rows = driver.load_inventory(self.root, 'guard-permutation')
         self.assertEqual(len(rows), 9)
         self.assertEqual([sum(row['expected_kind'] == kind for row in rows)
                           for kind in ('pass', 'error', 'multi-error', 'invariant')], [4, 2, 1, 2])
-        with self.assertRaisesRegex(AssertionError, 'nineteen'):
+        with self.assertRaisesRegex(AssertionError, 'twenty-seven'):
             driver.load_inventory(self.root)
 
     def test_missing_case_and_changed_multi_contract_are_refused(self):
@@ -659,6 +659,135 @@ class GeneratedGuardDiagnosticLocations(unittest.TestCase):
         target = permutation_row('permutation_multi_tuple_error')
         earlier = RECORDED_MULTI_CANDIDATE.replace('tuple_b_missing', 'other_missing')
         self.assertFalse(classify(target, 75, earlier + RECORDED_MULTI_CANDIDATE, '')['ok'])
+
+
+
+
+class ScalarMapControls(unittest.TestCase):
+    @staticmethod
+    def encoded(present, key, value):
+        return scalar_graph([r'/\ seen_y_present = ' + ('TRUE' if present else 'FALSE'),
+                             r'/\ seen_y_key = ' + ('TRUE' if key else 'FALSE'),
+                             r'/\ seen_y_value = ' + str(value)])
+
+    def test_complete_finite_map_encoding_is_injective(self):
+        # Empty and all six Boolean->0..2 singletons have distinct full states.
+        payloads = [(False, False, 0)] + [(True, k, v) for k in (False, True) for v in range(3)]
+        graphs = [normalize(self.encoded(*payload)) for payload in payloads]
+        self.assertEqual(len({json.dumps(graph, sort_keys=True) for graph in graphs}), 7)
+        for i, left in enumerate(graphs):
+            for j, right in enumerate(graphs):
+                self.assertEqual(left == right, i == j)
+
+    def test_only_named_erasure_control_requires_a_graph_difference(self):
+        negative = {'name': 'scalar_map_erased_payload', 'expected_kind': 'pass', 'compare_graphs': 'different'}
+        def proof(payloads):
+            return {'states': [{'state_bindings': dict(zip(
+                ('model_step_count', 'seen_y_present', 'seen_y_key', 'seen_y_value'), ('1', *payload)))}
+                for payload in payloads]}
+        empty = [('FALSE', 'FALSE', '0')]
+        left = proof(empty + [('TRUE', key, value) for key in ('FALSE', 'TRUE') for value in ('0', '1', '2')])
+        right = proof(empty)
+        driver.require_graph_relation(negative, left, right)
+        for a, b in ((left, left), (right, right)):
+            with self.assertRaises(AssertionError): driver.require_graph_relation(negative, a, b)
+        for bad in (negative | {'name': 'numeric_graph'}, negative | {'expected_kind': 'error'}):
+            with self.assertRaises(AssertionError): driver.require_graph_relation(bad, left, right)
+        positive = {'name': 'scalar_map_graph', 'expected_kind': 'pass', 'compare_graphs': 'yes'}
+        with self.assertRaises(AssertionError): driver.require_graph_relation(positive, left, right)
+
+    def test_exact_map_guard_and_partial_domain_diagnostics(self):
+        for name, field in [('scalar_map_first_guard_error', 'map_first_missing'),
+                            ('partial_map_key_suffix', 'map_key_missing'),
+                            ('partial_map_value_suffix', 'map_value_missing'),
+                            ('lazy_partial_map_value_suffix', 'lazy_map_missing')]:
+            kind, expected, graphs = driver.EXPECTED_CASES[name]
+            case = {'name': name, 'expected_kind': kind, 'expected_text': expected, 'compare_graphs': graphs}
+            text = permutation_error(field) if name == 'scalar_map_first_guard_error' else wrapped_error(field)
+            self.assertTrue(classify(case, 75, text, '')['ok'])
+            self.assertFalse(classify(case, 0, text, '')['ok'])
+            self.assertFalse(classify(case, 75, text.replace(field, 'wrong_first'), '')['ok'])
+            self.assertFalse(classify(case, 75, text.replace('module model', 'module unrelated'), '')['ok'])
+            self.assertFalse(classify(case, 75, wrapped_error('wrong_first') + text, '')['ok'])
+            expected_in_companion = name == 'scalar_map_first_guard_error'
+            self.assertEqual(classify(case, 75, text.replace('module model', 'module exclusivity'), '')['ok'], expected_in_companion)
+
+    def test_empty_component_maps_require_actual_successor(self):
+        for name in ('empty_map_keys_graph', 'empty_map_values_graph'):
+            row = {'name': name, 'expected_kind': 'pass', 'compare_graphs': 'yes'}
+            fields = [r'/\ seen_y_present = FALSE', r'/\ seen_y_key = FALSE', r'/\ seen_y_value = 0']
+            initial = normalize(scalar_graph([r'/\ model_step_count = 0', *fields]))
+            with self.assertRaises(AssertionError): driver.require_graph_relation(row, initial, initial)
+            successor = normalize(scalar_graph([r'/\ model_step_count = 1', *fields]))
+            driver.require_graph_relation(row, successor, successor)
+
+
+
+class DeadBindingControls(unittest.TestCase):
+    def test_exact_inventory_and_typed_outcomes(self):
+        cases = driver.DEAD_BINDING_CASES
+        self.assertEqual(len(cases), 10)
+        self.assertEqual(set(cases), set(driver.DEAD_BINDING_PROOFS))
+        self.assertEqual(sum(v[0] == 'pass' for v in cases.values()), 7)
+        self.assertEqual(sum(v[0] == 'error' for v in cases.values()), 2)
+        self.assertEqual(sum(v[0] == 'invariant' for v in cases.values()), 1)
+        self.assertFalse(set(cases) & (set(driver.EXPECTED_CASES) | set(driver.PERMUTATION_CASES)))
+
+    def test_domain_and_action_first_causes_have_distinct_exact_records(self):
+        for name, constructor in [('dead_partial_domain_error', wrapped_error),
+                                  ('dead_independent_action_error', permutation_error)]:
+            kind, field, graphs = driver.DEAD_BINDING_CASES[name]
+            case = {'name': name, 'expected_kind': kind, 'expected_text': field, 'compare_graphs': graphs}
+            text = constructor(field)
+            self.assertTrue(classify(case, 75, text, '')['ok'])
+            for bad in (text.replace('module model', 'module exclusivity'),
+                        text.replace(field, 'wrong_first'),
+                        text.replace('java.lang.RuntimeException', 'java.lang.IllegalArgumentException'),
+                        text.replace(INIT, ''), constructor('wrong_first') + text):
+                self.assertFalse(classify(case, 75, bad, '')['ok'])
+            for code in (0, 1, 11, 12, -9):
+                self.assertFalse(classify(case, code, text, '')['ok'])
+            for marker in ('OutOfMemoryError', 'Semantic errors:'):
+                self.assertFalse(classify(case, 75, text, marker)['ok'])
+            wrong_record = text.replace('[ok |-> 0]', NONE_RECORD) if name == 'dead_partial_domain_error' else text.replace(NONE_RECORD, '[ok |-> 0]')
+            self.assertFalse(classify(case, 75, wrong_record, '')['ok'])
+
+    def test_erasure_requires_the_full_live_payload_discriminator(self):
+        def toy(values):
+            return {'states': [{'state_bindings': {'model_step_count': '1', 'seen_x': x}} for x in values]}
+        negative = {'name': 'dead_payload_erasure', 'expected_kind': 'pass', 'compare_graphs': 'different'}
+        full, erased = toy(['0', '1', '2']), toy(['0'])
+        driver.require_graph_relation(negative, full, erased)
+        for left, right in [(full, full), (toy(['0', '1']), erased), (full, toy(['1']))]:
+            with self.assertRaises(AssertionError): driver.require_graph_relation(negative, left, right)
+        with self.assertRaises(AssertionError):
+            driver.require_graph_relation({**negative, 'name': 'dead_all_graph'}, full, erased)
+
+    def test_missing_dead_binding_suite_cannot_silently_run_subset(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(AssertionError, 'ten named'):
+                driver.load_inventory(Path(root), 'dead-binding')
+
+    def test_dead_binding_metadata_preserves_original_domain_and_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            for filename, text in [('model.tla', 'model'), ('exclusivity.tla', 'optimized'),
+                                   ('incoming-exclusivity.tla', 'original'), ('ci.cfg', 'INIT Init\nNEXT Next\n')]:
+                (path / filename).write_text(text)
+            decision = {'side': 'candidate', 'schema': 'GuardPrefixProbeMachine', 'reason': 'fixture',
+                        'admission': 'optimized', 'admitted_transitions': {'PickZero': ['0..2', '0..2']},
+                        'domain_recipes': {}, 'binding_orders': {'PickZero': ['x', 'y']},
+                        'dead_bindings': {'PickZero': ['y']},
+                        'evaluation_scope': 'complete labelled states, initial states and distinct successor relation; Checked definitions separately unchanged; no tuple multiplicity or runtime effect equivalence claim'}
+            def check(value):
+                (path / 'decision.json').write_text(json.dumps(value))
+                return driver.inspect_side(path, 'candidate', 'dead_mixed_graph')
+            check(decision)
+            for changed in ({'dead_bindings': {'PickZero': ['x', 'y']}},
+                            {'admission': 'fallback'}, {'binding_orders': {'PickZero': ['x']}},
+                            {'evaluation_scope': 'every tuple unchanged'},
+                            {'admitted_transitions': {'PickZero': ['0..2']}}):
+                with self.assertRaises(AssertionError): check({**decision, **changed})
 
 
 if __name__ == '__main__':

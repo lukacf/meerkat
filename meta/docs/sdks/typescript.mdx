@@ -526,6 +526,35 @@ returns no set and `gatingAnswer()` rejects with `RpcError` (`-32602`: the
 `pending_id` was not found). Such a notice is genuine and is not a readable
 question: do not treat it as one.
 
+## Spawning a member from a profile
+
+`MobHandle.spawnProfileMember(profile, meerkatId, options?)` spawns a member
+from a profile of the mob's definition: the member form of
+[`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). No roster row declares
+such a member. It answers a `ProfileMemberSpawnResult`: `accepted`, and
+`meerkatId`, the member the gateway seated.
+
+```typescript
+const spawned = await handle.spawnProfileMember("worker", "worker-7", {
+  initialMessage: "Index the changed files and report.",
+  kickoffNotices: "off",
+});
+const status = await handle.memberStatus(spawned.meerkatId);
+const phase = status.kickoff?.phase;
+```
+
+`kickoffNotices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`memberStatus(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two throws a `TypeError` before anything is
+sent. The option is per spawn and exists on this method only: a long-term
+agent's kickoff notices are sent as before, and so are those of a member
+`ensureMember()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
+
 ## Member restore
 
 Every roster identity is a member of the gateway's mob from ready, and is
@@ -763,6 +792,43 @@ The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
+## Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member are typed members
+of the SDK's event union: `ModelFallbackSkippedEvent`,
+`ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+`ModelFallbackTargetFailedEvent` (`ModelFallbackEvent` is any of the four).
+The SDK delivers the same object as before, an unknown event with the wire
+payload in `data`, so code that reads `data` itself keeps working unchanged;
+the types and the guards `isModelFallbackSkipped`, `isModelFallbackStaged`,
+`isModelFallbackCommitted`, `isModelFallbackTargetFailed` and
+`isModelFallbackEvent` describe it. A guard answers `false` for a payload it
+cannot type, and that event is still delivered.
+
+```typescript
+import { isModelFallbackCommitted, isModelFallbackSkipped } from "@rkat/meta-sdk";
+
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (isModelFallbackSkipped(event)) {
+    const { identity, reason } = event.data.target;
+    console.log(`skipped ${identity.provider}:${identity.model}: ${reason}`);
+  }
+  if (isModelFallbackCommitted(event)) {
+    console.log(`now on ${event.data.target.model} (was ${event.data.previous.model})`);
+  }
+}
+```
+
+`data` holds the wire's fields: `retry` (`retry.plan.attempt` is the number
+of the failed attempt), `previous` and `target` (`provider`, `model`), and
+on a skipped event `target.identity`, `target.reason` and `target.context`.
+`target.reason` is one of `MODEL_FALLBACK_SKIP_REASONS` (typed
+`ModelFallbackSkipReason`), or the wire string of a reason this SDK version
+does not list. A target-failed event carries `previous`, `target` and the
+failure as `error` (`class`, `message`), and no `retry`. What the events and
+the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
 ## Scope-bound dispatch
 
 Capture the identity's scope from `status()`, persist it, and dispatch
@@ -872,8 +938,8 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 
 | Call | Sends | Resolves |
 | --- | --- | --- |
-| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`) | outcome |
-| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`) | outcome |
+| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`) | outcome |
+| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`) | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, { expectedSpecDigest, requestId })` | the agent and the spec digest you read | outcome |
 | `settlePreparation(name, { requestId })` | the agent your host has prepared | outcome |
 | `withdraw({ requestId } \| { operationId })` | exactly one of the two | `IdentityWithdrawn` |
@@ -946,6 +1012,30 @@ would answer.
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `null` when it is the default.
 
+`AgentSpec.displayGroup` names the agent's display group, the section the
+Console lists it in, and `AgentRecord.displayGroup` reads it back (absent
+where the agent has none). On an update, `AgentSet.displayGroup` sets it
+and `clearDisplayGroup: true` takes it off. `displayGroup` writes the label
+`group`: a host whose access rules select agents by that label reads a
+display group as an access attribute too. Apart from that it is display
+only. It is a label change: the change class `descriptive` of your policy,
+unless the policy reserves `group`. A policy that only reserves the key
+refuses the write `reserved_key`; one that names `group` an authority field
+takes the write as an `authority` change, which sets a value the policy
+lists and only under a human decision. A `console_group` that the host's
+declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and throws a `TypeError`, before anything
+is sent, for a value that is not a text, that is empty then, or that holds
+a control character. It throws the same for the member beside a
+`labels.group` that names another group (the same group twice is fine), for
+a set together with a clear, and for a set or a clear that `labels` or
+`labelsRemove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.displayGroup` does.
+
 A create of an agent of a profile whose preparation the policy names
 `required` resolves `pending_preparation`: prepare what the agent needs,
 then `settlePreparation(name, { requestId })` seats it. An agent that
@@ -999,6 +1089,54 @@ cross-mob delivery between gateways) or in tests that need a provider key.
 The methods for agents created at run time (meta/identity) need a 0.9.15
 gateway: upgrade the gateway before the SDKs that call them.
 
+## The roster as the Console lists it
+
+`rt.listIdentities()` reads every member of the roster in one call, as the
+Console lists it
+([`meta/console/list_identities`](/api/rpc#meta%2Fconsole%2Flist_identities)).
+Each `ConsoleIdentityRecord` names the member's current session, so the
+listing is the identity to session map:
+
+```typescript
+const roster = await rt.listIdentities();
+const sessionOf = new Map(roster.map((member) => [member.identity, member.sessionId]));
+```
+
+| Member | Meaning |
+|---|---|
+| `identity`, `displayName` | The member's name and its display name |
+| `sessionId` | Its current session; `null` when it has none |
+| `memberId` | Core's mob member id of its last binding, as on `IdentityStatus.memberId`; `null` when unknown |
+| `runtimeKey`, `runtimeMemberId` | The key of the runtime that holds the member, and the member's runtime id there (the `agentRuntimeId` of its status) |
+| `visibility`, `addressable` | `addressable`, `hidden`, `retired_readable` or `unreachable`, and whether the member can be addressed |
+| `health` | Its health as the gateway words it (`ready`, for one) |
+| `topologyPeers` | The members it is wired to |
+| `labels` | Its labels as the Console shows them |
+
+`labels` are display data. Under `role` the Console lists the member's role
+in its mob (the name of its profile), whatever label named `role` the member
+carries; an agent with no live member is listed with its profile there,
+unless its declared labels name a role. No label is instruction authority.
+
+The gateway serves the listing on its Console HTTP route alone, and the call
+carries no token. So only a Console the host opened
+(`consoleAuthRequired(false)`) answers it. A Console that requires a
+signed-in caller, which is the default, refuses it, and the call rejects
+with the gateway's error: an `RpcError` with the code `-32600` and the data
+`kind` `unauthenticated`. Before the gateway is started the call rejects
+with `NotConnectedError`. An answer that is no JSON-RPC answer is a
+`TransportError`, as is a route that cannot be reached. The Python SDK's
+`list_identities()` reports the Console's refusal another way: it raises
+`TransportError`, whose text names the status 401 and holds the gateway's
+answer.
+
+The listing is a read model, and for a moment after a change it can lag. An
+answer can predate an agent created a moment before, or hold only that
+agent's member record: its name in place of its display name and of its
+runtime id, and no `memberId`. A caller that lists right after a create
+reads again until the record names its `memberId`. Call the listing once
+around a start or a reconcile, not inside build or tool callbacks.
+
 ## Realm MCP administration
 
 The stdio gateway lets its host administer the installation realm's own MCP
@@ -1042,12 +1180,18 @@ The gateway fills in `SessionBuildOptions` before it calls you:
 
 | Field | Filled in with |
 |-------|----------------|
-| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
-| `labels` | The member's peer labels merged with the request labels |
+| `profileName` | The member's role, from the typed member binding a mob gives its member's build; `null` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `appContext` | The host context attached to the spawn, if any |
-| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `sessionId` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `null` where the build carries no session |
 | `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
 | `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+`profileName`, `sessionId`, `resumeSessionId` and those five labels are the
+gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 From what you return the gateway applies `additionalInstructions` (mint
 builds only; on a resume they are ignored, with a warning in the gateway's
@@ -1193,7 +1337,8 @@ agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
 configuration the gateway was given) ends a call sooner when it is shorter.
 It never extends the limit. So every call names what it has left, and a tool
 handler's optional third argument is the call (`HostToolCall`: `tool`,
-`timeLimitMs`, `signal`):
+`timeLimitMs`, `signal`, and `dedupeKey`, which
+[A tool call that is sent again](#a-tool-call-that-is-sent-again) describes):
 
 ```typescript
 import { HostToolCallCutError } from "@rkat/meta-sdk";
@@ -1248,6 +1393,67 @@ The reasons are the values of `HOST_TOOL_CALL_CUT_REASONS`; a reason a newer
 gateway sends is kept as it came. A cut is pre-commit, like every
 cancellation: observe the signal before committing an effect. Work that must
 outlast the limit is a [detached tool](#durable-detached-tools).
+
+## A tool call that is sent again
+
+Delivery of a tool call is at least once. When a run is interrupted in the
+middle of a tool round, for one because the gateway crashed or was killed,
+the run is resumed and the round's calls are sent to the host again: each as
+a new `callback/call_tool` request, for which the handler runs again (see
+[Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
+in Meerkat's durable runs guide). The handler of the first request may have
+finished its effect, may still be at work, or may never have started.
+
+So that a tool can tell, every call an agent's run makes in a tool round
+carries a dedupe key, and a call that is sent again carries the same key as
+the first time. A handler reads it on the call, its third argument, as
+`call.dedupeKey`, a `ToolCallDedupeKey`:
+
+| Member | On the wire | Meaning |
+|--------|-------------|---------|
+| `runId` | `run_id` | The run the call belongs to |
+| `round` | `round` | The zero-based index of the tool round within the run |
+| `callId` | `call_id` | The call's id, as the model gave it |
+| `callDigest` | `call_digest` | Lowercase hex SHA-256 of the tool's name and the call's arguments in canonical JSON |
+
+A tool whose effect must not happen twice deduplicates on all four members:
+it records the key and the call's result with the effect, and answers a call
+whose key it has recorded with that result. Record the result, not only the
+key: the model is given whatever the repeated call answers, so a repeat that
+only reports what it finds now can mislead it. A tool that sent an approved
+message, for one, would find the approval used up, answer that it is waiting
+for approval, and so have the person asked a second time:
+
+```typescript
+draft.registerTool("charge", async (args, _requester, call) => {
+  const key = call?.dedupeKey;
+  if (key !== undefined) {
+    const receipt = await receipts.find(key);
+    if (receipt !== undefined) return receipt; // this call, sent again
+  }
+  // Charge and record the receipt under the key in one transaction, or
+  // pass the key on as the payment provider's idempotency key.
+  return chargeAndRecord(args, key);
+});
+```
+
+Nothing else in a request says whether it is the first sending of its call
+or a later one. The `id` of the `callback/call_tool` request does not: it is
+the gateway's own counter, starts again with each gateway process and may
+repeat. The dedupe key is what identifies a resend: it is the same in both
+sendings, and the host's own record tells them apart. The key does not
+withhold the second request: Meerkat still delivers at least once, and a
+tool whose effect must not happen twice deduplicates on the key.
+
+A call without a key has no `dedupeKey` member: a call made outside a run's
+tool round, and every call of a gateway that sends none (the gateway sends
+the key from Meta 0.9.23 on). A key that is not complete is left out too:
+the key never fails a call. A host that never reads the key is unaffected,
+and a handler that takes fewer arguments is called as before.
+`parseToolCallDedupeKey` reads the wire object for a host that takes
+requests off the wire itself. A [detached tool](#durable-detached-tools)
+gets no key: the gateway deduplicates its submission in the job store, so a
+call that is sent again finds the job it already admitted.
 
 ## Who a tool call serves
 
@@ -1848,8 +2054,8 @@ sent. The handle of the launch's own mob reads it before one call only, a
 `queryEvents` whose query names a mob, and refuses that query without it:
 such a gateway would answer the query without an error and for its own mob.
 
-`rt.jobs`, `rt.monitors` and the realm MCP calls are the host's whichever mob
-is named; they stay on the runtime.
+`rt.jobs`, `rt.monitors`, the realm MCP calls and `rt.listIdentities()` are
+the host's whichever mob is named; they stay on the runtime.
 
 **Providers under a host with more than one mob.** The three callbacks that
 build a member name the member's mob: `customizeBuild`'s
@@ -2492,6 +2698,8 @@ Between two gateways, a wire survives a gateway restart on persistent state only
 
 `providerCredentialsRoot(path)` forwards a provider credentials directory as `runtime_options.provider_credentials_root`: every agent the gateway builds resolves and persists provider logins and tokens there instead of the process default `<config dir>/meerkat/credentials`, which every process of the OS user shares. The path is absolute: the gateway opens it once at init, creating it when missing, and a relative path or a root it cannot open refuses init rather than falling back to the default. Give each user their own root, and pass the same root on every reopen of that user's state; a host moving off a per-process `XDG_CONFIG_HOME=<C>` passes `<C>/meerkat/credentials` to keep existing logins. See [Provider credentials](/reference/configuration#provider-credentials).
 
+`sessionIdentityConfigRoot(path)`, after Meta 0.9.22, forwards the root of the members' comms key pairs as `runtime_options.session_identity_config_root`. A member on in-process comms (the default) has a key pair of its own, one directory per session: with this root the gateway keeps them under `<path>/.rkat/session_comms_identity` and looks nowhere else, and without it they are under the per-user default of the account that runs the gateway (`$XDG_STATE_HOME/meerkat/session_comms_identity`, else `~/.local/state/meerkat/session_comms_identity`, on Linux; `~/Library/Application Support/meerkat/session_comms_identity` on macOS). A restored member's comms endpoint must match the one its state recorded, so a start that does not find the key pairs brings every restored member up broken: keep the root on storage that survives a restart and moves with the state directory, and pass the same root on every reopen. Turning the root on, or changing it, for members whose key pairs are elsewhere marks each of them broken at the next start; copy their per-session directories into `<path>/.rkat/session_comms_identity` first. The same root is the user-global convention root of the agents the gateway builds, which Meerkat consults when it resolves skill repositories. Pass an absolute path: the gateway takes the path as it is given and does not check that the directory exists. A relative path is not refused: it resolves against the working directory of the gateway process, which is the host's own when the SDK starts the gateway, so a host started from another directory looks for the key pairs in another place. An empty path throws. Before this setter the TypeScript SDK could not send the key: it reached a gateway only from a hand-built `meta/init` payload. Python twin `session_identity_config_root(path)`. See [SDK and Gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options).
+
 `nativeRealm({realmId, contextRoot, stateRoot, userConfigRoot})` forwards a native realm as `runtime_options.native_realm`: the gateway reads that realm's effective configuration once at init with Meerkat's own native reader, copying and writing nothing, and every agent it builds starts from it in place of `meerkatConfig(path)` (the two are refused together). Each root is an absolute path; a realm the state root does not hold, or a configuration that cannot be read or does not validate, refuses init, never falling back to the default configuration, and the realm's whole configuration applies to every member. `memberAuthBinding({realm, binding, profile?, origin?})` forwards the binding every member is built with as `runtime_options.member_auth_binding`; `origin` is absent or `"configured"`. The gateway refuses at init a binding the members' configuration does not define, a definition profile the binding does not serve, and an automatic spawn policy, a model fallback target off the binding, image generation or the agent memory engines, in the definition, a realm profile it references or a stored child mob, and an identity declaration an earlier launch adopted that was sealed with no binding or another one; every member it builds then uses exactly this binding, or its build is refused (roster members, helpers and forks, later spawns, respawns and resets, members rebuilt after a restart, child mobs' members), never a default one, and a member Meerkat rebuilds from its own records (a fork seated before the launch named the binding) that recorded another binding or none is refused at its rebuild and must be re-created; a spawn that names another binding, an agent's child mob that would leave it, identity adoption, and an attach of a session whose live actor runs another binding are refused, and a running gateway is never rebound. `nativeRealm` requires `memberAuthBinding`. The Python twins are `.native_realm(...)` and `.member_auth_binding(AuthBindingRef(...))`. See [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding).
 
 ## Storage durability declarations
@@ -2653,6 +2861,45 @@ The wait ends only when one of these happens:
 `reason`. That makes a stuck or interrupted init diagnosable. The gateway may
 already have changed native state, so the SDK never retries it automatically
 and asks the gateway to shut down.
+
+To see the phases while `connect()` waits, give the builder an observer:
+
+```ts
+import { Meta, type InitProgress } from "@rkat/meta-sdk";
+
+const rt = await Meta.builder()
+  .mob("mob.toml")
+  .onInitProgress((progress: InitProgress) => console.log(`gateway: ${progress.phase}`))
+  .build();
+```
+
+`onInitProgress(handler)` calls the handler once for each phase the gateway
+names: `storage`, `owner_publication`, `prepare`, `roster`,
+`register_owners`, `activate`, `restore`, `schedules`, `serve`, and `cleanup`
+before a failed settlement. Each call gets an `InitProgress` with `initId` and
+`phase` exactly as the gateway sent them, in the gateway's order. A later
+gateway may name more phases, so treat a name you do not know as one more
+phase. Every call happens before `connect()` resolves or rejects, and none
+afterwards. If the wait ends with `InitOutcomeUnknownError`, the error's
+`lastPhase` is the last phase the handler was given.
+
+The handler only observes. Its return value is ignored; what it throws, or a
+promise it returns that rejects, is reported with `console.warn` and dropped,
+and the init goes on. `null` removes it. A config built without the builder
+takes the same value as `initProgressHandler`. An older gateway that answers
+`meta/init` once sends no phases and never calls it. A phase says where a
+start is, not how far through that phase it is.
+
+Keep the handler short. The gateway asks for no answer to a progress line, so
+it never waits for the handler itself. A handler that blocks does hold up
+your process's event loop, and that loop does two more things during startup.
+It runs the provider callbacks the gateway makes (roster, topology, session
+builder, customizer): one that arrives while the handler is at work starts
+only when the handler returns, and the gateway's 130 s bound on it keeps
+running meanwhile. And it notices your own `initDeadline`: a deadline that
+passes while the handler is at work is noticed when the handler returns, and
+an init that has settled by then is reported as it settled, not as
+`InitOutcomeUnknownError`.
 
 Provider callbacks that run during startup must not call ordinary runtime
 RPCs on the same runtime. Ordinary dispatch starts only after init settles,

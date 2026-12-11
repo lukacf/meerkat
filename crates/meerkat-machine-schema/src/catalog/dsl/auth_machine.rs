@@ -756,11 +756,11 @@ macro_rules! auth_catalog_machine_dsl {
             //
             // A permanent refusal is the endpoint's own statement that this
             // grant will not be honoured again: HTTP 401 or 403, or one of
-            // the OAuth codes below. `bad_refresh_token` is the code GitHub's
-            // token endpoint is reported to answer, under a success status,
-            // for a refresh token it no longer accepts; no documentation
-            // lists it. Every other code stays transient: it does not say
-            // that a new sign-in is needed.
+            // the OAuth codes below. `bad_refresh_token` is the code GitHub
+            // documents for a refresh token that is invalid or expired, with
+            // the remedy of a new sign-in flow; users report that its token
+            // endpoint answers it under a success status. Every other code
+            // stays transient: it does not say that a new sign-in is needed.
             transition ResolveRefreshFailureDispositionTransient {
                 per_phase [Refreshing]
                 on input ResolveRefreshFailureDisposition { http_status, oauth_error_code, local_credential_unusable }

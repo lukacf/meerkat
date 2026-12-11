@@ -825,9 +825,9 @@ them.
 - A sign-in whose refresh token the token endpoint refuses asks for a new
   sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
   credential lifecycle lists as permanent, under an error status and under a
-  success status alike. It is the code GitHub's token endpoint is reported
-  to answer, under a success status, for a refresh token it no longer
-  accepts; GitHub's documentation lists no code for that case. Such a
+  success status alike. It is the code GitHub documents for a refresh token
+  that is invalid or expired, with a new sign-in as the remedy; its token
+  endpoint is reported to answer it under a success status. Such a
   refresh used to be held as temporary: the sign-in stayed due, the same
   refresh token was sent again at every use, and every turn failed with
   `llm_auth_error` without saying that a new sign-in was needed. The turn

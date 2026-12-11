@@ -1341,9 +1341,9 @@ What the token endpoint says decides which of the two it is. A refusal is
 permanent: HTTP 401 or 403, or the OAuth `error` code `invalid_grant`,
 `invalid_client`, `unauthorized_client`, `invalid_scope`, `access_denied`,
 `permission_denied`, `expired_token` or `bad_refresh_token`, whatever HTTP
-status carries the code. `bad_refresh_token` is the code GitHub's token
-endpoint is reported to answer, under a success status, for a refresh token
-it no longer accepts; GitHub's documentation lists no code for that case.
+status carries the code. `bad_refresh_token` is the code GitHub documents
+for a refresh token that is invalid or expired, with a new sign-in as the
+remedy; its token endpoint is reported to answer it under a success status.
 Some endpoints answer a refused grant with a success status and the
 `error` member in the body: that answer is read as the refusal it carries,
 not as an answer that could not be decoded. A refusal with any other code is

@@ -406,7 +406,7 @@
         "base_url": "string: an http or https origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash; not the serving gateway's own origin."
       },
       "limit": 16,
-      "refused_at_start": "A list with a repeated id, a member outside its form, more members than the limit, or the gateway's own origin fails the start, as an invalid console configuration does."
+      "refused_at_start": "A list with a repeated id or a repeated base_url, a member outside its form, more members than the limit, or the gateway's own origin fails the start, as an invalid console configuration does."
     },
     "cross_origin": {
       "option": "console_allowed_origins",

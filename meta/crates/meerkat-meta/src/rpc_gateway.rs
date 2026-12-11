@@ -25499,6 +25499,13 @@ external_addressable = true
     // their rows, so it builds no member either.
     let unreadable_identities =
         crate::mob_handle_runtime::unreadable_identities_of(&runtime.mob_handle()).await;
+    // The members whose last wake ended for a cause that clears on its own
+    // and that have not come up since, as `meta/status` names them: not
+    // broken, serving nothing yet. A start's wakes are the members' owed
+    // starts, which Core tries again itself. Read from the machine state
+    // the mob's actor last published, so it builds no member either. A
+    // member whose wake ends retryable later is in `meta/status` only.
+    let retrying_members = crate::mob_handle_runtime::retrying_members_of(&runtime.mob_handle());
     let mut init_result = json!({
         "http_base_url": http_base_url,
         // Proxy-facing base the launch advertised through
@@ -25548,6 +25555,11 @@ external_addressable = true
             init_result["unreadable_identities_error"] = Value::String(error.to_string());
         }
     }
+    // Present only when a member's last wake ended retryable and the member
+    // has not come up since, as in `meta/status`: a start that left none
+    // writes the result it always wrote. A list Core refused is said to be
+    // unknown, never written as empty. Wire-additive.
+    crate::unified_runtime::http::write_retrying_members(&mut init_result, &retrying_members);
     // The trust this start is missing, as `meta/status` answers it from here
     // on: the signing key it minted over a directory in use, the paired
     // runtime hosts' file it refused with each record that does not decode,
@@ -25617,6 +25629,23 @@ external_addressable = true
                 "the mob's start left this member broken"
             );
         }
+    }
+    // Under the same rule: names only, and nothing of a failure's text.
+    match &retrying_members {
+        Ok(retrying) if retrying.is_empty() => {}
+        Ok(retrying) => tracing::warn!(
+            retrying_member_count = retrying.len(),
+            members = %crate::unified_runtime::http::retrying_member_names_for_log(retrying),
+            "the mob's start left members whose wake ended with a retryable failure: they are \
+             not broken, they serve nothing until a wake of theirs ends live, and the mob wakes \
+             them again itself (`retrying_members` in the init result and in `meta/status` \
+             names each with the kind of its last failure)"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the mob's identity entries could not be listed at ready: whether the wake of a \
+             member is being retried is not known (`retrying_members_error` in the init result)"
+        ),
     }
     // Under the same rule: names only, nothing of what a row says.
     match &unreadable_identities {

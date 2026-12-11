@@ -2872,8 +2872,9 @@ where
         activation: MachineAcceptedModelFallbackActivation,
         failure: &AgentError,
         previous_tools: &[Arc<ToolDef>],
-        extraction_output_schema: Option<&crate::types::OutputSchema>,
         durable_visibility_parent: Option<&crate::SessionToolVisibilityState>,
+        // The failed request as the admission is handed it. Its output
+        // schema is the extraction request's, where the call is one.
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
         // The run's channel. A staged target that is not committed is told
         // there, where the run was told that it was staged.
@@ -2920,7 +2921,8 @@ where
         // prevalidation step: it happens before client activation, auth lease
         // rotation, generated-machine commit, visibility mutation, or session
         // publication.
-        let compiled_extraction_output_schema = extraction_output_schema
+        let compiled_extraction_output_schema = request
+            .output_schema
             .map(|output_schema| {
                 let compiled = self
                     .client
@@ -4650,7 +4652,6 @@ where
                     activation,
                     &error,
                     state.tools.as_ref(),
-                    context.extraction_output_schema,
                     state.durable_visibility_parent.as_ref(),
                     &fallback_request,
                     context.event_tx,

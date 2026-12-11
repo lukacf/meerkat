@@ -287,10 +287,12 @@ async fn a_stored_attention_continuation_of_a_stopped_binding_calls_no_model() {
 }
 
 impl Fixture {
-    /// One more session on the fixture's service, created under `labels`.
+    /// One more session on the fixture's service, created under `labels`
+    /// and, where `built_as` names one, built as that mob member.
     async fn session_with_labels(
         &self,
         labels: &std::collections::BTreeMap<String, String>,
+        built_as: Option<meerkat_core::MobMemberBinding>,
     ) -> SessionId {
         let request = CreateSessionRequest {
             model: "claude-sonnet-4-5".into(),
@@ -301,7 +303,10 @@ impl Fixture {
             event_tx: None,
             initial_turn: InitialTurnPolicy::Defer,
             deferred_prompt_policy: DeferredPromptPolicy::default(),
-            build: None,
+            build: built_as.map(|binding| meerkat_core::service::SessionBuildOptions {
+                mob_member_binding: Some(binding),
+                ..Default::default()
+            }),
             labels: Some(labels.clone()),
         };
         Box::pin(crate::surface::materialize_session(
@@ -330,9 +335,10 @@ impl Fixture {
 }
 
 /// Attention bound to a mob member is given to one session: the newest of
-/// the sessions that carry the member's labels. An older session of the
-/// member that is still live is given none, so two generations of one
-/// member never both hold the member's attention.
+/// the sessions that carry the member's labels and were built as the
+/// member. An older session of the member that is still live is given
+/// none, so two generations of one member never both hold the member's
+/// attention.
 #[tokio::test]
 async fn attention_bound_to_a_member_goes_to_the_newest_session_with_its_labels() {
     let fixture = Fixture::new().await;
@@ -340,12 +346,19 @@ async fn attention_bound_to_a_member_goes_to_the_newest_session_with_its_labels(
         ("mob_id".to_string(), "alpha".to_string()),
         ("agent_identity".to_string(), "planner".to_string()),
     ]);
-    let older = fixture.session_with_labels(&member).await;
+    let built_as = meerkat_core::MobMemberBinding {
+        mob_id: "alpha".to_string(),
+        role: "planners".to_string(),
+        member: "planner".to_string(),
+    };
+    let older = fixture
+        .session_with_labels(&member, Some(built_as.clone()))
+        .await;
     // The two sessions are told apart by when they were created. Every
     // store keeps a session's creation time to the millisecond or finer (the
     // SQLite catalog in milliseconds), so 50 ms apart is two times.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let newer = fixture.session_with_labels(&member).await;
+    let newer = fixture.session_with_labels(&member, Some(built_as)).await;
 
     // Attention bound to a member lives in that mob's realm.
     let workgraph_service = crate::WorkGraphService::with_scope(
@@ -431,7 +444,7 @@ async fn a_session_attention_target_of_a_stored_member_session_names_its_member(
         ("mob_id".to_string(), "alpha".to_string()),
         ("agent_identity".to_string(), "planner".to_string()),
     ]);
-    let session_id = fixture.session_with_labels(&member).await;
+    let session_id = fixture.session_with_labels(&member, None).await;
     let sessions: Arc<dyn meerkat_core::SessionService> = fixture.service.clone();
     let resolver = crate::surface::SessionServiceAttentionRealmResolver::new(sessions);
     let owner = crate::WorkOwnerKey::mob_agent("alpha", "planner").expect("owner key");

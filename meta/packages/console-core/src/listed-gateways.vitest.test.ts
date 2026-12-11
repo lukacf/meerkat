@@ -234,6 +234,7 @@ describe("the document of a listed gateway as this page takes it", () => {
   const answered = {
     contract_version: "0.6.0",
     runtime_id: "east-runtime",
+    console_bundle: "console-app.east-build.js",
     gateways: [{ id: "north", name: "North", base_url: "https://north.example.test" }],
     voice: { available: false, readiness_method: "meta/console/voice/readiness" },
     access: { available: true, enabled: true, subject: "ada@example.test" },
@@ -261,6 +262,14 @@ describe("the document of a listed gateway as this page takes it", () => {
     expect(taken.console_config.brand).toEqual({ label: "East", logo_alt: "East" });
   });
 
+  it("leaves out the bundle that gateway serves its own page: this page runs its own gateway's", () => {
+    // The page compares the bundle it runs with the one its gateway serves and
+    // asks for a reload when they differ. A listed gateway of another build
+    // would raise that notice, and a reload would not cure it.
+    const taken = experienceOfListedGateway(answered) as Record<string, any>;
+    expect("console_bundle" in taken).toBe(false);
+  });
+
   it("keeps everything else as the gateway answered it, and does not change the document given", () => {
     const before = JSON.stringify(answered);
     const taken = experienceOfListedGateway(answered) as Record<string, any>;
@@ -279,5 +288,49 @@ describe("the document of a listed gateway as this page takes it", () => {
     expect(experienceOfListedGateway({ console_config: { title: "East" } })).toEqual({ console_config: { title: "East" } });
     expect(experienceOfListedGateway(null)).toBeNull();
     expect(experienceOfListedGateway("text")).toBe("text");
+  });
+
+  it("leaves out a sidebar button that names a page of that gateway, and keeps its other buttons", () => {
+    // A docked panel is a same-origin path that runs with the page's own
+    // session, and a relative link names the page's own origin: in this page
+    // both would be this page's, chosen by another gateway's configuration.
+    const withButtons = {
+      ...answered,
+      console_config: {
+        ...answered.console_config,
+        sidebar: {
+          visible_controls: ["roster", "logs"],
+          buttons: [
+            { id: "reviews", label: "Reviews", panel: "/host/reviews" },
+            { id: "relative", label: "Runbook", href: "/runbook" },
+            { id: "bare", label: "Notes", href: "notes.html" },
+            { id: "no-scheme", label: "Elsewhere", href: "//elsewhere.example.test/ops" },
+            { id: "script", label: "Script", href: "javascript:void(0)" },
+            { id: "number", label: "Number", href: 42 },
+            { id: "board", label: "Ops board", href: "https://example.test/ops", target: "_blank" },
+            { id: "plain", label: "Plain board", href: "http://example.test/ops" },
+            { id: "logs", label: "Logs", control: "logs" },
+            { id: "both", label: "Both", href: "https://example.test/ops", panel: "/host/reviews" },
+            "not a button",
+          ],
+        },
+      },
+    };
+    const before = JSON.stringify(withButtons);
+    const taken = experienceOfListedGateway(withButtons) as Record<string, any>;
+    expect(taken.console_config.sidebar.visible_controls).toEqual(["roster", "logs"]);
+    expect(taken.console_config.sidebar.buttons).toEqual([
+      { id: "board", label: "Ops board", href: "https://example.test/ops", target: "_blank" },
+      { id: "plain", label: "Plain board", href: "http://example.test/ops" },
+      { id: "logs", label: "Logs", control: "logs" },
+    ]);
+    expect(JSON.stringify(withButtons)).toBe(before);
+  });
+
+  it("takes a sidebar without buttons as it is, and leaves out buttons that are no list", () => {
+    expect(experienceOfListedGateway({ console_config: { sidebar: { visible_controls: ["roster"] } } }))
+      .toEqual({ console_config: { sidebar: { visible_controls: ["roster"] } } });
+    expect(experienceOfListedGateway({ console_config: { sidebar: { hidden_controls: ["logs"], buttons: "all" } } }))
+      .toEqual({ console_config: { sidebar: { hidden_controls: ["logs"] } } });
   });
 });

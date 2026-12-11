@@ -165,6 +165,13 @@ describe("a console whose host lists a second gateway", () => {
         mcp_apps_sandbox_url: "https://sandbox.east.example.test/sandbox.html",
         sign_out: { href: "/oauth2/sign_out", method: "post" },
         attention: { sources: [{ id: "tickets", label: "Tickets", href: "/attention/tickets.json" }] },
+        sidebar: {
+          buttons: [
+            { id: "east-reviews", label: "East reviews", panel: "/host/reviews" },
+            { id: "east-runbook", label: "East runbook", href: "/runbook" },
+            { id: "east-board", label: "East board", href: "https://board.east.example.test/", target: "_blank" },
+          ],
+        },
       },
     });
     const sent = twoGateways(homeGateway(), east);
@@ -179,6 +186,12 @@ describe("a console whose host lists a second gateway", () => {
     expect(nativeHost.created).toBe(0);
     expect(sent.some((request) => request.path.includes("/attention/") || request.path.includes("east-panels"))).toBe(false);
     expect(sent.some((request) => request.gateway === "east" && /voice/.test(request.path))).toBe(false);
+    // Its button for a docked panel and its link without an address of its
+    // own would both name this page's origin: neither is offered. Its link
+    // to an absolute address is.
+    expect(screen.queryByTestId("nav-panel:east-reviews")).toBeNull();
+    expect(screen.queryByTestId("nav-custom:east-runbook")).toBeNull();
+    expect((await screen.findByTestId("nav-custom:east-board")).getAttribute("href")).toBe("https://board.east.example.test/");
     // The listed gateway's own list is not followed: the strip is the page's own gateway's.
     expect(screen.queryByTestId("console-gateway-north")).toBeNull();
     expect(screen.getByTestId("console-gateway-strip").querySelectorAll("button")).toHaveLength(2);

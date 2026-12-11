@@ -228,13 +228,40 @@ export function listedGatewayConsoleUrl(gateway: ListedGateway): string {
 const LISTED_CONSOLE_CONFIG_MEMBERS_LEFT_OUT = ["panel_modules", "mcp_apps_sandbox_url", "sign_out", "attention"] as const;
 
 /**
+ * Whether a sidebar button of a listed gateway is taken: one that names
+ * nothing of that gateway's own page. A docked panel is a same-origin path
+ * that runs with the page's own session, and a link without an address of
+ * its own names the page's own origin: in this page both would be this
+ * page's, chosen by another gateway's configuration. So a button with a
+ * `panel` is left out, and so is one whose `href` is anything but an
+ * absolute http or https address. A button that opens a stock control, and
+ * a link to an absolute address, stay.
+ */
+function listedSidebarButtonTaken(button: unknown): boolean {
+  const entry = record(button);
+  if (!entry) return false;
+  if (entry.panel !== undefined && entry.panel !== null) return false;
+  if (entry.href === undefined || entry.href === null) return true;
+  if (typeof entry.href !== "string") return false;
+  try {
+    const address = new URL(entry.href);
+    return address.protocol === "http:" || address.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The experience document of a listed gateway as this page takes it: the
  * document it answered, without the members that are particular to that
  * gateway's own page. Left out: the four members of `console_config` above,
- * the address of its brand's logo, its voice door (the live route is not
- * part of the cross-origin answer) and its own list of gateways (a list is
- * followed from the page's own gateway only). Everything else is the
- * gateway's answer, unchanged. The document given is not changed.
+ * the address of its brand's logo, the sidebar buttons that name a page of
+ * that gateway, its voice door (the live route is not part of the
+ * cross-origin answer), its own list of gateways (a list is followed from
+ * the page's own gateway only) and the bundle it serves its own page (this
+ * page runs its own gateway's bundle, and a reload would not change that).
+ * Everything else is the gateway's answer, unchanged. The document given is
+ * not changed.
  */
 export function experienceOfListedGateway<T>(experience: T): T {
   const document = record(experience);
@@ -242,6 +269,7 @@ export function experienceOfListedGateway<T>(experience: T): T {
   const taken: Record<string, unknown> = { ...document };
   delete taken[CONSOLE_GATEWAYS_FIELD];
   delete taken.voice;
+  delete taken.console_bundle;
   const config = record(document.console_config);
   if (config) {
     const kept: Record<string, unknown> = { ...config };
@@ -250,6 +278,11 @@ export function experienceOfListedGateway<T>(experience: T): T {
     if (brand && "logo_url" in brand) {
       const { logo_url: _address, ...words } = brand;
       kept.brand = words;
+    }
+    const sidebar = record(config.sidebar);
+    if (sidebar && "buttons" in sidebar) {
+      const { buttons, ...controls } = sidebar;
+      kept.sidebar = Array.isArray(buttons) ? { ...controls, buttons: buttons.filter(listedSidebarButtonTaken) } : controls;
     }
     taken.console_config = kept;
   }

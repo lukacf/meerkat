@@ -56430,9 +56430,7 @@ impl MobActor {
         self.reattempt_deferred_member_custody(&agent_identity)
             .await
             .map_err(MobRespawnError::from)?;
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&agent_identity, &snapshot)?;
-        }
+        self.admit_respawn(&agent_identity, &snapshot)?;
         // The successor's profile is checked before anything is retired, so
         // a refusal keeps the member as it is. The placed lane checks it
         // again when the successor spawns.
@@ -56740,6 +56738,32 @@ impl MobActor {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// The admission of a respawn that retires the incarnation `snapshot`
+    /// names. A fresh-life respawn is MobMachine's to admit
+    /// ([`Self::admit_fresh_life_respawn`]). A respawn of a member that is
+    /// already retiring finishes that retirement and has no admission of its
+    /// own in MobMachine. Outside a running mob it cannot end well:
+    /// MobMachine stages no replacement there, and the abandonment a failed
+    /// respawn ends in has no arm in a stopped or completed mob. It is
+    /// refused here, before anything is driven, with the fresh-life
+    /// admission's own answer.
+    #[allow(clippy::result_large_err)] // the respawn's typed refusal is its answer
+    fn admit_respawn(
+        &self,
+        agent_identity: &AgentIdentity,
+        snapshot: &RespawnSnapshot,
+    ) -> Result<(), super::handle::MobRespawnError> {
+        if !snapshot.cleanup_retry {
+            return self.admit_fresh_life_respawn(agent_identity, snapshot);
+        }
+        if self.state() != MobState::Running {
+            return Err(super::handle::MobRespawnError::from(
+                self.invalid_transition_to(MobState::Running),
+            ));
+        }
+        Ok(())
     }
 
     async fn handle_respawn(
@@ -57170,9 +57194,7 @@ impl MobActor {
             )));
         }
 
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&original_identity, &snapshot)?;
-        }
+        self.admit_respawn(&original_identity, &snapshot)?;
         Ok(self
             .start_respawn_retirement(original_identity, replacement_spec, snapshot)
             .await)

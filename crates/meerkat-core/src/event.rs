@@ -3879,6 +3879,38 @@ pub fn format_verbose_event_with_config(
                 "  Requested compaction consumed, nothing compacted: {why}"
             ))
         }
+        // A model fallback: which target was selected, which one was not
+        // used and why, and which one the run goes on with.
+        AgentEvent::ModelFallbackStaged {
+            previous, target, ..
+        } => Some(format!(
+            "  ↪ Model fallback staged: {}:{} → {}:{}",
+            previous.provider.as_str(),
+            previous.model,
+            target.provider.as_str(),
+            target.model
+        )),
+        AgentEvent::ModelFallbackSkipped { target, .. } => Some(format!(
+            "  ↪ Model fallback skipped: {}:{} ({})",
+            target.identity.provider.as_str(),
+            target.identity.model,
+            target.reason.as_str()
+        )),
+        AgentEvent::ModelFallbackCommitted {
+            previous, target, ..
+        } => Some(format!(
+            "  ↪ Model fallback committed: {}:{} → {}:{}",
+            previous.provider.as_str(),
+            previous.model,
+            target.provider.as_str(),
+            target.model
+        )),
+        AgentEvent::ModelFallbackTargetFailed { target, error, .. } => Some(format!(
+            "  ↪ Model fallback target failed: {}:{}: {}",
+            target.provider.as_str(),
+            target.model,
+            truncate_preview(&error.message, config.max_text_bytes)
+        )),
         _ => None,
     }
 }
@@ -7230,6 +7262,110 @@ mod tests {
                 .model_projection_text()
                 .contains("unsupported by this backend")
         );
+    }
+
+    /// Each model-fallback event is one verbose line that names the models,
+    /// and a skip says why. The reason is printed by its wire name.
+    #[test]
+    fn verbose_lines_name_the_fallback_models_and_the_skip_reason() {
+        use crate::model_fallback::{ModelFallbackSkipReason, ModelFallbackSkippedTarget};
+
+        let identity = |provider: crate::Provider, model: &str| crate::SessionLlmIdentity {
+            model: model.to_string(),
+            provider,
+            self_hosted_server_id: None,
+            provider_params: None,
+            auth_binding: None,
+        };
+        let previous = identity(crate::Provider::Anthropic, "claude-sonnet-4-5");
+        let target = identity(crate::Provider::OpenAI, "gpt-5.5");
+        let retry = LlmRetrySchedule {
+            failure: crate::retry::LlmRetryFailure {
+                provider: "anthropic".to_string(),
+                kind: crate::retry::LlmRetryFailureKind::NetworkTimeout,
+                retry_after_ms: None,
+                duration_ms: Some(100),
+                message: "retry".to_string(),
+            },
+            plan: crate::retry::LlmRetryPlan {
+                attempt: 1,
+                max_retries: 2,
+                computed_delay_ms: 100,
+                selected_delay_ms: 100,
+                retry_after_hint_ms: None,
+                rate_limit_floor_applied: false,
+                budget_capped: false,
+            },
+        };
+
+        assert_eq!(
+            format_verbose_event(&AgentEvent::ModelFallbackStaged {
+                retry: retry.clone(),
+                previous: previous.clone(),
+                target: target.clone(),
+            })
+            .as_deref(),
+            Some("  ↪ Model fallback staged: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+        );
+        assert_eq!(
+            format_verbose_event(&AgentEvent::ModelFallbackCommitted {
+                retry: retry.clone(),
+                previous: previous.clone(),
+                target: target.clone(),
+            })
+            .as_deref(),
+            Some("  ↪ Model fallback committed: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+        );
+
+        let every_reason = [
+            ModelFallbackSkipReason::ProviderBoundary,
+            ModelFallbackSkipReason::AuthUnavailable,
+            ModelFallbackSkipReason::ContextFit,
+            ModelFallbackSkipReason::ContextUnknown,
+            ModelFallbackSkipReason::OutputBudget,
+            ModelFallbackSkipReason::ToolParity,
+            ModelFallbackSkipReason::ModalityParity,
+            ModelFallbackSkipReason::RequestUnsupported,
+            ModelFallbackSkipReason::AdmissionUnavailable,
+            ModelFallbackSkipReason::ToolChoiceUnsupported,
+            ModelFallbackSkipReason::ReasoningEffortUnsupported,
+        ];
+        for reason in every_reason {
+            let wire = serde_json::to_value(reason).expect("a skip reason serializes");
+            assert_eq!(
+                wire,
+                serde_json::Value::String(reason.as_str().to_string()),
+                "the printed name is the wire name"
+            );
+            assert_eq!(
+                format_verbose_event(&AgentEvent::ModelFallbackSkipped {
+                    retry: retry.clone(),
+                    target: ModelFallbackSkippedTarget::new(target.clone(), reason),
+                }),
+                Some(format!(
+                    "  ↪ Model fallback skipped: openai:gpt-5.5 ({})",
+                    reason.as_str()
+                ))
+            );
+        }
+
+        let error = AgentErrorReport::from_agent_error(&AgentError::ConfigError(
+            "the target failed".to_string(),
+        ));
+        let line = format_verbose_event(&AgentEvent::ModelFallbackTargetFailed {
+            previous,
+            target,
+            error: error.clone(),
+        })
+        .expect("a failed target is verbose");
+        assert_eq!(
+            line,
+            format!(
+                "  ↪ Model fallback target failed: openai:gpt-5.5: {}",
+                error.message
+            )
+        );
+        assert!(line.contains("the target failed"), "{line}");
     }
 
     #[test]

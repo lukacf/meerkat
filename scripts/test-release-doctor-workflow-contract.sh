@@ -1634,6 +1634,15 @@ elif name == "archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash
         HOSTED_READ,
         "            # read with the SDKs' own reader, before the stamp \\\n" + HOSTED_READ,
     )
+elif name == "archive-shape-hosted-read-after-a-hash-line-of-a-continued-command":
+    # Right after a continued line, a line that starts with `#` is the rest
+    # of that line, and its own backslash continues it: the three lines are
+    # one `echo`, and no read.
+    replace_once(
+        HOSTED_READ,
+        '            echo "packing ${bin}"\\\n'
+        "          #as the SDKs read it \\\n" + HOSTED_READ,
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3466,6 +3475,12 @@ expect_fail_named archive-shape-publisher-read-with-a-comment-line-inside-it "${
 # command: a comment that ends in a backslash right before it joins nothing.
 mutate archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml"
 expect_pass archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
+# Right after a continued line, a line that starts with `#` is the rest of
+# that line, as bash takes it, and its own backslash continues it: a read
+# written after it is the end of another command.
+mutate archive-shape-hosted-read-after-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-hosted-read-after-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`echo \"packing \${bin}\" #as the SDKs read it python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

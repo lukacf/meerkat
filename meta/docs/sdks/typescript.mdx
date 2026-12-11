@@ -1766,10 +1766,13 @@ was refused or is unfinished, has `null` for all of them.
 - **An agent placed on a host** (a roster entry whose `placement` is the
   bound host's `hostId`) is built there at the next `reconcileIdentity()`,
   with that host's own Meerkat configuration, and `send` runs its turn
-  there. It is offered its profile's tools and none of this process's: an
-  agent customizer is still asked for it and reads `spec.placement`, the
-  tools it registers go to local agents only, and agent memory gives a
-  placed agent nothing. See
+  there. It is meant to differ from a local agent as little as it can, and
+  this release has three limits. It is offered its profile's tools and not
+  yet this process's: an agent customizer is still asked for it and reads
+  `spec.placement`, and the tools it registers go to local agents only. It
+  does not get agent memory yet. And an agent whose profile sets `tools.mob`
+  is not placed yet: `reconcileIdentity()` answers it `refused`, with
+  `placed_member_mob_tools_unsupported` in the error's message. See
   [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host).
 - **Access.** The calls reach what the gateway's own connection may already
   do with the mob and no more. What the mob answers rejects with the

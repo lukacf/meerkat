@@ -721,22 +721,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     each agent's tool dispatcher to its build, and a build on another host
     cannot carry a dispatcher of the gateway host's process (`-32603`,
     `NonPortablePerSpawnExternalTools`), also when the customizer
-    registered no tool. A placed agent's build now carries none: the build
-    callback is still asked for a placed agent, and is told its
-    `placement`, and a tool it registers is offered to local agents only.
-    Agent memory gives a placed agent nothing: no `memory` tool, none of
-    its protocol text and no memory section in its prompt.
+    registered no tool. A placed agent's build now carries none, so the
+    agent is built: the build callback is still asked for a placed agent,
+    and is told its `placement`, and a tool it registers is offered to
+    local agents only for now. A placed agent does not get agent memory
+    yet either: no `memory` tool, none of its protocol text and no memory
+    section in its prompt.
   - `meta/send` and `meta/status_identity` refused a placed agent as a
     stale binding (`-32000`, `stale_identity_runtime_binding`): the guard
     before an identity control call compared the session the identity is
     registered under with the session of the mob roster's member entry,
     and that entry holds none for an agent whose session lives on another
     host. The guard now reads the session the mob binds such an agent to.
-  Not served for a placed agent: `meta/identity/warm` answers `-32603`
-  (the agent is built on its host when it is declared), and a profile with
-  WorkGraph tools is refused at the build (`NonPortableWorkgraphTools`).
-  Held by a row of the gateway's own suite and four rows in each SDK's
-  member host suite, against a real gateway and a real `rkat mob host`.
+  Limits of this release, none of them the design: an agent placed on a
+  member host is meant to differ from a local one as little as it can. It
+  does not get the tools a build callback registers, or agent memory, yet
+  (the third point above). An agent whose profile sets `tools.mob` is not
+  placed yet: built on a member host it would hold the mob's operator tools
+  with nothing of the gateway bounding them, so the reconcile answers it
+  `refused` (`-32603`, with `placed_member_mob_tools_unsupported` and the
+  profile's name in the message) and nothing is sent to the member host; an
+  agent of that profile that is not placed is built as before.
+  `meta/identity/warm` answers `-32603` for a placed agent (it is built on
+  its host when it is declared), and a profile with WorkGraph tools is
+  refused at the build (`NonPortableWorkgraphTools`). Held by a row of the
+  gateway's own suite and five rows in each SDK's member host suite, against
+  a real gateway and a real `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1216,7 +1226,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host without one: an agent placed on it stays refused. Call `bind_host`
   (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
   host holds now: the mob is given its owner before the bind, whatever the
-  bind then answers.
+  bind then answers. What an agent placed on the host does not get yet:
+  agent memory, the tools a build callback registers, and a profile that
+  sets `tools.mob` (the reconcile answers such an agent `refused`). Parity
+  with a local agent is the aim; plan a placed agent without the three for
+  now.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,

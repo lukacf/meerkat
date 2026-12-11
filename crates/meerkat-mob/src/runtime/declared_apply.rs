@@ -280,6 +280,12 @@ pub struct DeclaredEntry {
     /// - A member the apply restamps ([`DeclaredEntryOutcome::Restamped`],
     ///   [`DeclaredEntryOutcome::RoleMigrated`]) takes them on its roster
     ///   entry in the same step, and its successor's seat row carries them.
+    /// - A member whose step waits or is held takes them on its roster
+    ///   entry all the same, since a label is no part of that step: a
+    ///   restamp or a rotation that waits for its member's work
+    ///   ([`DeclaredEntryOutcome::Deferred`]), and a role move the apply
+    ///   holds because no migration is declared for it
+    ///   ([`DeclaredEntryOutcome::RoleMigrationHeld`]).
     ///
     /// A member its host seats itself, outside the apply (an identity
     /// hosted on its first use, a successor the host respawns or rotates

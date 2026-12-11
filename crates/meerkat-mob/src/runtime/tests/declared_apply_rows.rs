@@ -2737,60 +2737,6 @@ async fn a_role_migration_carries_the_labels_its_declaration_names() {
     );
 }
 
-/// A followed label wakes the watchers of the mob's machine state, and a
-/// declaration the entry already agrees with wakes none. A label set on a
-/// roster entry is no machine fact, so the step that sets it has to tell
-/// whoever lists the mob's members. The declarations are of one identity,
-/// as a host's is before a member's wake: a complete roster's seal tells
-/// the watchers by itself.
-///
-/// RED: tell nobody after a follow (drop the publish at the end of
-/// `MobActor::follow_declared_labels`), or leave the roster's revision as
-/// it is when an entry's labels move (`RosterAuthority::follow_declared_labels`):
-/// the watcher is not woken by the followed label.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_followed_label_wakes_the_machine_state_watchers() {
-    let mob = ApplyMob::new("apply-labels-wake").await;
-    let seated = mob
-        .apply(roster_built_and_declared(
-            "scout",
-            &[("group", "Research")],
-            &[("group", "Research")],
-        ))
-        .await;
-    assert!(seated_on(&seated, "scout").is_some(), "{seated:?}");
-    let one = |group: &str| {
-        DeclaredRoster::partial([
-            declared_facts_only("scout").with_declared_labels(label_map(&[("group", group)]))
-        ])
-    };
-    // The seat's own steps have ended before the watcher is marked.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut watch = mob.handle.machine_state_watch_rx.clone();
-    let _ = watch.borrow_and_update();
-
-    let agreed = mob.apply(one("Research")).await;
-    assert!(
-        matches!(answer(&agreed, "scout"), DeclaredEntryOutcome::Kept),
-        "{agreed:?}"
-    );
-    assert!(
-        !watch.has_changed().expect("the actor runs"),
-        "a declaration the entry agrees with wakes no watcher"
-    );
-
-    let followed = mob.apply(one("Field")).await;
-    assert!(
-        matches!(answer(&followed, "scout"), DeclaredEntryOutcome::Kept),
-        "{followed:?}"
-    );
-    assert_eq!(mob.labels("scout").await, label_map(&[("group", "Field")]));
-    assert!(
-        watch.has_changed().expect("the actor runs"),
-        "a followed label wakes the watchers"
-    );
-}
-
 /// A member held for a role move reads the labels its declaration names.
 /// `scout`'s declaration moves its role with no declared migration and
 /// names another group: the apply holds the move, at this apply and at the

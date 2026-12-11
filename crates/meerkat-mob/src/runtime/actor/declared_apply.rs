@@ -52,30 +52,39 @@ impl MobActor {
     }
 
     /// Set, on the roster entry of each identity of `declared` whose member
-    /// the step leaves on its seat, the labels its host's declaration names
-    /// ([`crate::roster::Roster::follow_declared_labels`]): an entry the
-    /// step answered `Kept`, `RuntimeModeRestamp` or `RoleMigrate`. Only
-    /// the roster entry changes here: no row is written, no member step is
-    /// taken, and nothing is built, woken or released, so a member that
-    /// holds work is left as it is. The machine-state watchers are woken
-    /// once when an entry changed, since what lists a member's labels reads
-    /// the roster.
+    /// holds its seat through the step, the labels its host's declaration
+    /// names ([`crate::roster::Roster::follow_declared_labels`]): an entry
+    /// the step answered `Kept`, `RuntimeModeRestamp`, `RoleMigrate`,
+    /// `RoleRotate` or `RoleMigrationHeld`. Only the roster entry changes
+    /// here: no row is written, no member step is taken, and nothing is
+    /// built, woken or released, so a member that holds work is left as it
+    /// is. The machine-state watchers are told when an entry changed, as
+    /// they are after a store-owned relabel, since what lists a member's
+    /// labels reads the roster.
     ///
     /// A restamp's successor is seated with its member's labels as the
     /// roster reads them, so its seat row carries the labels set here: a
     /// declaration that moves a member's runtime mode or role and names
-    /// other labels is carried out in one apply. A restamp that waits (its
-    /// member holds work) leaves the entry reading the declared labels.
+    /// other labels is carried out in one apply. A label is no part of a
+    /// step that waits or is held: a restamp or a rotation that waits (its
+    /// member holds work) and a role move the step holds (no migration is
+    /// declared for it) leave the entry reading the declared labels. A
+    /// rotation that goes ahead builds its next incarnation from the
+    /// declaration's spec, which carries them.
     ///
-    /// Every other verdict is left alone. A seat, a rotation and a fresh
-    /// life build their member from the declaration's spec, which carries
-    /// the labels the declaration names
+    /// Every other verdict is left alone. A seat and a fresh life build
+    /// their member from the declaration's spec, which carries the labels
+    /// the declaration names
     /// ([`crate::runtime::declared_apply::DeclaredEntry::declared_labels`]);
-    /// a held or pending identity has no member; a held role move and a
-    /// member step in flight are the next apply's; a roster's listing of a
-    /// store-owned name is noted and changes nothing, since that identity's
-    /// labels are its row's; and a candidate composition's refusal declares
-    /// nothing: a candidate follows no label.
+    /// a held or pending identity has no member; a member step in flight
+    /// is the next apply's, and the member's next wake declares it again;
+    /// a roster's listing of a store-owned name is noted and changes
+    /// nothing, since that identity's labels are its row's; and a candidate
+    /// composition's refusal declares nothing: a candidate follows no
+    /// label. No machine state is read for this: each followed arm of the
+    /// declaration step carries the machine's own custody guard
+    /// (`entry_of_the_declared_custody`), so none of them answers a
+    /// store-owned name's listing or a candidate.
     async fn follow_declared_labels(
         &mut self,
         declared: &[(AgentIdentity, BTreeMap<String, String>)],
@@ -96,6 +105,8 @@ impl MobActor {
                         mob_dsl::IdentityEntryVerdict::Kept
                             | mob_dsl::IdentityEntryVerdict::RuntimeModeRestamp
                             | mob_dsl::IdentityEntryVerdict::RoleMigrate
+                            | mob_dsl::IdentityEntryVerdict::RoleRotate
+                            | mob_dsl::IdentityEntryVerdict::RoleMigrationHeld
                     )
                 )
             })

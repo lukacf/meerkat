@@ -670,7 +670,9 @@ build customizer. An edit that also moves the agent's runtime mode or its
 profile (with its declared migration) is carried out in the same pass: the
 member is restamped as before, and reads the declared labels right after
 it. A changed label takes effect at the roster pass even where the mode or
-profile change of the same edit waits for the member's work.
+profile change of the same edit waits for the member's work, and where a
+profile change is held because the roster declares no migration for it:
+the member stays as it is and reads the declared labels all the same.
 
 What to know:
 

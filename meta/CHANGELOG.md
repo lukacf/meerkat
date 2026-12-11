@@ -411,7 +411,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   calls no build customizer, and an edit that also moves the agent's
   runtime mode or profile is carried out in the same pass: the label takes
   effect at that pass even where the mode or profile change waits for the
-  member's work. A label only taken out of the roster entry stays on the
+  member's work, or is held because the roster declares no migration for
+  the profile. A label only taken out of the roster entry stays on the
   member until the agent is respawned (`meta/respawn`, which keeps its
   conversation); `meta/retire` releases the member's runtime and keeps its
   seat, and so the label.

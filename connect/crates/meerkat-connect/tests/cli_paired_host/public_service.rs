@@ -1866,8 +1866,19 @@ fn fresh_public_request_accepts_only_one_business_input_and_canonical_boundary_n
         vec![user(
             &notice.replace("revision=0", "revision=18446744073709551616"),
         )],
-        vec![user(&notice.replacen("revision=0", "revision=1", 1))],
-        vec![user(notice.lines().next().unwrap())],
+        // The two lines an earlier Core wrote for this notice, its own line
+        // and the rendering of its typed block: with the same status, and
+        // with a second line that states another revision.
+        vec![user(&format!(
+            "{notice}\n{}",
+            notice.replace(" at turn boundary", "")
+        ))],
+        vec![user(&format!(
+            "{notice}\n{}",
+            notice
+                .replace(" at turn boundary", "")
+                .replace("revision=0", "revision=1")
+        ))],
         vec![user(&format!("{notice}\nextra"))],
         vec![
             user(&fresh_deferred_addition()),

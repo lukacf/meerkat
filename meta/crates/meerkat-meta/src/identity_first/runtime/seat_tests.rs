@@ -14383,6 +14383,84 @@ async fn a_compaction_floor_is_not_recorded_while_a_stopped_processes_records_ca
     );
 }
 
+/// A floor is not recorded over a removal a stopped process left owed. A
+/// stopped process left a record for the member. The floor's step of a
+/// process that has not read the records yet reads them itself: the removal
+/// of the stopped process's floor is owed, and the step is refused with
+/// nothing asked of Core, so that its own record does not replace the one
+/// that is owed. The store still lists the stopped process's record, with
+/// the head of Core's journal that process read. The member's next
+/// delivery makes the removal, and the step after it is carried out.
+///
+/// RED before the step read the records first: the step went on, Core
+/// seated the successor with the floor, and the step's record replaced the
+/// stopped process's.
+#[tokio::test]
+async fn a_compaction_floor_is_not_recorded_over_a_removal_a_stopped_process_left_owed() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(crate::runtime::InMemoryMetadataStore::new());
+    let before_the_seat = core.core.journal_head().expect("the head reads").cursor;
+    let stopped = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+    seed_floor_record(&records, &alice, 0, Some(before_the_seat)).await;
+    drop(stopped);
+    // The heads of Core's journal the listed records keep.
+    let listed_heads = async |records: &Arc<dyn crate::runtime::PersistentMetadataStore>| {
+        listed_floor_records(records)
+            .await
+            .into_iter()
+            .map(|record| record.asked_after)
+            .collect::<Vec<_>>()
+    };
+
+    let next = FloorProcess::start(&core, &records, &alice, None).await;
+    let refused = next.floor_step(&alice).await;
+
+    let said = match &refused {
+        Ok(_) => String::new(),
+        Err(failure) => failure.error.to_string(),
+    };
+    assert_eq!(
+        (
+            said.contains("nothing was asked of Core"),
+            lock(&core.successors).len(),
+            next.registry.owed_removal(&alice),
+            listed_heads(&records).await,
+        ),
+        (true, 0, Some(rebuild_floor()), vec![Some(before_the_seat)]),
+        "(whether the step's error says that nothing was asked of Core, the successors Core was \
+         asked for, the removal the registry owes, the head each listed record keeps) after the \
+         step of a process that had not read the records; the step's error: {said:?}; the step \
+         answered {refused:?}"
+    );
+
+    // The member's next delivery makes the removal that is owed, and the
+    // step after it is carried out.
+    next.runtime
+        .send(&alice, &text("the delivery that makes the removal"))
+        .await
+        .expect("the delivery is admitted");
+    next.floor_step(&alice)
+        .await
+        .expect("the floor's step is carried out once nothing is owed");
+    let removal_then_floor = vec![Some(None), Some(Some(rebuild_floor()))];
+    assert_eq!(
+        (
+            lock(&core.successors)
+                .iter()
+                .map(|(_, _, floor)| *floor)
+                .collect::<Vec<_>>(),
+            next.registry.owed_removal(&alice),
+            listed_floor_records(&records).await.len(),
+        ),
+        (removal_then_floor, None, 1),
+        "(the floor change of each successor Core was asked for: the removal, then the step's \
+         floor; the removal the registry owes; the records the store lists)"
+    );
+}
+
 /// A maintenance rebuild that names a compaction floor, for a member no
 /// one-step successor serves, whose wake answers on another session than
 /// the one the rebuild captured (scripted: the declaration's seat binds a

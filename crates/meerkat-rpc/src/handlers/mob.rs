@@ -304,6 +304,7 @@ fn profile_from_wire(profile: WireMobProfile) -> Result<Profile, meerkat_core::S
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: tools.grant_gated.into(),
+            placed_work_orders: tools.placed_work_orders,
         },
         peer_description: profile.peer_description,
         external_addressable: profile.external_addressable,
@@ -4219,6 +4220,163 @@ mod tests {
                 profile_from_wire(wire).expect("decode").tools.web_search,
                 stated,
                 "the profile read from the wire states the same choice"
+            );
+        }
+    }
+
+    /// The `placed_work_orders` key of a profile's tool table as a JSON
+    /// value holds it: `Some(true)` where it is set, `None` where the table
+    /// has no such key.
+    fn placed_work_orders_of(profile: &serde_json::Value) -> Option<bool> {
+        profile["tools"]
+            .get("placed_work_orders")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    /// A spawn's override profile keeps `tools.placed_work_orders` across the
+    /// wire form, both ways, and a profile that does not state it writes no
+    /// key. The wire carries the key and no more: which placed members get
+    /// the work order tools is read from the role's profile in the mob's
+    /// definition, never from a spawn's own profile.
+    #[test]
+    fn override_profile_keeps_the_placed_work_orders_key_across_the_wire() {
+        for stated in [Some(true), None] {
+            let mut sent = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true }
+            });
+            if stated.is_some() {
+                sent["tools"]["placed_work_orders"] = serde_json::json!(true);
+            }
+            let wire: WireMobProfile =
+                serde_json::from_value(sent).expect("the wire profile takes the key");
+            let profile = profile_from_wire(wire).expect("decode");
+            assert_eq!(
+                placed_work_orders_of(&serde_json::to_value(&profile).expect("serialize")),
+                stated,
+                "the profile read from the wire states what the wire stated"
+            );
+            assert_eq!(
+                placed_work_orders_of(
+                    &serde_json::to_value(meerkat_mob::profile_to_wire(&profile)).expect("encode")
+                ),
+                stated,
+                "the wire profile writes the key only where the profile states it"
+            );
+        }
+    }
+
+    /// `mob/create` takes a definition whose profile states
+    /// `tools.placed_work_orders`, and the mob that is created holds each
+    /// profile as it was stated: the key where the definition set it, and no
+    /// key where it did not.
+    #[tokio::test]
+    async fn mob_create_keeps_a_profiles_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let raw = raw_params(serde_json::json!({
+            "definition": {
+                "id": "rpc-placed-work-orders",
+                "profiles": {
+                    "keeper": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true, "placed_work_orders": true }
+                    },
+                    "clerk": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true }
+                    }
+                }
+            }
+        }));
+        let response = handle_create(Some(RpcId::Num(1)), Some(&raw), &state).await;
+        assert!(
+            response.error.is_none(),
+            "a definition whose profile states the key is taken: {:?}",
+            response.error
+        );
+        let handle = state
+            .handle_for(&MobId::from("rpc-placed-work-orders"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["keeper"]),
+            Some(true),
+            "the mob holds the key the definition stated: {}",
+            held["profiles"]["keeper"]
+        );
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["clerk"]),
+            None,
+            "a profile that does not state the key holds none: {}",
+            held["profiles"]["clerk"]
+        );
+    }
+
+    /// A realm profile written with `tools.placed_work_orders` through
+    /// `mob/profile/create` or `mob/profile/update` is answered and read back
+    /// with the key, and one written without it shows no such key.
+    #[tokio::test]
+    async fn realm_profile_verbs_keep_and_show_the_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let profile = |stated: bool| {
+            let mut profile = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true }
+            });
+            if stated {
+                profile["tools"]["placed_work_orders"] = serde_json::json!(true);
+            }
+            profile
+        };
+        let answer = |response: RpcResponse, what: &str| -> serde_json::Value {
+            assert!(
+                response.error.is_none(),
+                "{what} was refused: {:?}",
+                response.error
+            );
+            serde_json::from_str(response.result.expect("a result").get()).expect("the result")
+        };
+
+        for (name, stated) in [("order-taker", true), ("plain", false)] {
+            let raw = raw_params(serde_json::json!({ "name": name, "profile": profile(stated) }));
+            let created = answer(
+                handle_profile_create(Some(RpcId::Num(1)), Some(&raw), &state).await,
+                "the create",
+            );
+            assert_eq!(
+                placed_work_orders_of(&created["profile"]),
+                stated.then_some(true),
+                "{name}: the create answers the profile as it was written: {created}"
+            );
+            let raw = raw_params(serde_json::json!({ "name": name }));
+            let read = answer(
+                handle_profile_get(Some(RpcId::Num(2)), Some(&raw), &state).await,
+                "the read",
+            );
+            assert_eq!(
+                placed_work_orders_of(&read["profile"]),
+                stated.then_some(true),
+                "{name}: the read shows the key only where it is set: {read}"
+            );
+        }
+
+        // An update sets the key on a profile that had none, and takes it
+        // away again.
+        for (revision, stated) in [(1_u64, true), (2, false)] {
+            let raw = raw_params(serde_json::json!({
+                "name": "plain",
+                "profile": profile(stated),
+                "expected_revision": revision,
+            }));
+            let updated = answer(
+                handle_profile_update(Some(RpcId::Num(3)), Some(&raw), &state).await,
+                "the update",
+            );
+            assert_eq!(
+                placed_work_orders_of(&updated["profile"]),
+                stated.then_some(true),
+                "the update answers the profile as it was written: {updated}"
             );
         }
     }

@@ -252,6 +252,14 @@ const members = await mob.listMembers();
 const leadStatus = await mob.memberStatus("lead-1");
 ```
 
+The `ToolConfig` type of a profile's `tools` also has
+`placed_work_orders`, the key that gives a profile's members placed on
+another host the four work order tools
+([Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member)).
+The browser runtime places no member on another host, so the key changes
+nothing there: it is typed so that a definition written for a host that does
+place members can be loaded as it is.
+
 ## Subscribe to member events
 
 ```typescript

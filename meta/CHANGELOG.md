@@ -380,6 +380,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the caller had ignored, as under `nohup`, stays ignored. Once an install
   is done, `.bin` holds what it installed and nothing else. Every check is
   as it was, and the receipts are unchanged.
+- The Console's log says a lag once. The log's live reader takes a runtime's
+  console events from a channel; when a burst makes them faster than the log
+  writes them, the reader falls behind the channel and events are lost to it.
+  Until now the reader then stood at the oldest event its channel held, so
+  while events kept arriving nearly every read lagged again and wrote another
+  gap marker: 26 to 32 markers a second in a 128-member run, beside 3 to 5
+  events a second. Each of the default mob's markers also tells every open
+  timeline stream that events were lost, and a Console page that is told so
+  more than five times without 30 seconds of live stream in between stops
+  following until someone retries. The reader now takes its place at the
+  channel's newest event, writes one gap marker, writes what the runtime's
+  event store still holds (its newest 4,096 events), and goes on from there.
+  What this gives up: the events that were still in the channel at the lag
+  and are older than the store keeps, up to 61,440 in a stock runtime, are
+  inside the declared gap instead of written late; their text still reaches
+  the timeline from the session history passes. A recovery that cannot write
+  an event keeps its old place in the channel, as before.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension

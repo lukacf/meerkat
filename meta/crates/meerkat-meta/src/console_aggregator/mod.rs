@@ -2143,18 +2143,34 @@ impl MetaConsoleAggregator {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Err(error) = recover_lagged_source_events(
+                            // A receiver that lagged stands at the oldest
+                            // event its channel holds, so while events
+                            // arrive each later read of it lags again. The
+                            // place to go on from is the channel's newest
+                            // event, taken before the recovery reads the
+                            // store: an event made meanwhile is in what the
+                            // recovery replays, in the new receiver or in
+                            // both, never in neither.
+                            let newest = live_rx.resubscribe();
+                            match recover_lagged_source_events(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 &events_for_live_recovery,
                             )
                             .await
                             {
-                                warn_event_not_written(
-                                    &runtime_key_for_live,
-                                    "lag recovery",
-                                    &error,
-                                );
+                                Ok(AfterLagRecovery::GoOnFromTheNewest) => live_rx = newest,
+                                Ok(AfterLagRecovery::KeepTheReceiver) => {}
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
+                                Err(error) => {
+                                    warn_event_not_written(
+                                        &runtime_key_for_live,
+                                        "lag recovery",
+                                        &error,
+                                    );
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2420,6 +2436,10 @@ impl MetaConsoleAggregator {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // As for a runtime's registration: the place to
+                            // go on from is the channel's newest event,
+                            // taken before the recovery reads the store.
+                            let newest = live_rx.resubscribe();
                             match recover_lagged_mob_events(
                                 &inner,
                                 &entry_for_live,
@@ -2428,7 +2448,12 @@ impl MetaConsoleAggregator {
                             .await
                             {
                                 Ok(WrittenForRegistration::RegistrationEnded) => break,
-                                Ok(WrittenForRegistration::Written) => {}
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(WrittenForRegistration::Written) => live_rx = newest,
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
                                 Err(error) => {
                                     warn_event_not_written(
                                         &entry_for_live.runtime_key,
@@ -12343,25 +12368,37 @@ fn requested_member_match(
     }
 }
 
+/// What a live projection does with its receiver after a recovery from a
+/// lag that did not fail.
+enum AfterLagRecovery {
+    /// The recovery lost nothing or said what was lost, and wrote what the
+    /// store still holds: the projection goes on from the channel's newest
+    /// event.
+    GoOnFromTheNewest,
+    /// The registration had no position to recover from. What its store
+    /// holds was replayed and no loss was said, so the lagged receiver goes
+    /// on delivering what its channel still holds.
+    KeepTheReceiver,
+}
+
 /// The events a runtime registered for the default mob missed while its
 /// live projection lagged. A mob's registration recovers its own
 /// ([`recover_lagged_mob_events`]).
+///
+/// A position the store no longer holds is a loss: it is said in one gap
+/// marker, and what the store still holds is written after it.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     console_events: &ConsoleEventStore,
-) -> ConsoleLogResult<()> {
+) -> ConsoleLogResult<AfterLagRecovery> {
     let policy = capture_host_payload_policy(&inner, runtime_key, None)?;
     let watermark = inner
         .store
         .source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent)
         .await?;
-    match console_events.replay_all(watermark.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                project_console_event(inner.clone(), runtime_key, envelope).await?;
-            }
-        }
+    let held = match console_events.replay_all(watermark.as_deref()).await {
+        Ok(events) => events,
         Err(err) => {
             // The gap marker is the default mob's and is appended whatever
             // the registry holds by now, as before a frame was told its
@@ -12378,9 +12415,19 @@ async fn recover_lagged_source_events(
                 FrameWriter::NoRegistration,
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
         }
+    };
+    for envelope in held {
+        project_console_event(inner.clone(), runtime_key, envelope).await?;
     }
-    Ok(())
+    Ok(if watermark.is_some() {
+        AfterLagRecovery::GoOnFromTheNewest
+    } else {
+        AfterLagRecovery::KeepTheReceiver
+    })
 }
 
 async fn append_source_gap(
@@ -12612,17 +12659,8 @@ async fn recover_lagged_mob_events(
         )
         .await?;
     }
-    match console_events.replay_all(cursor.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                if matches!(
-                    project_mob_console_event(inner, entry, envelope).await?,
-                    WrittenForRegistration::RegistrationEnded
-                ) {
-                    return Ok(WrittenForRegistration::RegistrationEnded);
-                }
-            }
-        }
+    let held = match console_events.replay_all(cursor.as_deref()).await {
+        Ok(events) => events,
         Err(err) => {
             if mob_write_permit(inner, entry).is_err() {
                 return Ok(WrittenForRegistration::RegistrationEnded);
@@ -12639,6 +12677,17 @@ async fn recover_lagged_mob_events(
                 FrameWriter::Registration(entry),
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
+        }
+    };
+    for envelope in held {
+        if matches!(
+            project_mob_console_event(inner, entry, envelope).await?,
+            WrittenForRegistration::RegistrationEnded
+        ) {
+            return Ok(WrittenForRegistration::RegistrationEnded);
         }
     }
     Ok(WrittenForRegistration::Written)

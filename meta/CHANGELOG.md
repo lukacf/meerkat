@@ -490,6 +490,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   digests for approvals. It never takes or shows a secret value. It is in
   Forge's source tree and in Forge packages built from it; a package built
   earlier does not have it.
+- The console page of another gateway can use a gateway's console.
+  The new launch option `console_allowed_origins` lists the origins whose
+  pages the console answers: `runtime_options.console_allowed_origins` on
+  `rpc_gateway`, the `console_allowed_origins` init parameter on
+  `meta_gateway`, `UnifiedRuntimeBuilder::console_allowed_origins` in Rust,
+  `.console_allowed_origins([...])` in Python and
+  `.consoleAllowedOrigins([...])` in TypeScript. At most 32 origins, each an
+  `http` or `https` origin with no path; a wildcard, `null` and a value
+  outside the form fail the launch. No origin is listed by default, and a
+  gateway that lists none lets no other origin's page read its answers, as
+  before.
+  - For a listed origin the console answers the browser's preflight and
+    puts `Access-Control-Allow-Origin` (naming that origin),
+    `Access-Control-Allow-Credentials: true` and `Vary: Origin` on every
+    answer of its JSON routes, its two RPC endpoints, the blob route and
+    its event streams, a route's own 401 included. The wildcard origin is
+    never sent, `authorization` is not an allowed request header, and the
+    live WebSocket route is not among the routes.
+  - Listing an origin lets that origin's pages act at this gateway as
+    whoever is signed in here, within its rules: the caller is whoever the
+    request's own credential names at this gateway, and this gateway's
+    access rules decide every read and every write. Nothing the other
+    gateway knows names the caller.
+  - A listed origin is answered only while access control is on. While it
+    is off, a request from a listed origin that is not a preflight is
+    refused before any route runs, with `403` and
+    `{"error": "remote_reach_refused", "reason": "access_control_off", "message": "..."}`,
+    on the RPC endpoints too, and a stream opened from a listed origin ends
+    when access control is switched off.
+  - A gateway's own page needs no listing and is answered as before
+    whatever is listed: the page whose origin is the request's `Host`, and
+    on both bundled gateways the page of the launch's public base URL
+    (`http_public_base_url`).
+  - On `meta_gateway` the list joins the resume key of a launch that lists
+    an origin: such a launch with `--resume-from-registry` is answered only
+    by a live runtime whose launch listed the same origins, in any order. A
+    launch that lists none keeps the key it had.
+  See `docs/guides/authentication.mdx`, "A console page of another
+  gateway", for what the sign-in in front of such a gateway has to do.
+- The console configuration file takes `[[gateways]]` tables (`id`, `name`,
+  `base_url`; at most 16): the other gateways this gateway's console page
+  shows beside its own. `meta_gateway` reads them from
+  `config/console.toml`, `rpc_gateway` from the file
+  `runtime_options.console_config_path` names. The list reaches the page as
+  `gateways` of `GET /console/experience`, the same for every caller, and
+  grants nothing: each listed gateway decides what it answers. A list
+  outside its form, or one that names the gateway's own address, fails the
+  start. A Rust host reads it with
+  `ConsoleListedGateways::from_console_config_path` and hands it to
+  `UnifiedRuntimeBuilder::console_listed_gateways`. See
+  `docs/reference/configuration.mdx`, "Listed gateways".
 
 ### Changed
 

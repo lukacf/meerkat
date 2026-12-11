@@ -182,6 +182,18 @@ All notable changes to the Python SDK are documented here.
     value that is no function before it starts a gateway.
   - An older gateway that answers `meta/init` once sends no phases, so the
     handler is never called.
+- `MetaBuilder.console_allowed_origins(origins)`: the origins of other
+  gateways' console pages that this gateway's console answers, sent as
+  `runtime_options.console_allowed_origins`. The strings are passed on as
+  given and the gateway refuses the launch for a value outside the form
+  (at most 32 `http` or `https` origins with no path); one string in place
+  of the list, or an entry that is not a non-empty string, raises
+  `ValueError`. Without the call, or with an empty list, nothing is sent.
+  Listing an origin lets that origin's pages act at this gateway as whoever
+  is signed in here, within its rules, and only while access control is on.
+  A gateway older than the option refuses the launch as an unsupported
+  runtime option. `MetaBuilderConfig.console_allowed_origins` is the new
+  last field of the config.
 
 ### Changed
 

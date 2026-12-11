@@ -89,6 +89,39 @@ them.
   `meerkat_core::handles::FallbackResumeAdmission` is new: neither breaks an
   existing implementation.
 
+- **Rust hosts that write the MobMachine state in full, or match it field by
+  field:** the mob machine records, per member, the kind of the retryable
+  end of its last wake (see Added). The catalog type `MobMachineState`
+  (`meerkat-machine-schema`, `catalog::dsl::mob_machine`) and the kernel's
+  `State` (`meerkat-machine-kernels`, `generated::mob`) gain the public
+  field `member_wake_retrying`, a map from a member's `AgentIdentity` to its
+  `MemberWakeRetryableKind`. A struct literal that names every field no
+  longer compiles until it names the new one (an empty map says that no
+  member's last wake ended retryable), and a pattern that names every field
+  needs the new one or `..`. No input, signal, effect or transition is
+  added. The field is kept in the process only: a mob built again starts
+  with an empty map.
+
+- **Rust hosts that match the generated MeerkatMachine vocabulary
+  exhaustively:** on a GPT Live voice channel the start of a user turn takes
+  the place of an earlier turn the channel still records as open (see
+  Fixed), and the machine reports the abandoned turn with a new effect. In
+  the `meerkat_machine::dsl` bridge copies (`meerkat-runtime`) and the
+  catalog types (`meerkat-machine-schema`, `catalog::dsl::meerkat_machine`),
+  `MeerkatMachineEffect` gains `LiveHeldProviderTurnAbandoned { channel_id,
+  superseding_interaction_id, superseding_provider_turn_ref }` and
+  `MeerkatMachineEffectVariant` gains `LiveHeldProviderTurnAbandoned`, each
+  after every variant already published. In the kernel
+  (`meerkat-machine-kernels`, `generated::meerkat`),
+  `effects::LiveHeldProviderTurnAbandoned` is new; `Effect` and `EffectKind`
+  gain `LiveHeldProviderTurnAbandoned`; and `TransitionId` gains, after
+  every variant already published,
+  `ObserveLiveProviderTurnStartedOverHeldTurnIdle`,
+  `ObserveLiveProviderTurnStartedOverHeldTurnAttached` and
+  `ObserveLiveProviderTurnStartedOverHeldTurnRunning`, so no existing
+  variant's discriminant moves. No input and no state field is added.
+  Exhaustive matches must add the new variants.
+
 - **Rust hosts that hold a session's operations registry or build a job
   delivery sink (behavior change):** a
   `meerkat_runtime::RuntimeOpsLifecycleRegistry` whose registration left its

@@ -658,6 +658,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- The shutdown of a runtime whose root mob had completed did not attest its
+  cleanup. No gateway method or SDK call completes a mob; a Rust host does,
+  through `UnifiedRuntime::mob_handle()`. For such a runtime
+  `UnifiedRuntime::shutdown` reported `mob_stop` as an `InvalidTransition`
+  from Completed to Stopped and `cleanup_completed()` as false, and skipped
+  the mob's terminal teardown, which ends the mob's actor and releases what
+  it holds of the state directory, and the stand-down of its child mobs. A
+  gateway of such a host answered `meta/shutdown` with `shutdown: false` and
+  `runtime_cleanup_completed: false`, and the Python and TypeScript SDKs
+  then raised "persistent transport: gateway shutdown failed after bounded
+  cleanup" from their own shutdown, after reaping the gateway. A completed
+  mob has archived every member, so the shutdown now takes it as a mob that
+  needs no stop: the terminal teardown runs, the actor has exited when the
+  shutdown returns, and the cleanup is attested. With a drain window
+  (`shutdown_in_flight_drain_ms`) the drain before that shutdown reported
+  `stop_failed`, and now reports `drained` with no member: a completed mob
+  has no run in flight. Two things stay as they were:
+  `stop_mob_for_teardown` hands the refusal of a completed mob back as it
+  is, and a later start over the storage of a completed mob is refused,
+  because that storage holds a mob in a terminal state.
 - Console: a change of a chat transcript's height in a chat panel that keeps
   its own size (the queued messages' note appearing above the composer or
   going, and now a composer that gains or loses a line) no longer makes the

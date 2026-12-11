@@ -248,8 +248,11 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    KICKOFF_NOTICES,
+    KickoffNotices,
     PendingMemoryPromotion,
     PendingMemoryPromotionsResult,
+    ProfileMemberSpawnResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -4732,6 +4735,51 @@ class MobHandle:
         """Spawn a mob member by module ID."""
         raw = await self._runtime._rpc("meta/spawn_member", {"module_id": module_id})
         return SpawnResult.from_dict(raw)
+
+    async def spawn_profile_member(
+        self,
+        profile: str,
+        meerkat_id: str,
+        *,
+        initial_message: str | None = None,
+        kickoff_notices: KickoffNotices | None = None,
+    ) -> ProfileMemberSpawnResult:
+        """Spawn a member from one of the mob's profiles.
+
+        This is the member form of ``meta/spawn_member``: ``profile`` names a
+        profile of the mob's definition, ``meerkat_id`` names the member, and
+        ``initial_message`` is the member's first message, when it has one.
+        The member is not a roster agent: nothing is declared, and the member
+        is gone once it is retired.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers. ``"wired_peers"`` is what a spawn that
+        states nothing does. ``"off"`` tells them nothing and changes nothing
+        else: the first message is recorded and run once as before, and the
+        member's own status holds the kickoff's phase. The option is per
+        spawn and is recorded with the member. A value outside the two raises
+        ``ValueError`` before anything is sent. A gateway of 0.9.22 or
+        earlier does not read the option: the notices are sent there.
+
+        Args:
+            profile: Profile name from the mob's definition.
+            meerkat_id: Identity of the member to spawn.
+            initial_message: Optional first message for the member.
+            kickoff_notices: ``"wired_peers"``, ``"off"``, or ``None`` to
+                state nothing.
+        """
+        params: dict[str, Any] = {"profile": profile, "meerkat_id": meerkat_id}
+        if initial_message is not None:
+            params["initial_message"] = initial_message
+        if kickoff_notices is not None:
+            if kickoff_notices not in KICKOFF_NOTICES:
+                raise ValueError(
+                    "kickoff_notices: expected 'wired_peers' or 'off', "
+                    f"got {kickoff_notices!r}"
+                )
+            params["kickoff_notices"] = kickoff_notices
+        raw = await self._runtime._rpc("meta/spawn_member", params)
+        return ProfileMemberSpawnResult.from_dict(raw)
 
     async def reconcile(self, modules: list[str]) -> ReconcileResult:
         """Reconcile the mob to match the given module list."""

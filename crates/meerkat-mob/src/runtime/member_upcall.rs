@@ -1603,6 +1603,48 @@ mod tests {
         assert_eq!(spec.resolved_tool_access_policy, None);
     }
 
+    /// The upcall lane carries no kickoff-notices choice. A spawn's
+    /// `kickoff_notices` is a host's option and no agent-facing tool takes
+    /// it: this surface lists no such argument, and a placed member's
+    /// `spawn_member` or `spawn_many_members` call that states one is refused
+    /// as invalid arguments, like every argument the surface does not
+    /// define.
+    #[tokio::test]
+    async fn a_placed_members_spawn_call_that_states_kickoff_notices_is_refused() {
+        let d = dispatcher(None);
+        let listed: Vec<String> = d
+            .tools()
+            .iter()
+            .filter(|tool| tool.input_schema.to_string().contains("kickoff_notices"))
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "tools that list kickoff_notices: {listed:?}"
+        );
+
+        let args = raw(json!({
+            "profile": "worker", "member_id": "b21", "kickoff_notices": "off",
+        }));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MEMBER, &args)),
+            Err(ToolError::InvalidArguments { .. })
+        ));
+        let args = raw(json!({
+            "specs": [{"profile": "worker", "member_id": "b21", "kickoff_notices": "off"}],
+        }));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MANY_MEMBERS, &args)),
+            Err(ToolError::InvalidArguments { .. })
+        ));
+        // The same call without the argument is taken.
+        let args = raw(json!({"profile": "worker", "member_id": "b21"}));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MEMBER, &args)),
+            Ok(MemberOperatorOp::SpawnMember(_))
+        ));
+    }
+
     /// T-4: `UpcallToolOutcome` roundtrip — Ok and every ToolError class
     /// reconstruct exactly through the `WireOpaqueJson` envelope.
     #[test]

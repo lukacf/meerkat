@@ -30809,6 +30809,70 @@ comms = true
         Ok(())
     }
 
+    /// The warning of a shutdown that skips the mob's terminal teardown says
+    /// whether the mob's actor had stopped with a failure on record when the
+    /// line was written: true for an actor that fail-stopped, as a fact,
+    /// with nothing of the failure's own text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_skipped_teardown_warning_says_that_the_actor_recorded_a_failure()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::unified_runtime::lifecycle::stop_degrade_tests::{
+            CapturedLog, TEARDOWN_SKIPPED, field,
+        };
+
+        let mob_id = "teardown-warning-fail-stopped";
+        meerkat_mob::fail_stop_next_actor_start_for_test(&meerkat_mob::MobId::from(mob_id));
+        let (_temp_dir, runtime) = build_empty_console_test_runtime(mob_id).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.handle().actor_task_watch().wait(),
+        )
+        .await?;
+        let failure = runtime
+            .handle()
+            .lifecycle_observation()
+            .failure
+            .ok_or("the actor fail-stopped")?;
+
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        crate::UnifiedRuntime::warn_mob_teardown_skipped(
+            &runtime,
+            &crate::mob_handle_runtime::MobRuntimeError::Mob(
+                meerkat_mob::MobError::ActorCommandChannelClosed,
+            ),
+            None,
+            std::time::Duration::from_millis(3),
+            &crate::MobTerminalShutdownOutcome::SkippedMobStopFailed,
+            &crate::ChildMobStandDownOutcome::NotConfigured,
+        );
+        drop(logged);
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("true"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("actor_channel_closed"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("not_cut_by_the_bound"),
+            "{line}"
+        );
+        assert!(
+            !line.contains(&failure.to_string()),
+            "the failure's own text: {line}"
+        );
+        Ok(())
+    }
+
     /// The console's `meta/status` reads a mob whose actor fail-stopped as
     /// not running, although the last phase the actor published is live.
     #[tokio::test(flavor = "multi_thread")]

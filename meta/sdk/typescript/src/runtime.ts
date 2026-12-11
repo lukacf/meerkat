@@ -243,6 +243,8 @@ import {
   parseCapabilitiesResult,
   parseReconcileResult,
   parseSpawnResult,
+  parseProfileMemberSpawnResult,
+  KICKOFF_NOTICES,
   parseSubscribeResult,
   parseSendMessageResult,
   parseRoutingResolution,
@@ -358,6 +360,8 @@ import {
   type CapabilitiesResult,
   type ReconcileResult,
   type SpawnResult,
+  type ProfileMemberSpawnOptions,
+  type ProfileMemberSpawnResult,
   type SubscribeResult,
   type SendMessageResult,
   type RoutingResolution,
@@ -4720,6 +4724,46 @@ export class MobHandle {
   async spawnMember(moduleId: string): Promise<SpawnResult> {
     return parseSpawnResult(
       await this._runtime._rpc("meta/spawn_member", { module_id: moduleId }),
+    );
+  }
+
+  /**
+   * Spawn a member from one of the mob's profiles.
+   *
+   * This is the member form of `meta/spawn_member`: `profile` names a
+   * profile of the mob's definition, `meerkatId` names the member, and
+   * `options.initialMessage` is the member's first message, when it has
+   * one. The member is not a roster agent: nothing is declared, and the
+   * member is gone once it is retired.
+   *
+   * `options.kickoffNotices` says whether the phases of the member's kickoff
+   * are told to its wired peers. `"wired_peers"` is what a spawn that states
+   * nothing does. `"off"` tells them nothing and changes nothing else: the
+   * first message is recorded and run once as before, and the member's own
+   * status holds the kickoff's phase. The option is per spawn and is
+   * recorded with the member. A value outside the two throws a `TypeError`
+   * before anything is sent. A gateway of 0.9.22 or earlier does not read
+   * the option: the notices are sent there.
+   */
+  async spawnProfileMember(
+    profile: string,
+    meerkatId: string,
+    options: ProfileMemberSpawnOptions = {},
+  ): Promise<ProfileMemberSpawnResult> {
+    const params: Record<string, unknown> = { profile, meerkat_id: meerkatId };
+    if (options.initialMessage !== undefined) {
+      params.initial_message = options.initialMessage;
+    }
+    if (options.kickoffNotices !== undefined) {
+      if (!KICKOFF_NOTICES.includes(options.kickoffNotices)) {
+        throw new TypeError(
+          `kickoffNotices: expected "wired_peers" or "off", got ${JSON.stringify(options.kickoffNotices)}`,
+        );
+      }
+      params.kickoff_notices = options.kickoffNotices;
+    }
+    return parseProfileMemberSpawnResult(
+      await this._runtime._rpc("meta/spawn_member", params),
     );
   }
 

@@ -4431,6 +4431,54 @@ describe("Parity wrappers", () => {
     assert.equal(calls[4].params.limit, 5);
   });
 
+  it("sends kickoff_notices only for a spawn that states it", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === "mob/spawn") {
+        return {
+          mob_id: params.mob_id,
+          agent_identity: params.agent_identity,
+          member_ref: makeMemberRef(params.mob_id, params.agent_identity),
+        };
+      }
+      return {
+        results: params.specs.map((spec) => ({
+          status: "spawned",
+          result: {
+            agent_identity: spec.agent_identity,
+            member_ref: makeMemberRef(params.mob_id, spec.agent_identity),
+          },
+        })),
+      };
+    };
+
+    await client.spawnMobMember("mob-1", {
+      profile: "worker",
+      agentIdentity: "quiet",
+      kickoffNotices: "off",
+    });
+    await client.spawnMobMember("mob-1", {
+      profile: "worker",
+      agentIdentity: "plain",
+    });
+    await client.spawnMobMembers("mob-1", [
+      { profile: "worker", agentIdentity: "quiet-2", kickoffNotices: "off" },
+      { profile: "worker", agentIdentity: "plain-2" },
+    ]);
+
+    assert.deepEqual(calls.map((call) => call.method), [
+      "mob/spawn",
+      "mob/spawn",
+      "mob/spawn_many",
+    ]);
+    assert.equal(calls[0].params.kickoff_notices, "off");
+    assert.equal("kickoff_notices" in calls[1].params, false);
+    assert.equal(calls[2].params.specs[0].kickoff_notices, "off");
+    assert.equal("kickoff_notices" in calls[2].params.specs[1], false);
+  });
+
   it("rejects malformed mob wrapper success responses instead of fabricating defaults", async () => {
     const client = new MeerkatClient();
     client.requireCapability = () => {};

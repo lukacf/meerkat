@@ -526,6 +526,35 @@ returns no set and `gatingAnswer()` rejects with `RpcError` (`-32602`: the
 `pending_id` was not found). Such a notice is genuine and is not a readable
 question: do not treat it as one.
 
+## Spawning a member from a profile
+
+`MobHandle.spawnProfileMember(profile, meerkatId, options?)` spawns a member
+from a profile of the mob's definition: the member form of
+[`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). No roster row declares
+such a member. It answers a `ProfileMemberSpawnResult`: `accepted`, and
+`meerkatId`, the member the gateway seated.
+
+```typescript
+const spawned = await handle.spawnProfileMember("worker", "worker-7", {
+  initialMessage: "Index the changed files and report.",
+  kickoffNotices: "off",
+});
+const status = await handle.memberStatus(spawned.meerkatId);
+const phase = status.kickoff?.phase;
+```
+
+`kickoffNotices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`memberStatus(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two throws a `TypeError` before anything is
+sent. The option is per spawn and exists on this method only: a long-term
+agent's kickoff notices are sent as before, and so are those of a member
+`ensureMember()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
+
 ## Member restore
 
 Every roster identity is a member of the gateway's mob from ready, and is
@@ -1059,7 +1088,10 @@ signed-in caller, which is the default, refuses it, and the call rejects
 with the gateway's error: an `RpcError` with the code `-32600` and the data
 `kind` `unauthenticated`. Before the gateway is started the call rejects
 with `NotConnectedError`. An answer that is no JSON-RPC answer is a
-`TransportError`, as is a route that cannot be reached.
+`TransportError`, as is a route that cannot be reached. The Python SDK's
+`list_identities()` reports the Console's refusal another way: it raises
+`TransportError`, whose text names the status 401 and holds the gateway's
+answer.
 
 The listing is a read model, and for a moment after a change it can lag. An
 answer can predate an agent created a moment before, or hold only that
@@ -1111,12 +1143,18 @@ The gateway fills in `SessionBuildOptions` before it calls you:
 
 | Field | Filled in with |
 |-------|----------------|
-| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
-| `labels` | The member's peer labels merged with the request labels |
+| `profileName` | The member's role, from the typed member binding a mob gives its member's build; `null` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `appContext` | The host context attached to the spawn, if any |
-| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `sessionId` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `null` where the build carries no session |
 | `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
 | `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+`profileName`, `sessionId`, `resumeSessionId` and those five labels are the
+gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 From what you return the gateway applies `additionalInstructions` (mint
 builds only; on a resume they are ignored, with a warning in the gateway's

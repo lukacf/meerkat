@@ -2679,7 +2679,13 @@ where
         }
     }
 
-    async fn publish_pending_sticky_model_fallback(&mut self) -> Result<(), AgentError> {
+    /// Publish the store-confirmed fallback and tell `event_tx` that it is
+    /// committed: the channel of the run that staged it, or the agent's
+    /// default channel when that run is gone.
+    async fn publish_pending_sticky_model_fallback(
+        &mut self,
+        event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    ) -> Result<(), AgentError> {
         let pending = self
             .pending_sticky_model_fallback_activation
             .take()
@@ -2698,18 +2704,15 @@ where
         self.tool_application_observations.refresh(&self.session);
         self.durable_row_floor = self.session.messages().len();
         tracing::warn!(model = %self.client.model(), provider = %self.client.provider().as_str(), "model fallback committed");
-        let _ = crate::event_tap::tap_emit(
-            &self.event_tap,
-            self.default_event_tx.as_ref(),
-            pending.committed_event,
-        )
-        .await;
+        let _ =
+            crate::event_tap::tap_emit(&self.event_tap, event_tx, pending.committed_event).await;
         Ok(())
     }
 
     async fn publish_store_confirmed_sticky_model_fallback(
         &mut self,
         receipt: Option<crate::SessionControlCommitReceipt>,
+        event_tx: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         if let Some(receipt) = receipt.as_ref() {
             let checkpointer = self.checkpointer.clone().ok_or_else(|| {
@@ -2737,7 +2740,7 @@ where
                     ),
                 })?;
         }
-        self.publish_pending_sticky_model_fallback().await
+        self.publish_pending_sticky_model_fallback(event_tx).await
     }
 
     fn reject_pending_sticky_model_fallback(
@@ -2851,8 +2854,14 @@ where
         };
         match operation.wait().await {
             Ok(receipt) => {
-                self.publish_store_confirmed_sticky_model_fallback(receipt)
-                    .await
+                // The run that staged this fallback is gone: its committed
+                // event goes to the agent's default channel.
+                let default_event_tx = self.default_event_tx.clone();
+                self.publish_store_confirmed_sticky_model_fallback(
+                    receipt,
+                    default_event_tx.as_ref(),
+                )
+                .await
             }
             Err(error) => Err(self.reject_pending_sticky_model_fallback(error)),
         }
@@ -3267,7 +3276,7 @@ where
                 });
             match operation.wait().await {
                 Ok(receipt) => {
-                    self.publish_store_confirmed_sticky_model_fallback(receipt)
+                    self.publish_store_confirmed_sticky_model_fallback(receipt, event_tx.as_ref())
                         .await?;
                 }
                 Err(error) => {
@@ -3311,7 +3320,7 @@ where
             self.durable_row_floor = self.session.messages().len();
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackCommitted {
                     retry,
                     previous: switch.previous_identity,
@@ -4678,7 +4687,7 @@ where
                     if let Some(event) = lowered {
                         let _ = crate::event_tap::tap_emit(
                             &self.event_tap,
-                            self.default_event_tx.as_ref(),
+                            context.event_tx.as_ref(),
                             event,
                         )
                         .await;
@@ -39479,14 +39488,12 @@ mod tests {
         /// judged on the origin's route, whose account does not state the
         /// preferred level.
         ///
-        /// Pinned as it is, for one shape of embedding only: this agent is
-        /// run with a channel it was not built with (`run_with_events(tx)`
-        /// on an agent with no default event channel). The attempt's report
-        /// is published on the agent's event tap and its build-time default
-        /// channel, so here it reaches the tap and not the run's channel,
-        /// which carries the origin's report only. A session surface builds
-        /// its agent with the channel it runs it on, so its stream carries
-        /// both reports.
+        /// This agent is run with a channel it was not built with
+        /// (`run_with_events(tx)` on an agent with no default event
+        /// channel). The attempt's report is published on the run's channel,
+        /// as every event of the run is, so that channel carries both
+        /// reports as the agent's event tap does. A session surface builds
+        /// its agent with the channel it runs it on and saw both before.
         #[tokio::test]
         async fn a_preference_at_a_fallback_attempt_is_judged_on_the_targets_own_route() {
             use crate::lifecycle::run_primitive::{
@@ -39532,14 +39539,14 @@ mod tests {
             let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(
                 leveled_preference_reports(&tapped),
-                vec![origin.clone(), attempt],
+                vec![origin.clone(), attempt.clone()],
                 "the origin is judged on its own route, the fallback attempt on the route the \
                  target's client observes"
             );
             assert_eq!(
                 leveled_preference_reports(&events),
-                vec![origin],
-                "the run's own channel carries the origin's report only"
+                vec![origin, attempt],
+                "the run's own channel carries both reports, as the event tap does"
             );
             let served = client.served();
             assert_eq!(
@@ -40003,9 +40010,10 @@ mod tests {
         struct PreferenceFallbackRun {
             /// The fallback turn's result.
             first: crate::types::RunResult,
-            /// The fallback turn's events as the agent's event tap saw them:
-            /// the tap carries the attempt's own preference report.
+            /// The fallback turn's events as the agent's event tap saw them.
             tapped: Vec<crate::AgentEvent>,
+            /// The fallback turn's events as the run's channel saw them.
+            first_turn: Vec<crate::AgentEvent>,
             /// The later turn's result.
             second: crate::types::RunResult,
             /// The later turn's events as the run's channel saw them.
@@ -40031,12 +40039,13 @@ mod tests {
             let preference = ReasoningBatchDisposition::Apply(preferred);
 
             agent.set_active_turn_request_reasoning(Some(preference));
-            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
             let first = agent
                 .run_with_events("trigger fallback".to_string().into(), tx)
                 .await
                 .expect("the fallback attempt runs");
             let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+            let first_turn = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
             agent.set_active_turn_request_reasoning(Some(preference));
             let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
@@ -40048,6 +40057,7 @@ mod tests {
             PreferenceFallbackRun {
                 first,
                 tapped,
+                first_turn,
                 second,
                 second_turn,
                 served: client.served(),
@@ -40572,9 +40582,9 @@ mod tests {
         }
 
         /// The attempt's own preference report follows the committed
-        /// fallback on the agent's channel. The attempt is lowered once its
-        /// switch is applied, so the report says what the attempt's request
-        /// is sent with.
+        /// fallback, on the agent's event tap and on the run's channel alike.
+        /// The attempt is lowered once its switch is applied, so the report
+        /// says what the attempt's request is sent with.
         #[tokio::test]
         async fn a_fallback_attempts_preference_report_follows_the_committed_fallback() {
             use crate::model_profile::capabilities::EffortLevel;
@@ -40591,24 +40601,28 @@ mod tests {
             );
             let run = run_preference_fallback(&client, EffortLevel::High).await;
 
-            let order = run
-                .tapped
-                .iter()
-                .filter_map(|event| match event {
-                    crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
-                    crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
-                    crate::AgentEvent::RequestReasoningLowered {
-                        fallback_attempt: Some(_),
-                        ..
-                    } => Some("the attempt's preference report"),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                order,
-                vec!["staged", "committed", "the attempt's preference report"],
-                "the attempt reports its preference after its fallback is committed"
-            );
+            for (what, events) in [
+                ("the event tap", &run.tapped),
+                ("the run's channel", &run.first_turn),
+            ] {
+                let order = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                        crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                        crate::AgentEvent::RequestReasoningLowered {
+                            fallback_attempt: Some(_),
+                            ..
+                        } => Some("the attempt's preference report"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    order,
+                    vec!["staged", "committed", "the attempt's preference report"],
+                    "{what}: the attempt reports its preference after its fallback is committed"
+                );
+            }
         }
 
         /// A fallback attempt that is skipped before its request reports no
@@ -41014,6 +41028,81 @@ mod tests {
             ],
             "the run's channel carries the skip of the commit phase"
         );
+    }
+
+    /// A committed fallback is told on the run's own channel after the
+    /// staged target, by the direct commit and by the supervised durable
+    /// one. This agent is run with a channel it was not built with: a reader
+    /// of that channel learns which model the run goes on with.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_committed_fallback_is_told_on_the_runs_channel() {
+        use crate::retry::RetryPolicy;
+
+        for (what, durable) in [("a direct commit", false), ("a durable commit", true)] {
+            let client = Arc::new(FallbackActivatingClient::new());
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+            let mut builder = with_test_turn_state_handle_for_session(
+                AgentBuilder::new(),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_effective_model_registry(client.registry())
+            .max_tokens_per_turn(777)
+            .with_tool_visibility_owner(generated_visibility_owner)
+            .with_model_routing_handle(model_routing.clone())
+            .retry_policy(RetryPolicy {
+                max_retries: 1,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            });
+            if durable {
+                builder = builder.with_sticky_model_fallback_commit_coordinator(Arc::new(
+                    RecordingStickyFallbackCoordinator::default(),
+                ));
+            }
+            let mut agent = builder
+                .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+                .await;
+
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let result = agent
+                .run_with_events("fall back to the target".to_string().into(), tx)
+                .await;
+            let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+            assert!(
+                result.is_ok(),
+                "{what}: the target answers: {:?}",
+                result.err()
+            );
+            assert_eq!(
+                client.model(),
+                "backup",
+                "{what}: the run goes on with the target"
+            );
+            assert_eq!(
+                model_routing.commits().len(),
+                1,
+                "{what}: generated authority realizes the fallback once"
+            );
+            assert_eq!(
+                fallback_events(&events),
+                vec![
+                    ("staged", "backup".to_string(), None),
+                    ("committed", "backup".to_string(), None),
+                ],
+                "{what}: the run's channel says that the staged target is committed"
+            );
+        }
     }
 
     /// Teardown-class refusals must remain fatal: the coordinator could not

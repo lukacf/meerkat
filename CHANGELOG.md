@@ -1035,9 +1035,10 @@ them.
   (network timeout, connection reset, rate limited or server error), which
   the agent loop retries. A refused renewal still requires a new sign-in
   and keeps no token serving, and a session build during the outage still
-  fails as `source_unavailable`. This is for a session whose own binding is
-  the sign-in: a session that runs on it as a model fallback target is
-  still held before a request while the renewal is pending.
+  fails as `source_unavailable`. This holds for a session whose own binding
+  is the sign-in and for a session that runs on it as a model fallback
+  target: a turn that starts on the target while the renewal is pending is
+  admitted and meets the renewal at its request.
 
 - A turn that starts on a model fallback target whose credential is not
   usable as it stands is no longer held in every case. Until now such a turn

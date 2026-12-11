@@ -1589,6 +1589,113 @@ mod tests {
         }
     }
 
+    /// A run whose turn began is working, however long the turn takes, and a
+    /// run the machine no longer reports as current is no longer measured by
+    /// this window. Either observation at the bound says the execution-start
+    /// window is closed: nothing is wrong, so no error line is written. The
+    /// run keeps its own outcome, and one DEBUG line carries the fields, so
+    /// that an operator who looks for the passing of the bound finds it.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_start_window_is_closed_writes_no_error_line_at_the_bound() {
+        for observed in [
+            RunExecutionProgress::Executing,
+            RunExecutionProgress::RunNotCurrent,
+        ] {
+            let (lines, _anchor, _guard) = capture_lines(tracing::Level::DEBUG);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut executor = ScriptedExecutor::slow(TEST_BOUND * 2, Arc::clone(&cancelled));
+            let progress = ScriptedProgress::new(vec![observed]);
+            let run = run_id();
+
+            let result = apply_with_execution_start_bound(
+                &mut executor,
+                progress.as_ref(),
+                run.clone(),
+                staged_primitive(),
+                Instant::now(),
+                TEST_BOUND,
+            )
+            .await;
+
+            let log = lines.text();
+            assert!(
+                matches!(result, Err(CoreExecutorError::Internal(message)) if message == "scripted completion"),
+                "{}: the run returns its own outcome",
+                observed.as_str()
+            );
+            assert!(
+                !cancelled.load(Ordering::SeqCst),
+                "{}: the run in flight is not cancelled",
+                observed.as_str()
+            );
+            assert!(
+                !log.contains("ERROR"),
+                "{}: a run whose start window is closed writes no error line at the bound: {log}",
+                observed.as_str()
+            );
+            for expected in [
+                "DEBUG".to_string(),
+                "staged run passed its execution-start bound".to_string(),
+                format!("run_id={run}"),
+                format!("observed=\"{}\"", observed.as_str()),
+                "staged_secs=900".to_string(),
+                "bound_secs=900".to_string(),
+            ] {
+                assert!(
+                    log.contains(&expected),
+                    "{}: the DEBUG line must carry `{expected}`: {log}",
+                    observed.as_str()
+                );
+            }
+        }
+    }
+
+    /// The control of the row above: an authority that cannot be read at the
+    /// bound proves nothing about the run, and the holder of its lock is the
+    /// first suspect for a run that never began. That observation keeps its
+    /// error line, with its fields, and the run stays in flight.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_authority_at_the_bound_keeps_its_error_line() {
+        let (lines, _anchor, _guard) = capture_lines(tracing::Level::DEBUG);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut executor = ScriptedExecutor::slow(TEST_BOUND * 2, Arc::clone(&cancelled));
+        let progress = ScriptedProgress::new(vec![RunExecutionProgress::Unreadable]);
+        let run = run_id();
+
+        let result = apply_with_execution_start_bound(
+            &mut executor,
+            progress.as_ref(),
+            run.clone(),
+            staged_primitive(),
+            Instant::now(),
+            TEST_BOUND,
+        )
+        .await;
+
+        let log = lines.text();
+        assert!(
+            matches!(result, Err(CoreExecutorError::Internal(message)) if message == "scripted completion"),
+            "the run returns its own outcome"
+        );
+        assert!(
+            !cancelled.load(Ordering::SeqCst),
+            "the run in flight is not cancelled"
+        );
+        for expected in [
+            "ERROR".to_string(),
+            "non-progress is unproven".to_string(),
+            format!("run_id={run}"),
+            "observed=\"Unreadable\"".to_string(),
+            "staged_secs=900".to_string(),
+            "bound_secs=900".to_string(),
+        ] {
+            assert!(
+                log.contains(&expected),
+                "the error line must carry `{expected}`: {log}"
+            );
+        }
+    }
+
     /// The defect this classification closes: with the turn start unsignalled,
     /// `turn_phase` belongs to whatever ran last (or a fresh session's
     /// default), so reading "not ApplyingPrimitive" as `Executing` would hand
@@ -1930,6 +2037,19 @@ mod tests {
         }
     }
 
+    impl CapturedErrors {
+        /// What was captured so far, as text.
+        fn text(&self) -> String {
+            String::from_utf8_lossy(
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned()
+        }
+    }
+
     /// Capture this thread's error lines for as long as the two guards live.
     ///
     /// The second dispatch keeps the capture whole where other rows share the
@@ -1945,10 +2065,23 @@ mod tests {
         tracing::Dispatch,
         tracing::subscriber::DefaultGuard,
     ) {
+        capture_lines(tracing::Level::ERROR)
+    }
+
+    /// As [`capture_errors`], for every line at `level` and above: a row that
+    /// must see a line below ERROR, or the absence of an error line beside
+    /// one, captures from that level.
+    fn capture_lines(
+        level: tracing::Level,
+    ) -> (
+        CapturedErrors,
+        tracing::Dispatch,
+        tracing::subscriber::DefaultGuard,
+    ) {
         let errors = CapturedErrors::default();
         let writer = errors.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();

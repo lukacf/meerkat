@@ -45,19 +45,38 @@ if [[ ! -f "$ROOT/MODULE.bazel" ]]; then
     module_files=()
 fi
 
-echo "release-hook: bumping SDK versions to $VERSION"
-BUMP_REPORT="$("$ROOT/scripts/bump-sdk-versions.sh" "$VERSION")"
-printf '%s\n' "$BUMP_REPORT"
+TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel)"
 
 # The other products' manifests whose pins on Meta's packages the bump moved:
-# the pin check's --write names each one, relative to the repository's top
-# level. A run that ends below this line leaves them moved, and the bump of the
-# next run then names none of them. Their names are therefore kept beside the
-# sentinel, each with the version, until a run completes and stages them.
+# the pin check's --write names each one as it writes it, relative to the
+# repository's top level. A run that ends below the bump leaves them moved, and
+# the bump of the next run then names none of them. Their names are therefore
+# kept beside the sentinel, each with the version, until a run completes and
+# stages them.
 MOVED_PINS="$ROOT/.release-hook-moved-pins"
+
+# What the closing line of a run that ends early says about the kept list:
+# nothing where the run kept none.
+kept_note() {
+  if [ -f "$MOVED_PINS" ]; then
+    printf '%s' " The other products' manifests it moved are named in ${MOVED_PINS#"$TOPLEVEL/"}, which that run removes."
+  fi
+}
+
+echo "release-hook: bumping SDK versions to $VERSION"
+# A bump that fails has a report too: it names the manifests the bump had
+# moved by then. The report is printed and its names are kept before the hook
+# ends with the bump's status.
+BUMP_STATUS=0
+BUMP_REPORT="$("$ROOT/scripts/bump-sdk-versions.sh" "$VERSION")" || BUMP_STATUS=$?
+printf '%s\n' "$BUMP_REPORT"
 while IFS= read -r moved; do
   printf '%s\t%s\n' "$VERSION" "$moved" >> "$MOVED_PINS"
 done < <(printf '%s\n' "$BUMP_REPORT" | sed -n 's/^moved in-repo pins in //p')
+if [ "$BUMP_STATUS" -ne 0 ]; then
+  echo "release-hook: the version bump ended with status $BUMP_STATUS; nothing is staged. Put right what it reports and run the hook again: the files it wrote are left modified, and the run that completes stages them.$(kept_note)" >&2
+  exit "$BUMP_STATUS"
+fi
 
 # In the repository that holds Meta beside the other products, the bump ran the
 # top level's in-repo pin check with --write and went on past a pin it could
@@ -68,18 +87,13 @@ done < <(printf '%s\n' "$BUMP_REPORT" | sed -n 's/^moved in-repo pins in //p')
 # published release. The bump has already printed what the check says, so a
 # passing run prints nothing more; a failing run prints the check's lines
 # again, so that the failure stands whole where the hook ends.
-TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel)"
 if [ -f "$TOPLEVEL/scripts/check_inrepo_version_pins.py" ]; then
   echo "release-hook: checking the in-repo version pins"
   PIN_STATUS=0
   PIN_CHECK="$(python3 "$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL" 2>&1)" || PIN_STATUS=$?
   if [ "$PIN_STATUS" -ne 0 ]; then
     printf '%s\n' "$PIN_CHECK" >&2
-    KEPT_NOTE=""
-    if [ -f "$MOVED_PINS" ]; then
-      KEPT_NOTE=" The other products' manifests it moved are named in ${MOVED_PINS#"$TOPLEVEL/"}, which that run removes."
-    fi
-    echo "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged. Put right what it lists and run the hook again: the files the bump wrote are left modified, and the run that completes stages them.$KEPT_NOTE" >&2
+    echo "release-hook: the in-repo pin check fails on the bumped tree; nothing is staged. Put right what it lists and run the hook again: the files the bump wrote are left modified, and the run that completes stages them.$(kept_note)" >&2
     exit "$PIN_STATUS"
   fi
 fi

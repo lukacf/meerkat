@@ -112,6 +112,10 @@ pub(crate) mod member_kickoff_frame;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod member_kickoff_frame_tests;
+pub mod memory_event_log;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod memory_event_log_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_ask_user_tests;
@@ -203,10 +207,14 @@ pub use edge_types::{
     PreSpawnContext, PreSpawnHook,
 };
 pub use event_log::{
-    EventLogConfig, EventLogError, EventLogStore, EventQuery, NullEventLogStore, PersistedEvent,
+    EventLogConfig, EventLogError, EventLogStore, EventQuery, EventQueryOptions, NullEventLogStore,
+    PersistedEvent,
 };
 pub use http::DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS;
 pub use in_flight_drain::{InFlightDrainOutcome, InFlightDrainReport};
+pub use memory_event_log::{
+    EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention, MemoryEventLogStore,
+};
 pub use mob_ops::MemberTurnAdmission;
 pub use mob_stop::{MOB_STOP_FLOW_SETTLE_BUDGET, MobStopFlowRunsUnsettled};
 pub use types::{

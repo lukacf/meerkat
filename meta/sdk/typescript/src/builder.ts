@@ -402,6 +402,7 @@ export class MetaBuilder {
    * ```ts
    * import { eventLog } from "@rkat/meta-sdk";
    * Meta.builder().eventLog(eventLog.memory({ batchSize: 64 }));
+   * Meta.builder().eventLog(eventLog.memory({ maxEvents: 20_000 }));
    * Meta.builder().eventLog(eventLog.nullStore());
    * ```
    *
@@ -410,6 +411,14 @@ export class MetaBuilder {
    * dropped) and rejects anything else at startup. Without this call no
    * events are ingested at all. The legacy raw form
    * `eventLog({ storage: ..., batch_size: ... })` keeps working.
+   *
+   * The memory store keeps its newest events within `maxEvents` events and
+   * `maxBytes` bytes; a limit that is not named has the gateway's default,
+   * and `unbounded: true` keeps every event. A launch that names one of the
+   * three (in the raw form: `max_events`, `max_bytes`, `unbounded`) is
+   * refused with `CapabilityUnavailableError`, once `meta/init` has settled,
+   * by a gateway without the `event_log_retention` feature capability: such
+   * a gateway would ignore the key and keep every event.
    */
   eventLog(
     options: { toDict(): Record<string, unknown> } | { storage: unknown; [key: string]: unknown },

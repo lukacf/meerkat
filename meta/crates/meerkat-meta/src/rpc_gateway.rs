@@ -40,15 +40,14 @@ use crate::contact_directory::ContactDirectory;
 use crate::identity_first::gateway_bridges::{CallbackToolDiscovery, SDK_CALLBACK_SOURCE_ID};
 use crate::runtime::cross_mob_control::{ControlAuthorizer, ControlGrantTable, ControlListenAddr};
 use crate::shutdown_signal::ShutdownSignal;
-use crate::unified_runtime::EventLogError;
 use crate::unified_runtime::types::IdentityAuthorityReleaseOutcome;
 use crate::unified_runtime::types::RetiredSupervisorCleanupOutcome;
 use crate::{
     Base64BlobStoreAdapter, BinaryBlobStore, COMPOSITION_PROVENANCE_CODE, ConsolePolicy,
-    ConsoleUiConfig, DiscoverySpec, EventLogConfig, EventLogStore, EventQuery,
+    ConsoleUiConfig, DiscoverySpec, EventLogConfig, EventLogRetention, EventLogStore,
     InMemoryMetadataStore, LocalJsonMemoryBackendConfig, META_CONTRACT_VERSION,
-    MemoryBackendConfig, MetaConfig, MobBootstrapOptions, MobBootstrapSpec, ModuleConfig,
-    ObjectStoreBlobStore, PersistedEvent, PersistentMetadataStore, PreSpawnData, RestartPolicy,
+    MemoryBackendConfig, MemoryEventLogStore, MetaConfig, MobBootstrapOptions, MobBootstrapSpec,
+    ModuleConfig, ObjectStoreBlobStore, PersistentMetadataStore, PreSpawnData, RestartPolicy,
     RuntimeDecisionState, RuntimeOptions, RuntimeRoute, STORAGE_RESOLUTION_CODE,
     SqliteConsoleLogStore, SqliteMetadataStore, UnifiedRuntime, UnifiedRuntimeBootstrapError,
     UnifiedRuntimeShutdownReport, handle_meta_rpc_json, load_console_ui_config_from_path_for_realm,
@@ -120,6 +119,9 @@ struct GatewayRuntimeOptions {
     routing_routes: Vec<RuntimeRoute>,
     gating: GatewayGatingConfig,
     event_log: Option<EventLogConfig>,
+    /// What `runtime_options.event_log` declared, for the durability
+    /// census. It outlives `event_log`, which the launch takes.
+    event_log_declaration: Option<EventLogDeclaration>,
     decisions: Option<RuntimeDecisionState>,
     console_ui: ConsoleUiConfig,
     console_require_app_auth: Option<bool>,
@@ -539,6 +541,7 @@ impl Default for GatewayRuntimeOptions {
             routing_routes: Vec::new(),
             gating: GatewayGatingConfig::default(),
             event_log: None,
+            event_log_declaration: None,
             decisions: None,
             console_ui: ConsoleUiConfig::default(),
             console_require_app_auth: None,
@@ -977,80 +980,42 @@ impl crate::identity_creation::IdentityHostHooks for HostIdentityHooks {
     }
 }
 
-#[derive(Default)]
-struct InMemoryEventLogStore {
-    events: std::sync::Mutex<Vec<PersistedEvent>>,
+/// The retention of a `{"storage": "memory"}` event log declaration that
+/// names no limit and does not say `unbounded`. This is the one place that
+/// decides whether such a declaration is bounded.
+fn undeclared_event_log_retention() -> EventLogRetention {
+    EventLogRetention::default()
 }
 
-/// The event log store a stock gateway keeps in memory, for a row that
-/// reads `meta/query_events` over it.
+/// The event log store a stock gateway keeps in memory for a declaration
+/// that names no limit, for a row that reads `meta/query_events` over it.
 #[cfg(test)]
 pub(crate) fn stock_event_log_store_in_tests() -> Box<dyn EventLogStore> {
-    Box::new(InMemoryEventLogStore::default())
+    Box::new(MemoryEventLogStore::new(undeclared_event_log_retention()))
 }
 
-impl EventLogStore for InMemoryEventLogStore {
-    fn append_batch(
-        &self,
-        events: Vec<PersistedEvent>,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), EventLogError>> + Send + '_>> {
-        Box::pin(async move {
-            self.events.lock().unwrap().extend(events);
-            Ok(())
-        })
-    }
+/// The event log store a stock gateway builds for the `event_log`
+/// declaration of its runtime options, for a row that reads what the
+/// declaration keeps.
+#[cfg(test)]
+pub(crate) fn declared_event_log_store_in_tests(
+    declaration: &Value,
+) -> Result<Box<dyn EventLogStore>, String> {
+    parse_gateway_event_log_config(declaration).map(|(config, _)| config.store)
+}
 
-    fn query(
-        &self,
-        query: EventQuery,
-    ) -> Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<PersistedEvent>, EventLogError>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(async move {
-            let mut events = self.events.lock().unwrap().clone();
-            // The rows of the query's mob are selected before the limit
-            // cuts the answer: a query that names a mob is answered the
-            // rows that name it at the incarnation the query names, a
-            // query that names none the rows that name none, and a page
-            // holds `limit` rows of that selection while it has them.
-            events.retain(|event| {
-                event.mob_id.as_ref().map(meerkat_mob::MobId::as_str) == query.mob_id.as_deref()
-                    && event.mob_incarnation == query.mob_incarnation
-                    && query
-                        .since_ms
-                        .is_none_or(|since| event.timestamp_ms >= since)
-                    && query
-                        .until_ms
-                        .is_none_or(|until| event.timestamp_ms < until)
-                    && query
-                        .after_seq
-                        .is_none_or(|after_seq| event.seq > after_seq)
-                    && query
-                        .member_id
-                        .as_ref()
-                        .is_none_or(|member_id| event.member_id.as_ref() == Some(member_id))
-                    // A query's event types select among agent events and
-                    // module events alike, each by its own type.
-                    && (query.event_types.is_empty()
-                        || query.event_types.iter().any(|asked| {
-                            let of_the_row = match &event.event {
-                                crate::UnifiedEvent::Agent { event_type, .. } => event_type,
-                                crate::UnifiedEvent::Module(module) => &module.event_type,
-                            };
-                            of_the_row == asked
-                        }))
-            });
-            events.sort_by_key(|event| event.seq);
-            if let Some(limit) = query.limit {
-                events.truncate(limit);
-            }
-            Ok(events)
-        })
-    }
+/// The durability census line of an `event_log` declaration, for a row
+/// that reads what the census tells of it.
+#[cfg(test)]
+pub(crate) fn event_log_census_in_tests(declaration: &Value) -> Result<String, String> {
+    parse_gateway_event_log_config(declaration).map(|(_, declaration)| declaration.census_detail())
+}
+
+/// The rows the queries of the stock event log store copied out of it on
+/// this thread so far.
+#[cfg(test)]
+pub(crate) fn rows_copied_by_event_log_queries_in_tests() -> usize {
+    crate::unified_runtime::memory_event_log::in_tests::rows_copied()
 }
 
 /// Decision state for an SDK launch that configured no `auth_config`.
@@ -12819,7 +12784,9 @@ fn parse_gateway_runtime_options(
         ));
     }
     if let Some(event_log) = runtime_options.get("event_log") {
-        parsed.event_log = Some(parse_gateway_event_log_config(event_log)?);
+        let (config, declaration) = parse_gateway_event_log_config(event_log)?;
+        parsed.event_log = Some(config);
+        parsed.event_log_declaration = Some(declaration);
     }
     if let Some(runtime_store) = runtime_options.get("runtime_store") {
         parsed.runtime_store_ephemeral = parse_gateway_runtime_store_config(runtime_store)?;
@@ -13119,7 +13086,70 @@ fn gating_config_of(value: &Value) -> Result<GatewayGatingConfig, String> {
     })
 }
 
-fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, String> {
+/// What `runtime_options.event_log` declared, as the durability census
+/// tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EventLogDeclaration {
+    /// The limits of a `memory` store; `None` for `null`, the store that
+    /// drops every event.
+    kept: Option<EventLogRetention>,
+    /// The keys of the declaration this gateway does not read. They are not
+    /// refused: a declaration that an earlier gateway took stays a launch.
+    keys_not_read: Vec<String>,
+}
+
+impl EventLogDeclaration {
+    /// The census line of the declaration.
+    fn census_detail(&self) -> String {
+        let mut detail = match self.kept {
+            None => {
+                "declared via runtime_options.event_log: 'null' drops events explicitly".to_string()
+            }
+            Some(retention) => match (retention.max_events(), retention.max_bytes()) {
+                (None, None) => "declared via runtime_options.event_log: 'memory' keeps every \
+                                 event, with no size limit (unbounded)"
+                    .to_string(),
+                (max_events, max_bytes) => {
+                    let limits = [
+                        max_events.map(|max| format!("{max} events (max_events)")),
+                        max_bytes.map(|max| format!("{max} bytes (max_bytes)")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                    format!(
+                        "declared via runtime_options.event_log: 'memory' keeps the newest \
+                         events, at most {limits}; a reader behind them is refused, not \
+                         answered short"
+                    )
+                }
+            },
+        };
+        if !self.keys_not_read.is_empty() {
+            detail.push_str("; keys not read: ");
+            detail.push_str(&self.keys_not_read.join(", "));
+        }
+        detail
+    }
+}
+
+/// The keys of `runtime_options.event_log` this gateway reads.
+const EVENT_LOG_KEYS: [&str; 6] = [
+    "storage",
+    "batch_size",
+    "flush_interval_ms",
+    "max_events",
+    "max_bytes",
+    "unbounded",
+];
+
+/// The keys that say how much a `memory` event log keeps.
+const EVENT_LOG_RETENTION_KEYS: [&str; 3] = ["max_events", "max_bytes", "unbounded"];
+
+fn parse_gateway_event_log_config(
+    value: &Value,
+) -> Result<(EventLogConfig, EventLogDeclaration), String> {
     let object = value
         .as_object()
         .ok_or_else(|| "runtime_options.event_log must be a JSON object".to_string())?;
@@ -13129,13 +13159,83 @@ fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, Strin
         .ok_or_else(|| {
             "runtime_options.event_log.storage must be 'memory' or 'null'".to_string()
         })?;
-    // Declared ephemeral choices only: 'memory'/'in_memory' keeps a bounded
-    // queryable in-process store, 'null' (M4) explicitly declares dropped
-    // events. Both are configurations, never fallbacks — the silent case is
-    // the absence of the event_log key (no ingestion at all).
-    let store: Box<dyn EventLogStore> = match storage {
-        "memory" | "in_memory" => Box::new(InMemoryEventLogStore::default()),
-        "null" => Box::new(crate::unified_runtime::NullEventLogStore),
+    // How much a memory store keeps. These keys are read strictly: a value
+    // this gateway cannot honour is refused, never read as "no limit".
+    let positive = |key: &str| -> Result<Option<u64>, String> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .filter(|limit| *limit > 0)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!("runtime_options.event_log.{key} must be a positive integer")
+                }),
+        }
+    };
+    let max_events = positive("max_events")?
+        .map(|limit| {
+            usize::try_from(limit)
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+                .ok_or_else(|| {
+                    "runtime_options.event_log.max_events must be a positive integer".to_string()
+                })
+        })
+        .transpose()?;
+    let max_bytes = positive("max_bytes")?.and_then(std::num::NonZeroU64::new);
+    let unbounded = match object.get("unbounded") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "runtime_options.event_log.unbounded must be a boolean".to_string())?,
+    };
+    if unbounded && (max_events.is_some() || max_bytes.is_some()) {
+        return Err(
+            "runtime_options.event_log.unbounded = true keeps every event: it cannot be \
+             combined with max_events or max_bytes"
+                .to_string(),
+        );
+    }
+    // Declared ephemeral choices only: 'memory'/'in_memory' keeps a
+    // queryable in-process store of the newest events within its limits,
+    // 'null' (M4) explicitly declares dropped events. Both are
+    // configurations, never fallbacks - the silent case is the absence of
+    // the event_log key (no ingestion at all).
+    let (store, kept): (Box<dyn EventLogStore>, Option<EventLogRetention>) = match storage {
+        "memory" | "in_memory" => {
+            let retention = if unbounded {
+                EventLogRetention::unbounded()
+            } else {
+                let mut retention = undeclared_event_log_retention();
+                if let Some(max_events) = max_events {
+                    retention = retention.with_max_events(max_events);
+                }
+                if let Some(max_bytes) = max_bytes {
+                    retention = retention.with_max_bytes(max_bytes);
+                }
+                retention
+            };
+            (
+                Box::new(MemoryEventLogStore::new(retention)),
+                Some(retention),
+            )
+        }
+        "null" => {
+            let named = EVENT_LOG_RETENTION_KEYS
+                .iter()
+                .copied()
+                .filter(|key| object.contains_key(*key))
+                .collect::<Vec<_>>();
+            if !named.is_empty() {
+                return Err(format!(
+                    "runtime_options.event_log.storage 'null' keeps no event and takes no \
+                     max_events, max_bytes or unbounded (found: {})",
+                    named.join(", ")
+                ));
+            }
+            (Box::new(crate::unified_runtime::NullEventLogStore), None)
+        }
         other => {
             return Err(format!(
                 "unsupported runtime_options.event_log.storage '{other}'"
@@ -13165,35 +13265,45 @@ fn parse_gateway_event_log_config(value: &Value) -> Result<EventLogConfig, Strin
         }
         None => 1_000,
     };
-    Ok(EventLogConfig {
-        store,
-        filter: None,
-        batch_size,
-        flush_interval: Duration::from_millis(flush_interval_ms),
-    })
+    let keys_not_read = object
+        .keys()
+        .filter(|key| !EVENT_LOG_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    Ok((
+        EventLogConfig {
+            store,
+            filter: None,
+            batch_size,
+            flush_interval: Duration::from_millis(flush_interval_ms),
+        },
+        EventLogDeclaration {
+            kept,
+            keys_not_read,
+        },
+    ))
 }
 
 /// The event-log slot census entry: an explicitly declared in-process store
-/// when `runtime_options.event_log` was configured, otherwise the
-/// health-visible record that operational events are not ingested at all —
+/// when `runtime_options.event_log` was configured, with what it keeps and
+/// the keys of the declaration that were not read, otherwise the
+/// health-visible record that operational events are not ingested at all -
 /// the formerly silent case (M4).
 fn gateway_event_log_slot(
     options: &GatewayRuntimeOptions,
 ) -> crate::storage_health::StorageSlotSummary {
-    if options.event_log.is_some() {
-        crate::storage_health::StorageSlotSummary::declared_ephemeral(
+    match &options.event_log_declaration {
+        Some(declaration) => crate::storage_health::StorageSlotSummary::declared_ephemeral(
             "event_log",
             "in-process store",
-            "declared via runtime_options.event_log ('memory' retains a queryable \
-             buffer with no size limit; 'null' drops events explicitly)",
-        )
-    } else {
-        crate::storage_health::StorageSlotSummary::declared_ephemeral(
+            declaration.census_detail(),
+        ),
+        None => crate::storage_health::StorageSlotSummary::declared_ephemeral(
             "event_log",
             "not configured",
             "operational events are not ingested; set runtime_options.event_log to declare a \
              store explicitly",
-        )
+        ),
     }
 }
 

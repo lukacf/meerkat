@@ -7789,7 +7789,7 @@ other members, `list` counts it in the host's `materialized_member_count`,
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
-can: the three "not yet" entries are limits of this release, not the design.
+can: the four "not yet" entries are limits of this release, not the design.
 
 - **The gateway's base prompt.** A placed agent whose profile has no skill of
   its own is built with the base system prompt of the gateway's Meerkat
@@ -7801,6 +7801,11 @@ can: the three "not yet" entries are limits of this release, not the design.
   callback is still asked for a placed agent and is told its `placement`, so
   a host can tell which agent it is building. The placed agent is offered
   its profile's own tools.
+- **Not yet: `ask_user` and `alert_user`.** The two stock tools with which an
+  agent reaches a person ([question sets](/concepts/gating#question-sets)
+  and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
+  too. A placed agent is offered neither, where a local agent of the same
+  profile is offered both.
 - **Not yet: agent memory.** Agent memory is kept by the gateway's process
   and does not follow an agent to a member host yet. A placed agent is given
   no `memory` tool, none of its protocol text and no memory section in its
@@ -7814,10 +7819,13 @@ can: the three "not yet" entries are limits of this release, not the design.
   the same profile that is not placed is built as before. Place the agent
   under a profile without `tools.mob`, or leave it on the gateway's host.
 
-Also not served for a placed agent: `meta/identity/warm` (`-32603`), and a
+Also not served for a placed agent: `meta/identity/warm` (`-32603`); a
 profile with WorkGraph tools, which Meerkat refuses to place (the reconcile's
 outcome for the agent is `refused`, `-32603`, naming
-`NonPortableWorkgraphTools`).
+`NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
+agent customizer sets on the agent's build, which is passed on with the
+spawn and which Meerkat refuses on a placed spawn ("compaction curator
+overrides are in-process host behavior").
 
 ### When a bind or a revoke is refused
 

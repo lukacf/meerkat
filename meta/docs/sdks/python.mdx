@@ -1473,11 +1473,13 @@ unfinished, has `None` for all of them.
   the bound host's `host_id`) is built there at the next `reconcile()`, with
   that host's own Meerkat configuration, and `send` runs its turn there. It
   is meant to differ from a local agent as little as it can, and this
-  release has three limits. It is offered its profile's tools and not yet
+  release has four limits. It is offered its profile's tools and not yet
   this process's: an agent customizer is still asked for it and reads
   `spec.placement`, and the tools it registers go to local agents only. It
-  does not get agent memory yet. And an agent whose profile sets `tools.mob`
-  is not placed yet: `reconcile()` answers it `refused`, with
+  is offered no `ask_user` and no `alert_user` yet, which a local agent of
+  its profile is. It does not get agent memory yet. And an agent whose
+  profile sets `tools.mob` is not placed yet: `reconcile()` answers it
+  `refused`, with
   `placed_member_mob_tools_unsupported` in the error's message. See
   [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host).
 - **Access.** The calls reach what the gateway's own connection may already

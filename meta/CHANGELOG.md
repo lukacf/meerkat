@@ -893,17 +893,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Limits of this release, none of them the design: an agent placed on a
   member host is meant to differ from a local one as little as it can. It
   does not get the tools a build callback registers, or agent memory, yet
-  (the third point above). An agent whose profile sets `tools.mob` is not
-  placed yet: built on a member host it would hold the mob's operator tools
-  with nothing of the gateway bounding them, so the reconcile answers it
-  `refused` (`-32603`, with `placed_member_mob_tools_unsupported` and the
-  profile's name in the message) and nothing is sent to the member host; an
-  agent of that profile that is not placed is built as before.
-  `meta/identity/warm` answers `-32603` for a placed agent (it is built on
-  its host when it is declared), and a profile with WorkGraph tools is
-  refused at the build (`NonPortableWorkgraphTools`). Held by a row of the
-  gateway's own suite and five rows in each SDK's member host suite, against
-  a real gateway and a real `rkat mob host`.
+  (the third point above), and it is offered neither `ask_user` nor
+  `alert_user` yet, which are tools of the gateway's process too. An agent
+  whose profile sets `tools.mob` is not placed yet: built on a member host
+  it would hold the mob's operator tools with nothing of the gateway
+  bounding them, so the reconcile answers it `refused` (`-32603`, with
+  `placed_member_mob_tools_unsupported` and the profile's name in the
+  message) and nothing is sent to the member host; an agent of that profile
+  that is not placed is built as before. `meta/identity/warm` answers
+  `-32603` for a placed agent (it is built on its host when it is
+  declared), a profile with WorkGraph tools is refused at the build
+  (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
+  agent customizer set a compaction curator (Meerkat refuses one on a
+  placed spawn). Held by a row of the gateway's own suite and five rows in
+  each SDK's member host suite, against a real gateway and a real
+  `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1382,10 +1386,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
   host holds now: the mob is given its owner before the bind, whatever the
   bind then answers. What an agent placed on the host does not get yet:
-  agent memory, the tools a build callback registers, and a profile that
-  sets `tools.mob` (the reconcile answers such an agent `refused`). Parity
-  with a local agent is the aim; plan a placed agent without the three for
-  now.
+  agent memory, the tools a build callback registers, the stock tools
+  `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
+  reconcile answers such an agent `refused`). Parity with a local agent is
+  the aim; plan a placed agent without the four for now.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,

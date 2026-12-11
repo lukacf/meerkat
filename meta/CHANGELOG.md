@@ -254,6 +254,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
   and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
   object itself. A handler that does not take the call is served as before.
+- `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
+  off unless it is set. A gateway with many members keeps its resident
+  memory near the peak of its last burst of turns, because glibc keeps
+  freed memory inside its arenas. With a number of seconds the gateway looks
+  at its members' sessions that often and, once two looks in a row find
+  them unchanged and none in a run, asks glibc to return the memory it
+  holds free to the system. A member that is not in a run does not keep the
+  gateway from returning memory, whatever stands open for it (a background
+  job, an input that has not been taken up). The gateway's own work after a
+  burst takes part of the returned memory back, so a later look of the same
+  idle stretch returns memory again once the gateway has grown, since the
+  last return, by an eighth of what that return left and by 64 MiB at
+  least, never twice within a minute. Both gateways' default log filters
+  show the feature's lines: one at INFO at the latest five seconds after
+  the start that says it is on, and one for each return of 64 MiB or more;
+  a gateway that left it off writes none. Measured with 128 members: the
+  first return gave 981 MiB of 2,895 MiB back in 215 ms. The gateway then
+  worked on for eight minutes on what the burst had left behind and touched
+  about 500 MiB of the returned memory again each minute, and each minute
+  the return handed that back: seven returns in all. At rest the level then
+  rose by 189 MiB and stood there, under an eighth of what the last return
+  had left, and memory was not returned again. The next burst takes the
+  memory back within a few turns, so the return lowers the level between
+  bursts and not the next peak, and a gateway that is never idle returns
+  nothing. Unset or `0` changes nothing; a value that is not a whole number
+  of seconds is refused at startup; glibc only. See
+  [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and

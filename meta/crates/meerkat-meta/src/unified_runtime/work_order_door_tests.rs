@@ -14535,6 +14535,91 @@ async fn a_member_of_a_mob_that_is_not_loaded_reads_as_that_by_its_name_and_by_i
     }
 }
 
+/// The members a row lets OFFER are read as written, as they were: only a
+/// row's acceptor is read through the name rule. A row that lets a member
+/// offer by a name that is no member id names no member its mob seats. The
+/// apply reads no seat for that text and marks none, the member's row reads
+/// that it has no live seat, at the apply and at the read, and the offer
+/// across that the member seated under the name's member id makes is
+/// refused, with nothing written. The acceptor of the same row is pinned.
+#[tokio::test]
+async fn a_member_a_row_lets_offer_by_a_name_that_is_no_member_id_is_read_as_written() {
+    use crate::work_order_exchange::{MemberStanding, SeatNow};
+
+    let state = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, desk) = host_whose_members_call(&state, &model).await;
+    let vault = second_mob(&host, definition("orders-vault")).await;
+    seated(&host, &desk, SEATED_AS, BTreeMap::new()).await;
+    seated(&host, &vault, "teller", BTreeMap::new()).await;
+    let declared = pair_between(1, ACROSS, &desk, &[NAMED], &vault, "teller");
+
+    // The exchange's own apply: what it read of the seat of the member the
+    // row lets offer, and how that member stands after it.
+    let exchange = host
+        .work_order_host()
+        .exchange()
+        .await
+        .expect("the exchange");
+    let answer = exchange
+        .apply_to_current_seats(
+            &ExchangeDeclaration::from_toml(&declared).expect("a declaration"),
+            host.work_order_host().seats(),
+        )
+        .await
+        .expect("the apply");
+    assert_eq!(
+        answer.offerers,
+        vec![(
+            desk.as_str().to_string(),
+            NAMED.to_string(),
+            SeatNow::NoLiveSeat
+        )],
+        "the apply reads no seat for a name among the members a row lets offer"
+    );
+    let stands: Vec<_> = exchange
+        .declared_offerers()
+        .into_iter()
+        .map(|member| (member.member, member.standing))
+        .collect();
+    assert_eq!(
+        stands,
+        vec![(NAMED.to_string(), MemberStanding::NotPinned)],
+        "the apply marks no seat for it"
+    );
+
+    // The door, at the same apply again and at the read.
+    let applied = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    let read = stdio(&host, GET, json!({})).await;
+    for shown in [result(&applied), result(&read)] {
+        assert_eq!(member_row(shown, "teller")["standing"], "pinned", "{shown}");
+        let offerer = offerer_row(shown, NAMED);
+        assert_eq!(offerer["standing"], "not_pinned", "{offerer}");
+        assert_eq!(offerer["reason"], "no_live_seat", "{offerer}");
+    }
+
+    // The member seated under the name's member id offers nothing across.
+    let refused = the_member_of_calls(
+        &host,
+        &desk,
+        &model,
+        SEATED_AS,
+        "offer-across",
+        "workgraph_order_offer",
+        TwoMobs::offer_across("count the vault", "the-named-member-offers-across"),
+    )
+    .await;
+    assert!(
+        refused.contains("authority_not_live") && refused.contains("is_error: true"),
+        "an offer across by a member its row names by a name alone: {refused}"
+    );
+    assert!(
+        orders_of(&host, &desk, SEATED_AS).await.is_empty(),
+        "nothing was written"
+    );
+    shut_down(&host, &[&vault]).await;
+}
+
 // The rows below read the functions a declared member is read by.
 
 /// The name that names the member seated under a member id, beside the

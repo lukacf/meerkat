@@ -893,8 +893,8 @@ them.
   fallback's own attempt applied, was written onto the request as a
   provider parameter and then read as a requirement of the caller that the
   target does not keep: the target was skipped with the reason
-  `request_unsupported`, and the turn ended with the failing model's
-  failure. A preference is no requirement of the caller. The fallback is
+  `request_unsupported`, and the retry stayed on the failing model. A
+  preference is no requirement of the caller. The fallback is
   now decided on the request without the preference, and the attempt takes
   the preference once the target serves it. A session that holds a
   `reasoning_effort` level was not affected: there the preference replaces

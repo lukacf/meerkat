@@ -2159,7 +2159,8 @@ them.
 - Member work orders on a member host are off unless the host's operator
   turns them on (`rkat mob host --member-work-orders`). A host that is not
   given the option declares nothing, and its answers and its stored records
-  are what 0.9.22 wrote. Give a member host the option only when its
+  are what 0.9.22 wrote. The order of an upgrade is the controlling host
+  first and the option last: give a member host the option only when its
   controlling host runs this release or a later one. A 0.9.22 controller
   cannot read the bind and status answers of a host that declares member
   work orders, and its bind of such a host is not refused but uncertain:

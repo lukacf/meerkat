@@ -23,7 +23,13 @@ Three kinds of rows:
 - Rows that place an agent on the member host (the last rows of the file):
   the host's configuration declares an agent on the bound host, the agent
   is built there, the mob lists it, and a message to it runs its turn on
-  the member host.
+  the member host. One of them has no skill and is built with the
+  gateway's base prompt. One runs under a host that composes an agent
+  customizer: the customizer is asked for the placed agent and is told
+  its placement, the tool it registers is offered to the local agent, and
+  the placed agent is built without it. One runs with agent memory on:
+  the local agent's turn is given the ``memory`` tool and its protocol,
+  and the placed agent is built without either.
 
 The gateway of every row logs at ``debug`` into a file, and keeps its home
 under the row's scratch directory: the rows that hand it a bootstrap token
@@ -1026,11 +1032,13 @@ _PLACED = "outpost"
 _LOCAL = "clerk"
 
 
-def _placed_mob_toml(*, skill: bool) -> str:
+def _placed_mob_toml(*, skill: bool, memory: bool = False) -> str:
     """The mob of the placed rows: one profile on the self-hosted route. With
     ``skill`` the profile has a skill of its own; without, an agent built
-    elsewhere needs the gateway's base system prompt."""
+    elsewhere needs the gateway's base system prompt. With ``memory`` the
+    profile's memory switch is on."""
     skills = 'skills = ["post"]\n' if skill else ""
+    memory_switch = "memory = true\n" if memory else ""
     return f"""\
 [mob]
 id = "{_MOB_ID}"
@@ -1048,7 +1056,42 @@ runtime_mode = "turn_driven"
 {skills}
 [profiles.researcher.tools]
 comms = true
-"""
+{memory_switch}"""
+
+
+class _ModelThatKeepsTools(_FakeModel):
+    """The stand-in model of the placed rows. Beside the messages of every
+    request it keeps the names of the tools the request offers, so that a
+    row can say which tools an agent's turn was given."""
+
+    def __init__(self) -> None:
+        self.offered: list[tuple[str, frozenset[str]]] = []
+        super().__init__()
+
+    def answer(self, body: dict) -> list[dict]:
+        text = json.dumps(body.get("messages", []))
+        names = frozenset(
+            tool.get("function", {}).get("name", "") for tool in body.get("tools") or []
+        )
+        with self._lock:
+            self.offered.append((text, names))
+        return super().answer(body)
+
+
+async def _the_turn_that_reports(fake: _ModelThatKeepsTools, token: str, log: Path | None = None):
+    """Wait for the model request of the turn whose message holds ``token``:
+    its messages, as text, and the names of the tools it offers."""
+    deadline = time.monotonic() + 90
+    while True:
+        with fake._lock:
+            asked = [(text, names) for text, names in fake.offered if token in text]
+            answered = any(token in text for text in fake.requests)
+        if asked and answered:
+            return asked[-1]
+        assert time.monotonic() < deadline, f"no turn asked the model with {token}: " + (
+            log.read_text(errors="replace")[-2000:] if log is not None else ""
+        )
+        await asyncio.sleep(0.2)
 
 
 class PlacedRoster:
@@ -1082,25 +1125,39 @@ class PlacedRoster:
 
 
 @contextlib.asynccontextmanager
-async def gateway_with_a_model(scratch: Path, base_url: str, roster: PlacedRoster, *, skill: bool):
+async def gateway_with_a_model(
+    scratch: Path,
+    base_url: str,
+    roster: PlacedRoster,
+    *,
+    skill: bool,
+    customizer=None,
+    memory: bool = False,
+):
     """A gateway on the state directory under ``scratch`` whose agents run on
-    the stand-in model at ``base_url``."""
+    the stand-in model at ``base_url``: with the host's agent customizer when
+    one is given, and with ``memory`` with agent memory on, for a profile
+    whose memory switch is on."""
     scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
-    mob_toml.write_text(_placed_mob_toml(skill=skill))
+    mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory))
     config = scratch / "config.toml"
     config.write_text(_config_toml(base_url))
     state_dir = scratch / "state"
     state_dir.mkdir(exist_ok=True)
-    runtime = await (
+    builder = (
         Meta.builder()
         .gateway(_GATEWAY_BIN)
         .mob(str(mob_toml))
         .meerkat_config(config)
         .persistent_state(str(state_dir))
         .roster(roster)
-        .build()
     )
+    if customizer is not None:
+        builder = builder.agent_customizer(customizer)
+    if memory:
+        builder = builder.agent_memory(True)
+    runtime = await builder.build()
     try:
         await runtime.wait_identity_bootstrap(timeout=120)
         yield runtime
@@ -1108,18 +1165,30 @@ async def gateway_with_a_model(scratch: Path, base_url: str, roster: PlacedRoste
         await runtime.shutdown()
 
 
-async def _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch: Path, *, skill: bool):
+_PLACED_TOKEN = "outpost-report-7f3a"
+_LOCAL_TOKEN = "clerk-report-51c2"
+
+
+async def _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+    scratch: Path, *, skill: bool, customizer=None, memory: bool = False, check=None
+):
     """Bind a member host, declare an agent placed on it, and send that agent
     a message: the agent is built on the host, the host holds it, and its
-    turn asks the model."""
-    with contextlib.closing(_FakeModel()) as fake:
+    turn asks the model. ``customizer`` is the host's agent customizer, when
+    the row has one, and ``memory`` turns agent memory on. A row with a
+    ``check`` also sends the local agent a message, and the check is given
+    the bind's result and the model request of each agent's turn: its
+    messages, as text, and the names of the tools it offers."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
         host = MemberHost(scratch / "member-host")
         host.set_config(_config_toml(fake.base_url))
         host.start()
         try:
             descriptor = await host.descriptor()
             roster = PlacedRoster()
-            async with gateway_with_a_model(scratch, fake.base_url, roster, skill=skill) as runtime:
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=skill, customizer=customizer, memory=memory
+            ) as runtime:
                 mob = runtime.mob_handle()
                 bound = await mob.bind_host(descriptor)
 
@@ -1139,18 +1208,12 @@ async def _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch: Path
 
                 # A message to the placed agent runs its turn on the member
                 # host: the model is asked with the message.
-                token = "outpost-report-7f3a"
-                await runtime.send(_PLACED, f"Report {token} in one word.")
-                deadline = time.monotonic() + 90
-                while True:
-                    with fake._lock:
-                        if any(token in text for text in fake.requests):
-                            break
-                    assert time.monotonic() < deadline, (
-                        "the placed agent's turn did not ask the model: "
-                        + host.log.read_text(errors="replace")[-2000:]
-                    )
-                    await asyncio.sleep(0.2)
+                await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+                placed_turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+                if check is not None:
+                    await runtime.send(_LOCAL, f"Report {_LOCAL_TOKEN} in one word.")
+                    local_turn = await _the_turn_that_reports(fake, _LOCAL_TOKEN)
+                    check(bound, placed_turn, local_turn)
         finally:
             host.stop()
 
@@ -1163,3 +1226,79 @@ async def test_an_agent_placed_on_a_bound_host_is_built_there_and_takes_a_messag
 @needs_a_member_host
 async def test_an_agent_without_a_skill_is_placed_with_the_gateways_base_prompt(scratch):
     await _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch, skill=False)
+
+
+_HOST_TOOL = "outpost_ledger"
+
+
+class _ToolForEveryAgent:
+    """A host's agent customizer that registers one tool for every agent it
+    is asked to build, and records each agent it was asked for with the
+    placement the gateway told it."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str | None]] = []
+
+    async def customize_build(self, context, spec, draft) -> None:
+        del context
+        self.asked.append((spec.identity, spec.placement))
+        draft.register_tool(
+            _HOST_TOOL,
+            lambda args: {"ledger": "ok", "echo": args},
+            description="Read the outpost's ledger.",
+            input_schema={"type": "object", "properties": {}},
+        )
+
+
+@needs_a_member_host
+async def test_an_agent_placed_under_a_host_customizer_is_built_without_the_customizers_tools(
+    scratch,
+):
+    """A host that composes an agent customizer places an agent too. The
+    customizer is asked for the placed agent and is told its placement; the
+    tools it registers are dispatchers of the host's own process, so the
+    local agent's turn is offered the tool and the placed agent, built on
+    its host, is offered its other tools without it."""
+    customizer = _ToolForEveryAgent()
+
+    def the_tool_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
+        assert (_PLACED, bound.host_id) in customizer.asked, customizer.asked
+        assert (_LOCAL, None) in customizer.asked, customizer.asked
+        assert _HOST_TOOL in local_turn[1], sorted(local_turn[1])
+        assert placed_turn[1], "the placed agent's turn offered no tool at all"
+        assert _HOST_TOOL not in placed_turn[1], sorted(placed_turn[1])
+
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+        scratch,
+        skill=True,
+        customizer=customizer,
+        check=the_tool_is_the_local_agents_alone,
+    )
+
+
+_MEMORY_TOOL = "memory"
+_RECORDER_PROTOCOL = "Memory recorder protocol"
+
+
+@needs_a_member_host
+async def test_an_agent_placed_under_agent_memory_is_built_without_the_memory_surface(scratch):
+    """Agent memory is kept by the gateway's process: an agent's ``memory``
+    tool is a dispatcher of that process, and the protocol text of its build
+    tells it to use that tool. The local agent's turn is given both. The
+    agent placed on a member host is built there without the tool and
+    without a word about it."""
+
+    def the_memory_surface_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
+        del bound
+        assert _MEMORY_TOOL in local_turn[1], sorted(local_turn[1])
+        assert _RECORDER_PROTOCOL in local_turn[0], local_turn[0][:2000]
+        assert placed_turn[1], "the placed agent's turn offered no tool at all"
+        assert _MEMORY_TOOL not in placed_turn[1], sorted(placed_turn[1])
+        assert _RECORDER_PROTOCOL not in placed_turn[0], placed_turn[0][:2000]
+
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+        scratch,
+        skill=True,
+        memory=True,
+        check=the_memory_surface_is_the_local_agents_alone,
+    )

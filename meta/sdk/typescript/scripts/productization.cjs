@@ -66,7 +66,7 @@ function runGatewayCases() {
       "tests/mob-announcements.test.ts",
       "tests/schedule-fire-real-gateway.test.ts",
       "tests/session-identity-config-root-real-gateway.test.ts",
-      // Three of this file's rows. Its other twelve need an rkat built from
+      // Three of this file's rows. Its other sixteen need an rkat built from
       // the tree, which this check does not name, and are skipped here.
       "tests/mob-hosts-real-gateway.test.ts",
     ], {

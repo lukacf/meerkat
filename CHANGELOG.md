@@ -1650,8 +1650,8 @@ them.
   restart its read answered none either. One reader inside the platform
   was affected with them: WorkGraph attention bound to a mob member goes to
   the newest session listed under the member's `mob_id` and
-  `agent_identity` labels, and with no session listed, each of two live
-  sessions of one member took it for its own.
+  `agent_identity` labels and built as the member, and with no session
+  listed, each of two live sessions of one member took it for its own.
   The session service now hands the labels a create names to the session's
   build, and the document holds them before its first save. What holds now:
   1. The list, a list filtered by a label and a read answer a session's

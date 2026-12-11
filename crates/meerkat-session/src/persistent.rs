@@ -68926,12 +68926,12 @@ mod tests {
             a_fork_child_starts_without_its_sources_labels(head_canonical_stores(&directory)).await;
         }
 
-        /// A mob's rule, from the side a kept label would hurt. The attention
-        /// bound to a member is given to the newest session listed under the
-        /// member's `mob_id` and `agent_identity`. After a member's session
-        /// is forked, and before the child is built under labels of its own,
-        /// that session is still the source's: the child is not listed
-        /// under the source member's labels.
+        /// The listing a mob reads. The attention bound to a member is given
+        /// to the newest session that is listed under the member's `mob_id`
+        /// and `agent_identity` and was built as the member. After a
+        /// member's session is forked, and before the child is built under
+        /// labels of its own, the child is not listed under the source
+        /// member's labels: the sessions listed there are the source alone.
         async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
             stores: Stores,
         ) {

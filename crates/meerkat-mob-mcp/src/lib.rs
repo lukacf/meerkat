@@ -6556,11 +6556,16 @@ impl MobMcpState {
     /// no identity intent. Reads, lookups and the idle unload are as on
     /// every launch.
     ///
-    /// Not gated, because a host calls or builds them itself: the explicit
-    /// verbs (`relink_detached_councils`, the fork re-link and the council
-    /// sweep a host runs by hand), the WorkGraph Flow reconciler that a
-    /// `MobMcpDispatcher` starts, and the restart reconciler of a live
-    /// delegation coordinator.
+    /// Not gated, because a host calls, builds or gives them itself: the
+    /// explicit verbs (`relink_detached_councils`, the fork re-link and the
+    /// council sweep a host runs by hand), the WorkGraph Flow reconciler
+    /// that a `MobMcpDispatcher` starts, the restart reconciler of a live
+    /// delegation coordinator, and the WorkGraph pursuit of a state that
+    /// was given one (`with_workgraph_pursuit`,
+    /// `with_workgraph_host_start_pursuit`): before such a state creates or
+    /// loads a mob it still runs the attention ledger's host start step,
+    /// once in the process, and it binds the pursuit of every mob that
+    /// becomes managed, which makes that mob's start-time pass.
     ///
     /// A state nobody told serves a launch that speaks, and the first pass
     /// that asks binds that answer. Say it once, before the state's first

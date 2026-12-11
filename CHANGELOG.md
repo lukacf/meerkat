@@ -212,8 +212,13 @@ them.
   state's first verb, and a call after that is an error. Not gated: the
   explicit verbs a host calls itself (`relink_detached_councils`,
   `relink_restored_fork_children`, a council's `sweep_unfinished`), the
-  WorkGraph Flow reconciler that a `MobMcpDispatcher` starts, and the
-  restart reconciler of a live delegation coordinator.
+  WorkGraph Flow reconciler that a `MobMcpDispatcher` starts, the restart
+  reconciler of a live delegation coordinator, and the WorkGraph pursuit of
+  a state that was given one (`with_workgraph_pursuit`,
+  `with_workgraph_host_start_pursuit`): before such a state creates or
+  loads a mob it still runs the attention ledger's host start step, once in
+  the process, and it binds the pursuit of every mob that becomes managed,
+  which makes that mob's start-time pass.
 
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its

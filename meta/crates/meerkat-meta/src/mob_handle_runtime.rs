@@ -10036,12 +10036,14 @@ impl MobBootstrapSpec {
             state
                 .set_before_create(admission)
                 .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
-            // The mob tools take up what a process that ended left in the
-            // stores only for a launch that speaks. A candidate launch says
-            // that it does not, before the state's first verb: that verb
-            // schedules the passes that would seal a council, deliver a
-            // council's or a fork's outcome, sweep a forked-participant
-            // capability, and sweep or tear down a dormant mob store.
+            // The mob tools run the passes that take up what a process that
+            // ended left in the stores only for a launch that speaks. A
+            // candidate launch says that it does not, before the state's
+            // first verb: that verb schedules the passes that would seal a
+            // council, deliver a council's or a fork's outcome, sweep a
+            // forked-participant capability, and sweep or tear down a
+            // dormant mob store, and the set would build a mob that a
+            // member's session created as the mob of a launch that speaks.
             if !self.composition_authority.speaks_for_composition() {
                 state
                     .set_composition_authority(
@@ -10049,10 +10051,11 @@ impl MobBootstrapSpec {
                     )
                     .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
                 tracing::warn!(
-                    "candidate launch census: the mob tools take up nothing a process that \
-                     ended left in the stores (no council is sealed, no council's or fork's \
-                     outcome is delivered, no forked-participant capability is swept, no \
-                     dormant mob store is swept or torn down); the authoritative launch takes \
+                    "candidate launch census: the mob tools run none of the passes that take \
+                     up what a process that ended left in the stores (no council is sealed, \
+                     no council's or fork's outcome is delivered, no forked-participant \
+                     capability is swept, no dormant mob store is swept or torn down), and a \
+                     mob they build is built as a candidate's; the authoritative launch takes \
                      it up"
                 );
             }

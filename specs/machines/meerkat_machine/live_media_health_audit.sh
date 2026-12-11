@@ -54,7 +54,7 @@ derive_cfg() {
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${cfg}"
   replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"session_1"}' "${cfg}"
   replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"runtime_1"}' "${cfg}"
-  replace_exact_line "  SessionLlmIdentityValues = {}" '  SessionLlmIdentityValues = {"identity_1"}' "${cfg}"
+  replace_exact_line "  SessionLlmIdentityValues <- SessionLlmIdentityValuesCi" '  SessionLlmIdentityValues <- AuditIdentityValues' "${cfg}"
   replace_exact_line "  RunIdValues = {}" '  RunIdValues = {"run_1"}' "${cfg}"
   replace_exact_line "  StringValues = {}" '  StringValues = {"session_1", "channel_1", "channel_2", "output_1", "output_2", "stop"}' "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS

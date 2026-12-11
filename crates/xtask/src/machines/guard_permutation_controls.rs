@@ -3,8 +3,11 @@
 use crate::private_machine_codegen::{
     MachineGuardPrefixAdmission, MachineVerificationArtifacts,
     render_machine_guard_prefix_admission, render_machine_verification_artifacts,
+    render_typed_machine_guard_prefix_admission, render_typed_machine_verification_artifacts,
 };
-use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, dsl_schedule_lifecycle_machine};
+use meerkat_machine_schema::catalog::dsl::{
+    dsl_schedule_lifecycle_machine, dsl_typed_meerkat_machine,
+};
 use meerkat_machine_schema::identity::{FieldId, InputVariantId, MachineId, TransitionId};
 use meerkat_machine_schema::{
     Expr, FieldDisclosure, FieldInit, FieldSchema, Guard, HelperSchema, InputFieldDomain,
@@ -554,9 +557,10 @@ fn export_canonical_profile(
 
 #[test]
 fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
-    let schema = dsl_meerkat_machine();
-    let files = render_files(&schema);
-    let admitted = render_machine_guard_prefix_admission(
+    let schema = dsl_typed_meerkat_machine();
+    let files =
+        render_typed_machine_verification_artifacts(&schema).expect("typed canonical files");
+    let admitted = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,
@@ -564,7 +568,8 @@ fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
     )
     .expect("Deep admission")
     .expect("canonical domains");
-    let arm = schema
+    let view = schema.view();
+    let arm = view
         .transitions
         .iter()
         .find(|arm| arm.name.as_str() == "RecoverInputLifecycleIdle")
@@ -589,7 +594,7 @@ fn canonical_hotspot_keeps_every_domain_and_original_argument_position() {
     );
     assert!(!files.exclusivity_model.contains("GuardPrefix_"));
     export_canonical_profile(&files, "deep", &files.exclusivity_deep_cfg, Some(&admitted));
-    let ci_admission = render_machine_guard_prefix_admission(
+    let ci_admission = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,

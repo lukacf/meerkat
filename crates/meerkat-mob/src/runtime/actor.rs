@@ -7462,6 +7462,16 @@ mod deferred_host_facts_refreshes_tests {
         }
     }
 
+    /// The engine versions of the row's two declared records: any two that
+    /// differ. They are below every version the workspace has released, and
+    /// not near the workspace's own, on purpose. A literal that spells a
+    /// release's old or new version outside the files the release hook
+    /// projects stops that release's commit from reusing its parent's test
+    /// evidence (`scripts/release-version-pins.mjs`), and versions only move
+    /// forward, so no later release has either of these as its pair.
+    const FIRST_DECLARED: &str = "0.0.1";
+    const CHANGED_DECLARED: &str = "0.0.2";
+
     /// The log rule of a deferred refresh: a warning for the first deferral
     /// of a declared record, none for its repeats at the polls after it,
     /// and a first one again once the record changed or was taken.
@@ -7471,26 +7481,26 @@ mod deferred_host_facts_refreshes_tests {
         let other = mob_dsl::HostId::from("host-b".to_string());
         let mut deferred = DeferredHostFactsRefreshes::default();
 
-        assert!(deferred.note(&host, &declared("0.9.22")));
-        assert!(!deferred.note(&host, &declared("0.9.22")));
-        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(deferred.note(&host, &declared(FIRST_DECLARED)));
+        assert!(!deferred.note(&host, &declared(FIRST_DECLARED)));
+        assert!(!deferred.note(&host, &declared(FIRST_DECLARED)));
         assert!(
-            deferred.note(&other, &declared("0.9.22")),
+            deferred.note(&other, &declared(FIRST_DECLARED)),
             "another host's first deferral is its own"
         );
         assert!(
-            deferred.note(&host, &declared("0.9.23")),
+            deferred.note(&host, &declared(CHANGED_DECLARED)),
             "the declared record changed again"
         );
-        assert!(!deferred.note(&host, &declared("0.9.23")));
+        assert!(!deferred.note(&host, &declared(CHANGED_DECLARED)));
 
         deferred.clear(&host);
         assert!(
-            deferred.note(&host, &declared("0.9.23")),
+            deferred.note(&host, &declared(CHANGED_DECLARED)),
             "after the record was taken a deferral is a first one again"
         );
         assert!(
-            !deferred.note(&other, &declared("0.9.22")),
+            !deferred.note(&other, &declared(FIRST_DECLARED)),
             "clearing one host leaves the other's"
         );
     }

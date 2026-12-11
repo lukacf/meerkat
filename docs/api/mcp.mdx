@@ -1320,7 +1320,15 @@ extraction calls.
   session names a binding; after a call created its session the data also
   names the session). Tell the two apart by the data: a refused level has
   `kind: "reasoning_effort_refused"`, and the sign-in failure has
-  `cause: "provider_auth"`, where `kind` is the auth kind. For both: sign
+  `cause: "provider_auth"`, where `kind` is the auth kind. A plain
+  `meerkat_resume` of a live session whose level is not refused, or that
+  holds none, reaches its provider request and fails there: it answers
+  `-32603` with the text such a failed turn always had, and with the data
+  `{"error": {...}}`, the turn error JSON-RPC carries as `data.error`:
+  `kind: "llm_failure"`, `retryable: false`, and `reason` with
+  `reason_type: "auth_reauth_required"`, `binding_key` (the session's
+  binding, as `<realm>/<binding>`) and `message` (earlier releases answered
+  the text only). For all three: sign
   in again, then send the same call. A running server takes a sign-in made
   in another process (`rkat auth login copilot` in a terminal); see
   [A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).

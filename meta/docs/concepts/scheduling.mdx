@@ -84,8 +84,34 @@ configuration sets `agent_schedules_may_create_sessions = true` under
 `[tools]` takes both kinds from every agent that holds the schedule tools;
 the host configuration is the file
 [`meerkat_config_path`](/reference/configuration#sdk-and-gateway-runtime-options)
-names. Schedules the host writes are not judged, and a schedule stored
-earlier fires as before.
+names. Schedules the host writes are not judged this way, and a schedule
+stored earlier is not changed by this rule about its writer.
+
+The create spec of a schedule that creates a session (`create`) is held to
+Meerkat's rule for it, on a gateway as on every host: what the spec may
+carry through an agent's schedule tools and through the host's own doors,
+and what is built from a stored spec when the schedule fires. See
+[Scheduling](https://docs.rkat.ai/guides/scheduling). A gateway adds one
+thing. The spec carries none of the labels only Meta writes on a session
+(`console.private_to`, `side_chat_of`, `side_chat_of_session` and
+`side_chat_creator`), among its `labels` or among the labels of its
+`peer_meta`, in any letter case. An agent's schedule tools refuse a create
+or an update that carries one, a write through the gateway's schedule
+service is refused as an invalid schedule, and a schedule stored earlier
+with such a spec builds no session when it fires: the occurrence ends
+`delivery_failed` with failure class `target_materialization_failed`, and
+the schedule stays until its target is written again without the label.
+The gateway's schedule service states the gateway's own realm, the
+meerkat-level realm of its installation (`meta`, or `mobkit` for an
+installation adopted from the earlier layout). A create spec that names
+another `realm_id` is refused when it is written, and one stored earlier
+builds no session when it fires; a spec that names the gateway's own realm,
+or none, is taken and built as before. Where a Rust application attaches
+the schedule tools over a schedule store of its own
+(`UnifiedRuntimeBuilder::schedule_store`), that runtime fires nothing
+itself and its schedule service states no realm: a create spec that names
+a `realm_id` is refused when it is written, and one that names none is
+taken.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle

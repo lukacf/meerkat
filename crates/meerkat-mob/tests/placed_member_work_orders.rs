@@ -1468,6 +1468,399 @@ async fn a_restart_keeps_the_definitions_choice_for_a_member_placed_afterwards()
     orders.scripted.shutdown();
 }
 
+/// The spec `scripted` was last sent for `member`, as written.
+fn spec_sent_to(scripted: &support::ScriptedHostPeer, member: &str) -> Value {
+    let spec = scripted
+        .received_materialize_payloads()
+        .into_iter()
+        .rev()
+        .find(|payload| payload.spec.agent_identity == member)
+        .unwrap_or_else(|| panic!("the materialization of {member}"))
+        .spec;
+    serde_json::to_value(&spec).expect("the spec encodes")
+}
+
+/// The role's profile can be a realm profile, and its key is read from the
+/// realm's store at each placed spawn: a role bound to a realm profile that
+/// sets the key gives its placed member the tools, and once the realm
+/// profile no longer sets it, a member placed afterwards is given none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_profile_that_sets_the_key_is_read_at_each_placed_spawn() {
+    use meerkat_mob::store::RealmProfileStore as _;
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-realm-profile";
+    let realm_profile = "orders-worker";
+    let realm_profiles = Arc::new(meerkat_mob::store::InMemoryRealmProfileStore::new());
+    // The fixture's own profile of the role, stored in the realm with the
+    // key set.
+    let mut profile = match support::controlling_mob_definition(meerkat_mob::MobId::from(
+        "orders-realm-template".to_string(),
+    ))
+    .profiles
+    .remove(&meerkat_mob::ProfileName::from(PROFILE))
+    {
+        Some(meerkat_mob::ProfileBinding::Inline(profile)) => *profile,
+        other => panic!("the fixture definition carries an inline {PROFILE} profile: {other:?}"),
+    };
+    profile.tools.placed_work_orders = true;
+    let stored = realm_profiles
+        .create(realm_profile, &profile)
+        .await
+        .expect("the realm profile is created");
+    let mob_realm_profiles: Arc<dyn meerkat_mob::store::RealmProfileStore> = realm_profiles.clone();
+    let controlling = support::create_controlling_mob_with_definition_builder_and_storage(
+        label,
+        |definition| {
+            definition.profiles.insert(
+                meerkat_mob::ProfileName::from(PROFILE),
+                meerkat_mob::ProfileBinding::RealmRef {
+                    realm_profile: realm_profile.to_string(),
+                },
+            );
+        },
+        configured(host_workgraph(), Declared::Nothing),
+        move |_events, storage, identity| {
+            (
+                storage.with_realm_profile_store(Some(mob_realm_profiles)),
+                identity,
+            )
+        },
+    )
+    .await;
+    let scripted = member_host_that_serves_work_orders(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+
+    let first =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&first));
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("a member of the realm profile is placed");
+    let written = spec_sent_to(&scripted, PLACED);
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+    assert!(
+        seat_in(&controlling, PLACED).await.is_some(),
+        "a member the realm profile gives the tools has a seat"
+    );
+
+    profile.tools.placed_work_orders = false;
+    realm_profiles
+        .update(realm_profile, &profile, stored.revision)
+        .await
+        .expect("the realm profile is updated");
+    let second =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-b3"), true, None).await);
+    scripted.script_member_identity("b3", member_identity_of(&second));
+    scripted.bind_member_endpoint("b3", Arc::clone(&second));
+    controlling
+        .spawn_placed(PROFILE, "b3", &report.host_id)
+        .await
+        .expect("a member placed after the realm profile changed commits");
+    let written = spec_sent_to(&scripted, "b3");
+    assert!(
+        written["overlay"].get("work_orders").is_none(),
+        "the realm profile is read at each placed spawn: {written}"
+    );
+    assert!(
+        seat_in(&controlling, "b3").await.is_none(),
+        "a member placed after the key was taken away has no seat"
+    );
+
+    scripted.shutdown();
+}
+
+/// A realm profile store whose next read fails once it is armed; every
+/// other call is the inner store's.
+struct FailsOneRead {
+    inner: meerkat_mob::store::InMemoryRealmProfileStore,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl meerkat_mob::store::RealmProfileStore for FailsOneRead {
+    async fn create(
+        &self,
+        name: &str,
+        profile: &meerkat_mob::Profile,
+    ) -> Result<meerkat_mob::store::StoredRealmProfile, meerkat_mob::store::MobStoreError> {
+        self.inner.create(name, profile).await
+    }
+
+    async fn get(
+        &self,
+        name: &str,
+    ) -> Result<Option<meerkat_mob::store::StoredRealmProfile>, meerkat_mob::store::MobStoreError>
+    {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(meerkat_mob::store::MobStoreError::ReadFailed(
+                "the realm profile store does not answer".to_string(),
+            ));
+        }
+        self.inner.get(name).await
+    }
+
+    async fn list(
+        &self,
+    ) -> Result<Vec<meerkat_mob::store::StoredRealmProfile>, meerkat_mob::store::MobStoreError>
+    {
+        self.inner.list().await
+    }
+
+    async fn update(
+        &self,
+        name: &str,
+        profile: &meerkat_mob::Profile,
+        expected_revision: u64,
+    ) -> Result<meerkat_mob::store::StoredRealmProfile, meerkat_mob::store::MobStoreError> {
+        self.inner.update(name, profile, expected_revision).await
+    }
+
+    async fn delete(
+        &self,
+        name: &str,
+        expected_revision: u64,
+    ) -> Result<meerkat_mob::store::StoredRealmProfile, meerkat_mob::store::MobStoreError> {
+        self.inner.delete(name, expected_revision).await
+    }
+}
+
+/// A read of the role's realm profile that fails is not read as "off": the
+/// placed spawn is refused with the store's failure and nothing is sent to
+/// the member host. The store fails one read, the first after the row arms
+/// it, which is the read of the key: every later read of the same spawn
+/// would be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_the_roles_realm_profile_refuses_the_placed_spawn() {
+    use meerkat_mob::store::RealmProfileStore as _;
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-realm-unreadable";
+    let realm_profile = "orders-worker";
+    let realm_profiles = Arc::new(FailsOneRead {
+        inner: meerkat_mob::store::InMemoryRealmProfileStore::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut profile = match support::controlling_mob_definition(meerkat_mob::MobId::from(
+        "orders-realm-unreadable-template".to_string(),
+    ))
+    .profiles
+    .remove(&meerkat_mob::ProfileName::from(PROFILE))
+    {
+        Some(meerkat_mob::ProfileBinding::Inline(profile)) => *profile,
+        other => panic!("the fixture definition carries an inline {PROFILE} profile: {other:?}"),
+    };
+    profile.tools.placed_work_orders = true;
+    realm_profiles
+        .create(realm_profile, &profile)
+        .await
+        .expect("the realm profile is created");
+    let mob_realm_profiles: Arc<dyn meerkat_mob::store::RealmProfileStore> = realm_profiles.clone();
+    let controlling = support::create_controlling_mob_with_definition_builder_and_storage(
+        label,
+        |definition| {
+            definition.profiles.insert(
+                meerkat_mob::ProfileName::from(PROFILE),
+                meerkat_mob::ProfileBinding::RealmRef {
+                    realm_profile: realm_profile.to_string(),
+                },
+            );
+        },
+        configured(host_workgraph(), Declared::Nothing),
+        move |_events, storage, identity| {
+            (
+                storage.with_realm_profile_store(Some(mob_realm_profiles)),
+                identity,
+            )
+        },
+    )
+    .await;
+    let scripted = member_host_that_serves_work_orders(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    realm_profiles
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    let text = format!("{refused:?}");
+    assert!(
+        refused.is_some() && text.contains("the realm profile store does not answer"),
+        "the placed spawn is refused with the store's failure: {text}"
+    );
+    assert!(
+        !realm_profiles
+            .armed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the spawn made the read that failed"
+    );
+    assert_eq!(
+        scripted.materialize_count(),
+        0,
+        "nothing is sent to the member host"
+    );
+
+    scripted.shutdown();
+}
+
+/// The key is one profile's. The definition sets it on `quiet-worker`
+/// alone: a placed member of another profile of the same mob is given no
+/// tools and no seat, and a placed member of `quiet-worker` is given both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_of_one_profile_gives_another_profiles_member_no_tools() {
+    const KEYED: &str = "quiet-worker";
+
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-one-profile";
+    let controlling = support::create_controlling_mob_with_definition_and_builder(
+        label,
+        |definition| match definition
+            .profiles
+            .get_mut(&meerkat_mob::ProfileName::from(KEYED))
+        {
+            Some(meerkat_mob::ProfileBinding::Inline(profile)) => {
+                profile.tools.placed_work_orders = true;
+            }
+            other => panic!("the fixture definition carries an inline {KEYED} profile: {other:?}"),
+        },
+        configured(host_workgraph(), Declared::Nothing),
+    )
+    .await;
+    let scripted = member_host_that_serves_work_orders(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+
+    let other =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&other));
+    controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .expect("a member of the other profile is placed");
+    let written = spec_sent_to(&scripted, PLACED);
+    assert!(
+        written["overlay"].get("work_orders").is_none(),
+        "another profile's key gives this member nothing: {written}"
+    );
+    assert!(
+        seat_in(&controlling, PLACED).await.is_none(),
+        "a member of a profile without the key has no seat"
+    );
+
+    let keyed =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-b3"), true, None).await);
+    scripted.script_member_identity("b3", member_identity_of(&keyed));
+    scripted.bind_member_endpoint("b3", Arc::clone(&keyed));
+    controlling
+        .spawn_placed(KEYED, "b3", &report.host_id)
+        .await
+        .expect("a member of the keyed profile is placed");
+    let written = spec_sent_to(&scripted, "b3");
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+    assert!(
+        seat_in(&controlling, "b3").await.is_some(),
+        "a member of the keyed profile has a seat"
+    );
+
+    scripted.shutdown();
+}
+
+/// A profile the definition declares is held to the member host's own
+/// choice as one the builder names is: it is placed only on a member host
+/// that declared member work orders, and the refusal names the host. (The
+/// builder's form:
+/// `a_declared_profile_is_not_placed_on_a_host_that_declared_nothing`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_the_definition_declares_is_not_placed_on_a_host_that_declared_nothing() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-silent-host-by-definition";
+    let controlling = support::create_controlling_mob_with_definition_and_builder(
+        label,
+        set_placed_work_orders,
+        configured(host_workgraph(), Declared::ByDefinition),
+    )
+    .await;
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    let refused = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    assert!(
+        matches!(
+            &refused,
+            Some(meerkat_mob::MobError::MemberWorkOrdersNotDeclared { host_id })
+                if host_id == &report.host_id
+        ),
+        "the refusal names the host that declared nothing: {refused:?}"
+    );
+    assert_eq!(
+        scripted.materialize_count(),
+        0,
+        "nothing is sent to a host that did not declare"
+    );
+
+    scripted.shutdown();
+}
+
+/// The refusal below holds for a profile the definition declares as for one
+/// the builder names: the role sets the key, the mob holds no WorkGraph
+/// service, and the placed spawn is refused in the same words with nothing
+/// sent to the member host.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_work_graph_a_placed_member_the_definition_declares_is_refused() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-no-graph-by-definition";
+    let controlling = support::create_controlling_mob_with_definition_and_builder(
+        label,
+        set_placed_work_orders,
+        |builder| builder,
+    )
+    .await;
+    let scripted = member_host_that_serves_work_orders(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+
+    let refusal = match controlling
+        .handle
+        .spawn_spec(placed_spawn_spec(PROFILE, PLACED, &report.host_id))
+        .await
+    {
+        Ok(_) => panic!("a placed member given the tools is not spawned without a work graph"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &refusal,
+            meerkat_mob::MobError::SessionError(meerkat_core::SessionError::Agent(
+                meerkat_core::error::AgentError::BuildError(text)
+            )) if text
+                == "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+        ),
+        "{refusal:?}"
+    );
+    assert!(
+        scripted
+            .received_materialize_payloads()
+            .iter()
+            .all(|payload| payload.spec.agent_identity != PLACED),
+        "nothing was sent to the member host"
+    );
+
+    scripted.shutdown();
+}
+
 /// A placed member does not differ from a local one where the mob holds no
 /// WorkGraph service. A local member whose build enables the WorkGraph
 /// tools without a grant issued for it is refused at that build; a placed

@@ -3209,6 +3209,28 @@ pub(crate) mod tests {
         assert!(!is_standard_mob_member_label("domain"));
     }
 
+    /// The keys this crate stamps on a member's build are the keys Core
+    /// names as a mob's to state
+    /// ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`]): a door that takes
+    /// none of a mob's keys asks Core's list, so a key stamped here and not
+    /// listed there would be taken at that door.
+    #[test]
+    fn the_stamped_keys_are_the_keys_core_names_as_a_mobs_to_state() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(
+            STANDARD_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
+        for key in STANDARD_MOB_MEMBER_LABEL_KEYS {
+            assert!(meerkat_core::is_stamped_mob_member_label_key(key), "{key}");
+        }
+    }
+
     #[tokio::test]
     async fn test_build_agent_config_peer_meta_labels() {
         let def = sample_definition();

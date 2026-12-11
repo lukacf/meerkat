@@ -1441,15 +1441,14 @@ mod tests {
             Some(LISTED)
         );
         let mut body = response.into_body().into_data_stream();
-        let next = |body: &mut BodyDataStream| {
-            let frame = body.next();
-            async move {
-                tokio::time::timeout(Duration::from_secs(30), frame)
-                    .await
-                    .expect("the stream answers within the deadline")
-                    .map(|frame| frame.expect("a frame"))
-            }
-        };
+        /// The stream's next frame, or `None` at its end. The deadline only
+        /// bounds a broken run.
+        async fn next(body: &mut BodyDataStream) -> Option<Bytes> {
+            tokio::time::timeout(Duration::from_secs(30), body.next())
+                .await
+                .expect("the stream answers within the deadline")
+                .map(|frame| frame.expect("a frame"))
+        }
 
         frames
             .send(Ok(Bytes::from_static(b"data: one\n\n")))

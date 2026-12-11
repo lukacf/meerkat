@@ -3877,15 +3877,14 @@ fn listener_answer(
     stream
         .set_read_timeout(Some(BACKSTOP))
         .expect("set a read timeout");
-    let lines: String = headers
-        .iter()
-        .map(|(name, value)| format!("{name}: {value}\r\n"))
-        .collect();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{lines}Connection: close\r\n\r\n"
-    )
-    .expect("write the request");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write the request");
     let mut answer = String::new();
     std::io::Read::read_to_string(&mut stream, &mut answer).expect("read the answer");
     let (head, body) = answer

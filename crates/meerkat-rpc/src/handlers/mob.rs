@@ -801,6 +801,11 @@ pub struct MobSpawnParams {
     /// (bound host, capabilities, portability) is machine-owned.
     #[serde(default)]
     pub placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 pub async fn handle_spawn(
@@ -849,6 +854,9 @@ pub async fn handle_spawn(
     }
     if let Some(placement) = params.placement {
         spec.placement = Some(meerkat_mob::machines::mob_machine::HostId::from(placement));
+    }
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
     }
     if params.inherited_tool_filter.is_some() {
         return invalid_params(
@@ -910,6 +918,11 @@ pub struct MobSpawnSpecParams {
     pub placement: Option<WireHostRef>,
     #[serde(default)]
     pub auth_binding: Option<WireAuthBindingRef>,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMemberSpec, String> {
@@ -930,6 +943,9 @@ fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMembe
         .clone()
         .map(|host| meerkat_mob::machines::mob_machine::HostId::from(host.0));
     spec.auth_binding = params.auth_binding.clone().map(Into::into);
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
+    }
     Ok(spec)
 }
 
@@ -4933,6 +4949,106 @@ mod tests {
         assert_eq!(handler.profile, wire.profile);
         assert_eq!(handler.agent_identity, wire.agent_identity);
         assert_eq!(handler.auto_wire_parent, wire.auto_wire_parent);
+    }
+
+    /// `kickoff_notices` is a member of both spawn request types in both
+    /// representations: the handler's types and the contract types (which
+    /// feed `params.json` and the SDKs) take its two values and refuse any
+    /// other, and a contract value that does not state it writes no key.
+    #[test]
+    fn spawn_params_take_kickoff_notices_in_both_representations() {
+        let single = |stated: Option<&str>| {
+            let mut value = serde_json::json!({
+                "mob_id": "m1",
+                "profile": "worker",
+                "agent_identity": "w1",
+            });
+            if let Some(stated) = stated {
+                value["kickoff_notices"] = serde_json::json!(stated);
+            }
+            value
+        };
+        let spec = |stated: Option<&str>| {
+            let mut value = single(stated);
+            value
+                .as_object_mut()
+                .expect("an object")
+                .remove("mob_id")
+                .expect("the single request names its mob");
+            value
+        };
+
+        for stated in ["wired_peers", "off"] {
+            let taken = [
+                serde_json::from_value::<MobSpawnParams>(single(Some(stated)))
+                    .map(|_| ())
+                    .map_err(|error| format!("handler MobSpawnParams: {error}")),
+                serde_json::from_value::<MobSpawnSpecParams>(spec(Some(stated)))
+                    .map(|_| ())
+                    .map_err(|error| format!("handler MobSpawnSpecParams: {error}")),
+                serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(Some(stated)))
+                    .and_then(serde_json::to_value)
+                    .map(|written| assert_eq!(written["kickoff_notices"], stated, "{written}"))
+                    .map_err(|error| format!("contract MobSpawnParams: {error}")),
+                serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(Some(stated)))
+                    .and_then(serde_json::to_value)
+                    .map(|written| assert_eq!(written["kickoff_notices"], stated, "{written}"))
+                    .map_err(|error| format!("contract MobSpawnSpecParams: {error}")),
+            ];
+            let refused: Vec<&String> = taken
+                .iter()
+                .filter_map(|taken| taken.as_ref().err())
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "kickoff_notices {stated:?} is taken by every spawn request type: {refused:?}"
+            );
+        }
+
+        let other = [
+            serde_json::from_value::<MobSpawnParams>(single(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<MobSpawnSpecParams>(spec(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(Some(
+                "sometimes",
+            )))
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ];
+        for refusal in &other {
+            let refusal = refusal
+                .as_ref()
+                .expect_err("a value outside the two is refused");
+            assert!(
+                refusal.contains("unknown variant `sometimes`"),
+                "the refusal names the value: {refusal}"
+            );
+        }
+
+        let unstated = [
+            serde_json::to_value(
+                serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(None))
+                    .expect("a request that states nothing is taken"),
+            )
+            .expect("the contract request serializes"),
+            serde_json::to_value(
+                serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(None))
+                    .expect("a spec that states nothing is taken"),
+            )
+            .expect("the contract spec serializes"),
+        ];
+        for written in &unstated {
+            assert!(
+                written.get("kickoff_notices").is_none(),
+                "a request that states nothing writes no key: {written}"
+            );
+        }
     }
 
     #[test]

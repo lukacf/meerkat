@@ -186,6 +186,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   more at its first start (see "Console log retention" in the configuration
   reference). A Console of an earlier release names the frame in one
   neutral line.
+
+- A host can spawn a member whose kickoff tells no peer, through the stdio
+  gateway and both SDKs. The member form of `meta/spawn_member` (`profile`,
+  `meerkat_id` and `initial_message`) reads one typed member,
+  `kickoff_notices`: `wired_peers`, the default, or `off`. With `off` the
+  phases of the member's kickoff are not sent to its wired peers as
+  lifecycle notices, each of which costs the receiving peer a model turn.
+  The first message is recorded and run as before, and the member's own
+  status holds the kickoff's phase (`kickoff.phase` in `meta/member_status`
+  and in the member's row of `meta/list_members`). It is Core's per-spawn
+  option, recorded with the member and kept by its respawn: see the Core
+  changelog and "Spawning a member whose kickoff tells no peer" in Core's
+  comms guide.
+  - A value that is neither `wired_peers` nor `off` is refused with `-32602`
+    (`Invalid params: kickoff_notices: ...`) before anything is reserved or
+    spawned. `null` states nothing. A member of another name is not read,
+    as before.
+  - Python SDK: `MobHandle.spawn_profile_member(profile, meerkat_id, *,
+    initial_message=None, kickoff_notices=None)`, new, the typed call for
+    the member form; it answers a `ProfileMemberSpawnResult`. TypeScript
+    SDK: `MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+    kickoffNotices })`. Both refuse a value outside the two before anything
+    is sent.
+  - Both SDKs' `RichMemberSnapshot` (the answer of `member_status` and
+    `memberStatus`) now carries `kickoff`, the member's kickoff state as the
+    gateway answers it, which the typed snapshot left out. It is where a
+    host that turned the notices off reads the kickoff's outcome.
+  - A Rust host states the option on Core's `SpawnMemberSpec`
+    (`with_kickoff_notices`), which `UnifiedRuntime::spawn` takes as it is.
+  - The option is per spawn and exists on this form only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    that `meta/ensure_member` spawns: a roster row (`DurableAgentSpec`) and
+    an `ensure_member` request do not carry it. No agent-facing spawn tool
+    takes it.
+
+  See `meta/spawn_member` in `docs/api/rpc.mdx`. (#3508)
+
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -337,6 +374,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   call of the name is answered `tool_not_found`. Both come with the change
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
+- Console: the chat composer's text input grows with its draft. It is two
+  lines tall, and one line taller for each further line of the draft, up to
+  ten; a longer draft scrolls inside the input. A line that wraps at the
+  input's width counts as one that a line break starts. The height follows
+  the draft as it is typed, pasted and deleted, and is two lines again once a
+  send has emptied it. Enter still sends and Shift+Enter still starts a line.
+  Every chat panel has this composer: a docked chat, each panel of a split
+  and a side chat. The composer of the embeddable conversation panel
+  (`ConsoleComposer` of the components package) is unchanged.
+
 - Forge: a start that finds another pairing than its package records stops
   with one line that names both sides, for example `This Forge 0.3.1 runs
   its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
@@ -465,6 +512,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Console: a change of a chat transcript's height in a chat panel that keeps
+  its own size (the queued messages' note appearing above the composer or
+  going, and now a composer that gains or loses a line) no longer makes the
+  browser report `ResizeObserver loop completed with undelivered
+  notifications` as an error event on the window. The turn rail observed its
+  own height and resized itself in the same callback; its height is now
+  worked out where its position is set.
+
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1
@@ -675,6 +730,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+
+- Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
+  gateway, or go back to one. A 0.9.22 gateway does not read the member:
+  the request is served, the member is spawned, and its kickoff notices are
+  sent. Nothing is refused there, so nothing tells the host that the
+  notices were sent. A member row that a newer gateway wrote with the
+  choice is read by 0.9.22 as an ordinary member row, and that member's
+  notices are sent again (see the Core changelog). (#3508)
 
 - Schedules that create a session: Meerkat's scheduling guide
   (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a

@@ -34951,7 +34951,7 @@ impl MobActor {
                     reply_tx,
                 } => {
                     let result =
-                        Box::pin(self.declare_identity_entries(declarations, change)).await;
+                        Box::pin(self.declare_and_follow_identity_entries(declarations, change)).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::SealDeclaredRoster {

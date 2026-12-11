@@ -6101,6 +6101,12 @@ where
     /// notice alone, never the handover tool or the carry of a recorded
     /// handover.
     pub(crate) tells_compaction_is_near: bool,
+    /// Whether a model request of this agent has been answered since the
+    /// agent was built. Until one has, the transcript holds no answer made
+    /// under a tool list this agent offered, so a boundary that finds the
+    /// list changed tells the host and writes no tool-scope notice. Never
+    /// stored: an agent that is built again has had nothing answered.
+    pub(crate) model_request_answered: bool,
     /// Optional host-supplied compaction summary curator. When present it
     /// produces the compaction summary instead of the summarization LLM call.
     pub(crate) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,
@@ -6254,6 +6260,11 @@ where
     /// Structured metadata captured from that concrete error before the
     /// public result is normalized into `AgentError::TerminalFailure`.
     pub(crate) terminal_error_metadata: Option<crate::TurnErrorMetadata>,
+    /// The reason the fallback-resume admission gave when it refused the
+    /// current attempt because the fallback target's credential requires a
+    /// new sign-in. Set as that attempt returns and taken by its failure's
+    /// completion, so the turn error carries the admission's own answer.
+    pub(crate) fallback_resume_sign_in: Option<Box<crate::event::AgentErrorReason>>,
     /// True once the current run has accepted `RunCompleted` hooks.
     pub(crate) run_completed_hooks_applied: bool,
     /// True once the current run's public `RunCompleted` event has been

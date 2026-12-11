@@ -5288,6 +5288,59 @@ async fn a_hosts_declaration_restamps_no_label_the_row_lacks() {
     assert_eq!(mob.spawn_row("quiet").await.labels, row_labels);
 }
 
+/// Row: the labels a host states on its own declaration of a store-owned
+/// identity (`DeclaredEntry::with_declared_labels`) reach nothing. A
+/// declaration under created custody states no labels, whatever its host
+/// wrote: a store-owned identity's labels are its row's. A host declares
+/// `quiet` under created custody with the row's own spec and states a label
+/// the identity's row does not hold. The member is kept as it is: no seat
+/// row is written and the roster entry keeps the row's labels.
+///
+/// RED: keep the labels a declaration under created custody states (drop
+/// the created custody arm of `DeclaredEntry::seat_declared_labels`): the
+/// kept member's roster entry takes the stated label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_stated_labels_reach_no_store_owned_member() {
+    let mob = StoreOwnedMob::new("stated-label-not-followed").await;
+    committed(
+        mob.create(host_create("create-quiet", &["quiet"]), ALLOW)
+            .await,
+    );
+    let seated = seat(&mob, "quiet").await;
+    let row_labels = spec("quiet", "worker").labels;
+    let lowered = super::super::identity_change::lower_created_spec(&spec("quiet", "worker"))
+        .expect("lower the spec");
+    let stated = std::collections::BTreeMap::from([("group".to_string(), "Field".to_string())]);
+    let answer = mob
+        .handle
+        .apply_declared_roster(DeclaredRoster::partial([
+            DeclaredEntry::new(lowered).with_declared_labels(stated)
+        ]))
+        .await
+        .expect("the declaration answers");
+    assert_eq!(
+        answer_kind(
+            answer
+                .entries
+                .get(&id("quiet"))
+                .expect("the declaration's answer")
+        ),
+        "kept",
+        "{answer:?}"
+    );
+    let now = seat(&mob, "quiet").await;
+    assert_eq!(now.generation, seated.generation, "no restamp");
+    assert_eq!(
+        now.labels, row_labels,
+        "the roster entry keeps the row's labels"
+    );
+    assert_eq!(
+        mob.spawn_row("quiet").await.labels,
+        row_labels,
+        "no seat row was written"
+    );
+}
+
 /// Row: a host's own declaration of a store-owned identity restamps no seat
 /// whose row owes no restamp, whatever the seat carries. Its host seated
 /// `quiet` with a label its row never held; no update moved the row, so
@@ -8645,6 +8698,36 @@ async fn a_crash_during_an_archive_finishes_it_after_restart() {
     mob.restart_as(MobCompositionAuthority::Authoritative).await;
     hold.release();
     archive.abort();
+    // No caller holds this archive's receipt: the resumed mob finishes the
+    // retirement on its own, and the retirement's settlement is its signal.
+    // `Retired` is published once the member's terminal fact is journaled
+    // and its roster entry removed, which is after the identity reads
+    // archived. The resumed actor holds no settlement for the member until
+    // it first publishes one, so wake on its machine-state changes until
+    // the watch exists.
+    let member = id(&name);
+    let mut changes = mob.handle.machine_state_changes();
+    let settled = tokio::time::timeout(STEP, async {
+        loop {
+            if let Some(mut watch) = mob.handle.retirement_settlement(&member) {
+                break watch.settled().await;
+            }
+            changes.changed().await.expect("the resumed actor is alive");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{name}'s retirement did not settle after the restart: {:?}",
+            mob.handle
+                .retirement_settlement(&member)
+                .map(|watch| watch.current())
+        )
+    });
+    assert!(
+        matches!(settled, Some(crate::runtime::RetirementSettlement::Retired)),
+        "{name}'s retirement settles retired after the restart: {settled:?}"
+    );
     mob.unseated_for(&name, UnseatedEntryCause::Archived).await;
     assert!(!mob.is_member(&name).await);
     assert_eq!(

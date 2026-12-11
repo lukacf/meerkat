@@ -215,7 +215,7 @@ pub(crate) struct StopEnd {
 
 impl StopEnd {
     /// The refused transition as one word for a log line:
-    /// `Completed_to_Stopped`, or `none`.
+    /// `Running_to_Stopped`, or `none`.
     pub(crate) fn invalid_transition_label(&self) -> InvalidTransitionLabel {
         InvalidTransitionLabel(self.invalid_transition)
     }

@@ -8417,6 +8417,30 @@ impl SpawnMemberSpec {
         self
     }
 
+    /// Set the labels a host's roster declaration names for this member's
+    /// identity over the spec's own labels: a key the spec lacks is added,
+    /// and a key it holds under another value takes the declared one. Every
+    /// other label of the spec stays, and naming no label changes nothing.
+    ///
+    /// This is the one statement of the rule that a label key a roster
+    /// declaration names is the declaration's at a seat. The declared apply
+    /// seats by it every member it builds from a declaration that states
+    /// its labels ([`crate::DeclaredEntry::with_declared_labels`]). A host
+    /// that seats a roster-owned identity's member itself (one hosted on
+    /// its first use, a successor it respawns or rotates in) calls it on
+    /// the spec it spawns, so that the seat reads the declared labels at
+    /// once; without it such a member carries its spawn's labels and takes
+    /// the declared keys at the next apply that keeps it.
+    pub fn seat_declared_labels(&mut self, named: &BTreeMap<String, String>) {
+        if named.is_empty() {
+            return;
+        }
+        let labels = self.labels.get_or_insert_with(BTreeMap::new);
+        for (key, value) in named {
+            labels.insert(key.clone(), value.clone());
+        }
+    }
+
     /// A host's spawn bound to an operation owner: like an agent's creation
     /// (`mark_agent_creation`) it claims no host root, but it keeps the entry
     /// custody the host requested.

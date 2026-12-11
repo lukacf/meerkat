@@ -4,9 +4,8 @@
 //! witnessed state; no recovered initializer or runtime guard is substituted.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const INVARIANT: &str = "placed_kickoff_custody_sets_are_disjoint";
@@ -215,7 +214,11 @@ fn capture(dir: &Path, budget: TlcRunBudget) -> TlcCapture {
     )
 }
 
-pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    source: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let dir = match verification_metadir("mob-placed-kickoff-custody-inputs", VerifyProfile::Ci) {
         Ok(dir) => dir,
         Err(error) => {
@@ -253,6 +256,7 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
     use super::*;
+    use meerkat_machine_schema::MachineSchema;
     use tempfile::tempdir;
     fn source() -> std::path::PathBuf {
         super::super::repo_root()

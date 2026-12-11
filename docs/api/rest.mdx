@@ -718,7 +718,9 @@ List sessions. Supports optional label filters via query parameters.
 
 Each row is a `WireSessionSummary`. `created_at` and `updated_at` are Unix
 seconds. `is_active` is the reported session activity flag, not a full
-runtime-state enum; use the status endpoint for runtime state. Optional
+runtime-state enum; use the status endpoint for runtime state. It is `true`
+while this process runs a turn of the session and `false` otherwise, also
+for a session that another process runs. Optional
 `session_ref` and non-empty `labels` may also be present. The separate
 `GET /sessions/{id}` detail response retains its RFC3339 timestamp strings.
 

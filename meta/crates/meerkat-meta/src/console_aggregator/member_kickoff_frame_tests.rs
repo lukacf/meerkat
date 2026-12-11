@@ -602,7 +602,26 @@ impl Reader {
     /// event up to `place`.
     async fn shown_until_past(&mut self, place: u64) -> Vec<u64> {
         let mut places = Vec::new();
-        let past = tokio::time::timeout(KICKOFF_ENDS_WITHIN, async {
+        let past = self
+            .shown_past_within(place, KICKOFF_ENDS_WITHIN, &mut places)
+            .await;
+        assert!(
+            past,
+            "control: the reader shows its projection an event past {place}; it showed {places:?}"
+        );
+        places
+    }
+
+    /// [`Self::shown_until_past`] for at most `within`: the places shown are
+    /// added to `places`, and the answer is whether one past `place` is
+    /// among them.
+    async fn shown_past_within(
+        &mut self,
+        place: u64,
+        within: Duration,
+        places: &mut Vec<u64>,
+    ) -> bool {
+        tokio::time::timeout(within, async {
             loop {
                 match self.shown.recv().await {
                     Ok(envelope) => {
@@ -617,12 +636,7 @@ impl Reader {
             }
         })
         .await
-        .unwrap_or(false);
-        assert!(
-            past,
-            "control: the reader shows its projection an event past {place}; it showed {places:?}"
-        );
-        places
+        .unwrap_or(false)
     }
 
     /// The kickoff records the reader's Console events hold, in the order
@@ -689,6 +703,15 @@ fn frames_of(handle: &MobHandle, events: &[MobEvent]) -> Vec<(u64, String)> {
 /// that does not speak for its composition (a candidate) is shown the mob's
 /// journal and writes no kickoff record into the mob's Console events; the
 /// reader of the launch that speaks writes one for each record.
+///
+/// A candidate's reader is run here from each place a reader can begin at: a
+/// stored place before the journal's first event, no place of its own, and a
+/// stored place past the journal's end. From a stored place it leaves the
+/// reader's loop before the write. With no place of its own a reader that
+/// writes kickoff records begins at the journal's tail and writes the
+/// records it finds there; a candidate writes none, so it begins at the
+/// journal's end and has no tail. The reader of a launch that speaks is run
+/// from the same three places beside it, and writes the records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_launchs_reader_writes_no_kickoff_record() {
     const MEMBER: &str = "kickoff-candidate";
@@ -703,38 +726,90 @@ async fn a_candidate_launchs_reader_writes_no_kickoff_record() {
         "control: the journal holds kickoff records up to {end}"
     );
 
-    for (speaks, round) in [(false, "candidate"), (true, "speaks")] {
-        // A reader whose stored place stands before the journal's first
-        // event is shown the whole journal.
-        let mut reader = Reader::start(
-            &handle,
-            Reader::console_events_of(&handle),
-            Some(0),
-            KICKOFF_TAIL_EVENTS,
-            speaks,
-        )
-        .await;
-        // A member spawned now gives the journal events after `end`. What
-        // a reader writes for them is left out below, by their place.
-        launch.seated(&format!("after-the-{round}")).await;
-        let shown = reader.shown_until_past(end).await;
-        assert_eq!(
-            shown.first(),
-            journal_then.first().map(|event| &event.cursor),
-            "control: the {round} reader is shown the journal from its first event"
-        );
-        let written: Vec<(u64, String)> = reader
-            .written()
-            .await
-            .into_iter()
-            .filter(|(place, _)| *place <= end)
-            .collect();
-        assert_eq!(
-            written,
-            if speaks { records.clone() } else { Vec::new() },
-            "the kickoff records the {round} reader wrote into the Console events"
-        );
-        reader.stop().await;
+    // Where a reader begins, by its stored place, and whether its projection
+    // is shown the events the journal held before it began: a reader with no
+    // place of its own shows its projection none of them.
+    let places = [
+        ("a stored place before the journal", Some(0), true),
+        ("no place", None, false),
+        (
+            "a stored place past the journal's end",
+            Some(end + 1_000_000),
+            false,
+        ),
+    ];
+    for (round, (from, place, shown_the_journal)) in places.into_iter().enumerate() {
+        for (speaks, who) in [(false, "candidate"), (true, "speaking")] {
+            let mut reader = Reader::start(
+                &handle,
+                Reader::console_events_of(&handle),
+                place,
+                KICKOFF_TAIL_EVENTS,
+                speaks,
+            )
+            .await;
+            // A reader subscribes when its task first runs, and a candidate
+            // writes nothing that would say its subscription stands. So
+            // members are spawned, one at a time, until the reader shows its
+            // projection an event past `end`: it takes its events one at a
+            // time, so by then it has done all it does with the journal it
+            // found.
+            let mut shown = Vec::new();
+            let mut past = false;
+            for attempt in 0..20 {
+                launch
+                    .seated(&format!("after-the-{who}-reader-{round}-{attempt}"))
+                    .await;
+                if reader
+                    .shown_past_within(end, Duration::from_secs(3), &mut shown)
+                    .await
+                {
+                    past = true;
+                    break;
+                }
+            }
+            assert!(
+                past,
+                "control: the {who} reader with {from} shows its projection an event past {end}; \
+                 it showed {shown:?}"
+            );
+            if shown_the_journal {
+                assert_eq!(
+                    shown.first(),
+                    journal_then.first().map(|event| &event.cursor),
+                    "control: the {who} reader with {from} is shown the journal from its first \
+                     event"
+                );
+            } else {
+                assert!(
+                    shown.iter().all(|at| *at > end),
+                    "control: the {who} reader with {from} shows its projection no event the \
+                     journal held when it began; it showed {shown:?}"
+                );
+            }
+            let written = reader.written().await;
+            if speaks {
+                // What a reader that speaks writes for the events after `end`
+                // is left out, by their place.
+                assert_eq!(
+                    written
+                        .into_iter()
+                        .filter(|(at, _)| *at <= end)
+                        .collect::<Vec<_>>(),
+                    records,
+                    "control: the speaking reader with {from} writes the kickoff records the \
+                     journal held up to {end}"
+                );
+            } else {
+                assert_eq!(
+                    written,
+                    Vec::new(),
+                    "the candidate reader with {from} writes no kickoff record: none of the \
+                     journal it found, none of what the mob recorded after"
+                );
+            }
+            reader.stop().await;
+        }
     }
 
     launch.stop().await;
@@ -1630,12 +1705,14 @@ async fn the_reader_takes_a_mobs_later_events_while_a_spawn_is_in_flight() {
     launch.stop().await;
 }
 
-/// With access control on, the pending record of a spawn that is not on the
-/// roster yet is read by administrators only, and whoever may view the
-/// member reads its kickoff from the records that are written once the
-/// member is seated. Here the pending record of a member is written before
-/// the member is spawned, as a reader of the live journal is shown it; the
-/// member is then spawned and its kickoff runs.
+/// On a console that identifies people, a pending record that was read
+/// before its member was on the roster is read by administrators only, and
+/// whoever may view the member reads its kickoff from the records that are
+/// written once the member is seated. The console of this row identifies
+/// people and has access control on; the rule for a frame with no witness
+/// asks only the first. Here the pending record of a member is written
+/// before the member is spawned, as a reader of the live journal is shown
+/// it; the member is then spawned and its kickoff runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_viewer_reads_a_kickoff_from_its_seating_on_and_an_administrator_its_pending_record_too()
 {

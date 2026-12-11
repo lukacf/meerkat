@@ -15,7 +15,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use meerkat_mob::event::{MobEvent, MobEventKind};
-use meerkat_mob::{MemberLifecycleSettlement, SpawnMemberSpec};
+use meerkat_mob::{KickoffNotices, MemberLifecycleSettlement, SpawnMemberSpec};
 
 use super::tests::build_stress_runtime_as;
 use super::*;
@@ -154,6 +154,11 @@ fn ids(frames: &[ConsoleFrame]) -> Vec<String> {
     frames.iter().map(|frame| frame.id.clone()).collect()
 }
 
+/// The phases of `records`, in the journal's order.
+fn phases_of(records: &[Record]) -> Vec<&str> {
+    records.iter().map(|record| record.phase.as_str()).collect()
+}
+
 /// The frame `id` the log holds under `identity`: read now and again every
 /// 25 ms for at most [`FRAMES_WITHIN`].
 async fn frame_with_id(
@@ -281,6 +286,18 @@ impl Launch {
     /// Spawn `member` with a first message and `labels`, and wait for its
     /// kickoff to end: the records the launch's reader was shown of it.
     async fn kicked_off(&self, member: &str, labels: &[(&str, &str)]) -> Vec<Record> {
+        self.kicked_off_telling(member, labels, None).await
+    }
+
+    /// [`Self::kicked_off`] for a spawn that states whether the member's
+    /// kickoff tells its wired peers. `None` states nothing, as a spawn of
+    /// any release before the option did.
+    async fn kicked_off_telling(
+        &self,
+        member: &str,
+        labels: &[(&str, &str)],
+        notices: Option<KickoffNotices>,
+    ) -> Vec<Record> {
         let mut shown = self.runtime.subscribe_mob_events();
         let mut spec = SpawnMemberSpec::from_wire(
             "worker".to_string(),
@@ -289,6 +306,9 @@ impl Launch {
             None,
             None,
         );
+        if let Some(notices) = notices {
+            spec = spec.with_kickoff_notices(notices);
+        }
         if !labels.is_empty() {
             spec.labels = Some(
                 labels
@@ -477,6 +497,77 @@ async fn a_member_wired_to_nobody_has_a_frame_for_each_record_of_its_kickoff() {
         "control: the kickoff has a record after its pending one, whose frame carries the seat: \
          {records:?}"
     );
+
+    launch.stop().await;
+}
+
+/// A spawn can state that its member's kickoff tells no wired peer
+/// (`kickoff_notices: off`). The Console's kickoff frames do not come from
+/// those notices: they come from the mob's own record of the kickoff, which
+/// the mob keeps for such a member as for any other. So a member spawned with
+/// the option has a frame for each record of its kickoff, with the phases a
+/// member spawned without it has, and the mob holds the choice it was spawned
+/// with.
+///
+/// No peer is wired here. What the option does to the notices has its rows
+/// in the mob crate; this row holds the other half, that the Console's
+/// frames do not depend on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_whose_kickoff_tells_no_peer_has_a_frame_for_each_record_of_its_kickoff() {
+    const QUIET: &str = "kickoff-tells-no-peer";
+    const TOLD: &str = "kickoff-tells-its-peers";
+    let launch = Launch::start().await;
+    let quiet = launch
+        .kicked_off_telling(QUIET, &[], Some(KickoffNotices::Off))
+        .await;
+    let told = launch
+        .kicked_off_telling(TOLD, &[], Some(KickoffNotices::WiredPeers))
+        .await;
+
+    let handle = launch.runtime.mob_handle();
+    assert_eq!(
+        handle
+            .member_kickoff_notices(&crate::member_comms_id::mob_member_id(QUIET))
+            .await,
+        KickoffNotices::Off,
+        "control: the mob holds the choice the member was spawned with"
+    );
+    assert_eq!(
+        handle
+            .member_kickoff_notices(&crate::member_comms_id::mob_member_id(TOLD))
+            .await,
+        KickoffNotices::WiredPeers,
+        "control: the mob holds the choice the member was spawned with"
+    );
+    assert!(
+        quiet.len() >= 2,
+        "control: the journal holds the kickoff of a member that tells no peer phase by phase: \
+         {quiet:?}"
+    );
+    assert_eq!(
+        phases_of(&quiet),
+        phases_of(&told),
+        "the mob records the kickoff of a member that tells no peer as it records one that tells \
+         its peers"
+    );
+
+    for (member, records) in [(QUIET, &quiet), (TOLD, &told)] {
+        let identity = format!("{NAMESPACE}/{member}");
+        let frames = kickoff_frames(&launch.aggregator, &identity, records.len()).await;
+        assert_eq!(
+            ids(&frames),
+            records
+                .iter()
+                .map(|record| frame_id(&handle, record.cursor))
+                .collect::<Vec<_>>(),
+            "the log holds one frame for each record of {member}'s kickoff (the records: \
+             {records:?})"
+        );
+        for (frame, record) in frames.iter().zip(records.iter()) {
+            assert_eq!(frame.identity, identity, "{record:?}");
+            assert_eq!(frame.payload["phase"], json!(record.phase), "{record:?}");
+        }
+    }
 
     launch.stop().await;
 }

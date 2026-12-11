@@ -10291,13 +10291,18 @@ impl MobHandle {
                 Ok(MobMachineCommandResult::Unit)
             }
             MobMachineCommand::GetMember { agent_identity } => {
+                // One member's row is projected under the watch borrow: a
+                // lookup copies nothing of the whole MobMachineState, whose
+                // size follows the mob's. Watch-borrow discipline: the guard
+                // stays inside this sync closure, takes the watch once and
+                // never crosses an await.
                 let member = self
                     .roster
                     .read()
                     .await
                     .entry(&agent_identity)
                     .map(|entry| {
-                        let machine_state = self.machine_state_watch_rx.borrow().clone();
+                        let machine_state = self.machine_state_watch_rx.borrow();
                         Self::project_roster_entry_from_machine_state(entry, &machine_state)
                     });
                 Ok(MobMachineCommandResult::GetMember(member))
@@ -14801,6 +14806,18 @@ impl MobHandle {
         &self,
         identity: &crate::ids::AgentIdentity,
     ) -> Option<MobMemberSnapshot> {
+        // A member that is not retiring is answered under the watch borrow:
+        // every status read asks this first, and only a retiring member
+        // needs the state beyond this judgment, so only it pays for a copy.
+        // Watch-borrow discipline: the guard stays inside this sync block,
+        // takes the watch once and never crosses an await.
+        {
+            let machine_state = self.machine_state_watch_rx.borrow();
+            let lifecycle = Self::member_lifecycle_from_machine_state(identity, &machine_state);
+            if lifecycle.status != mob_dsl::MobMemberLifecycleStatus::Retiring {
+                return None;
+            }
+        }
         let machine_state = self.machine_state_watch_rx.borrow().clone();
         let lifecycle = Self::member_lifecycle_from_machine_state(identity, &machine_state);
         if lifecycle.status != mob_dsl::MobMemberLifecycleStatus::Retiring {

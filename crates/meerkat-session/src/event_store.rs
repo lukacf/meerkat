@@ -1606,6 +1606,20 @@ struct EventLogIndexRegistry {
     access_clock: u64,
 }
 
+/// What the end of a log held for a read of its last rows.
+#[cfg(not(target_arch = "wasm32"))]
+enum TailRows<T> {
+    /// Every row at or past the floor, newest first. The row before them
+    /// was read too.
+    Whole(Vec<T>),
+    /// Every row read is at or past the floor, newest first. Whether a row
+    /// before them is too is not known from these bytes.
+    Partial(Vec<T>),
+    /// The bytes are not the end of the log its head describes, or hold a
+    /// row this reader cannot read.
+    Unreadable,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg(not(target_arch = "wasm32"))]
 struct AppendedIndexRow {
@@ -3485,6 +3499,235 @@ impl FileEventStore {
         )))
     }
 
+    /// Whether this process has built the sparse index of this log. Asking
+    /// creates no registry entry and evicts none.
+    async fn event_log_index_is_built(&self, session_id: &SessionId) -> bool {
+        let index = {
+            let registry = self.index_registry.lock().await;
+            registry
+                .entries
+                .get(&session_id.to_string())
+                .map(|entry| Arc::clone(&entry.index))
+        };
+        match index {
+            Some(index) => index.lock().await.fingerprint.is_some(),
+            None => false,
+        }
+    }
+
+    /// Validates a log this process has not read before an exact append
+    /// takes the store's append lock.
+    ///
+    /// An exact append asks the sparse index which rows already hold its
+    /// identity, and a process that has not built that index reads and
+    /// validates the whole log to answer. Under the append lock that read
+    /// holds back the appends of every other session of this store, so it is
+    /// made here, where it holds this log's index alone. Under the lock the
+    /// append finds the index this left, or builds it again where the log
+    /// changed in between. A failure is left to that second read, which
+    /// reports it from where it was always reported.
+    async fn validate_unread_event_log_before_append_lock(&self, session_id: &SessionId) {
+        if !self.event_log_index_is_built(session_id).await {
+            let _ = self.refresh_event_log_index(session_id, None).await;
+        }
+    }
+
+    /// The last rows of a log, read backwards from its durable head.
+    ///
+    /// A bounded read whose rows are the last rows of the log asks for rows
+    /// whose place the durable head already proves. The head names the log's
+    /// length, its last sequence and its last row; before it is used it is
+    /// checked against the file (identity, timestamps, length, a sample of
+    /// the last row) and moved over the rows appended since, which is what
+    /// `last_seq` and every append already rely on. A process that has not
+    /// built this log's sparse index would otherwise read and validate the
+    /// whole log to learn where its last rows start.
+    ///
+    /// The rows are taken from the end of the log. The newest must begin
+    /// where the head says its last row begins and carry the head's last
+    /// sequence, and the sequences must fall strictly from there to the
+    /// first row below `from_seq`, which is read too.
+    ///
+    /// `None` leaves the read to the indexed read, which validates the whole
+    /// log and answers or fails as before: this process has built the index,
+    /// the platform has no file identity to hold a head to, the log has no
+    /// current head, the page ends before the log does, its rows pass the
+    /// bounds below, the rows found are not the head's, a row cannot be
+    /// read, the file cannot be read, or the log changed while it was read.
+    /// Nothing is kept: the index stays unbuilt until a read or an exact
+    /// append needs it.
+    async fn read_tail_from_durable_head<T>(
+        &self,
+        session_id: &SessionId,
+        from_seq: u64,
+        max_rows: usize,
+        decode: &impl Fn(&Self, &str) -> Result<(u64, T), EventStoreError>,
+    ) -> Option<Vec<T>> {
+        /// Rows a tail read answers at most.
+        const MAX_ROWS: u64 = 64;
+        /// Bytes a tail read takes from the end of the log at most.
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        /// Bytes of the first step back from the end.
+        const FIRST_STEP: u64 = 64 * 1024;
+
+        if cfg!(not(unix)) || self.event_log_index_is_built(session_id).await {
+            return None;
+        }
+        let head = self
+            .read_current_event_log_head(session_id)
+            .await
+            .ok()
+            .flatten()?;
+        let anchor = head.last_line?;
+        let end = head.covered_log_len;
+        if anchor.byte_offset.checked_add(anchor.byte_len) != Some(end) {
+            return None;
+        }
+        // Sequences rise strictly, so the rows at or past `from_seq` are
+        // among the last `rows_to_the_end` rows of the log: none of them
+        // where `from_seq` is past the last sequence. The page reaches the
+        // end of the log when it can hold that many, and the rows read below
+        // are never more.
+        let rows_to_the_end = head
+            .through_log_seq
+            .checked_sub(from_seq)
+            .map_or(0, |earlier_rows| earlier_rows.saturating_add(1));
+        if rows_to_the_end > MAX_ROWS
+            || u64::try_from(max_rows).is_ok_and(|limit| rows_to_the_end > limit)
+        {
+            return None;
+        }
+        // One row more. The row before the page shows where the page begins,
+        // and the last row is read even for an empty page, to hold the head
+        // to it.
+        let lines_wanted = usize::try_from(rows_to_the_end + 1).ok()?;
+
+        let mut file = tokio::fs::File::open(self.log_path(session_id))
+            .await
+            .ok()?;
+        let before = Self::event_log_fingerprint_from_metadata(&file.metadata().await.ok()?);
+        if before != head.covered_log_fingerprint {
+            return None;
+        }
+
+        // Step back from the end until the bytes read hold the wanted lines
+        // whole, or begin the log.
+        let mut step = FIRST_STEP;
+        let (window, whole_from, start) = loop {
+            let start = end.saturating_sub(step);
+            let window_len = usize::try_from(end - start).ok()?;
+            file.seek(SeekFrom::Start(start)).await.ok()?;
+            let mut window = vec![0_u8; window_len];
+            file.read_exact(&mut window).await.ok()?;
+            // The window holds whole lines from its first line break on, or
+            // from its first byte where it starts at the log's.
+            let whole_from = if start == 0 {
+                0
+            } else {
+                window
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(window.len(), |line_break| line_break + 1)
+            };
+            let whole_lines = window
+                .get(whole_from..)
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .count()
+                .saturating_sub(1);
+            if start == 0 || whole_lines >= lines_wanted {
+                break (window, whole_from, start);
+            }
+            if step >= MAX_BYTES {
+                return None;
+            }
+            step = step.saturating_mul(4).min(MAX_BYTES);
+        };
+        let whole_rows_offset = start.checked_add(u64::try_from(whole_from).ok()?)?;
+        let newest_first = match self.tail_rows_newest_first(
+            window.get(whole_from..).unwrap_or_default(),
+            whole_rows_offset,
+            anchor,
+            head.through_log_seq,
+            from_seq,
+            decode,
+        ) {
+            TailRows::Whole(rows) => rows,
+            // Every row read is wanted and the bytes begin the log: these
+            // are all of its rows.
+            TailRows::Partial(rows) if start == 0 => rows,
+            TailRows::Partial(_) | TailRows::Unreadable => return None,
+        };
+        let after = Self::event_log_fingerprint_from_metadata(&file.metadata().await.ok()?);
+        if after != before {
+            return None;
+        }
+        let mut rows = newest_first;
+        rows.reverse();
+        Some(rows)
+    }
+
+    /// The rows of `whole_rows` at or past `from_seq`, newest first.
+    ///
+    /// `whole_rows` is the end of a log from byte `whole_rows_offset` on and
+    /// holds whole lines only. Its last row must be the head's: it begins at
+    /// the anchor's offset and carries `through_log_seq`.
+    fn tail_rows_newest_first<T>(
+        &self,
+        whole_rows: &[u8],
+        whole_rows_offset: u64,
+        anchor: EventLogLineAnchor,
+        through_log_seq: u64,
+        from_seq: u64,
+        decode: &impl Fn(&Self, &str) -> Result<(u64, T), EventStoreError>,
+    ) -> TailRows<T> {
+        let mut rows = Vec::new();
+        let mut newer_seq: Option<u64> = None;
+        let mut rest = whole_rows;
+        while let Some((line_break, before_break)) = rest.split_last() {
+            // A line ends at its line break and starts after the break of
+            // the line before it.
+            if *line_break != b'\n' {
+                return TailRows::Unreadable;
+            }
+            let line_start = before_break
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |earlier_break| earlier_break + 1);
+            let Some((earlier, line)) = rest.split_at_checked(line_start) else {
+                return TailRows::Unreadable;
+            };
+            rest = earlier;
+            let Ok(line) = std::str::from_utf8(line) else {
+                return TailRows::Unreadable;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok((seq, row)) = decode(self, line) else {
+                return TailRows::Unreadable;
+            };
+            match newer_seq {
+                None => {
+                    let offset = u64::try_from(line_start)
+                        .ok()
+                        .and_then(|within| whole_rows_offset.checked_add(within));
+                    if seq != through_log_seq || offset != Some(anchor.byte_offset) {
+                        return TailRows::Unreadable;
+                    }
+                }
+                Some(newer) if seq >= newer => return TailRows::Unreadable,
+                Some(_) => {}
+            }
+            if seq < from_seq {
+                return TailRows::Whole(rows);
+            }
+            newer_seq = Some(seq);
+            rows.push(row);
+        }
+        TailRows::Partial(rows)
+    }
+
     async fn read_indexed(
         &self,
         session_id: &SessionId,
@@ -3517,6 +3760,10 @@ impl FileEventStore {
     /// wants back; only the per-line decode differs. Two copies of this loop
     /// would be two chances for the raw read to disagree with the typed one
     /// about which rows a log holds.
+    ///
+    /// A bounded read of the last rows of a log this process has not indexed
+    /// is answered from the log's end instead
+    /// ([`Self::read_tail_from_durable_head`]).
     async fn read_indexed_with<T>(
         &self,
         session_id: &SessionId,
@@ -3526,6 +3773,13 @@ impl FileEventStore {
     ) -> Result<Vec<T>, EventStoreError> {
         if max_rows == Some(0) {
             return Ok(Vec::new());
+        }
+        if let Some(limit) = max_rows
+            && let Some(rows) = self
+                .read_tail_from_durable_head(session_id, from_seq, limit, &decode)
+                .await
+        {
+            return Ok(rows);
         }
         const MAX_STABILITY_ATTEMPTS: usize = 3;
         let path = self.log_path(session_id);
@@ -4584,6 +4838,8 @@ impl EventStore for FileEventStore {
     ) -> Result<ExactInteractionAppend, EventStoreError> {
         validate_exact_interaction_terminal(interaction_id, envelope)?;
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         // This durable lock extends exact-ID atomicity across separately
@@ -4653,6 +4909,8 @@ impl EventStore for FileEventStore {
             return Ok(Vec::new());
         }
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         // One durable lock covers the complete occupant verdict and the one
@@ -4725,6 +4983,8 @@ impl EventStore for FileEventStore {
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         let incoming_summary = final_assistant_text.map(ToOwned::to_owned);
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         let _sequence_lock = self.acquire_sequence_lock(session_id).await?;
@@ -7418,6 +7678,83 @@ mod tests {
         Ok(())
     }
 
+    /// A process that has not read a log validates it before its exact
+    /// append takes the store's append lock. The validation reads the whole
+    /// log; under the lock, the appends of every other session of the store
+    /// would wait for it.
+    #[tokio::test]
+    async fn cold_exact_append_validates_the_log_before_it_takes_the_append_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let writer = FileEventStore::new(&root);
+        let history: Vec<_> = (0..2_048)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+
+        for form in ["one terminal", "a batch of terminals"] {
+            let session_id = SessionId::new();
+            writer.append(&session_id, &history).await?;
+
+            let store = FileEventStore::new(&root);
+            store.reset_decoded_rows();
+            // The append lock is held, as it is while another session
+            // appends.
+            let held = Arc::clone(&store.append_lock).lock_owned().await;
+            let appending = tokio::spawn({
+                let store = store.clone();
+                let session_id = session_id.clone();
+                async move {
+                    let interaction_id = new_interaction_id();
+                    let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+                    if form == "one terminal" {
+                        store
+                            .append_interaction_terminal_exact(
+                                &session_id,
+                                interaction_id,
+                                &terminal,
+                            )
+                            .await
+                            .map(|_| ())
+                    } else {
+                        store
+                            .append_interaction_terminals_exact_batch(
+                                &session_id,
+                                0,
+                                &[(interaction_id, terminal)],
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            });
+            let validated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while store.decoded_rows() < 2_048 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                validated.is_ok(),
+                "{form}: the log is validated while the append lock is held elsewhere: \
+                 {} of 2048 rows read",
+                store.decoded_rows()
+            );
+            drop(held);
+            appending.await??;
+            assert!(
+                store.decoded_rows() < 2 * 2_048,
+                "{form}: under the lock the append uses the index it built: {} rows read",
+                store.decoded_rows()
+            );
+            assert_eq!(store.last_seq(&session_id).await?, 2_049);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn file_event_store_appends_and_reads_session_log()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -7670,6 +8007,556 @@ mod tests {
         Ok(())
     }
 
+    /// The sequences and the stored bytes of a page, to compare two reads.
+    fn page_rows(page: &[StoredEvent]) -> Result<Vec<(u64, String)>, serde_json::Error> {
+        page.iter()
+            .map(|row| Ok((row.seq, serde_json::to_string(row)?)))
+            .collect()
+    }
+
+    /// A process that has not read this log yet answers a page that reaches
+    /// the log's end from the end of the log: it decodes the page's rows and
+    /// the one before them, however long the log is, and it answers the same
+    /// page again at the same cost. A page that starts past the last row is
+    /// answered empty without a row being read.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_cold_tail_page_is_read_from_the_end_of_the_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..4_096)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+
+        for (from_seq, page_len, expected_len) in [
+            (4_081_u64, 16_usize, 16_usize),
+            (4_096, 16, 1),
+            (4_090, 64, 7),
+            (4_097, 16, 0),
+        ] {
+            // What the process that wrote the log answers from its index.
+            let indexed = store
+                .read_from_bounded(&session_id, from_seq, page_len)
+                .await?;
+            assert_eq!(indexed.len(), expected_len);
+
+            let cold = FileEventStore::new(&root);
+            for read in ["the first read", "the second read"] {
+                cold.reset_decoded_rows();
+                let page = cold
+                    .read_from_bounded(&session_id, from_seq, page_len)
+                    .await?;
+                assert_eq!(
+                    page_rows(&page)?,
+                    page_rows(&indexed)?,
+                    "{read} of the page from {from_seq} answers the indexed read's rows"
+                );
+                assert!(
+                    cold.decoded_rows() <= expected_len + 1,
+                    "{read} of the cold tail page from {from_seq} decoded {} rows of 4096",
+                    cold.decoded_rows()
+                );
+            }
+        }
+
+        // A process that appends before it has read the log still answers
+        // the log's end from the end: its append moved the head and built
+        // no index.
+        let cold = FileEventStore::new(&root);
+        cold.append(
+            &session_id,
+            &[AgentEvent::TurnStarted {
+                turn_number: 4_096,
+                assistant_message_id: None,
+            }],
+        )
+        .await?;
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 4_082, 16).await?;
+        assert_eq!(page.first().map(|row| row.seq), Some(4_082));
+        assert_eq!(page.last().map(|row| row.seq), Some(4_097));
+        assert_eq!(page.len(), 16);
+        assert!(
+            cold.decoded_rows() <= 16 + 1,
+            "the tail page after this process's own append decoded {} rows of 4097",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// A log that has grown past its durable head is still answered from its
+    /// end: the rows after the head are read to move the head forward, then
+    /// the page's rows and the one before them.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_cold_tail_page_follows_a_log_longer_than_its_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let turns = |range: std::ops::Range<u32>| -> Vec<AgentEvent> {
+            range
+                .map(|turn_number| AgentEvent::TurnStarted {
+                    turn_number,
+                    assistant_message_id: None,
+                })
+                .collect()
+        };
+        store.append(&session_id, &turns(0..1_000)).await?;
+        let head_path = store.event_log_head_path(&session_id);
+        let head_of_a_thousand = std::fs::read(&head_path)?;
+        store.append(&session_id, &turns(1_000..1_005)).await?;
+        // The head an earlier append left, over the log five rows longer.
+        std::fs::write(&head_path, &head_of_a_thousand)?;
+        let indexed = store.read_from_bounded(&session_id, 990, 16).await?;
+        assert_eq!(indexed.last().map(|row| row.seq), Some(1_005));
+
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 990, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&indexed)?);
+        assert!(
+            cold.decoded_rows() <= 5 + 16 + 1,
+            "the rows after the head, the page and the row before it: {} of 1005",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// What the tail read leaves to the indexed read, which validates the
+    /// whole log: a page that ends before the log does, a head whose last
+    /// sequence its last row does not carry, a log that is not the file its
+    /// head describes, a log with no head, and a page whose rows are larger
+    /// than the tail read takes from the end of a log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_tail_read_leaves_the_rest_to_the_validating_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..512)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+        let tail = store.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(tail.last().map(|row| row.seq), Some(512));
+
+        // A page that ends before the log does.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let middle = cold.read_from_bounded(&session_id, 400, 16).await?;
+        assert_eq!(middle.last().map(|row| row.seq), Some(415));
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a page inside the log builds the validated index: {}",
+            cold.decoded_rows()
+        );
+
+        // A head that names a last sequence its last row does not carry.
+        let honest = store
+            .read_exact_event_log_head(&session_id)
+            .await?
+            .ok_or("the log has a current head")?;
+        let mut one_too_far = honest.clone();
+        one_too_far.through_log_seq += 1;
+        store.write_event_log_head(&session_id, one_too_far).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 498, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail[1..])?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a head that disagrees with its last row leaves the read to the index: {}",
+            cold.decoded_rows()
+        );
+        store.write_event_log_head(&session_id, honest).await?;
+
+        // The same bytes in another file: not the file the head was written
+        // for.
+        let log = store.log_path(&session_id);
+        let copy = log.with_extension("copy");
+        std::fs::write(&copy, std::fs::read(&log)?)?;
+        std::fs::rename(&copy, &log)?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail)?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a log changed behind its head is read in full: {}",
+            cold.decoded_rows()
+        );
+
+        // No head at all.
+        std::fs::remove_file(store.event_log_head_path(&session_id))?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail)?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a log without a head is read in full: {}",
+            cold.decoded_rows()
+        );
+
+        // Sixteen rows of 400 KiB each: more than a tail read takes.
+        let large_session = SessionId::new();
+        let large: Vec<_> = (0..20)
+            .map(|_| AgentEvent::TextComplete {
+                content: "x".repeat(400 * 1024),
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&large_session, &large).await?;
+        let indexed = store.read_from_bounded(&large_session, 5, 16).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&large_session, 5, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&indexed)?);
+        assert!(
+            cold.decoded_rows() >= 20 + 16,
+            "a page too large for the tail read builds the validated index: {}",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// The tail read does not hide a row damaged before the page, it meets
+    /// it later. A process that has not read the log answers the log's last
+    /// page from its end; its next exact append, which validates the whole
+    /// log, fails with the error the validating read reports and appends
+    /// nothing; and so does a read of a page inside the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_damage_before_the_tail_fails_the_next_exact_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+
+        // The first row's schema version is changed in place, the length
+        // kept, and a writer that shares no index with this process appends
+        // one row. The durable head still covers the 128 rows it was written
+        // for and is held to them by its last row; the log is one row longer.
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+        let needle = b"\"schema_version\":2";
+        let position = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .ok_or("the first row carries the current schema version")?;
+        bytes[position + needle.len() - 1] = b'3';
+        tokio::fs::write(&path, &bytes).await?;
+        let appended = StoredEvent {
+            seq: 129,
+            schema_version: EVENT_SCHEMA_VERSION,
+            timestamp: SystemTime::now(),
+            source: EventSourceIdentity::external("independent-test-writer"),
+            mob_id: None,
+            stream_seq: 129,
+            event: AgentEvent::TurnStarted {
+                turn_number: 129,
+                assistant_message_id: None,
+            },
+        };
+        let mut appended_bytes = serde_json::to_vec(&appended)?;
+        appended_bytes.push(b'\n');
+        let mut log = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await?;
+        log.write_all(&appended_bytes).await?;
+        log.flush().await?;
+        log.sync_all().await?;
+        drop(log);
+        let damaged_len = std::fs::metadata(&path)?.len();
+
+        // A process that has not read the log answers its last page.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold
+            .read_from_bounded(&session_id, 114, 16)
+            .await
+            .map_err(|error| format!("the read of the last page met the damaged row: {error}"))?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (114..=129).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 1 + 16 + 1,
+            "the row after the head, the page and the row before it: {} of 129",
+            cold.decoded_rows()
+        );
+
+        // Its next exact append validates the whole log, and is refused.
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        let error = cold
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await
+            .expect_err("an exact append validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact append reports the damaged row: {error}"
+        );
+        let error = cold
+            .append_interaction_terminals_exact_batch(&session_id, 0, &[(interaction_id, terminal)])
+            .await
+            .expect_err("an exact batch validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact batch reports the damaged row: {error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            damaged_len,
+            "a refused exact append writes nothing"
+        );
+
+        // A page inside the log is read by the validating read.
+        let error = cold
+            .read_from_bounded(&session_id, 1, 16)
+            .await
+            .expect_err("a page inside the log is validated");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the read of a page inside the log reports the damaged row: {error}"
+        );
+
+        // The tail read keeps no record of a validation that failed: the
+        // last page is still answered from the end of the log.
+        let again = cold.read_from_bounded(&session_id, 114, 16).await?;
+        assert_eq!(page_rows(&again)?, page_rows(&page)?);
+        Ok(())
+    }
+
+    /// The tail read holds the rows it reads to a strictly falling sequence,
+    /// as the validating read holds every row of a log to a strictly rising
+    /// one. A log written again byte for byte, under a head written again
+    /// for it, still answers its last page from its end. With two
+    /// neighbouring rows of that page carrying each other's sequence, under
+    /// a head that is as current for the file, the page is not answered from
+    /// the end of the log: it is left to the validating read, which refuses
+    /// the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_tail_read_leaves_rows_out_of_sequence_to_the_validating_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+        let head = store
+            .read_exact_event_log_head(&session_id)
+            .await?
+            .ok_or("the log has a current head")?;
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+
+        // The log written again as it is. Its times change, so the head is
+        // written again for the file as it now stands: the same boundary and
+        // last row, the file's present identity and times.
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head.clone();
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 113, 16).await?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (113..=128).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 16 + 1,
+            "the page and the row before it, from the end of the rewritten log: {} of 128",
+            cold.decoded_rows()
+        );
+
+        // Rows 120 and 121 take each other's sequence in place, lengths
+        // kept. A row begins with its sequence; its stream sequence, further
+        // on in the row, stays. The last row is untouched, so the head's
+        // last row still holds.
+        let row_start = |bytes: &[u8], needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+        };
+        let earlier_row = b"{\"seq\":120,";
+        let later_row = b"{\"seq\":121,";
+        let earlier = row_start(&bytes, earlier_row).ok_or("row 120 begins with its sequence")?;
+        let later = row_start(&bytes, later_row).ok_or("row 121 begins with its sequence")?;
+        bytes[earlier + earlier_row.len() - 2] = b'1';
+        bytes[later + later_row.len() - 2] = b'0';
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head;
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        assert!(
+            store
+                .read_exact_event_log_head(&session_id)
+                .await?
+                .is_some(),
+            "the head is current for the changed file"
+        );
+
+        // A process that has not read the log asks for its last page. On its
+        // way back from the end the tail read meets the higher sequence
+        // after the lower one and declines; the validating read refuses the
+        // log.
+        let cold = FileEventStore::new(&root);
+        let error = match cold.read_from_bounded(&session_id, 113, 16).await {
+            Ok(page) => {
+                return Err(format!(
+                    "the last page was answered from rows out of sequence: {:?}",
+                    page.iter().map(|row| row.seq).collect::<Vec<_>>()
+                )
+                .into());
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("is not strictly greater than"),
+            "the validating read refuses the log for its sequence: {error}"
+        );
+        Ok(())
+    }
+
+    /// The event projection writes the derived session files from the log
+    /// read back from the row it has just appended, with the unbounded read,
+    /// which a process that holds no index of the log answers by building
+    /// one. So the first event projected after a restart validates the
+    /// whole log, in the projection's own pass, and an exact append that
+    /// follows it reads the log no second time.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_first_projected_event_of_a_cold_process_validates_the_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let history: Vec<_> = (0..2_048)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        let writer = FileEventStore::new(&root);
+        writer.append(&session_id, &history).await?;
+        // The derived files hold every row of the log, as they do when the
+        // process that wrote them stops.
+        let projector = crate::projector::SessionProjector::new(temp.path().join("derived"));
+        let mut projected_through = 0;
+        for _ in 0..2_048 {
+            if projected_through >= 2_048 {
+                break;
+            }
+            projected_through = projector
+                .project(&writer, &session_id, projected_through + 1)
+                .await?;
+        }
+        assert_eq!(projected_through, 2_048);
+
+        // A new process reads the log's last rows, as a restore does for
+        // the stream tail: from the end of the log.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let tail = cold.read_from_bounded(&session_id, 2_033, 16).await?;
+        assert_eq!(tail.len(), 16);
+        let read_for_tail = cold.decoded_rows();
+        assert!(
+            read_for_tail <= 17,
+            "the last page is read from the end of the log: {read_for_tail} rows read"
+        );
+
+        // The projection's pass for the first event after the restart. The
+        // append relies on the durable head.
+        cold.append(
+            &session_id,
+            &[AgentEvent::TurnStarted {
+                turn_number: 2_048,
+                assistant_message_id: None,
+            }],
+        )
+        .await?;
+        let read_for_append = cold.decoded_rows() - read_for_tail;
+        assert!(
+            read_for_append < 2_048,
+            "the append reads no log: {read_for_append} rows read"
+        );
+        // The read of the appended row validates the whole log, once.
+        let before_projection = cold.decoded_rows();
+        assert_eq!(projector.project(&cold, &session_id, 2_049).await?, 2_049);
+        let read_for_projection = cold.decoded_rows() - before_projection;
+        assert!(
+            (2_049..2 * 2_048).contains(&read_for_projection),
+            "the projection's read of the appended row validates the whole log once: \
+             {read_for_projection} rows read"
+        );
+
+        // An exact append after it uses the index that pass built.
+        let before_terminal = cold.decoded_rows();
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        cold.append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await?;
+        let read_for_terminal = cold.decoded_rows() - before_terminal;
+        assert!(
+            read_for_terminal < 2_048,
+            "the exact append reads the log no second time: {read_for_terminal} rows read"
+        );
+        assert_eq!(cold.last_seq(&session_id).await?, 2_050);
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn file_event_store_index_tracks_clone_and_independent_append_growth()
@@ -7814,8 +8701,10 @@ mod tests {
             "an in-flight Arc remains valid after registry eviction"
         );
 
+        // The unbounded read needs the index; a bounded read of a log's last
+        // rows is answered from the log's end and would rebuild nothing.
         store.reset_decoded_rows();
-        let rebuilt = store.read_from_bounded(&retained_session, 1, 1).await?;
+        let rebuilt = store.read_from(&retained_session, 1).await?;
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].seq, 1);
         assert_eq!(

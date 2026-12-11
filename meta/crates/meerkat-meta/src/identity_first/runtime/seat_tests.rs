@@ -208,6 +208,31 @@ struct SeatCore {
     /// Core refuses each same-session successor as one it cannot serve,
     /// before anything starts, with this detail.
     successor_unsupported_for_mode: Option<String>,
+    /// What the runtime that hosts a member's session answers when asked
+    /// whether it holds work for the session
+    /// ([`SessionBridge::member_session_holds_work`]): `None`, the default,
+    /// when it cannot say.
+    holds_work: StdMutex<Option<bool>>,
+    /// Answers to the next asks of that question, in order, before
+    /// [`Self::holds_work`] answers the rest: what a member that takes up
+    /// work between two asks looks like.
+    holds_work_next: StdMutex<std::collections::VecDeque<Option<bool>>>,
+    /// How often the runtime asked that question.
+    holds_work_asked: AtomicUsize,
+    /// Core answers the next same-session successor with this error. A
+    /// typed refusal comes before the step started. Any other error comes
+    /// after the retirement that seats the successor started and recorded
+    /// its rotation: its start is journaled, and the member stays seated,
+    /// retiring.
+    successor_failure: StdMutex<Option<BridgeError>>,
+    /// Core carries the next same-session successor out, seating it at the
+    /// next generation on the member's session, and the bridge then answers
+    /// it with this error: a step whose answer was lost after it committed.
+    successor_seated_then_fails: StdMutex<Option<BridgeError>>,
+    /// Scripted for the rebuild that does not keep its session: Core's seat
+    /// of an identity it holds no member of binds a session of its own,
+    /// whatever session the seat names.
+    seats_on_another_session: bool,
     /// Each same-session successor Core was asked for.
     successors: StdMutex<Vec<SuccessorAsked>>,
     /// Core's rotation fails with this error after it started: Core
@@ -791,8 +816,13 @@ impl SessionBridge for SeatCore {
                 results.push((request.identity.clone(), result));
                 continue;
             }
-            let session_id = request.session.clone().unwrap_or_else(SessionId::new);
-            if request.session.is_none() {
+            // Scripted: the seat binds a session of its own, not the one it
+            // names.
+            let session_id = match &request.session {
+                Some(session) if !self.seats_on_another_session => session.clone(),
+                _ => SessionId::new(),
+            };
+            if request.session.is_none() || self.seats_on_another_session {
                 lock(&self.fresh_seats).insert(request.identity.clone(), session_id.clone());
             }
             let generation = self.next_generation(&request.identity)?;
@@ -922,6 +952,15 @@ impl SessionBridge for SeatCore {
         })
     }
 
+    async fn member_session_holds_work(&self, _session_id: &SessionId) -> Option<bool> {
+        self.holds_work_asked.fetch_add(1, Ordering::SeqCst);
+        let scripted = lock(&self.holds_work_next).pop_front();
+        match scripted {
+            Some(answer) => answer,
+            None => *lock(&self.holds_work),
+        }
+    }
+
     async fn deliver_admitted(
         &self,
         runtime_id: &AgentRuntimeId,
@@ -1033,7 +1072,7 @@ impl SessionBridge for SeatCore {
     async fn respawn_member_on_own_session(
         &self,
         identity: &AgentIdentity,
-        _spec: &DurableAgentSpec,
+        spec: &DurableAgentSpec,
         composed: Option<&AgentBuildDraft>,
         compaction_floor: Option<Option<std::num::NonZeroU64>>,
     ) -> Result<(), BridgeError> {
@@ -1048,6 +1087,34 @@ impl SessionBridge for SeatCore {
             return Err(BridgeError::Unsupported {
                 operation: "respawn_member_on_own_session",
             });
+        }
+        if let Some(error) = lock(&self.successor_seated_then_fails).take() {
+            // Core carried the step out: the successor holds the identity
+            // on the member's session at the next generation.
+            let live = self.core.live_member(identity)?.ok_or_else(|| {
+                BridgeError::Mob(format!("{identity}: Core holds no member to respawn"))
+            })?;
+            let generation = self.next_generation(identity)?;
+            rotate_live(
+                &self.core,
+                identity,
+                &spec.profile,
+                generation,
+                live.session_id,
+            )?;
+            lock(&self.successors).push((identity.clone(), composed.cloned(), compaction_floor));
+            return Err(error);
+        }
+        if let Some(error) = lock(&self.successor_failure).take() {
+            // Only a typed refusal comes before the step started: any other
+            // error comes after Core journaled the start of the retirement
+            // that seats the successor.
+            if !matches!(error, BridgeError::RotationRefused { .. })
+                && let Some(live) = self.core.live_member(identity)?
+            {
+                self.core.start_retirement(&live.agent_runtime_id, None);
+            }
+            return Err(error);
         }
         lock(&self.successors).push((identity.clone(), composed.cloned(), compaction_floor));
         Ok(())
@@ -12676,5 +12743,1062 @@ async fn a_wait_for_a_members_session_ends_at_its_answer_its_bound_or_the_close(
     assert_eq!(
         answer_within(async { 9_u8 }, &mut closed, bound).await,
         SessionAnswer::Answered(9)
+    );
+}
+
+/// A host customizer that counts the builds it is asked for and refuses
+/// each one from a count on.
+struct ComposesUpTo {
+    asked: AtomicUsize,
+    refuses_from: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentCustomizer for ComposesUpTo {
+    async fn customize_build(
+        &self,
+        _context: &AgentBuildContext,
+        _spec: &DurableAgentSpec,
+        _draft: &mut AgentBuildDraft,
+    ) -> Result<(), crate::identity_first::CustomizerError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) >= self.refuses_from.load(Ordering::SeqCst) {
+            return Err(crate::identity_first::CustomizerError::BuildFailed(
+                "the host refuses the build".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The compaction floor the maintenance rebuilds of these rows name.
+fn rebuild_floor() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(4096).expect("a non-zero floor")
+}
+
+/// A maintenance rebuild of `identity`'s member as it stands, naming
+/// [`rebuild_floor`] over `registry`: the first rebuild of a
+/// `meta/compact_member` call.
+async fn rebuild_with_a_floor(
+    runtime: &IdentityRuntime,
+    identity: &AgentIdentity,
+    registry: &crate::identity_first::CompactionFloorRegistry,
+) -> Result<(SessionId, CapturedIncarnation), CompactionRebuildError> {
+    let expected = runtime
+        .capture_incarnation(identity)
+        .await
+        .expect("the member's incarnation reads");
+    runtime
+        .rebuild_compaction_owner(
+            identity,
+            &expected,
+            None,
+            crate::identity_first::bridge::CompactionFloorChange {
+                registry,
+                operation_id: "row",
+                floor: Some(rebuild_floor()),
+            },
+        )
+        .await
+}
+
+/// Core's member for `identity` after a row's rebuild: whether Core holds
+/// one, and whether it holds it on `session`.
+fn held_on(core: &SeatCore, identity: &AgentIdentity, session: &SessionId) -> (bool, bool) {
+    let live = core
+        .core
+        .live_member(identity)
+        .expect("Core's live member reads");
+    (
+        live.is_some(),
+        live.is_some_and(|member| member.session_id.as_ref() == Some(session)),
+    )
+}
+
+/// A Core whose one-step successor does not serve the member (it answers
+/// that the member is fork-derived), and which keeps `session` in its store
+/// beyond the member: with no member on it, the session reads archived. It
+/// admits a delivery to a member it holds.
+fn core_that_does_not_serve_the_member(session: &SessionId) -> Arc<SeatCore> {
+    Arc::new(SeatCore {
+        archived: vec![session.clone()],
+        resumes_onto_session: true,
+        admits_deliveries: true,
+        sessions_outlive_members: true,
+        successor_unsupported_for_mode: Some("the member is fork-derived".to_string()),
+        ..SeatCore::default()
+    })
+}
+
+/// A maintenance rebuild that names a compaction floor, for a roster
+/// identity's member Core's one-step successor does not serve: the step
+/// composes the seat's build, Core refuses the step, and the member is
+/// retired; the wake's declaration seats the identity again, and the
+/// production bridge lowers the call's floor into that seat while the
+/// call's registry entry is armed; Core then refuses the wake. The floor
+/// would stay on the seat the declaration made.
+///
+/// The rebuild asks for the seat without the floor as every other seat is
+/// asked for: the host composes its build first, Core answers again that no
+/// one-step successor serves the member, and the member is retired, so that
+/// no seat carries the floor. A retired member holds no seat, and its
+/// session, which Core keeps in its store, reads archived while no member
+/// is on it: a restart then ends the mobs the session owns. So the rebuild
+/// seats the identity again at once, through the wake's own door, with the
+/// build the host composed for the step and nothing lent by the registry:
+/// Core seats the member on its session, and the wake, refused again,
+/// leaves it seated.
+///
+/// RED when the failed rebuild retires the member and stops there: Core
+/// holds no member, its session is left archived in the store, and the
+/// host was asked for the step's build only.
+#[tokio::test]
+async fn a_floor_rebuild_whose_wake_fails_after_its_declaration_seated_the_member_seats_it_again() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = core_that_does_not_serve_the_member(&session);
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::MobNotRunning);
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("Core refuses the rebuild's wake");
+
+    assert_eq!(
+        (
+            held_on(&core, &alice, &session),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        ((true, true), None, false, 2),
+        "((whether Core holds a member, whether it holds it on the session it keeps in its \
+         store), the registry's floor, whether the answer says the floor was left, the builds \
+         the host was asked for: the first step's and the removal's, which seats the member \
+         after the retire): {failure:?}"
+    );
+}
+
+/// The same rebuild when the host composes the first step's build and
+/// refuses every build after it. The removal is asked for as every seat is:
+/// the host composes its build first, and a build it refuses refuses the
+/// step before anything is retired. The member the declaration seated keeps
+/// its seat, with the floor on it; the answer says that the floor may still
+/// be on the seat, and the registry entry is kept with the removal owed.
+/// The member answers its next delivery.
+///
+/// RED when the rebuild retires the member before its seat's build is known
+/// to compose: Core holds no member, the registry entry is gone, the answer
+/// names no floor, and the delivery finds no seat the host will build.
+#[tokio::test]
+async fn a_floor_rebuild_whose_host_refuses_the_removal_keeps_the_member_seated() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = core_that_does_not_serve_the_member(&session);
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    // The host composes the first step's build and refuses every build
+    // after it.
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+    customizer
+        .refuses_from
+        .store(asked_before + 1, Ordering::SeqCst);
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::MobNotRunning);
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("Core refuses the rebuild's wake");
+
+    assert_eq!(
+        (
+            held_on(&core, &alice, &session),
+            registry.owed_removal(&alice),
+            failure.floor_left_on_seat.is_some(),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        ((true, true), Some(rebuild_floor()), true, 2),
+        "((whether Core holds a member, whether it holds it on the session it keeps in its \
+         store), the floor whose removal the registry owes, whether the answer says the floor \
+         was left, the builds the host was asked for: the first step's, and the removal's it \
+         refused): {failure:?}"
+    );
+
+    // The member kept its seat: its next delivery is admitted.
+    *lock(&core.wake_refusal) = None;
+    runtime
+        .send(&alice, &text("hello"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    assert_eq!(lock(&core.delivered).len(), 1, "one delivery");
+}
+
+/// The same failure for a member that is retired without a build on every
+/// path (here: its session bridge does not say whether the session outlives
+/// its member, so no one-step successor is asked for and no build is
+/// composed for one; a member placed on another host, one that holds no
+/// session and one whose session is kept in memory only are retired the
+/// same way). The first step retires it, the wake's declaration composes
+/// the seat's build and seats it with the floor, and Core refuses the wake.
+/// The removal retires it again, so that no seat carries the floor, and
+/// seats the identity again through the wake's own door, which composes
+/// that seat's build: a host that refuses it leaves the identity without a
+/// member until its next delivery. The floor is off all the same: the
+/// registry entry is gone and the answer names no floor.
+///
+/// Not red before this change: it pins what stays for these members.
+#[tokio::test]
+async fn a_floor_rebuild_of_a_member_retired_without_a_build_can_leave_no_member() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        archived: vec![session.clone()],
+        resumes_onto_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    // The host composes the build of the seat the wake's declaration makes
+    // and refuses every build after it.
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+    customizer
+        .refuses_from
+        .store(asked_before + 1, Ordering::SeqCst);
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::MobNotRunning);
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("Core refuses the rebuild's wake");
+
+    assert_eq!(
+        (
+            held_on(&core, &alice, &session),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        ((false, false), None, false, 2),
+        "((whether Core holds a member, whether it holds it on the session it keeps in its \
+         store), the registry's floor, whether the answer says the floor was left, the builds \
+         the host was asked for: the declaration's seat, and the seat after the retire it \
+         refused): {failure:?}"
+    );
+}
+
+/// The removal a later call finishes
+/// ([`IdentityRuntime::take_off_owed_compaction_floor`]) for a member
+/// Core's one-step successor does not serve: the step composes the seat's
+/// build, Core refuses the step, and the member is retired. It is seated
+/// again at once with the build composed for the step, so the host is
+/// asked for one build and that build seats the member, on the session
+/// Core keeps in its store.
+///
+/// RED when the removal retires the member and forgets the build: Core
+/// holds no member, and its session is left archived in the store.
+#[tokio::test]
+async fn an_owed_floor_removal_seats_a_member_no_successor_serves_again() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = core_that_does_not_serve_the_member(&session);
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+
+    runtime
+        .take_off_owed_compaction_floor(&alice)
+        .await
+        .expect("the owed removal is carried out");
+
+    assert_eq!(
+        (
+            held_on(&core, &alice, &session),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        ((true, true), 1),
+        "((whether Core holds a member, whether it holds it on the session it keeps in its \
+         store), the builds the host was asked for)"
+    );
+}
+
+/// The same removal when the host refuses the build of the seat it asks
+/// for: the step composes first, so the refusal comes before Core is asked
+/// and nothing is retired. The removal answers the refusal, the member
+/// keeps its seat on the session Core keeps in its store, and it answers
+/// its next delivery.
+///
+/// Not red before this change: the later call's removal composed first
+/// already. It pins that a refusing host costs that member no seat.
+#[tokio::test]
+async fn an_owed_floor_removal_whose_host_refuses_keeps_the_member_seated() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = core_that_does_not_serve_the_member(&session);
+    let runtime = runtime_over(None, &core);
+    let customizer = Arc::new(ComposesUpTo {
+        asked: AtomicUsize::new(0),
+        refuses_from: AtomicUsize::new(usize::MAX),
+    });
+    runtime
+        .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+        .await;
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    // The host refuses every build from here on.
+    let asked_before = customizer.asked.load(Ordering::SeqCst);
+    customizer
+        .refuses_from
+        .store(asked_before, Ordering::SeqCst);
+
+    let refused = runtime.take_off_owed_compaction_floor(&alice).await;
+
+    assert_eq!(
+        (
+            refused.is_err(),
+            held_on(&core, &alice, &session),
+            customizer.asked.load(Ordering::SeqCst) - asked_before,
+        ),
+        (true, (true, true), 1),
+        "(whether the removal answers a refusal, (whether Core holds a member, whether it \
+         holds it on the session it keeps in its store), the builds the host was asked for): \
+         {refused:?}"
+    );
+
+    // The member kept its seat: its next delivery is admitted.
+    runtime
+        .send(&alice, &text("hello"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    assert_eq!(lock(&core.delivered).len(), 1, "one delivery");
+}
+
+/// A runtime whose Core is `core` and which holds `registry`, the floor
+/// registry of the compaction verb, as a gateway's composition hands it.
+fn runtime_with_floors(
+    core: &Arc<SeatCore>,
+    registry: &Arc<crate::identity_first::CompactionFloorRegistry>,
+) -> Arc<IdentityRuntime> {
+    Arc::new(
+        IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory().expect("store")),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: "seat-rows".to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: Some(core.clone()),
+            default_timeout: None,
+        })
+        .with_compaction_floors(Arc::clone(registry)),
+    )
+}
+
+/// A member whose floor removal is owed, for the rows about the delivery
+/// door: the runtime that holds the verb's registry, the registry, the
+/// host's customizer, and what was counted before the row's deliveries.
+struct OwedFloorRemoval {
+    runtime: Arc<IdentityRuntime>,
+    registry: Arc<crate::identity_first::CompactionFloorRegistry>,
+    customizer: Arc<ComposesUpTo>,
+    /// The builds the host was asked for before the row's deliveries.
+    asked_before: usize,
+    /// The seats Core was asked for before the row's deliveries.
+    seats_before: usize,
+}
+
+impl OwedFloorRemoval {
+    /// `identity`'s member, built on `session` over `core`, with the
+    /// removal of [`rebuild_floor`] owed in the registry, as a maintenance
+    /// call leaves it that could not take its floor off, and a host that
+    /// composes every build it is asked for.
+    async fn of(core: &Arc<SeatCore>, identity: &AgentIdentity, session: &SessionId) -> Self {
+        let registry = Arc::new(crate::identity_first::CompactionFloorRegistry::default());
+        let runtime = runtime_with_floors(core, &registry);
+        let customizer = Arc::new(ComposesUpTo {
+            asked: AtomicUsize::new(0),
+            refuses_from: AtomicUsize::new(usize::MAX),
+        });
+        runtime
+            .set_agent_customizer(Some(Arc::clone(&customizer) as Arc<dyn AgentCustomizer>))
+            .await;
+        register_live(&runtime, &core.core, spec(identity), 0, session.clone())
+            .await
+            .expect("registered live");
+        runtime
+            .materialize(identity)
+            .await
+            .expect("the member is built");
+        registry.owe_removal(identity, "an earlier call", rebuild_floor());
+        Self {
+            asked_before: customizer.asked.load(Ordering::SeqCst),
+            seats_before: lock(&core.seat_calls).len(),
+            runtime,
+            registry,
+            customizer,
+        }
+    }
+
+    /// What a row reads after its deliveries: the removals Core was asked
+    /// for (a same-session successor with no floor), the removal the
+    /// registry still owes, the builds the host was asked for, the seats
+    /// Core was asked for, and the deliveries Core admitted.
+    fn facts(
+        &self,
+        core: &SeatCore,
+        identity: &AgentIdentity,
+    ) -> (usize, Option<std::num::NonZeroU64>, usize, usize, usize) {
+        (
+            lock(&core.successors)
+                .iter()
+                .filter(|(_, _, floor)| *floor == Some(None))
+                .count(),
+            self.registry.owed_removal(identity),
+            self.customizer.asked.load(Ordering::SeqCst) - self.asked_before,
+            lock(&core.seat_calls).len() - self.seats_before,
+            lock(&core.delivered).len(),
+        )
+    }
+}
+
+/// The removal a maintenance call left owed, at the member's deliveries
+/// (the delivery door, `IdentityRuntime::seat_for_admission`). While the
+/// runtime that hosts the member's session holds work for it, a delivery
+/// asks for nothing, the host is not asked for a build, and the removal
+/// stays owed. The first delivery that finds no work asks the step every
+/// seat is asked through with no floor, and the registry entry goes. Both
+/// deliveries are admitted.
+///
+/// RED before the delivery door tried the removal: the delivery after the
+/// work asked Core for no successor, and the removal stayed owed.
+#[tokio::test]
+async fn an_owed_floor_removal_waits_for_a_delivery_that_finds_the_member_without_work() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(true)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+
+    owed.runtime
+        .send(&alice, &text("while the member is in a run"))
+        .await
+        .expect("a delivery to a member in a run is admitted");
+    let in_a_run = owed.facts(&core, &alice);
+
+    *lock(&core.holds_work) = Some(false);
+    owed.runtime
+        .send(&alice, &text("after the run"))
+        .await
+        .expect("the delivery after the run is admitted");
+    let after_the_run = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (in_a_run, after_the_run),
+        ((0, Some(rebuild_floor()), 0, 0, 1), (1, None, 1, 0, 2)),
+        "(the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), after a delivery \
+         to a member in a run and after the first delivery that finds it without work"
+    );
+}
+
+/// The same door when the host refuses the build of the seat without the
+/// floor: the try is refused before Core is asked, the member keeps its
+/// seat with the floor, the delivery is admitted and the removal stays
+/// owed. The next delivery tries again.
+///
+/// RED before the delivery door tried the removal: the host was asked for
+/// no build.
+#[tokio::test]
+async fn an_owed_floor_removal_a_host_refuses_at_a_delivery_is_tried_again_at_the_next() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // The host refuses every build from here on.
+    owed.customizer
+        .refuses_from
+        .store(owed.asked_before, Ordering::SeqCst);
+
+    for delivery in ["first", "second"] {
+        owed.runtime
+            .send(&alice, &text(delivery))
+            .await
+            .expect("the member that kept its seat answers a delivery");
+    }
+
+    assert_eq!(
+        (owed.facts(&core, &alice), held_on(&core, &alice, &session)),
+        ((0, Some(rebuild_floor()), 2, 0, 2), (true, true)),
+        "((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
+         holds a member, whether it holds it on its session)) after two deliveries"
+    );
+}
+
+/// A bridge that cannot say whether the member's session holds work (the
+/// default of [`SessionBridge::member_session_holds_work`]): no delivery
+/// tries the removal. Nothing is asked of the host or of Core, and the
+/// removal stays owed for the verb's next call. The first delivery asks the
+/// bridge once and leaves the removal to the verb; the second asks nothing.
+///
+/// Not red before this change, which adds the door: it pins that a
+/// missing read is not taken for "no work", and that the member is left to
+/// the verb once, not at every delivery.
+#[tokio::test]
+async fn an_owed_floor_removal_is_left_to_the_verb_when_the_members_work_cannot_be_read() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+
+    for delivery in ["first", "second"] {
+        owed.runtime
+            .send(&alice, &text(delivery))
+            .await
+            .expect("the delivery is admitted");
+    }
+
+    assert_eq!(
+        (
+            owed.facts(&core, &alice),
+            core.holds_work_asked.load(Ordering::SeqCst)
+        ),
+        ((0, Some(rebuild_floor()), 0, 0, 2), 1),
+        "((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), how often the \
+         bridge was asked whether the member holds work) after two deliveries"
+    );
+}
+
+/// A member Core's one-step successor does not serve: taking its floor off
+/// retires it before its next seat is made, and a seat that is then
+/// refused leaves the identity without a member. A delivery does not start
+/// that. The host composes the seat's build, Core answers that its step
+/// does not serve the member, and the member is left on its seat with the
+/// floor: nothing is retired and no seat is asked for. The delivery is
+/// admitted, the removal stays owed for the verb's next call, and the next
+/// delivery asks the host for nothing.
+///
+/// RED before the delivery door tried the removal: the host was asked for
+/// no build. It pins that the door never retires a member.
+#[tokio::test]
+async fn an_owed_floor_removal_that_would_retire_the_member_is_not_made_at_a_delivery() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = core_that_does_not_serve_the_member(&session);
+    *lock(&core.holds_work) = Some(false);
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+
+    owed.runtime
+        .send(&alice, &text("first"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    let first = (owed.facts(&core, &alice), held_on(&core, &alice, &session));
+    owed.runtime
+        .send(&alice, &text("second"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    let second = (owed.facts(&core, &alice), held_on(&core, &alice, &session));
+
+    assert_eq!(
+        (first, second),
+        (
+            ((0, Some(rebuild_floor()), 1, 0, 1), (true, true)),
+            ((0, Some(rebuild_floor()), 1, 0, 2), (true, true)),
+        ),
+        "((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
+         holds a member, whether it holds it on its session)) after the first delivery and \
+         after the second"
+    );
+}
+
+/// One of the four kinds of member that are retired with no build composed
+/// for a successor (here a session kept in memory only): a delivery leaves
+/// such a member on its seat with the floor. Nothing is asked of the host
+/// or of Core, and the removal stays owed for the verb's next call.
+///
+/// Not red before this change, which adds the door: it pins that the door
+/// never retires a member.
+#[tokio::test]
+async fn an_owed_floor_removal_of_a_member_retired_without_a_build_is_not_made_at_a_delivery() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        sessions_in_memory: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+
+    for delivery in ["first", "second"] {
+        owed.runtime
+            .send(&alice, &text(delivery))
+            .await
+            .expect("the member that kept its seat answers a delivery");
+    }
+
+    assert_eq!(
+        (
+            owed.facts(&core, &alice),
+            held_on(&core, &alice, &session),
+            core.holds_work_asked.load(Ordering::SeqCst)
+        ),
+        ((0, Some(rebuild_floor()), 0, 0, 2), (true, true), 1),
+        "((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
+         holds a member, whether it holds it on its session), how often the bridge was asked \
+         whether the member holds work: the first delivery left the member to the verb) after \
+         two deliveries"
+    );
+}
+
+/// A member that takes up work while the host composes the build of its
+/// seat without the floor: the door asks whether the member holds work once
+/// more, after the compose and right before Core is asked, and leaves the
+/// member as it is. Core is asked for nothing, the delivery is admitted and
+/// the removal stays owed. The next delivery, which finds no work at either
+/// ask, takes the floor off.
+///
+/// Not red before this change, which adds the door. It is red when the ask
+/// after the compose is taken out: the first delivery then asks Core for
+/// the successor of a member that holds work.
+#[tokio::test]
+async fn an_owed_floor_removal_is_not_made_for_a_member_that_takes_up_work_during_the_compose() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // No work before the host is asked for the build, work after it.
+    lock(&core.holds_work_next).extend([Some(false), Some(true)]);
+
+    owed.runtime
+        .send(&alice, &text("while the member takes up work"))
+        .await
+        .expect("the member that kept its seat answers a delivery");
+    let took_up_work = (owed.facts(&core, &alice), held_on(&core, &alice, &session));
+
+    owed.runtime
+        .send(&alice, &text("after the work"))
+        .await
+        .expect("the delivery after the work is admitted");
+    let after_the_work = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (took_up_work, after_the_work),
+        (
+            ((0, Some(rebuild_floor()), 1, 0, 1), (true, true)),
+            (1, None, 2, 0, 2)
+        ),
+        "(((the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted), (whether Core \
+         holds a member, whether it holds it on its session)) after a delivery during whose \
+         compose the member took up work, and the first five after the next delivery)"
+    );
+}
+
+/// One delivery that asks the door for the member's seat more than once
+/// (the governed door asks again at every bind, after its binder answered
+/// "not now") tries an owed removal at its first bind alone: a later bind
+/// asks the host for no build and warns of nothing.
+///
+/// RED before the door told a delivery's first bind from a later one: the
+/// later bind asked the host for a second build. The row asks the door
+/// itself; that the governed door names its later binds as such is read in
+/// its loop, since this fixture has no controller for a governed bind.
+#[tokio::test]
+async fn an_owed_floor_removal_is_tried_at_the_first_bind_of_a_delivery_alone() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // The host refuses every build from here on, so the removal stays owed
+    // and a second try would ask it again.
+    owed.customizer
+        .refuses_from
+        .store(owed.asked_before, Ordering::SeqCst);
+
+    owed.runtime
+        .seat_for_admission(&alice, None, None, super::DeliveryBind::First)
+        .await
+        .expect("the door seats nothing and answers the delivery's first bind");
+    let first_bind = owed.facts(&core, &alice);
+    owed.runtime
+        .seat_for_admission(&alice, None, None, super::DeliveryBind::Again)
+        .await
+        .expect("the door seats nothing and answers the delivery's later bind");
+    let later_bind = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (first_bind, later_bind),
+        (
+            (0, Some(rebuild_floor()), 1, 0, 0),
+            (0, Some(rebuild_floor()), 1, 0, 0)
+        ),
+        "(the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted) after the first \
+         bind of one delivery and after a later bind of it"
+    );
+}
+
+/// A delivery that its door refuses makes no removal. The try first makes
+/// the two checks every door makes of a delivery: the alias the delivery
+/// expects is the member's current one, and the registered row carries the
+/// spec digest the delivery expects. For a delivery either refuses it tries
+/// nothing: the host is asked for no build and the removal stays owed. The
+/// door's caller makes the same checks for the delivery and answers the
+/// refusal.
+///
+/// RED before the try made those checks first: each such delivery asked
+/// the host for a build.
+#[tokio::test]
+async fn an_owed_floor_removal_is_not_tried_for_a_delivery_its_door_refuses() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore {
+        one_step_successor: true,
+        admits_deliveries: true,
+        holds_work: StdMutex::new(Some(false)),
+        ..SeatCore::default()
+    });
+    let owed = OwedFloorRemoval::of(&core, &alice, &session).await;
+    // The host refuses every build from here on, so a try shows as a build
+    // asked for and the removal stays owed either way.
+    owed.customizer
+        .refuses_from
+        .store(owed.asked_before, Ordering::SeqCst);
+
+    // A delivery that expects another identity's alias.
+    owed.runtime
+        .seat_for_admission(
+            &alice,
+            Some("personal:bob"),
+            None,
+            super::DeliveryBind::First,
+        )
+        .await
+        .expect("the door seats nothing; its caller refuses the alias");
+    let another_alias = owed.facts(&core, &alice);
+    // A delivery that expects a spec digest the registered row does not
+    // carry.
+    owed.runtime
+        .seat_for_admission(
+            &alice,
+            None,
+            Some("not-the-registered-digest"),
+            super::DeliveryBind::First,
+        )
+        .await
+        .expect("the door seats nothing; its caller refuses the digest");
+    let another_digest = owed.facts(&core, &alice);
+
+    assert_eq!(
+        (another_alias, another_digest),
+        (
+            (0, Some(rebuild_floor()), 0, 0, 0),
+            (0, Some(rebuild_floor()), 0, 0, 0)
+        ),
+        "(the removals Core was asked for, the removal still owed, the builds the host was \
+         asked for, the seats Core was asked for, the deliveries admitted) after a delivery \
+         that expects another alias and after one that expects another spec digest"
+    );
+}
+
+/// A maintenance rebuild that names a compaction floor, for a member no
+/// one-step successor serves, whose wake answers on another session than
+/// the one the rebuild captured (scripted: the declaration's seat binds a
+/// session of its own): the step retires the member, and the wake's
+/// declaration seats the identity, with the call's floor, and wakes it. The
+/// rebuild did not keep the session it captured, which it answers, and the
+/// member it left awake would carry the floor. The rebuild retires that
+/// member, as its first step retired the one before it, the registry entry
+/// goes, and the identity is seated again at once, without the floor.
+///
+/// RED when the rebuild retires the member and stops there: Core holds no
+/// member.
+#[tokio::test]
+async fn a_floor_rebuild_that_wakes_the_member_on_another_session_seats_it_again() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        seats_on_another_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+    let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+        .await
+        .expect_err("the rebuild did not keep the captured session");
+
+    // The member registered at generation 0; the rebuild's wake seated the
+    // identity at generation 1, with the floor; the seat after the retire
+    // is generation 2.
+    assert_eq!(
+        (
+            matches!(
+                failure.error,
+                IdentityRuntimeError::PostAdmissionSuperseded { .. }
+            ),
+            core.core
+                .live_member_scope(&alice)
+                .expect("Core's member scope reads")
+                .map(|scope| scope.generation()),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+        ),
+        (true, Some(meerkat_mob::Generation::new(2)), None, false),
+        "(whether the answer is the session the rebuild did not keep, the generation of the \
+         member Core holds, the registry's floor, whether the answer says the floor was left): \
+         {failure:?}"
+    );
+}
+
+/// The same rebuild when Core refuses the retire that would take the floor
+/// off the member it woke on another session (as it refuses the retire of a
+/// member whose runtime holds work): the answer says the floor is still on
+/// the member's seat, with the refusal, Core holds the member as it was,
+/// and the registry entry is kept, for a later call to finish the removal.
+///
+/// RED when the rebuild answers the other session with no word of the
+/// floor: the answer names none and the registry entry is gone.
+#[tokio::test]
+async fn a_floor_rebuild_that_cannot_retire_the_member_it_woke_on_another_session_says_so() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        seats_on_another_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    runtime
+        .materialize(&alice)
+        .await
+        .expect("the member is built");
+    let registry = crate::identity_first::CompactionFloorRegistry::default();
+    // Core carries the first step's retire out and refuses the next one.
+    let (reached, retired) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *lock(&core.retire_gate) = Some((reached, released));
+
+    let (failure, ()) = tokio::join!(rebuild_with_a_floor(&runtime, &alice, &registry), async {
+        retired
+            .await
+            .expect("Core retired the member for the first step");
+        core.refuse_next_retires.store(1, Ordering::SeqCst);
+        release
+            .send(())
+            .expect("the first step's retire is released");
+    });
+    let failure = failure.expect_err("the rebuild did not keep the captured session");
+
+    assert_eq!(
+        (
+            matches!(
+                failure.error,
+                IdentityRuntimeError::PostAdmissionSuperseded { .. }
+            ),
+            core.core
+                .live_member(&alice)
+                .expect("Core's live member reads")
+                .is_some(),
+            registry.get(&alice),
+            failure.floor_left_on_seat.is_some(),
+        ),
+        (true, true, Some(rebuild_floor()), true),
+        "(whether the answer is the session the rebuild did not keep, whether Core still holds \
+         the member, the registry's floor, whether the answer says the floor was left): \
+         {failure:?}"
+    );
+}
+
+/// How Core holds the member after the first step of a floor rebuild
+/// answered an error, as the row below scripts it.
+#[derive(Debug, Clone, Copy)]
+enum StandingAfterFailedStep {
+    /// The retirement that seats the successor started and recorded its
+    /// rotation, and did not settle: the member reads retiring.
+    Retiring,
+    /// The step was refused, typed, before it started: the member is
+    /// seated as the rebuild captured it.
+    SeatedAsCaptured,
+    /// The step committed and its answer was lost: the successor is seated
+    /// at the next generation, with the floor.
+    SeatedAtTheNextGeneration,
+}
+
+/// A maintenance rebuild that names a compaction floor and whose first step
+/// Core answers with an error. What the rebuild owes is read off how Core
+/// holds the member afterwards:
+///
+/// - retiring: the retirement that seats the successor started and
+///   recorded its rotation, which a later re-drive finishes, seating the
+///   successor with the floor. Nothing can be taken off now: the answer
+///   says the floor may be on the member's seat, and the registry entry is
+///   kept, for a later call to finish the removal. No step is asked;
+/// - seated as captured: a typed refusal before the step started. Nothing
+///   was seated: the answer is plain, with no entry, and no step is asked;
+/// - seated at the next generation: the step committed, and the successor
+///   holds the seat with the floor, as after a failed wake. The step is
+///   asked again with no floor, the answer is plain and no entry stays.
+///
+/// RED when every failure of the first step is answered plainly (the
+/// retiring member's answer names no floor and leaves no entry), and when
+/// a successor seated at the next generation is answered like the retiring
+/// one, with the floor left and no step asked.
+#[tokio::test]
+async fn a_floor_rebuild_whose_first_step_fails_settles_by_how_core_holds_the_member() {
+    let alice = identity("personal:alice");
+    let mut answers = Vec::new();
+    for standing in [
+        StandingAfterFailedStep::Retiring,
+        StandingAfterFailedStep::SeatedAsCaptured,
+        StandingAfterFailedStep::SeatedAtTheNextGeneration,
+    ] {
+        let core = Arc::new(SeatCore {
+            one_step_successor: true,
+            ..SeatCore::default()
+        });
+        let runtime = runtime_over(None, &core);
+        register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+            .await
+            .expect("registered live");
+        runtime
+            .materialize(&alice)
+            .await
+            .expect("the member is built");
+        match standing {
+            StandingAfterFailedStep::Retiring => {
+                *lock(&core.successor_failure) = Some(BridgeError::Mob(
+                    "the retirement started and did not settle in its time".to_string(),
+                ));
+            }
+            StandingAfterFailedStep::SeatedAsCaptured => {
+                *lock(&core.successor_failure) = Some(BridgeError::RotationRefused {
+                    identity: member_id(&alice),
+                    detail: "another lifecycle operation of the member is pending".to_string(),
+                });
+            }
+            StandingAfterFailedStep::SeatedAtTheNextGeneration => {
+                *lock(&core.successor_seated_then_fails) = Some(BridgeError::Mob(
+                    "the step's answer was lost after it committed".to_string(),
+                ));
+            }
+        }
+        let registry = crate::identity_first::CompactionFloorRegistry::default();
+
+        let failure = rebuild_with_a_floor(&runtime, &alice, &registry)
+            .await
+            .expect_err("Core fails the first step");
+
+        let removal_asked = lock(&core.successors)
+            .iter()
+            .any(|(_, _, floor)| *floor == Some(None));
+        answers.push((
+            format!("{standing:?}"),
+            failure.floor_left_on_seat.is_some(),
+            registry.get(&alice),
+            removal_asked,
+        ));
+    }
+
+    assert_eq!(
+        answers,
+        [
+            ("Retiring".to_string(), true, Some(rebuild_floor()), false),
+            ("SeatedAsCaptured".to_string(), false, None, false),
+            ("SeatedAtTheNextGeneration".to_string(), false, None, true),
+        ],
+        "(how Core holds the member after the failed step, whether the answer says the floor \
+         may be seated, the registry's floor, whether the step was asked again with no floor)"
     );
 }

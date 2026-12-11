@@ -2,9 +2,8 @@
 //! obligations in each live-capable lifecycle phase, using original actions.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const PHASES: &[&str] = &["Idle", "Attached", "Running", "Retired", "Stopped"];
@@ -205,7 +204,11 @@ fn capture(dir: &Path, budget: TlcRunBudget) -> TlcCapture {
     )
 }
 
-pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    source: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let mut output = String::new();
     let mut directory = None;
     let result = (|| {
@@ -249,6 +252,7 @@ mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
     use crate::machines::{TlcCoverageCounts, repo_root};
+    use meerkat_machine_schema::MachineSchema;
     use tempfile::tempdir;
 
     fn source() -> std::path::PathBuf {

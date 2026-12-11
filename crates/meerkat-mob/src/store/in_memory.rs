@@ -162,6 +162,12 @@ pub struct InMemoryMobEventStore {
     active_reconciliation_latest_cursor_failures: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     active_reconciliation_poll_failures: AtomicU64,
+    /// While set, a read of the journal by cursor answers an error.
+    #[cfg(any(test, feature = "test-support"))]
+    fail_reads_by_cursor: AtomicBool,
+    /// While set, a read of the journal's latest cursor answers an error.
+    #[cfg(any(test, feature = "test-support"))]
+    fail_latest_cursor_reads: AtomicBool,
     /// Parks the next `append` after its cursor is assigned and before its
     /// broadcast: (entered, release).
     #[cfg(test)]
@@ -273,6 +279,10 @@ impl Default for InMemoryMobEventStore {
             active_reconciliation_latest_cursor_failures: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             active_reconciliation_poll_failures: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_reads_by_cursor: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_latest_cursor_reads: AtomicBool::new(false),
             #[cfg(test)]
             broadcast_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -342,6 +352,20 @@ impl InMemoryMobEventStore {
     pub fn fail_reconciliation_poll_reads_after_next_members_unwired_error(&self, failures: u64) {
         self.reconciliation_poll_failures_to_arm
             .store(failures, Ordering::Relaxed);
+    }
+
+    /// While `fail` is set, a read of the journal by cursor answers an
+    /// error. The journal's other reads and its appends are not touched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_reads_by_cursor(&self, fail: bool) {
+        self.fail_reads_by_cursor.store(fail, Ordering::Relaxed);
+    }
+
+    /// While `fail` is set, a read of the journal's latest cursor answers an
+    /// error. The journal's other reads and its appends are not touched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_latest_cursor_reads(&self, fail: bool) {
+        self.fail_latest_cursor_reads.store(fail, Ordering::Relaxed);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4087,6 +4111,12 @@ impl MobEventStore for InMemoryMobEventStore {
                 "forced mob event store reconciliation poll failure".to_string(),
             ));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.fail_reads_by_cursor.load(Ordering::Relaxed) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store read-by-cursor failure".to_string(),
+            ));
+        }
         let aggregate = self.aggregate.read().await;
         let events = &aggregate.events;
         // Cursors only grow along the log (an append takes the journal's
@@ -4138,6 +4168,12 @@ impl MobEventStore for InMemoryMobEventStore {
         if Self::consume_read_failure(&self.active_reconciliation_latest_cursor_failures) {
             return Err(MobStoreError::Internal(
                 "forced mob event store reconciliation latest-cursor failure".to_string(),
+            ));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.fail_latest_cursor_reads.load(Ordering::Relaxed) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store latest-cursor failure".to_string(),
             ));
         }
         let aggregate = self.aggregate.read().await;

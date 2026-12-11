@@ -279,6 +279,7 @@ pub(super) struct SpawnPreparationCarry {
     pub(super) fork_source: Option<meerkat_core::ForkBuildSource>,
     pub(super) fork_overlay: super::super::ForkOverlayOrigin,
     pub(super) definition_wiring: crate::DefinitionWiring,
+    pub(super) kickoff_notices: crate::KickoffNotices,
     /// The spawn's tool dispatch admission facts, for its row and the
     /// retention map.
     pub(super) dispatch_admission: super::super::fork_build::SpawnDispatchAdmissionFacts,

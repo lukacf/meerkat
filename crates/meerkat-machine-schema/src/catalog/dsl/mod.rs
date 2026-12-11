@@ -39,6 +39,7 @@ pub mod durable_decision;
 pub mod forked_participant_lifecycle;
 pub mod grant_authority;
 pub mod host_store_writer_fence;
+mod meerkat_handoff_tlc;
 pub mod meerkat_machine;
 pub mod mob_host_binding_authority;
 pub mod mob_hosted_set_lifecycle;
@@ -67,7 +68,7 @@ pub mod workgraph_lifecycle;
 use crate::identity::{EffectVariantId, InputVariantId, SignalVariantId, TransitionId};
 use crate::{
     CommandPlanSchema, EffectClosureSchema, MachineSchema, NamedTypeBinding, RustBinding,
-    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField,
+    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField, TypeRef,
 };
 
 pub struct MachineSchemaMetadata {
@@ -899,6 +900,10 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
                 "StoredPublicationAdoptionDisposition",
                 &["Take", "Keep"],
             ),
+            NamedTypeBinding::string_enum(
+                "FallbackResumeAdmissionDisposition",
+                &["HoldNoCredential", "HoldNewSignInRequired", "Admit"],
+            ),
         ],
         vec![
             InputVariantId::from_trusted_catalog_literal("RestoreAuthoritySnapshot"),
@@ -911,6 +916,7 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
             InputVariantId::from_trusted_catalog_literal("ResolveOAuthLoginCredentialDisposition"),
             InputVariantId::from_trusted_catalog_literal("ResolveSourceCredentialPublication"),
             InputVariantId::from_trusted_catalog_literal("ResolveStoredPublicationAdoption"),
+            InputVariantId::from_trusted_catalog_literal("ResolveFallbackResumeAdmission"),
         ],
     )
     .with_ci_step_limit(3)
@@ -1565,6 +1571,144 @@ pub fn dsl_meerkat_machine_production_schema() -> MachineSchema {
         MEERKAT_MACHINE_PRODUCTION_RUST_CRATE,
         MEERKAT_MACHINE_PRODUCTION_RUST_MODULE,
     )
+}
+
+/// Opt-in structural record metadata for the canonical Meerkat projection.
+///
+/// The transition DSL and legacy schema remain shared; callers choose this
+/// metadata through [`dsl_typed_meerkat_machine`], never through a name lookup.
+#[allow(clippy::expect_used)]
+fn meerkat_machine_typed_record_metadata() -> crate::TypedRecordMetadata {
+    let named_field_type = |name| {
+        TypeRef::Named(
+            crate::identity::NamedTypeId::parse(name).expect("fixed structural field type"),
+        )
+    };
+    [
+        (
+            crate::identity::NamedTypeId::parse("SessionLlmCapabilitySurface")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionLlmCapabilitySurface",
+                vec![
+                    crate::TypedRecordField::new("supports_temperature", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_thinking", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_reasoning", TypeRef::Bool),
+                    crate::TypedRecordField::new("inline_video", TypeRef::Bool),
+                    crate::TypedRecordField::new("vision", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_input", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_tool_results", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_web_search", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_generation", TypeRef::Bool),
+                    crate::TypedRecordField::new("realtime", TypeRef::Bool),
+                    crate::TypedRecordField::new(
+                        "call_timeout_secs",
+                        TypeRef::Option(Box::new(TypeRef::U64)),
+                    ),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionLlmIdentity")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionLlmIdentity",
+                vec![
+                    crate::TypedRecordField::new("model", TypeRef::String),
+                    crate::TypedRecordField::new("provider", named_field_type("Provider")),
+                    crate::TypedRecordField::new(
+                        "self_hosted_server_id",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    crate::TypedRecordField::new(
+                        "provider_params_repr",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    crate::TypedRecordField::new(
+                        "auth_binding",
+                        TypeRef::Option(Box::new(named_field_type("AuthBindingRef"))),
+                    ),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionToolVisibilityDelta")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityDelta",
+                vec![
+                    crate::TypedRecordField::new(
+                        "previous_capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "current_capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new("committed_visible_set_changed", TypeRef::Bool),
+                    crate::TypedRecordField::new("revision_bumped", TypeRef::Bool),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionToolVisibilityState")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityState",
+                vec![
+                    crate::TypedRecordField::new(
+                        "capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "inherited_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "policy_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new("active_filter", named_field_type("ToolFilter")),
+                    crate::TypedRecordField::new("staged_filter", named_field_type("ToolFilter")),
+                    crate::TypedRecordField::new(
+                        "active_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    crate::TypedRecordField::new(
+                        "staged_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    crate::TypedRecordField::new("active_revision", TypeRef::U64),
+                    crate::TypedRecordField::new("staged_revision", TypeRef::U64),
+                    crate::TypedRecordField::new(
+                        "requested_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                    crate::TypedRecordField::new(
+                        "filter_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                ],
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The explicitly opted-in structural projection of the same Meerkat DSL.
+#[allow(clippy::expect_used)]
+pub fn dsl_typed_meerkat_machine() -> crate::TypedMachineSchema {
+    let mut schema = dsl_meerkat_machine();
+    schema.tlc_model = Some(meerkat_handoff_tlc::model());
+    crate::TypedMachineSchema::try_new(schema, meerkat_machine_typed_record_metadata())
+        .expect("canonical typed Meerkat schema is valid")
 }
 
 pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {

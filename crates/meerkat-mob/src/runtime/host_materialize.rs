@@ -325,21 +325,26 @@ impl MaterializeServeError {
     }
 }
 
-/// The carrier of the session a `Fresh` launch mints, born with the
-/// member's operator-instruction snapshot the materialize carried (V7). The
-/// session's own authority decides the snapshot, as it does a delivered
-/// one; its refusal travels typed.
+/// The carrier of the session a `Fresh` launch mints: a session of the
+/// pre-assigned id and nothing else, which is how a member spawned on the
+/// controlling host is built
+/// ([`meerkat_core::service::SessionBuildOptions::mint_session_with_id`]).
+/// When the materialize carried the member's operator-instruction snapshot
+/// (V7), the session is born with it: the session's own authority decides
+/// the snapshot, as it does a delivered one, and its refusal travels typed.
 fn born_session_carrier(
     session_id: &SessionId,
-    record: meerkat_core::InstructionTargetRecord,
+    instruction_target: Option<meerkat_core::InstructionTargetRecord>,
 ) -> Result<meerkat_core::Session, MaterializeServeError> {
     let mut carrier = meerkat_core::Session::with_id(session_id.clone());
-    carrier.record_instruction_target(record).map_err(|error| {
-        MaterializeServeError::InstructionTargetRefused {
-            code: error.code(),
-            detail: error.to_string(),
-        }
-    })?;
+    if let Some(record) = instruction_target {
+        carrier.record_instruction_target(record).map_err(|error| {
+            MaterializeServeError::InstructionTargetRefused {
+                code: error.code(),
+                detail: error.to_string(),
+            }
+        })?;
+    }
     Ok(carrier)
 }
 
@@ -1942,8 +1947,7 @@ impl HostMemberMaterializer {
         // Before anything is built: a spec that gives the work order tools
         // is built only on a host that serves them.
         self.refuse_work_orders_not_served(spec)?;
-        // The carrier of the session a Fresh launch mints, when the
-        // materialize carried the member's operator-instruction snapshot.
+        // The carrier of the session a Fresh launch mints.
         let mut born_session = None;
         // Step 2 — session id + launch resolution (the provisioner template).
         let (
@@ -1960,13 +1964,15 @@ impl HostMemberMaterializer {
         ) = match launch {
             MaterializeLaunchMode::Fresh {} => {
                 let id = SessionId::new();
-                // The session the launch mints is born with the member's
-                // operator-instruction snapshot the materialize carried: it
-                // is recorded on the build's carrier before anything else,
-                // so a refusal leaves no effect.
-                if let Some(record) = instruction_target {
-                    born_session = Some(born_session_carrier(&id, record)?);
-                }
+                // The launch mints its session on a carrier of this id. A
+                // build on a carrier takes its preloaded skills as a build
+                // on every stock surface does: a skill this host cannot
+                // resolve is left out and reported, where a build on no
+                // session would fail the launch. The member's
+                // operator-instruction snapshot, when the materialize
+                // carried one, is recorded on the carrier before anything
+                // else, so a refusal leaves no effect.
+                born_session = Some(born_session_carrier(&id, instruction_target)?);
                 let boundary = self.acquire_vacant_materialization_boundary(&id).await?;
                 let residency_update = self
                     .substrate
@@ -2324,12 +2330,13 @@ impl HostMemberMaterializer {
         }
         if let Some(carrier) = born_session {
             // The build mints the session on this carrier: the pre-assigned
-            // id, born with the member's operator-instruction snapshot.
+            // id, and the member's operator-instruction snapshot when the
+            // materialize carried one.
             let Some(build) = req.build.as_mut() else {
                 return Err(MaterializeServeError::Bindings {
                     detail: format!(
                         "the create request of member session {session_id} has no build to \
-                         carry its operator-instruction snapshot"
+                         mint its session on"
                     ),
                 });
             };

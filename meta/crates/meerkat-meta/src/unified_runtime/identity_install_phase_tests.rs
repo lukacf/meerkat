@@ -419,3 +419,59 @@ async fn the_access_rules_decide_a_configured_agent_of_a_mob_without_agent_tools
         .await
         .expect("the installed context shuts down");
 }
+
+/// The warning of a shutdown that skips the mob's terminal teardown says
+/// whether an identity runtime is attached to the mob when the line is
+/// written: true for a mob with an identity context installed, where the
+/// rows of a mob without one read false. The row writes the line itself, for
+/// the mob runtime a shutdown hands to it.
+#[tokio::test]
+async fn the_skipped_teardown_warning_says_that_an_identity_runtime_is_attached() {
+    use super::lifecycle::stop_degrade_tests::{CapturedLog, TEARDOWN_SKIPPED, field};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut runtime = runtime(&temp).await;
+    let context = context(&runtime);
+    runtime.install_identity_first_context(Arc::clone(&context));
+    assert!(
+        runtime
+            .default_mob()
+            .mob_runtime
+            .installed_identity_runtime()
+            .is_some(),
+        "the fixture has an identity runtime attached"
+    );
+
+    let log = CapturedLog::default();
+    let logged = log.begin();
+    UnifiedRuntime::warn_mob_teardown_skipped(
+        &runtime.default_mob().mob_runtime,
+        &crate::mob_handle_runtime::MobRuntimeError::Mob(
+            meerkat_mob::MobError::ActorReplyChannelClosed,
+        ),
+        None,
+        Duration::from_millis(3),
+        &crate::MobTerminalShutdownOutcome::SkippedMobStopFailed,
+        &crate::ChildMobStandDownOutcome::NotConfigured,
+    );
+    drop(logged);
+
+    let lines = log.lines_with(TEARDOWN_SKIPPED);
+    assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+    let line = lines[0].as_str();
+    assert_eq!(
+        field(line, "identity_authority_attached"),
+        Some("true"),
+        "{line}"
+    );
+    assert_eq!(
+        field(line, "stop_error_kind"),
+        Some("actor_channel_closed"),
+        "{line}"
+    );
+
+    drop(context);
+    tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+        .await
+        .expect("the installed context shuts down");
+}

@@ -11,7 +11,9 @@ one gzip member holding one plain ustar regular file, then only zero bytes; or
 a zip with one stored or deflated entry at offset 0 whose local header and
 directory entry agree. A second, nested or linked member, a pax or GNU
 long-name header, an AppleDouble member, bytes the archive does not account
-for, or a binary over the SDKs' cap is refused.
+for, or a binary over the SDKs' cap is refused. So is an `rkat-rpc` archive
+larger than the SDKs download at most: its shape could be right, and no SDK
+could fetch it.
 
 A published release archive is never replaced, and an SDK package of that
 version pins the archive's digest. An archive the SDKs refuse could therefore
@@ -61,6 +63,12 @@ TARGET_ARCHIVES = (
 # The SDKs stop reading a larger binary (_RKAT_RPC_BINARY_MAX_BYTES in the
 # Python client, RELEASE_BINARY_MAX_BYTES in the TypeScript client).
 BINARY_MAX_BYTES = 1024 * 1024 * 1024
+# The SDKs refuse to download a larger archive (_RKAT_RPC_ARCHIVE_MAX_BYTES in
+# the Python client, RELEASE_ARCHIVE_MAX_BYTES in the TypeScript client), and
+# the archive they download is `rkat-rpc`'s. A larger one would pass every
+# read of its shape and could be installed by no SDK of its version.
+SDK_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024
+SDK_DOWNLOADED_BINARIES = ("rkat-rpc", "rkat-rpc.exe")
 SDK_ARCHIVE_READER = Path("sdks/python/meerkat/_release_archive.py")
 
 
@@ -111,8 +119,20 @@ def archived_binary_sha256(archive: Path, binary: str, kind: str) -> str:
 
     The SDKs' own reader reads the archive, under the SDKs' binary cap, so
     this refuses exactly what an SDK would refuse after downloading it. The
-    binary is hashed on its way to the null device.
+    binary is hashed on its way to the null device. An archive of the binary
+    the SDKs download is first held to the size they download at most: a
+    larger one is refused before it is opened.
     """
+    if binary in SDK_DOWNLOADED_BINARIES:
+        try:
+            size = archive.stat().st_size
+        except OSError as error:
+            raise ArchiveShapeError(f"{archive.name} cannot be read: {error}") from error
+        if size > SDK_DOWNLOAD_MAX_BYTES:
+            raise ArchiveShapeError(
+                f"{archive.name} is {size} bytes, over the {SDK_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MiB "
+                "the SDKs download at most: no SDK of its version could install it"
+            )
     reader = sdk_archive_reader()
     try:
         return reader.extract_release_binary(

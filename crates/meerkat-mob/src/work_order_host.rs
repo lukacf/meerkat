@@ -796,6 +796,25 @@ pub(crate) fn member_bound_workgraph_service(
 /// ([`crate::work_register_host::MemberWorkRegisterTools::member_service`]);
 /// without it no register service is built and no register tool is listed
 /// or dispatched.
+///
+/// The surface states its caller: the member the build is for, by the
+/// binding the mob runtime put on the build, lowered to the one owner key
+/// shape a mob member has ([`crate::lower_agent_identity_owner_key`]). That
+/// is the key the host's resolver answers for the member's session, which
+/// carries the same binding as its `mob_id` and `agent_identity` labels, so
+/// a call's caller is who it was; the surface does not ask the resolver, and
+/// a member's call does not wait on a read of its own session. It hangs on
+/// the binding alone, not on the seat: a build left unbound for want of a
+/// seat still writes as its member. A build with no member binding, or one
+/// whose binding lowers to no key, states no caller, and the resolver is
+/// asked for each call as before.
+///
+/// The caller is stated here and nowhere else: where the mob's provisioner
+/// builds the surface of a member it seats. A member binding on a build is
+/// no proof by itself that the session runs in its mob (the factory restores
+/// a stored binding at any resume), so a build the mob did not provision,
+/// over a host's own tools, states nothing and its calls are bound as that
+/// host binds any session's.
 pub(crate) fn member_workgraph_tool_surface(
     service: &meerkat::WorkGraphService,
     build: &meerkat_core::service::SessionBuildOptions,
@@ -807,6 +826,17 @@ pub(crate) fn member_workgraph_tool_surface(
     let bound = member_bound_workgraph_service(service, build, member_generation, facts);
     let member_register = register.map(|register| register.member_service(&bound));
     let surface = meerkat::WorkGraphToolSurface::new(bound);
+    let members_key = build.mob_member_binding.as_ref().and_then(|binding| {
+        crate::lower_agent_identity_owner_key(
+            &MobId::from(binding.mob_id.as_str()),
+            &AgentIdentity::from(binding.member.as_str()),
+        )
+        .ok()
+    });
+    let surface = match members_key {
+        Some(members_key) => surface.with_caller(members_key),
+        None => surface,
+    };
     let surface = if order_tools {
         surface.with_order_tools()
     } else {
@@ -1022,6 +1052,9 @@ pub(crate) mod test_observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Named here because `super::*` brings the crate's own `tokio` beside
+    // the external crate's, and an attribute's path may not be ambiguous.
+    use crate::tokio;
     use std::sync::Arc;
 
     fn scoped_service() -> meerkat::WorkGraphService {
@@ -1175,5 +1208,171 @@ mod tests {
         );
 
         assert!(service.bound_actor().is_none());
+    }
+
+    /// The host's answer for a session: every session is `answer`'s, and
+    /// how often it was asked.
+    struct CountedAnswer {
+        asked: std::sync::atomic::AtomicUsize,
+        answer: Option<WorkOwnerKey>,
+    }
+
+    impl CountedAnswer {
+        fn naming(answer: Option<WorkOwnerKey>) -> Arc<Self> {
+            Arc::new(Self {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+                answer,
+            })
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat::AttentionTargetRealmResolver for CountedAnswer {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<WorkOwnerKey>, meerkat::WorkGraphError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.answer.clone())
+        }
+    }
+
+    /// One `workgraph_create` through `surface`, dispatched in `session`,
+    /// and the actor its event names.
+    async fn actor_of_a_create(
+        surface: &meerkat::WorkGraphToolSurface,
+        session: &meerkat_core::SessionId,
+    ) -> serde_json::Value {
+        async fn answer_of(
+            surface: &meerkat::WorkGraphToolSurface,
+            session: &meerkat_core::SessionId,
+            name: &str,
+            args: serde_json::Value,
+        ) -> serde_json::Value {
+            use meerkat_core::AgentToolDispatcher as _;
+
+            let raw =
+                serde_json::value::RawValue::from_string(args.to_string()).expect("raw arguments");
+            let context = meerkat_core::ToolDispatchContext::default()
+                .with_runtime_identity(session.clone(), None);
+            let outcome = surface
+                .dispatch_with_context(
+                    meerkat_core::types::ToolCallView {
+                        id: "member-surface-call",
+                        name,
+                        args: &raw,
+                    },
+                    &context,
+                )
+                .await
+                .expect("the call is answered");
+            serde_json::from_str(&outcome.result.text_content()).expect("tool result json")
+        }
+
+        let made = answer_of(
+            surface,
+            session,
+            "workgraph_create",
+            serde_json::json!({ "title": "made through the member's surface" }),
+        )
+        .await;
+        let id = made["receipt"]["id"].clone();
+        let feed = answer_of(surface, session, "workgraph_events", serde_json::json!({})).await;
+        feed["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|event| event["item_id"] == id)
+            .expect("the event of the create")["actor"]
+            .clone()
+    }
+
+    fn key_json(key: &WorkOwnerKey) -> serde_json::Value {
+        serde_json::to_value(key).expect("owner key json")
+    }
+
+    /// A member build's surface states the member as the caller of its
+    /// calls: the host's resolver is asked nothing, and a write's event
+    /// names the member. The resolver of this row names no member for any
+    /// session, so a call bound by its answer would be the session's. It
+    /// hangs on the binding alone: a build left unbound for want of a seat
+    /// states the member all the same.
+    #[tokio::test]
+    async fn a_member_builds_tool_surface_states_the_member_as_its_caller() {
+        let host = CountedAnswer::naming(None);
+        let service = scoped_service().with_attention_realm_resolver(host.clone());
+        let build = member_build("orders-mob", "reviewer");
+        let member = key_json(&WorkOwnerKey::mob_agent("orders-mob", "reviewer").expect("key"));
+        let session = meerkat_core::SessionId::new();
+
+        let seated = member_workgraph_tool_surface(
+            &service,
+            &build,
+            Some(Generation::INITIAL),
+            None,
+            false,
+            None,
+        );
+        assert!(seated.service().bound_actor().is_some());
+        assert_eq!(actor_of_a_create(&seated, &session).await, member);
+
+        let unseated = member_workgraph_tool_surface(&service, &build, None, None, false, None);
+        assert!(
+            unseated.service().bound_actor().is_none(),
+            "no seat: the service is bound to no order actor"
+        );
+        assert_eq!(actor_of_a_create(&unseated, &session).await, member);
+
+        assert_eq!(
+            host.asked(),
+            0,
+            "the host is asked nothing about the session of a member's call"
+        );
+    }
+
+    /// A build with no member binding, and a member build whose binding
+    /// lowers to no owner key, state no caller: the host's resolver is asked
+    /// for each call that depends on its caller, and its answer is the
+    /// caller, as before.
+    #[tokio::test]
+    async fn a_build_that_names_no_member_key_leaves_the_caller_to_the_hosts_resolver() {
+        let named = WorkOwnerKey::mob_agent("orders-mob", "named-by-the-host").expect("key");
+        let session = meerkat_core::SessionId::new();
+        let no_binding = meerkat_core::service::SessionBuildOptions {
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            ..Default::default()
+        };
+        // A segment with the key's own separator names no member.
+        let no_key = member_build("orders-mob", "review/er");
+
+        for (build, why) in [
+            (&no_binding, "no member binding"),
+            (&no_key, "a binding that lowers to no key"),
+        ] {
+            let host = CountedAnswer::naming(Some(named.clone()));
+            let service = scoped_service().with_attention_realm_resolver(host.clone());
+            let surface = member_workgraph_tool_surface(
+                &service,
+                build,
+                Some(Generation::INITIAL),
+                None,
+                false,
+                None,
+            );
+            assert_eq!(
+                actor_of_a_create(&surface, &session).await,
+                key_json(&named),
+                "{why}: the caller is the host's answer for the session"
+            );
+            assert_eq!(
+                host.asked(),
+                1,
+                "{why}: the host is asked once, for the write"
+            );
+        }
     }
 }

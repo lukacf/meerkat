@@ -1591,7 +1591,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(upload["with"]["retention-days"], 1)
         self.assertEqual([compile_at, record_at, check_at, upload_at],
                          sorted([compile_at, record_at, check_at, upload_at]))
-        self.assertEqual(build["timeout-minutes"], job["timeout-minutes"])
+        # The build compiles the part's harness and has the limit of the jobs
+        # that do
+        # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes);
+        # a leg compiles nothing and keeps the limit the lane had.
+        self.assertEqual((build["timeout-minutes"], job["timeout-minutes"]), (150, 90))
 
         # The legs: the checkout, Rust, nextest and the run's own archive,
         # fetched by name alone (no token, run or repository: the action then
@@ -2007,7 +2011,7 @@ class CiWorkflowTests(unittest.TestCase):
         for name, (test_name, tests) in LIB_TEST_STEPS.items():
             with self.subTest(job=name):
                 job = workflow["jobs"][name]
-                self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 90))
+                self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 150))
                 self.assertNotIn("continue-on-error", job)
                 self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
                 self.assertEqual(job["name"], f"{name} (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})")
@@ -2698,6 +2702,29 @@ class CiWorkflowTests(unittest.TestCase):
             "flow-editor",
         )
         self.assertEqual({name: jobs[name]["timeout-minutes"] for name in names}, dict.fromkeys(names, 150))
+
+    def test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes(self):
+        """On a pull request three jobs build a part of Meta's lib test
+        harness in each leg: rust-unit-build for the unit rows, and the
+        extension-state and voice lib jobs with their feature. A leg compiles
+        this workspace's own crates and then its part of the harness, and
+        reads neither from the compile cache. They had 90 minutes. On a pull
+        request whose external crates all came from the cache (run
+        48753255540, 11 December 2026) the legs that finished took 61 to 87
+        minutes, and two legs of rust-voice-lib were cut at 90 with their
+        part of the harness still compiling after 54 minutes and no test
+        started. A version bump's pull request is the same build. Which leg
+        is slowest depends on the runner, so the three share one limit, the
+        150 minutes of the six jobs that build the library on a push: a
+        change of one that leaves another behind fails here. The three run
+        on a pull request alone; a job that came to run on a push would
+        build on that event's runner and need its measurements again."""
+        jobs = load(CI_WORKFLOW)["jobs"]
+        names = ("rust-unit-build", "rust-extension-state-lib", "rust-voice-lib")
+        self.assertEqual({name: jobs[name]["timeout-minutes"] for name in names}, dict.fromkeys(names, 150))
+        for name in names:
+            with self.subTest(job=name):
+                self.assertTrue(jobs[name]["if"].endswith(" && github.event_name == 'pull_request'"), jobs[name]["if"])
 
     def test_the_flow_editor_job_builds_under_a_limit_of_its_own_and_prints_the_cache_counters(self):
         """flow-editor builds the meta_flow_editor host, and a push that moved

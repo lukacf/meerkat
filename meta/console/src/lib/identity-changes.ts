@@ -575,11 +575,18 @@ export interface NewAgentDraft {
   /** How it runs: `autonomous_host`, `turn_driven`, or empty for an agent
    * that runs as its profile says. */
   runtimeMode: string;
+  /** The display group (the label `group`): the section the sidebar, the
+   * roster and the topology list the agent in. Empty or absent for none. */
+  group?: string;
 }
+
+/** The label that carries an agent's display group. Display only: the
+ * Console's views read it, nothing else does. */
+export const DISPLAY_GROUP_LABEL = "group";
 
 export const EMPTY_NEW_AGENT_DRAFT: NewAgentDraft = {
   profile: "", name: "", displayName: "", instructions: "", firstMessage: "", peers: [],
-  addressability: "addressable", runtimeMode: "",
+  addressability: "addressable", runtimeMode: "", group: "",
 };
 
 /** The create request of one agent, without its `request_id`. A member the
@@ -588,12 +595,14 @@ export const EMPTY_NEW_AGENT_DRAFT: NewAgentDraft = {
  * (`toolsCreateOf`), where the form made any: the agent's `tool_overrides`. */
 export function createAgentsRequest(draft: NewAgentDraft, toolOverrides?: Raw): Raw {
   const displayName = draft.displayName.trim();
+  const group = (draft.group ?? "").trim();
   return {
     agents: [{
       name: draft.name.trim(),
       profile: draft.profile,
       ...(displayName ? { display_name: displayName } : {}),
       ...(draft.instructions.trim() ? { instructions: [draft.instructions] } : {}),
+      ...(group ? { labels: { [DISPLAY_GROUP_LABEL]: group } } : {}),
       ...(draft.firstMessage.trim() ? { first_message: draft.firstMessage } : {}),
       ...(draft.peers.length ? { peers: [...draft.peers] } : {}),
       ...(draft.addressability && draft.addressability !== "addressable" ? { addressability: draft.addressability } : {}),
@@ -614,7 +623,12 @@ export interface AgentEditDraft {
   instructions: string[];
   /** The context as JSON text; empty for none. */
   context: string;
+  /** The labels other than the display group, where the draft has a Group
+   * field (`group` set); all of them where it has none. */
   labels: AgentLabelDraft[];
+  /** The display group (the label `group`); empty for none. Absent: the
+   * label rows carry `group` like any other label. */
+  group?: string;
   profile: string;
   peers: string[];
   /** Who reaches it: `addressable` or `internal_only`. */
@@ -630,7 +644,10 @@ export function editDraftOf(record: AgentRecord): AgentEditDraft {
     displayName: record.displayName ?? "",
     instructions: record.instructions.length ? [...record.instructions] : [""],
     context: record.context === undefined ? "" : JSON.stringify(record.context, null, 2),
-    labels: Object.entries(record.labels).map(([key, value]) => ({ key, value })),
+    labels: Object.entries(record.labels)
+      .filter(([key]) => key !== DISPLAY_GROUP_LABEL)
+      .map(([key, value]) => ({ key, value })),
+    group: record.labels[DISPLAY_GROUP_LABEL] ?? "",
     profile: record.profile,
     peers: [...record.peers],
     addressability: record.addressability ?? "addressable",
@@ -673,9 +690,16 @@ export function updateAgentRequest(record: AgentRecord, draft: AgentEditDraft): 
     return { contextError: "A context can be replaced, not removed." };
   }
   const labels: Record<string, string> = {};
+  const ownsGroup = draft.group !== undefined;
   for (const { key, value } of draft.labels) {
-    if (key.trim()) labels[key.trim()] = value;
+    // Where the form has a Group field, the display group is that field's: a
+    // label row of that key is not read.
+    if (key.trim() && !(ownsGroup && key.trim() === DISPLAY_GROUP_LABEL)) labels[key.trim()] = value;
   }
+  // A group the form emptied takes the label off; one it kept as it was read
+  // is no change.
+  const group = (draft.group ?? "").trim();
+  if (ownsGroup && group) labels[DISPLAY_GROUP_LABEL] = group;
   const labelsSet: Record<string, string> = {};
   for (const [key, value] of Object.entries(labels)) {
     if (record.labels[key] !== value) labelsSet[key] = value;
@@ -750,6 +774,7 @@ export type IdentityFormField =
   | "peers"
   | "context"
   | "labels"
+  | "group"
   | "addressability"
   | "runtime_mode";
 
@@ -786,11 +811,16 @@ export function refusalFormField(change: IdentityChangeKind, path: string | unde
   // An element of a list belongs to the list's field.
   const member = path.replace(/\[\d+\]$/, "");
   if (change === "create") {
-    // The console's create names one agent.
+    // The console's create names one agent, and the only label it writes is
+    // the display group.
     const own = /^agents\[0\]\.(.+)$/.exec(member);
+    if (own && (own[1] === "labels" || own[1].startsWith("labels."))) return "group";
     return own ? CREATE_FIELDS[own[1]] ?? null : null;
   }
-  if (change === "update") return UPDATE_FIELDS[member] ?? null;
+  if (change === "update") {
+    if (member === `set.labels.${DISPLAY_GROUP_LABEL}`) return "group";
+    return UPDATE_FIELDS[member] ?? null;
+  }
   return null;
 }
 

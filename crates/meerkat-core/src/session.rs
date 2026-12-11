@@ -117,10 +117,14 @@ impl SessionGeneration {
 }
 
 #[cfg(test)]
+mod abandoned_scan_tests;
+#[cfg(test)]
 mod activation_places_tests;
 mod activation_retirement;
 #[cfg(test)]
 mod assistant_message_identity_tests;
+#[cfg(test)]
+mod assistant_rows_pressure_tests;
 pub mod context_control;
 mod digest_accumulator;
 mod guidance;
@@ -6795,7 +6799,12 @@ impl Session {
         // index. `None` means the buffer is byte-identical, so the retained
         // midstate stays valid. Either way audited graph metadata is
         // independent and remains untouched.
-        let buffer = self.messages.begin_in_place_scan();
+        //
+        // The scan changes no row below `start`, and says so as it begins:
+        // a caller that drops this future between two rows leaves a scan
+        // that never reports, and the next scan resolves it from that row
+        // on, as the error return below does.
+        let buffer = self.messages.begin_in_place_scan_from(start);
         let lowest_mutated = match crate::image_content::externalize_messages_from_reporting_lowest(
             blob_store, buffer, start,
         )
@@ -8033,6 +8042,17 @@ impl Session {
     /// revision and two stamps.
     pub(crate) fn transcript_rows_stamp(&self) -> TranscriptRowsStamp {
         self.messages.rows_stamp()
+    }
+
+    /// The sums a pressure estimate takes of the transcript's assistant
+    /// rows, with their shape, when the transcript buffer can vouch for
+    /// them. The buffer measures each assistant row once and keeps the
+    /// sums; they are process-local, never stored, never sent, and part of
+    /// no digest ([`crate::agent::compact::AssistantRowsPressure`]).
+    pub(crate) fn assistant_rows_pressure(
+        &self,
+    ) -> Option<crate::agent::compact::AssistantRowsPressure> {
+        self.messages.assistant_rows_pressure()
     }
 
     /// Everything [`Self::messages_for_model_boundary`] reads of this

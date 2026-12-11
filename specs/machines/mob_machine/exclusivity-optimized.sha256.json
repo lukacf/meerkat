@@ -1,12 +1,13 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "MobMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "82c18870493735aaf164629b5ef00dc7ed72c3c4d707c7fd33773509b08390bd",
-    "config_sha256": "858b5afcb6b0b78725980318ee61d94d63223d826687a3cbba756ac937ef9a82",
+    "model_sha256": "341a18599fad6564bd988f67fa58e1aa3bb21cf445d6f469576f80bce819d982",
+    "config_sha256": "9d6622f896e919e76a890be447d587aecf3b11c76b1adba59f35076306a60d5c",
     "incoming_companion_sha256": "33d5bb44da56e95baacd0fd1459ae312bf75134b0847989c2d5b3c4d9ab343e0",
     "output_companion_sha256": "21740aca0eaa77d18d7884722d150ba782bb7a117d01709ee2bf3fb514b74dbc",
     "admitted_transitions": {
@@ -4398,8 +4399,8 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "82c18870493735aaf164629b5ef00dc7ed72c3c4d707c7fd33773509b08390bd",
-    "config_sha256": "6e0d95df161c6ea4747ac51ba1c4ceaaa5f6a6c752ee3e4e18c1a4904b18015c",
+    "model_sha256": "341a18599fad6564bd988f67fa58e1aa3bb21cf445d6f469576f80bce819d982",
+    "config_sha256": "29c1fadd66fe9d61f76de697306c312921a07d5a2a88e7565b4eec010f2d2969",
     "incoming_companion_sha256": "33d5bb44da56e95baacd0fd1459ae312bf75134b0847989c2d5b3c4d9ab343e0",
     "output_companion_sha256": "7d01a2c1d43d0189d31fc95b95f742b95327d08ae1b615abfb9fcd7c7337eb38",
     "admitted_transitions": {

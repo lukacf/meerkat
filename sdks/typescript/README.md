@@ -349,8 +349,12 @@ audio track or the `meerkat.live` data channel, set the local description,
 wait for ICE gathering to complete, and send `peer.localDescription.sdp`.
 The 0.8.24 `answerLiveWebrtcOffer` helper does not wait for ICE completion and
 sends the original offer SDP, so it is not the canonical browser exchange.
-The 0.8.24 release binary omits the non-default `live-webrtc` Cargo feature,
-so WebRTC requires a custom `rkat-rpc` build, for example:
+WebRTC needs an `rkat-rpc` compiled with the non-default `live-webrtc` Cargo
+feature. The release binaries for Linux and macOS are compiled with it. The
+Windows `rkat-rpc.exe` is not: it serves the WebSocket transport only. (A
+release built on the project's GitHub-hosted fallback backend has the feature
+on no platform, and its release notes say so.) To build a binary with the
+feature from the Meerkat repository:
 
 ```bash
 ./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc

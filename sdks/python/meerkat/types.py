@@ -329,6 +329,7 @@ from .generated.types import (
     WireMemberProgressSnapshot as WireMemberProgressSnapshot,
     WireMemberRef as WireMemberRef,
     WireMobBackendKind as WireMobBackendKind,
+    WireMobKickoffNotices as WireMobKickoffNotices,
     WireMobMemberStatus as WireMobMemberStatus,
     WireMobProfile as WireMobProfile,
     WireMobRuntimeMode as WireMobRuntimeMode,
@@ -372,6 +373,7 @@ from .events import (  # noqa: F401
     Event,
     ProviderTokenAccounting as ProviderTokenAccounting,
     RealtimeMessageOrigin,
+    SkillResolutionFailureReason,
     Usage as Usage,
 )
 
@@ -550,6 +552,17 @@ class SkillRuntimeDiagnostics:
 
 
 @dataclass(frozen=True, slots=True)
+class SkillResolutionFailure:
+    """A skill that a session's build asked for and left out: the skill and why.
+
+    These are the two members of the ``skill_resolution_failed`` event.
+    """
+
+    skill_key: SkillKey | None = None
+    reason: SkillResolutionFailureReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """Result of an agent session creation or turn.
 
@@ -577,6 +590,10 @@ class RunResult:
     #: level requested and each distinct resolution sent. ``None`` when
     #: the session has no level.
     reasoning_effort: ReasoningEffortReport | None = None
+    #: The skills the session's build asked for and left out. The run went
+    #: on without them. ``None`` when nothing was reported; a server before
+    #: 0.9.23 never reports on a call that does not stream.
+    skill_resolution_failures: list[SkillResolutionFailure] | None = None
 
 
 HelpExecutionMode = Literal["explain_only", "plan_execution"]

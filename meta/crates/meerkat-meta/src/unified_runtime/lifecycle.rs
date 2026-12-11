@@ -98,9 +98,21 @@ pub(super) fn run_failed_crash_error(
 /// [`UnifiedRuntime::rediscover`] for the steps): its own roster, discovery,
 /// managed edges and edge policy. A failure is reported on the host's
 /// error hook, whichever mob it was.
+///
+/// A candidate launch certifies a composition without acting for it. A
+/// rediscover resets the mob, which retires every member, before it asks
+/// the discovery and spawns what that names: a candidate with a discovery
+/// is refused before the reset, and the error hook is not told
+/// ([`MobRuntimeError::is_candidate_launch_refusal`]). With no discovery
+/// there is nothing to rediscover, for any launch.
 pub(super) async fn rediscover_in(
     mob: &super::MobEntryRef<'_>,
 ) -> Result<Option<RediscoverReport>, MobRuntimeError> {
+    if mob.entry().discovery.is_some() && !mob.speaks_for_composition() {
+        return Err(MobRuntimeError::candidate_launch_refusal(
+            crate::mob_handle_runtime::CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB,
+        ));
+    }
     match rediscover_steps(mob).await {
         Ok(report) => Ok(report),
         Err(err) => {
@@ -171,6 +183,11 @@ impl UnifiedRuntime {
     ///
     /// This is the default mob's form of the operation: it resets and
     /// rediscovers the mob the launch names.
+    ///
+    /// A candidate launch with a discovery resets and rediscovers no mob:
+    /// the call is refused before the reset
+    /// ([`MobRuntimeError::is_candidate_launch_refusal`]). It does not ask
+    /// its discovery at its start either.
     pub async fn rediscover(&self) -> Result<Option<RediscoverReport>, MobRuntimeError> {
         rediscover_in(&self.default_mob_resolved()).await
     }

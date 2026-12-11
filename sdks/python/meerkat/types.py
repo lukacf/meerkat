@@ -329,6 +329,7 @@ from .generated.types import (
     WireMemberProgressSnapshot as WireMemberProgressSnapshot,
     WireMemberRef as WireMemberRef,
     WireMobBackendKind as WireMobBackendKind,
+    WireMobKickoffNotices as WireMobKickoffNotices,
     WireMobMemberStatus as WireMobMemberStatus,
     WireMobProfile as WireMobProfile,
     WireMobRuntimeMode as WireMobRuntimeMode,

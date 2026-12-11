@@ -10369,6 +10369,19 @@ impl SessionBridge for MobSessionBridge {
         {
             // Not a member of this mob: nothing holds it.
             Ok(()) | Err(meerkat_mob::MobError::MemberNotFound(_)) => Ok(()),
+            // Core judged the member's own grant gate at this release (the
+            // build it held left the gate's tool names to it) and refused
+            // it: the member is Broken with Core's reason, and its run
+            // starts stay held.
+            Err(meerkat_mob::MobError::MemberRestoreFailed {
+                session_id: Some(session_id),
+                reason,
+                ..
+            }) => Err(BridgeError::ResumeRejected {
+                kind: ResumeRejectionKind::MemberRestoreFailed,
+                session_id,
+                detail: reason,
+            }),
             Err(error) => Err(BridgeError::Mob(format!(
                 "releasing the ToolsNotPublished run-start hold of {member_id} failed: {error}"
             ))),

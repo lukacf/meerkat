@@ -21,6 +21,8 @@ mod dormant_seat;
 mod dormant_wiring;
 pub(super) mod explicit_resume;
 #[cfg(feature = "runtime-adapter")]
+mod held_build_gate;
+#[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
 mod identity_entry_admission;
@@ -34908,11 +34910,27 @@ impl MobActor {
                     reason,
                     reply_tx,
                 } => {
-                    let result = self
-                        .release_member_run_start_hold(&agent_identity, reason)
-                        .await;
+                    // A build held for unpublished tools left the tool names
+                    // of its own grant gate to this release: they are judged
+                    // before the hold is released, and a refused gate keeps
+                    // the hold (`held_build_gate`).
+                    #[cfg(feature = "runtime-adapter")]
+                    let refused =
+                        Box::pin(self.judge_held_build_gate_at_release(&agent_identity, reason))
+                            .await;
+                    #[cfg(not(feature = "runtime-adapter"))]
+                    let refused: Option<MobError> = None;
+                    let result = match refused {
+                        Some(refused) => Err(refused),
+                        None => {
+                            self.release_member_run_start_hold(&agent_identity, reason)
+                                .await
+                        }
+                    };
                     #[cfg(feature = "runtime-adapter")]
                     if result.is_ok() {
+                        self.forget_held_build_gate_after_release(&agent_identity, reason)
+                            .await;
                         Box::pin(self.rearm_kept_kickoff_after_release(&agent_identity)).await;
                     }
                     let _ = reply_tx.send(result);

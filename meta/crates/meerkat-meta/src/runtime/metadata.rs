@@ -1400,6 +1400,7 @@ pub struct InMemoryMetadataStore {
     idle_retire_overrides: RwLock<BTreeMap<(String, String), MemberIdleRetireOverrideRecord>>,
     identity_tool_records: RwLock<BTreeMap<(String, String), IdentityToolRecord>>,
     identity_rotation_intents: RwLock<BTreeMap<(String, String), IdentityRotationIntent>>,
+    compaction_floor_records: RwLock<BTreeMap<(String, String), CompactionFloorRecord>>,
     lifecycle_cursors: RwLock<BTreeMap<String, LifecycleProjectionCursor>>,
     lifecycle_intents: RwLock<BTreeMap<(String, LifecycleIntentKey), LifecycleEffectIntent>>,
     lifecycle_failures: RwLock<BTreeMap<(String, String), LifecycleEffectFailure>>,
@@ -1530,6 +1531,44 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
             .await
             .remove(&(mob_id.to_string(), identity.to_string()));
         Ok(())
+    }
+
+    /// Kept for the life of the process.
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        self.compaction_floor_records.write().await.insert(
+            (record.mob_id.clone(), record.identity.clone()),
+            record.clone(),
+        );
+        Ok(Some(RecordRetention::Process))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        self.compaction_floor_records
+            .write()
+            .await
+            .remove(&(mob_id.to_string(), identity.to_string()));
+        Ok(())
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        Ok(self
+            .compaction_floor_records
+            .read()
+            .await
+            .values()
+            .filter(|record| record.mob_id == mob_id)
+            .cloned()
+            .collect())
     }
 
     async fn lifecycle_projection_cursor(
@@ -1688,6 +1727,7 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
         records += release(&mut *self.idle_retire_overrides.write().await, mob_id);
         records += release(&mut *self.identity_tool_records.write().await, mob_id);
         records += release(&mut *self.identity_rotation_intents.write().await, mob_id);
+        records += release(&mut *self.compaction_floor_records.write().await, mob_id);
         records += release(&mut *self.lifecycle_intents.write().await, mob_id);
         records += release(&mut *self.lifecycle_failures.write().await, mob_id);
         Ok(MobRecordsRelease::Released { records })
@@ -2175,6 +2215,72 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         )
         .map_err(|err| MetadataStoreError::Io(format!("delete: {err}")))?;
         Ok(())
+    }
+
+    /// A row of the mob under `compaction_floor/<identity>`: kept across
+    /// restarts.
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        let value = encode_identity_record(record)?;
+        let key = format!("{COMPACTION_FLOOR_KEY_PREFIX}{}", record.identity);
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO meta_metadata (mob_id, key, value) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(mob_id, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![record.mob_id, key, value],
+        )
+        .map_err(|err| MetadataStoreError::Io(format!("upsert: {err}")))?;
+        Ok(Some(RecordRetention::Durable))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        let key = format!("{COMPACTION_FLOOR_KEY_PREFIX}{identity}");
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM meta_metadata WHERE mob_id = ?1 AND key = ?2",
+            rusqlite::params![mob_id, key],
+        )
+        .map_err(|err| MetadataStoreError::Io(format!("delete: {err}")))?;
+        Ok(())
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        // A key range, as the rotation intents are read.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT value FROM meta_metadata \
+                 WHERE mob_id = ?1 AND key >= ?2 AND key < ?3 ORDER BY key",
+            )
+            .map_err(|err| MetadataStoreError::Io(format!("prepare: {err}")))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    mob_id,
+                    COMPACTION_FLOOR_KEY_PREFIX,
+                    key_range_end(COMPACTION_FLOOR_KEY_PREFIX)
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| MetadataStoreError::Io(format!("query: {err}")))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let value = row.map_err(|err| MetadataStoreError::Io(format!("row: {err}")))?;
+            records.push(decode_identity_record(value.as_bytes())?);
+        }
+        Ok(records)
     }
 
     // The lifecycle projection's cursor and intents are identity records as

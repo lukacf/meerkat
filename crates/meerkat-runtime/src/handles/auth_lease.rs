@@ -3513,6 +3513,48 @@ mod tests {
         assert_eq!(h.snapshot(&k).phase, Some(AuthLeasePhase::ReauthRequired));
     }
 
+    /// A token endpoint's refusal of the refresh token itself
+    /// (`bad_refresh_token`) is a permanent refresh failure, as the other
+    /// refusal codes the classifier lists are. A code it does not list stays
+    /// transient. The verdict changes nothing.
+    #[test]
+    fn a_refused_refresh_token_is_a_permanent_refresh_failure() {
+        let h = RuntimeAuthLeaseHandle::new();
+        let k = lease("dev", "refused_refresh_token");
+
+        h.acquire_lease(&k, 1_800_000_000).unwrap();
+        h.begin_refresh(&k).unwrap();
+        let before = h.snapshot(&k);
+        assert_eq!(
+            h.resolve_refresh_failure_disposition(
+                &k,
+                RefreshFailureObservation::oauth_error_code("a_code_the_lifecycle_does_not_list"),
+            )
+            .unwrap(),
+            meerkat_core::auth::RefreshFailureDisposition::Transient,
+            "control: a code the classifier does not list stays transient"
+        );
+        assert_eq!(
+            h.resolve_refresh_failure_disposition(
+                &k,
+                RefreshFailureObservation::oauth_error_code("invalid_grant"),
+            )
+            .unwrap(),
+            meerkat_core::auth::RefreshFailureDisposition::ReauthRequired,
+            "control: a listed refusal is permanent"
+        );
+        assert_eq!(
+            h.resolve_refresh_failure_disposition(
+                &k,
+                RefreshFailureObservation::oauth_error_code("bad_refresh_token"),
+            )
+            .unwrap(),
+            meerkat_core::auth::RefreshFailureDisposition::ReauthRequired,
+            "a refused refresh token is permanent"
+        );
+        assert_eq!(h.snapshot(&k), before, "the verdict changes nothing");
+    }
+
     #[test]
     fn refresh_failed_transient_routes_to_expiring() {
         let h = RuntimeAuthLeaseHandle::new();

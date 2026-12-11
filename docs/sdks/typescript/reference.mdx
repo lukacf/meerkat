@@ -346,8 +346,10 @@ to complete, and send `peer.localDescription.sdp`. The 0.8.24
 `answerLiveWebrtcOffer(...)` helper does not perform that wait and sends the
 original offer SDP, so use direct `client.liveWebrtcAnswer(...)` for the
 canonical browser exchange. WebRTC also requires an `rkat-rpc` binary compiled
-with the non-default `live-webrtc` Cargo feature. The 0.8.24 release binary
-does not include that feature, so `liveWebrtc: true` requires a custom binary.
+with the non-default `live-webrtc` Cargo feature. The release binaries for
+Linux and macOS are compiled with it; the Windows `rkat-rpc.exe` is not and
+serves the WebSocket transport only (see the warning under
+[Live channel helper](/sdks/typescript/overview#live-channel-helper)).
 
 The direct helper has the same required identity:
 `client.liveSendInputImage(channelId, idempotencyKey, mime, dataBase64)`.

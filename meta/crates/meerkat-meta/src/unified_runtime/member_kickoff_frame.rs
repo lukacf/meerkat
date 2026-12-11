@@ -145,15 +145,20 @@ pub(crate) async fn record_member_kickoff(
 /// no objective: two absent objectives are no match.
 ///
 /// A record costs one read of the roster, whatever it answers, and the
-/// reader waits for nothing. A pending record is the one record of a kickoff
-/// a reader can be shown before its member is on the roster: a mob appends
-/// it to its journal when it admits the spawn and adds the member to its
-/// roster later in that spawn. Such a record's frame has no witness. The
-/// reader does not wait for the seating: it is one task for all the events
-/// of its mob, and a wait here would hold every later one. Every later
-/// record of the kickoff is written after the member is seated, and a
-/// pending record that is read once the member is on the roster carries the
-/// seat like them.
+/// reader waits for nothing. The read is the mob handle's member read
+/// ([`MobHandle::get_member`]): it sends nothing to the mob's actor, it is
+/// awaited in the reader's loop, and what it costs is the handle's to say.
+/// The reader makes it whether or not a Console is served: the reader of
+/// every mob writes these records.
+///
+/// A pending record is the one record of a kickoff a reader can be shown
+/// before its member is on the roster: a mob appends it to its journal when
+/// it admits the spawn and adds the member to its roster later in that
+/// spawn. Such a record's frame has no witness. The reader does not wait for
+/// the seating: it is one task for all the events of its mob, and a wait
+/// here would hold every later one. Every later record of the kickoff is
+/// written after the member is seated, and a pending record that is read
+/// once the member is on the roster carries the seat like them.
 async fn seat_of_the_kickoff(
     handle: &MobHandle,
     member: &AgentIdentity,

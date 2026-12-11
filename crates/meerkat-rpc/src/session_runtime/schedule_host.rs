@@ -18,7 +18,7 @@ use meerkat_core::SessionId;
 #[cfg(feature = "mob")]
 use meerkat_mob_mcp::MobMcpScheduleHost;
 
-use super::SessionRuntime;
+use super::{SessionRuntime, SessionState};
 
 /// Project a schedule materialization spec into the spec-derived
 /// [`AgentBuildConfig`] fields.
@@ -101,29 +101,26 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             return Ok(TargetProbeOutcome::Ready);
         };
 
-        // A staged session that is being promoted is busy. A stored session
-        // in a run is answered Ready: this probe never answered Busy for
-        // one, because the state it read never said that a stored session
-        // runs, and the session state saying Running now does not change
-        // what this host delivers.
-        if let Some(staged) = runtime.staged_sessions.project_info(session_id).await {
-            return Ok(if staged.is_promoting {
+        // The session's state says Running while its first turn is being
+        // promoted and while a turn of a stored session runs (the summary's
+        // activity flag, which the service takes from the session's live
+        // actor). Both are busy, so an occurrence of a schedule under
+        // `skip_if_running` is skipped by its policy, as it is on the hosts
+        // whose probe asks the session's read.
+        // Row #98: a store fault on the live session-state read is a typed
+        // failure, not "session absent" -> falling through to load_persisted.
+        if let Some(info) = runtime
+            .session_state(session_id)
+            .await
+            .map_err(rpc_to_schedule)?
+        {
+            return Ok(if info.state == SessionState::Running {
                 TargetProbeOutcome::Busy {
                     detail: Some(format!("session still running: {session_id}")),
                 }
             } else {
                 TargetProbeOutcome::Ready
             });
-        }
-        // Row #98: a store fault on the live session-state read is a typed
-        // failure, not "session absent" -> falling through to load_persisted.
-        if runtime
-            .session_state(session_id)
-            .await
-            .map_err(rpc_to_schedule)?
-            .is_some()
-        {
-            return Ok(TargetProbeOutcome::Ready);
         }
 
         // Presence and archive state, read body-free: a session another
@@ -1948,12 +1945,11 @@ mod tests {
     }
 
     /// A scheduled fire into a session that this runtime is running, its run
-    /// held after a round commit: the probe answers Ready, as it did while
-    /// the state it read never said that a stored session runs. The session
-    /// state says Running there now, and the probe does not follow it, so
-    /// this host delivers what it delivered.
+    /// held after a round commit: the probe answers Busy while the run
+    /// holds, since the session's state says Running there, and Ready once
+    /// the run has ended.
     #[tokio::test(flavor = "multi_thread")]
-    async fn rpc_schedule_fire_into_a_session_in_a_run_of_this_runtime_probes_ready() {
+    async fn rpc_schedule_fire_into_a_session_in_a_run_of_this_runtime_probes_busy() {
         use super::super::committed_reads_tests::{HeldRun, mid_run};
 
         let held = HeldRun::start(true).await;
@@ -1970,8 +1966,8 @@ mod tests {
         };
         let probe = mid_run(adapter.probe_session_target(&binding)).await;
         assert!(
-            matches!(probe, Ok(TargetProbeOutcome::Ready)),
-            "the session in a run of this runtime probes ready: {probe:?}"
+            matches!(probe, Ok(TargetProbeOutcome::Busy { .. })),
+            "the session in a run of this runtime probes busy: {probe:?}"
         );
         let (result, held) = held.release_and_finish().await;
         assert_eq!(result.expect("the held run completes").text, "held answer");
@@ -2091,6 +2087,199 @@ mod tests {
         assert!(
             matches!(probe, Ok(TargetProbeOutcome::Ready)),
             "and once its first turn has ended: {probe:?}"
+        );
+    }
+
+    /// The prompt a schedule sends to `session_id`.
+    fn scheduled_prompt_to(session_id: &SessionId) -> SessionTargetBinding {
+        SessionTargetBinding::ResumableSession {
+            session_id: session_id.clone(),
+            action: meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("scheduled".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        }
+    }
+
+    /// A session whose turn THIS runtime is running probes busy. The session
+    /// has completed one turn, so it is no staged session, and its second
+    /// turn holds after a round commit. The control is the read the other
+    /// stock hosts' probes ask (`SessionService::read`): it says that the
+    /// session is running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_schedule_probe_of_a_session_this_runtime_runs_is_busy() {
+        use super::super::committed_reads_tests::{HeldRun, mid_run};
+        use meerkat_core::service::SessionService as _;
+
+        let held = HeldRun::start(true).await;
+        let view = mid_run(held.runtime.service.read(&held.session_id))
+            .await
+            .expect("the session reads while its run holds");
+        assert!(
+            view.state.is_active,
+            "control: the session's read says that its turn is running"
+        );
+        let adapter = RpcScheduleTargetAdapter::new(&held.runtime);
+        let probe =
+            mid_run(adapter.probe_session_target(&scheduled_prompt_to(&held.session_id))).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Busy { .. })),
+            "a session in a turn of this runtime probes busy: {probe:?}"
+        );
+        let (result, _held) = held.release_and_finish().await;
+        assert_eq!(result.expect("the held run completes").text, "held answer");
+    }
+
+    /// A schedule with `overlap_policy` fires while THIS runtime runs a turn
+    /// of its target session: the phase and the failure class of its
+    /// occurrence after one tick of the schedule's driver, read while the
+    /// turn still holds.
+    async fn occurrence_fired_into_a_held_run(
+        overlap_policy: meerkat::OverlapPolicy,
+    ) -> (
+        meerkat::OccurrencePhase,
+        Option<meerkat::OccurrenceFailureClass>,
+    ) {
+        use super::super::committed_reads_tests::{HeldRun, mid_run};
+
+        let held = HeldRun::start(true).await;
+        let store =
+            Arc::new(meerkat::MemoryScheduleStore::new()) as Arc<dyn meerkat::ScheduleStore>;
+        let service = meerkat::ScheduleService::new(Arc::clone(&store));
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> =
+            Arc::new(RpcScheduleTargetAdapter::new(&held.runtime));
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> =
+            Arc::new(NoopScheduleMobHost::new("this row has no mob state"));
+        let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+            service.clone(),
+            session_host,
+            mob_host,
+        ));
+        let schedule = service
+            .create(meerkat::CreateScheduleRequest {
+                name: Some("fires-while-running".to_string()),
+                description: None,
+                trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+                    start_at_utc: chrono::Utc::now(),
+                    every_seconds: 3600,
+                    end_at_utc: None,
+                }),
+                target: meerkat::TargetBinding::session(scheduled_prompt_to(&held.session_id)),
+                misfire_policy: meerkat::MisfirePolicy::Skip,
+                overlap_policy,
+                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                labels: Default::default(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            })
+            .await
+            .expect("schedule create");
+        let probe: Arc<dyn meerkat::ScheduleTargetProbe> = adapter.clone();
+        let delivery: Arc<dyn meerkat::ScheduleTargetDelivery> = adapter;
+        let driver = meerkat::ScheduleDriver::new(
+            service.clone(),
+            store,
+            probe,
+            delivery,
+            "rpc-overlap-policy-row",
+            meerkat::ScheduleDriverConfig::default(),
+        );
+        mid_run(driver.tick_once())
+            .await
+            .expect("the driver's tick");
+        let occurrence = mid_run(service.list_occurrences(&schedule.schedule_id))
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+        let (result, _held) = held.release_and_finish().await;
+        let _answer = result.expect("the held run completes");
+        (occurrence.phase, occurrence.failure_class)
+    }
+
+    /// A schedule under `skip_if_running` fires while THIS runtime runs a
+    /// turn of its target session: the occurrence is skipped as its policy
+    /// says, with the target-busy class, and nothing is delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_schedule_under_skip_if_running_skips_a_session_this_runtime_runs() {
+        assert_eq!(
+            occurrence_fired_into_a_held_run(meerkat::OverlapPolicy::SkipIfRunning).await,
+            (
+                meerkat::OccurrencePhase::Skipped,
+                Some(meerkat::OccurrenceFailureClass::TargetBusy)
+            ),
+            "the occurrence of a schedule under skip_if_running is skipped while its session runs"
+        );
+    }
+
+    /// The control: under `allow_concurrent` the occurrence is delivered
+    /// while the turn runs, as it was, and waits for its own turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_schedule_under_allow_concurrent_delivers_to_a_session_this_runtime_runs() {
+        assert_eq!(
+            occurrence_fired_into_a_held_run(meerkat::OverlapPolicy::AllowConcurrent).await,
+            (meerkat::OccurrencePhase::AwaitingCompletion, None),
+            "the occurrence of a schedule under allow_concurrent is delivered while its session runs"
+        );
+    }
+
+    /// A keep-alive session that waits for its next input probes ready: its
+    /// turn has ended, and waiting is no turn.
+    #[tokio::test]
+    async fn rpc_schedule_probe_of_a_keep_alive_session_between_turns_is_ready() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-keep-alive-session",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let runtime = Arc::new(
+            SessionRuntime::new(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let mut build = meerkat::AgentBuildConfig::new("claude-sonnet-4-5");
+        build.llm_client_override = Some(Arc::new(EndsEveryTurn));
+        build.keep_alive = true;
+        build.comms_name = Some("keep-alive-probe".to_string());
+        let session_id = runtime
+            .create_session(build, None, None, Vec::new())
+            .await
+            .expect("the keep-alive session is created");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
+        runtime
+            .start_turn_via_runtime(
+                &session_id,
+                "Hello.".to_string().into(),
+                Vec::new(),
+                event_tx,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session's turn ends");
+
+        let host = RpcScheduleTargetAdapter::new(&runtime);
+        let probe = host
+            .probe_session_target(&scheduled_prompt_to(&session_id))
+            .await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "a keep-alive session between turns probes ready: {probe:?}"
         );
     }
 

@@ -543,10 +543,7 @@ them.
   `Tool configuration changed at turn boundary: <status>`, was followed by
   the rendering of its typed block, `Tool configuration changed: <status>`,
   with the same status. Where the notice's own line already holds the
-  block's status, the block's line is left out. The same holds for a stored
-  `mcp` notice of an earlier session whose own line holds its block's
-  status word: `MCP server <name> is pending.` loses the line
-  `Tool configuration changed: pending`. This is the text every
+  block's status, the block's line is left out. This is the text every
   reader of a notice is given: the model in its next request, a stored
   transcript, the CLI, hooks and compaction see one line less. The typed
   block and its payload are unchanged, and a notice whose own line does not
@@ -876,8 +873,10 @@ them.
   where the session's model declares a context window: one for the
   compaction check and one for the budget of its request. The transcript
   now keeps the sums of the assistant rows it has measured, so each row is
-  serialized once while the session is in memory, and a later estimate
-  measures only the other rows and the rows added since. The estimates are
+  serialized once for as long as the transcript is only added to, and a
+  later estimate measures only the other rows and the rows added since; a
+  rewrite of the transcript, as a compaction makes one, has its rows
+  measured again. The estimates are
   the same, value for value, and so are the request sent to the model and
   the measures a `Compactor` is given; the kept sums are never stored or
   sent, and no public type or signature changes. The first model call after
@@ -1392,6 +1391,35 @@ them.
   (authorization code and refresh) of every provider. Only the code is kept
   of such an answer.
 
+- A sign-in whose refresh token the token endpoint refuses asks for a new
+  sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
+  credential lifecycle lists as permanent, under an error status and under a
+  success status alike. It is the code GitHub documents for a refresh token
+  that is invalid or expired, with a new sign-in as the remedy; its token
+  endpoint is reported to answer it under a success status. Such a
+  refresh used to be held as temporary: the sign-in stayed due, the same
+  refresh token was sent again at every use, and every turn failed with
+  `llm_auth_error` without saying that a new sign-in was needed. The turn
+  that meets the refusal now fails with the reason `auth_reauth_required`,
+  which names the binding to sign in to, and the refused token is not sent
+  again. A refresh token serves once, so a host can also meet this refusal
+  when another process on the same stored sign-in, which does not share its
+  refresh lock, renewed it first. When the refusal arrives before that
+  process's renewed sign-in is in the credential store, the host takes that
+  sign-in the next time it resolves the stored one and nobody has to sign
+  in: the GitHub Copilot client resolves it at every request, so its next
+  request is served, where such a host used to fail every request as stale
+  until it was restarted. A client that is kept for the session (a ChatGPT,
+  Claude.ai or Google sign-in) asks its lease first and answers
+  `user_reauth_required` until a session is built, as it does for
+  `invalid_grant`. One case is unchanged: when the other process's sign-in
+  is in the store before the refusal arrives, the refusal is not applied
+  and the host's requests fail as stale until it is restarted or a person
+  signs in through it. An MCP server sign-in and a connector sign-in follow
+  the same list: a refresh refused with this code now ends their stored
+  credential, as `invalid_grant` does, where it was tried again at every
+  use.
+
 - Schedules that create a session: the keys a host keeps for itself and the
   realm of the created session are the host's to decide, and a create spec
   no longer decides them. What is refused, what answers at each door and
@@ -1558,6 +1586,32 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- JSON-RPC: an occurrence of a schedule under `skip_if_running` is skipped
+  while its session is in a turn. `skip_if_running` is the overlap policy
+  of a schedule whose create names none. On the JSON-RPC server the
+  schedule's probe of a session target reads the session's state, and
+  that state said that a session runs only while its first turn was
+  bringing the session up: for a stored session in a turn it said idle.
+  So the occurrence was delivered and queued behind the running turn,
+  where the policy skips it. The state now says that the session runs for
+  the whole of a turn (the entry "A stored session in a run is listed as
+  active" in this section), the probe answers busy, and the occurrence
+  ends `skipped` with failure class `target_busy` and nothing is
+  delivered, as it does on REST, the MCP server and the CLI, whose probes
+  ask the session's read. A skipped occurrence is not delivered later,
+  and a one-time schedule plans no other. The Python and TypeScript SDKs
+  run this server, so their schedules change with it. A schedule that is
+  to reach a session behind its running turn names
+  `"overlap_policy": "allow_concurrent"`: its occurrence is delivered
+  while the turn runs, as before. A redelivery of an occurrence the
+  target already admitted is not ended by a busy target under either
+  policy. The state says what this process runs: a session that another
+  process runs still probes ready here. Not changed: for a mob member
+  target and for an identity target no host's probe answers busy, so
+  `skip_if_running` skips nothing there. By source the probe and the
+  state it reads have had this form since 0.8.42; the defect was run on
+  the development tree only. No wire, schema or SDK type changes.
 
 - A stop and resume of a mob in one process no longer answers an internal
   error when the mob has an owner and an external member. An external

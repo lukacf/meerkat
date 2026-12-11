@@ -312,11 +312,17 @@ installs all four, and the SDKs download `rkat-rpc` from the same assets.
   `local-authorization`; `rkat-rest` (crate `meerkat-rest`): `comms`, `mcp`,
   `mob`, `schedule`, `workgraph`; `rkat-mcp` (crate `meerkat-mcp-server`):
   `comms`, `mob`, `schedule`, `workgraph`.
-- No package enables these by default, so do not rely on them in a prebuilt
-  binary; build from source with the feature: `live-webrtc` (WebRTC live
-  transport; `rkat-rpc --live-webrtc` exists only in such builds, which need
-  `cmake`), `openai-live`, `experimental-gpt-live`, and the cloud IAM auth
-  methods listed in `references/providers_and_auth_credentials.md`.
+- No package enables these by default, so a plain `cargo install` does not
+  have them: `live-webrtc` (WebRTC live transport; `rkat-rpc --live-webrtc`
+  exists only in a build with it, and building it needs `cmake`),
+  `openai-live`, `experimental-gpt-live`, and the cloud IAM auth methods
+  listed in `references/providers_and_auth_credentials.md`. Do not rely on
+  them in a prebuilt binary either, with one exception: the prebuilt
+  `rkat-rpc` for Linux and macOS is built with `live-webrtc`, so
+  `--live-webrtc` works there. The Windows `rkat-rpc.exe` is not and serves
+  `--live-ws` only, and a release built on the project's GitHub-hosted
+  fallback backend has the feature on no platform (its release notes say
+  so). For the rest, build from source with the feature.
 
 ```bash
 cargo install rkat --locked              # Rust 1.97 or newer

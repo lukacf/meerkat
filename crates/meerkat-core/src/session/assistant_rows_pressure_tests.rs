@@ -279,6 +279,20 @@ fn a_removal_ends_the_sums_that_cover_the_removed_row() {
         1 + 3,
         "after the removal of a covered row every assistant row is serialized again"
     );
+
+    // The last row the sums cover: they cover the removed row itself.
+    let last = messages.len() - 1;
+    assert!(matches!(messages[last], Message::BlockAssistant(_)));
+    assert!(messages.remove_row(last).is_some());
+    assert_eq!(
+        messages.assistant_rows_pressure(),
+        Some(measured(&messages))
+    );
+    assert_eq!(
+        serialized() - before,
+        1 + 3 + 2,
+        "after the removal of the last covered row as well"
+    );
 }
 
 /// A clone takes the sums by value, with the rows they are of: what one
@@ -386,6 +400,14 @@ fn an_estimate_takes_the_kept_sums_only_for_rows_of_their_shape() {
     let mut one_less = rows.clone();
     one_less.remove(1);
     assert_eq!(serialized_for(&one_less), 3, "an assistant row less");
+
+    let mut an_empty_row_more = rows.clone();
+    an_empty_row_more.push(assistant(Vec::new()));
+    assert_eq!(
+        serialized_for(&an_empty_row_more),
+        5,
+        "the same blocks and bytes in one row more"
+    );
 
     let mut a_block_more = rows.clone();
     a_block_more[3] = assistant(vec![

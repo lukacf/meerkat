@@ -448,3 +448,39 @@ export const CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS = [
   CONSOLE_RPC_METHODS.consoleAttention,
   CONSOLE_RPC_METHODS.consoleAudit,
 ] as const;
+
+// Other gateways one Console page reads (contract v0.6.0, #/listed_gateways).
+//
+// A host can list other gateways for its Console. The page reads the list
+// from its own experience document and asks each listed gateway directly,
+// with the credentials the browser holds for that gateway. A listed gateway
+// answers a page of another origin only when its own host lists that origin.
+
+/** The member of the experience document that lists the host's gateways. */
+export const CONSOLE_GATEWAYS_FIELD = "gateways";
+
+/** The members of a listed gateway. */
+export const CONSOLE_GATEWAY_FIELDS = ["id", "name", "base_url"] as const;
+
+/** The most gateways a host lists. */
+export const CONSOLE_GATEWAYS_LIMIT = 16;
+
+/**
+ * The refusal a gateway answers a listed origin while its access control is
+ * off: the HTTP status, the word of `error` and the word of `reason`. The
+ * RPC routes answer this form too, not a JSON-RPC error. Closed: a client
+ * matches these words and no message.
+ */
+export const CONSOLE_REMOTE_REACH_REFUSAL = {
+  status: 403,
+  error: "remote_reach_refused",
+  reason: "access_control_off",
+} as const;
+
+/**
+ * The methods and the request headers a gateway's cross-origin answer
+ * allows. The headers are the ones the Console sets itself on a request to
+ * a gateway; the browser's own are not listed.
+ */
+export const CONSOLE_CROSS_ORIGIN_METHODS = ["GET", "POST"] as const;
+export const CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS = ["content-type", "last-event-id"] as const;

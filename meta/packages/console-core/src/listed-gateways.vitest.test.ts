@@ -1,0 +1,228 @@
+import { afterEach, describe, expect, it } from "vitest";
+
+import { CONSOLE_GATEWAYS_LIMIT, CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
+import {
+  consoleRequestCredentials,
+  consoleRequestUrl,
+  gatewayOrigin,
+  isRemoteReachRefusal,
+  listedGatewayConsoleUrl,
+  listedGatewaysOf,
+  listedGatewayStateOfExperience,
+  listedGatewayStateOfFailure,
+  noteListedGateways,
+  type ListedGateway,
+} from "./listed-gateways";
+
+const PAGE = "https://home.example.test";
+const EAST: ListedGateway = { id: "east", name: "East operations", baseUrl: "https://east.example.test" };
+const WEST: ListedGateway = { id: "west", name: "West operations", baseUrl: "http://127.0.0.1:8443" };
+
+afterEach(() => {
+  noteListedGateways([]);
+});
+
+describe("the form of a listed gateway's address", () => {
+  it("takes an http or https origin in its serialized form", () => {
+    expect(gatewayOrigin("https://east.example.test")).toBe("https://east.example.test");
+    expect(gatewayOrigin("http://127.0.0.1:8443")).toBe("http://127.0.0.1:8443");
+    expect(gatewayOrigin("https://east.example.test:8443")).toBe("https://east.example.test:8443");
+  });
+
+  it("refuses everything that is not such an origin alone", () => {
+    for (const value of [
+      "https://east.example.test/",
+      "https://east.example.test/console",
+      "https://east.example.test?x=1",
+      "https://east.example.test#top",
+      "https://person:secret@east.example.test",
+      "https://EAST.example.test",
+      "https://east.example.test:443",
+      "http://east.example.test:80",
+      "ftp://east.example.test",
+      "east.example.test",
+      "//east.example.test",
+      "null",
+      "*",
+      "",
+      null,
+      undefined,
+      42,
+      { href: "https://east.example.test" },
+    ]) {
+      expect(gatewayOrigin(value), String(value)).toBeNull();
+    }
+  });
+});
+
+describe("the gateways an experience document lists", () => {
+  it("reads the list in the host's order", () => {
+    const experience = {
+      gateways: [
+        { id: "east", name: "East operations", base_url: "https://east.example.test" },
+        { id: "west", name: " West operations ", base_url: "http://127.0.0.1:8443" },
+      ],
+    };
+    expect(listedGatewaysOf(experience, PAGE)).toEqual([EAST, WEST]);
+  });
+
+  it("lists nothing for a document without the list", () => {
+    for (const experience of [{}, { gateways: null }, { gateways: {} }, { gateways: "east" }, null, undefined, []]) {
+      expect(listedGatewaysOf(experience, PAGE)).toEqual([]);
+    }
+  });
+
+  it("leaves out an entry outside the form, and keeps the entries around it", () => {
+    const experience = {
+      gateways: [
+        { id: "East", name: "Upper case id", base_url: "https://a.example.test" },
+        { id: "-east", name: "Id starts with a hyphen", base_url: "https://b.example.test" },
+        { id: "e".repeat(33), name: "Id too long", base_url: "https://c.example.test" },
+        { id: "no-name", name: "   ", base_url: "https://d.example.test" },
+        { id: "long-name", name: "n".repeat(81), base_url: "https://e.example.test" },
+        { id: "path", name: "Address with a path", base_url: "https://f.example.test/console" },
+        { id: "slash", name: "Address with a slash", base_url: "https://g.example.test/" },
+        { id: "no-address", name: "No address" },
+        "east",
+        null,
+        { id: "east", name: "East operations", base_url: "https://east.example.test" },
+      ],
+    };
+    expect(listedGatewaysOf(experience, PAGE)).toEqual([EAST]);
+  });
+
+  it("leaves out a repeated id, a repeated origin and the page's own origin", () => {
+    const experience = {
+      gateways: [
+        { id: "east", name: "East operations", base_url: "https://east.example.test" },
+        { id: "east", name: "Same id, another address", base_url: "https://other.example.test" },
+        { id: "east-2", name: "Another id, same address", base_url: "https://east.example.test" },
+        { id: "home", name: "The page's own gateway", base_url: PAGE },
+      ],
+    };
+    expect(listedGatewaysOf(experience, PAGE)).toEqual([EAST]);
+  });
+
+  it("stops at the contract's limit", () => {
+    const experience = {
+      gateways: Array.from({ length: CONSOLE_GATEWAYS_LIMIT + 4 }, (_, index) => ({
+        id: `gw-${index}`,
+        name: `Gateway ${index}`,
+        base_url: `https://gw-${index}.example.test`,
+      })),
+    };
+    const listed = listedGatewaysOf(experience, PAGE);
+    expect(listed).toHaveLength(CONSOLE_GATEWAYS_LIMIT);
+    expect(listed[CONSOLE_GATEWAYS_LIMIT - 1].id).toBe(`gw-${CONSOLE_GATEWAYS_LIMIT - 1}`);
+  });
+});
+
+describe("which requests carry the browser's credentials to another origin", () => {
+  it("none, before the page was told a list", () => {
+    expect(consoleRequestCredentials(`${EAST.baseUrl}/console/experience`, PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials("/console/experience", PAGE)).toBeUndefined();
+  });
+
+  it("a request to a listed gateway, and no other", () => {
+    noteListedGateways([EAST, WEST]);
+    expect(consoleRequestCredentials(`${EAST.baseUrl}/console/experience`, PAGE)).toBe("include");
+    expect(consoleRequestCredentials(`${WEST.baseUrl}/console/rpc`, PAGE)).toBe("include");
+    expect(consoleRequestCredentials(`${EAST.baseUrl}/blobs/b1`, PAGE)).toBe("include");
+    // The page's own gateway: by a path, and by its whole address.
+    expect(consoleRequestCredentials("/console/experience", PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials(`${PAGE}/console/rpc`, PAGE)).toBeUndefined();
+    // An origin the host did not list, a near miss included.
+    expect(consoleRequestCredentials("https://elsewhere.example.test/console/experience", PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials("http://east.example.test/console/experience", PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials("https://east.example.test:8443/console/experience", PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials("https://east.example.test.evil.example/console/experience", PAGE)).toBeUndefined();
+  });
+
+  it("never the page's own origin, listed or not", () => {
+    noteListedGateways([{ id: "self", name: "Self", baseUrl: PAGE }]);
+    expect(consoleRequestCredentials(`${PAGE}/console/experience`, PAGE)).toBeUndefined();
+    expect(consoleRequestCredentials("/console/experience", PAGE)).toBeUndefined();
+  });
+
+  it("no request once the list is empty again, and none it cannot read as an address", () => {
+    noteListedGateways([EAST]);
+    expect(consoleRequestCredentials("not a url", null)).toBeUndefined();
+    expect(consoleRequestCredentials("", PAGE)).toBeUndefined();
+    noteListedGateways([]);
+    expect(consoleRequestCredentials(`${EAST.baseUrl}/console/experience`, PAGE)).toBeUndefined();
+  });
+
+  it("reads the address of each kind of fetch input", () => {
+    expect(consoleRequestUrl("https://east.example.test/console/rpc")).toBe("https://east.example.test/console/rpc");
+    expect(consoleRequestUrl(new URL("https://east.example.test/console/rpc"))).toBe("https://east.example.test/console/rpc");
+    expect(consoleRequestUrl({ url: "https://east.example.test/console/rpc" })).toBe("https://east.example.test/console/rpc");
+    expect(consoleRequestUrl(null)).toBe("");
+  });
+});
+
+describe("a listed gateway's refusal while its access control is off", () => {
+  const body = (value: unknown) => JSON.stringify(value);
+  const refusal = { error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: CONSOLE_REMOTE_REACH_REFUSAL.reason, message: "words for a person" };
+
+  it("is the contract's status and its two words", () => {
+    expect(isRemoteReachRefusal(403, body(refusal))).toBe(true);
+    expect(isRemoteReachRefusal(403, body({ ...refusal, message: undefined }))).toBe(true);
+  });
+
+  it("is nothing else", () => {
+    expect(isRemoteReachRefusal(401, body(refusal))).toBe(false);
+    expect(isRemoteReachRefusal(200, body(refusal))).toBe(false);
+    expect(isRemoteReachRefusal(403, body({ ...refusal, error: "access_denied" }))).toBe(false);
+    expect(isRemoteReachRefusal(403, body({ ...refusal, reason: "another_reason" }))).toBe(false);
+    expect(isRemoteReachRefusal(403, body({ error: { code: -32030, message: "remote_reach_refused access_control_off" } }))).toBe(false);
+    expect(isRemoteReachRefusal(403, body({ message: "remote_reach_refused: access_control_off" }))).toBe(false);
+    expect(isRemoteReachRefusal(403, "remote_reach_refused access_control_off")).toBe(false);
+    expect(isRemoteReachRefusal(403, "")).toBe(false);
+    expect(isRemoteReachRefusal(403, "[]")).toBe(false);
+  });
+});
+
+describe("what the page knows of a listed gateway", () => {
+  const rows = [
+    { kind: "mob_agent", identity: "planner" },
+    { kind: "mob_agent", identity: "ops/reviewer" },
+    { kind: "module", identity: "scheduler" },
+  ];
+
+  it("an answered read with a named person is signed in, with the agents the document lists", () => {
+    const experience = {
+      access: { available: true, enabled: true, subject: "ada@example.test" },
+      agent_sidebar: { live_snapshot: { agents: rows } },
+    };
+    expect(listedGatewayStateOfExperience(experience)).toEqual({ kind: "signed_in", agents: 2 });
+    expect(listedGatewayStateOfExperience({ access: { enabled: true, subject: "ada@example.test" } })).toEqual({ kind: "signed_in", agents: 0 });
+  });
+
+  it("an answered read that names no one, where people are told apart, asks for a sign-in", () => {
+    for (const subject of [null, undefined, "", "   "]) {
+      const experience = { access: { available: true, enabled: true, subject }, agent_sidebar: { live_snapshot: { agents: rows } } };
+      expect(listedGatewayStateOfExperience(experience)).toEqual({ kind: "sign_in" });
+    }
+  });
+
+  it("an answered read of a document without an enforced access section is read as it is", () => {
+    expect(listedGatewayStateOfExperience({ agent_sidebar: { live_snapshot: { agents: rows } } })).toEqual({ kind: "signed_in", agents: 2 });
+    expect(listedGatewayStateOfExperience({ access: { enabled: false, subject: null }, agent_sidebar: { live_snapshot: { agents: rows } } })).toEqual({ kind: "signed_in", agents: 2 });
+  });
+
+  it("a failed read is the refusal, a sign-in, or no answer the page can read", () => {
+    expect(listedGatewayStateOfFailure({ httpStatus: 403, remoteReachRefused: true })).toEqual({ kind: "refused" });
+    expect(listedGatewayStateOfFailure({ httpStatus: 401 })).toEqual({ kind: "sign_in" });
+    expect(listedGatewayStateOfFailure({ transportFailure: "sign_in_redirect" })).toEqual({ kind: "sign_in" });
+    expect(listedGatewayStateOfFailure({ transportFailure: "connection_failed" })).toEqual({ kind: "unreachable" });
+    expect(listedGatewayStateOfFailure({ transportFailure: "timeout" })).toEqual({ kind: "unreachable" });
+    expect(listedGatewayStateOfFailure({ httpStatus: 403 })).toEqual({ kind: "unreachable" });
+    expect(listedGatewayStateOfFailure({ httpStatus: 500 })).toEqual({ kind: "unreachable" });
+    expect(listedGatewayStateOfFailure(new Error("anything"))).toEqual({ kind: "unreachable" });
+    expect(listedGatewayStateOfFailure(null)).toEqual({ kind: "unreachable" });
+  });
+
+  it("a sign-in happens at the gateway's own Console", () => {
+    expect(listedGatewayConsoleUrl(EAST)).toBe("https://east.example.test/console");
+  });
+});

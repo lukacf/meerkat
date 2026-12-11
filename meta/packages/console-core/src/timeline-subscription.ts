@@ -30,6 +30,9 @@ export interface ConsoleStreamFailure extends Error {
   /** `sign_in_redirect`: a front answered with a redirect to its sign-in
    * page, so the stream needs a sign-in exactly as after a 401. */
   transportFailure?: "sign_in_redirect";
+  /** A gateway the host lists refused this page while its access control is
+   * off: the stream ends as after any 403, and its owner reads the mark. */
+  remoteReachRefused?: boolean;
 }
 
 export function timelineCursor(frame: ConsoleFrame): string | undefined {

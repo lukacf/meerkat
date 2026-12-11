@@ -2073,7 +2073,8 @@ async fn console_send_to_an_identity_placed_on_another_host_is_refused_before_re
             matches!(
                 &refusal,
                 crate::console_aggregator::ConsoleSendError::InvalidRequest(text)
-                    if text == super::PLACED_AGENT_SEND_REFUSAL
+                    if text == "this agent runs on another host; a person's message is not \
+                                delivered to an agent on another host"
             ),
             "{attempt}: {refusal:?}"
         );
@@ -2084,7 +2085,8 @@ async fn console_send_to_an_identity_placed_on_another_host_is_refused_before_re
         );
         assert_eq!(
             super::console_send_public_message(&refusal),
-            format!("invalid request: {}", super::PLACED_AGENT_SEND_REFUSAL),
+            "invalid request: this agent runs on another host; a person's message is not \
+             delivered to an agent on another host",
             "{attempt}: what the caller is told"
         );
         let frames = h

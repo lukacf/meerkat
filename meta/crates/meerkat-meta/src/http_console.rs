@@ -8220,8 +8220,8 @@ async fn console_send_identity_first(
 /// What a person's Console send to an agent placed on another host is
 /// refused with, before anything is reserved for it
 /// ([`console_send_identity_first_governed`]).
-const PLACED_AGENT_SEND_REFUSAL: &str = "this agent runs on another host, and a person's message \
-     is not delivered to an agent on another host in this release";
+const PLACED_AGENT_SEND_REFUSAL: &str = "this agent runs on another host; a person's message is \
+     not delivered to an agent on another host";
 
 async fn console_send_identity_first_governed(
     aggregator: &MetaConsoleAggregator,

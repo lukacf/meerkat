@@ -55,17 +55,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   delivery in the timeline. The send is now refused before anything is
   recorded for it: HTTP 400 `invalid_request` on the route and `-32602` on
   the console RPC, with the text "invalid request: this agent runs on
-  another host, and a person's message is not delivered to an agent on
-  another host in this release". No send frame is written, and a repeat
-  under the same idempotency key is refused the same way. A console
-  schedule defined for such an agent sends through the same path: its fire
-  is refused the same way, and the occurrence ends `delivery_failed` with
-  failure class `runtime_rejected`, where it ended `completed` with nothing
-  delivered; the schedule itself is not changed, paused or deleted. Not
-  changed: a send to an externally bound agent, a governed send, and a send
-  to a member that is no registered long-term agent. Where such a member
-  runs on another host, a send to it is still answered accepted and fails
-  at its dispatch. Messages between agents are not affected.
+  another host; a person's message is not delivered to an agent on another
+  host". No send frame is written, and a repeat under the same idempotency
+  key is refused the same way. So is a repeat of a key whose send an
+  earlier release accepted for such an agent: the refusal comes before the
+  key is looked up, and the frames that send left are not touched. A
+  console schedule defined for such an agent sends through the same path:
+  its fire is refused the same way, and the occurrence ends
+  `delivery_failed` with failure class `runtime_rejected`, where it ended
+  `completed` with nothing delivered; the schedule itself is not changed,
+  paused or deleted. Not changed: a send to an externally bound agent, a
+  governed send, and a send to a member that is no registered long-term
+  agent. Where such a member runs on another host, a send to it is still
+  answered accepted and fails at its dispatch. Messages between agents are
+  not affected.
 
 - **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
   records nothing (behavior change):** With Core's mob refusing a reconcile

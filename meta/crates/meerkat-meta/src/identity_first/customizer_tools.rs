@@ -596,6 +596,15 @@ impl CustomizerToolsSpawnCustomizer {
         let Some(registry) = self.registry.get() else {
             return;
         };
+        // A member the mob places on another host is built there, from that
+        // host's own configuration. The identity's dispatcher lives in this
+        // process, so it cannot be attached to such a build, and Core refuses
+        // a placed build that carries one
+        // (`NonPortablePerSpawnExternalTools`): a placed member carries none
+        // of the customizer's tools.
+        if spec.placement.is_some() {
+            return;
+        }
         // A member Meta built for an identity carries the
         // runtime-authoritative `agent_identity` label (raw member creation
         // may not supply it), and the roster entry keeps it. That marks a

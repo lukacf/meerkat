@@ -1702,6 +1702,21 @@ impl AgentCustomizer for AgentMemoryCustomizer {
             inner.customize_build(context, spec, draft).await?;
         }
 
+        // An agent placed on a member host is built there. The recorder is
+        // a dispatcher of this process, which cannot follow it, and both
+        // the recorder's protocol and the build's memory section tell the
+        // agent to reach its memory through that tool: a placed agent is
+        // given none of the three. The host's own customizer was asked
+        // above, as for every agent.
+        if let Some(host) = spec.placement.as_ref() {
+            tracing::info!(
+                identity = %context.identity,
+                host = %host.0,
+                "agent memory skipped for agent: it is placed on a member host"
+            );
+            return Ok(());
+        }
+
         // The provider capability is global, but tool policy is profile-owned.
         // Respect the same `profiles.<name>.tools.memory` declaration used by
         // Meerkat's native memory surface so a memory-disabled member receives

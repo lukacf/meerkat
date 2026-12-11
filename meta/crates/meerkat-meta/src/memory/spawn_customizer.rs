@@ -121,6 +121,21 @@ impl MemorySpawnCustomizer {
         spawner_identity: Option<&meerkat_mob::ids::AgentIdentity>,
         spec: &mut SpawnMemberSpec,
     ) -> Result<(), MobError> {
+        // A member placed on a member host is built there. The recorder is
+        // a dispatcher of this process, which cannot follow it and which
+        // Core refuses on a placed spawn, and both the recorder's protocol
+        // and the build's memory section tell the member to reach its
+        // memory through that tool: a placed member gets no memory surface,
+        // and its spawn is not blocked by one.
+        if let Some(host) = spec.placement.as_ref() {
+            tracing::info!(
+                identity = %spec.identity,
+                host = %host.0,
+                "agent memory skipped for member: it is placed on a member host"
+            );
+            return Ok(());
+        }
+
         // Memory scope keys pin to the LOGICAL identity (task #53) - the
         // identity space the console, panel filters, persisted records, and
         // the SDK agent_memory surface speak - never the comms-safe roster

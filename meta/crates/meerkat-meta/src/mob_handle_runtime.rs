@@ -13692,6 +13692,18 @@ impl LaunchMobComposition {
             builder = builder.with_tool_consequence_policy_registry(registry);
         }
 
+        // A member built on another host whose profile has no skill and no
+        // prompt of its own is built with this launch's base system prompt.
+        // Core asks this source for it and refuses such a build while none
+        // is wired. The prompt is resolved from the config the members are
+        // built with, by the chain the launch's own factory resolves a local
+        // member's base prompt by.
+        if let Some(config) = self.member_model_config.clone() {
+            builder = builder.with_spawn_base_prompt_source(Arc::new(
+                meerkat_mob::FactoryChainSpawnBasePromptSource::new(config, None),
+            ));
+        }
+
         if let Some(provider) = self.default_external_tools_provider.clone() {
             builder = builder.with_default_external_tools_provider(Some(provider));
         }

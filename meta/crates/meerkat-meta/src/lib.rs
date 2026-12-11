@@ -126,6 +126,7 @@ pub(crate) mod native_realm;
 pub mod native_startup;
 pub(crate) mod operator_notice;
 pub mod personal_accounts;
+pub(crate) mod placed_member_limits;
 pub(crate) mod private_owners;
 pub mod process;
 pub mod protocol;

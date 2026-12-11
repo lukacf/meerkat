@@ -10197,7 +10197,14 @@ fn lower_build_draft(
         spawn_spec.system_prompt_override =
             Some(SpawnSystemPromptOverride::Replace(system_prompt.clone()));
     }
-    if let Some(dispatcher) = draft.local_external_tools.dispatcher() {
+    // The draft's tools are dispatchers of this process. A member placed on
+    // another host is built there, from that host's own configuration, and
+    // Core refuses a placed build that carries a dispatcher. A placed member
+    // is meant to have these tools as a local one does; until a tool of this
+    // process can reach it, its build carries none.
+    if spec.placement.is_none()
+        && let Some(dispatcher) = draft.local_external_tools.dispatcher()
+    {
         spawn_spec.external_tools = Some(dispatcher);
     }
     spawn_spec.compaction_curator_override = draft.compaction_curator.curator();

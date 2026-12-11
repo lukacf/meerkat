@@ -10792,6 +10792,51 @@ impl MobHandle {
             .await?
     }
 
+    /// Give this mob the owner of its placed members' operations, when it
+    /// has none.
+    ///
+    /// The controlling host keeps every operation of a member placed on
+    /// another host (its provisioning, the outcome of each of its turns)
+    /// with one session of its own, the mob's owner bridge session, and
+    /// MobMachine admits a placement only while one is bound. A mob created
+    /// for a session has that session. A mob its host created has none
+    /// until the host binds one here.
+    ///
+    /// `offered` is the session the host offers as that owner: usually one
+    /// it mints for the purpose, which no agent holds. Answers the mob's
+    /// owner bridge session after the call: the one the mob already had
+    /// (nothing is written, and `offered` is not used), or `offered`, bound
+    /// by this call and recorded in the mob's journal, so that a later
+    /// start of the mob has it again. The binding made here owes no cleanup
+    /// when that session is archived and does not make the mob an implicit
+    /// delegation mob.
+    ///
+    /// The binding gives no caller anything. The agent tool surface takes a
+    /// caller for the mob's owner only when the session that surface is
+    /// bound to is the mob's owner bridge session
+    /// ([`crate::MobControlPrincipal::from_owner_bridge_session`]), so a
+    /// session no surface is bound to makes nobody an owner. A host that
+    /// offers an agent's own session makes that agent the mob's owner
+    /// there, as for a mob the agent created.
+    ///
+    /// MobMachine takes the binding in a running mob only: any other state
+    /// answers [`MobError::InvalidTransition`] and writes nothing. A running
+    /// mob that a lifecycle operation is closing takes none either: it
+    /// answers [`MobError::LifecycleOperationPending`] and writes nothing.
+    ///
+    /// A host act: no agent tool reaches it, and the agent lane refuses it.
+    /// Gated by [`crate::ControlScope::AdminHost`].
+    pub async fn ensure_owner_bridge_session(
+        &self,
+        offered: SessionId,
+    ) -> Result<SessionId, MobError> {
+        self.send_actor_command(|reply_tx| MobCommand::EnsureOwnerBridgeSession {
+            offered,
+            reply_tx,
+        })
+        .await?
+    }
+
     /// Answer a presented callback claim token with the verifier this mob's
     /// store keeps ([`crate::CallbackClaimCheck`]).
     pub async fn check_callback_claim_token(

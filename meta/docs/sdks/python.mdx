@@ -1454,6 +1454,25 @@ unfinished, has `None` for all of them.
   that is not an object (the file's text, for one) is refused with a
   `TypeError` that quotes nothing. The host writes a new descriptor once a
   bind has used its token, so read the file again for a later bind.
+- **The mob's owner.** An agent placed on a host keeps its operations with
+  one session of the gateway, and the mob places an agent only while it has
+  one. A mob the gateway created for itself has none until its first
+  `bind_host`, which gives it one before the bind: a session the gateway
+  mints, which no agent holds and which makes nobody the mob's owner. The
+  mob's journal records it once (`mob_owner_bridge_session_bound`), whatever
+  the bind then answers. See
+  [Member hosts of a mob](/api/rpc#member-hosts-of-a-mob-stdio-gateway).
+- **An agent placed on a host** (a `DurableAgentSpec` whose `placement` is
+  the bound host's `host_id`) is built there at the next `reconcile()`, with
+  that host's own Meerkat configuration, and `send` runs its turn there. It
+  is meant to differ from a local agent as little as it can, and this
+  release has three limits. It is offered its profile's tools and not yet
+  this process's: an agent customizer is still asked for it and reads
+  `spec.placement`, and the tools it registers go to local agents only. It
+  does not get agent memory yet. And an agent whose profile sets `tools.mob`
+  is not placed yet: `reconcile()` answers it `refused`, with
+  `placed_member_mob_tools_unsupported` in the error's message. See
+  [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host).
 - **Access.** The calls reach what the gateway's own connection may already
   do with the mob and no more. What the mob answers is raised as the
   `RpcError` the gateway answered, with the mob's code, data and message. A

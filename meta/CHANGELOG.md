@@ -716,8 +716,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     are answered by the mob alone as well and were not run. A member spawned
     that way has its agent mob tools. Also not reached:
     `UnifiedRuntime::spawn_member`, which starts a configured module's
-    process; and a temporary council a host starts itself, which is refused
-    where it creates its mob and leaves its own record in the council store.
+    process.
+- A candidate launch's mob tools run none of the passes that take up what a
+  process that ended left in the stores. They were not told that their
+  launch does not speak, so they ran the passes that follow a restore as on
+  every launch. Over the state directory of an installation a candidate
+  launch
+  - sealed a temporary council that a process had left unfinished, as
+    interrupted;
+  - recorded the outcome of a sealed council for the job it was bound to,
+    settled it and queued its delivery to the member that convened it (the
+    authoritative launch that followed ran that delivery and delivered
+    nothing of its own);
+  - committed the end of a detached fork's job to the mob's journal and
+    queued the delivery of its outcome to the member that forked, over a mob
+    that a shutdown stopped and over a mob left running alike;
+  - built a mob that a member's session created, when it loaded one, as the
+    mob of a launch that speaks, whose actor reconciled an identity intent
+    left in the child's store and wrote a status row for it;
+  - removed the files of an empty mob store, over an opened store and over
+    a declared store (the store configuration of a gateway) alike;
+  - and started the forked-participant sweeper and the sweep over the
+    dormant mob stores, whose loads also tear down a child mob whose owner
+    session is archived and finish a destroy a mob's history left open
+    (each of the first five by a row over a candidate launch that fails
+    without the part of this change that holds it; these by the source and
+    by Core's rows of a state nobody told).
+
+  A candidate launch now tells its mob tools that it does not speak
+  (`MobMcpState::set_composition_authority`, new in Meerkat). They start
+  none of these passes, do none of a load's duties on a stored mob and build
+  a mob they build themselves as a candidate's, and one `candidate launch
+  census` warning says so. Each record stays as it was found, and the
+  authoritative launch seals, delivers, sweeps and tears down itself, once.
+  - The council store of a candidate launch answers every read and refuses
+    every write. A temporary council that a Rust host starts itself on a
+    candidate launch is therefore refused at its admission, in the candidate
+    launch's words, and leaves no record; it was refused where it creates
+    its mob, after its record was written. Where a launch installs no
+    council store (child mobs bound to the process), the mob tools keep
+    councils in memory, nothing is wrapped, and such a council is still
+    refused where it creates its mob.
+  - Not reached: the explicit verbs of the mob-tool state that a Rust host
+    calls itself (`relink_detached_councils`,
+    `relink_restored_fork_children`, a council's `sweep_unfinished`), and
+    the restart reconciler of the live delegation coordinator, which a
+    launch arms as before.
 - `meta/compact_member` no longer leaves its temporary threshold on a
   member without saying so. The call's first rebuild seats the member with
   the temporary threshold. Through 0.9.22 a call that failed after that

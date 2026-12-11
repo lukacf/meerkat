@@ -1076,8 +1076,10 @@ an optional `http_url`; create an SDP offer and pass it to
 `live_webrtc_answer`. Do not assume every transport has a URL.
 
 WebRTC requires `connect(live_webrtc=True)` and an `rkat-rpc` binary compiled
-with its non-default `live-webrtc` Cargo feature. The 0.8.24 auto-downloaded
-release binary does not include that feature. Add an audio track or the
+with its non-default `live-webrtc` Cargo feature. The release binaries for
+Linux and macOS are compiled with it; the Windows `rkat-rpc.exe` is not and
+serves the WebSocket transport only (see the warning under
+[Live channel APIs](/sdks/python/overview#live-channel-apis)). Add an audio track or the
 `meerkat.live` data channel, set the browser peer's local description, wait for
 ICE gathering to complete, then send `peer.localDescription.sdp`. The protocol
 has no candidate-trickle RPC. Install the returned `answer_sdp` as the browser

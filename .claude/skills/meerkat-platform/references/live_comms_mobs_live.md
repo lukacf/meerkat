@@ -16,9 +16,10 @@ changes in live_comms_mobs_mobs.md.
 - There is no `rkat live` command. Ordinary sessions use JSON-RPC `live/*` on
   `rkat-rpc --live-ws <ADDR>`. Mob members use `rkat mob live
   open|status|control|close` or RPC `mob/member_live_*`.
-- WebRTC needs an `rkat-rpc` built with the `live-webrtc` Cargo feature (not
-  in stock builds) and started with `--live-webrtc`. Mob member live channels
-  never use WebRTC.
+- WebRTC needs an `rkat-rpc` built with the `live-webrtc` Cargo feature and
+  started with `--live-webrtc`. The release `rkat-rpc` binaries for Linux and
+  macOS are built with it; the Windows `rkat-rpc.exe` and a default
+  `cargo install` are not. Mob member live channels never use WebRTC.
 - Live audio is 16-bit signed little-endian PCM, 24 kHz, mono.
 - GPT Live (`gpt-live-1.1`) is not in stock binaries: it needs the `openai-live`
   Cargo feature plus a Rust host that installs the public GPT Live authority.
@@ -36,7 +37,7 @@ channel at a time.
 | Need | How |
 |---|---|
 | WebSocket transport | `rkat-rpc --live-ws 127.0.0.1:4900` (serves `/live/ws`; stock builds) |
-| WebRTC signaling | build with `--features live-webrtc`, run `rkat-rpc --live-webrtc` (combine with `--live-ws` for both) |
+| WebRTC signaling | `rkat-rpc --live-webrtc` on a binary built with `live-webrtc`: the Linux and macOS release binaries, or a source build with `--features live-webrtc` (combine with `--live-ws` for both) |
 | Advertised URL scheme | `--live-ws-scheme ws` (default) or `wss` behind a TLS-terminating proxy |
 | Live tool-call timeout | `--live-tool-timeout-ms <MS>` (default 30 s) |
 | Non-loopback bind | needs `--allow-remote` for `--live-ws` and `--tcp` (exposure opt-in, no auth) |

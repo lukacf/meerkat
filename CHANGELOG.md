@@ -1515,6 +1515,32 @@ them.
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
 
+- JSON-RPC: an occurrence of a schedule under `skip_if_running` is skipped
+  while its session is in a turn. `skip_if_running` is the overlap policy
+  of a schedule whose create names none. On the JSON-RPC server the
+  schedule's probe of a session target reads the session's state, and
+  that state said that a session runs only while its first turn was
+  bringing the session up: for a stored session in a turn it said idle.
+  So the occurrence was delivered and queued behind the running turn,
+  where the policy skips it. The state now says that the session runs for
+  the whole of a turn (the entry "A stored session in a run is listed as
+  active" in this section), the probe answers busy, and the occurrence
+  ends `skipped` with failure class `target_busy` and nothing is
+  delivered, as it does on REST, the MCP server and the CLI, whose probes
+  ask the session's read. A skipped occurrence is not delivered later,
+  and a one-time schedule plans no other. The Python and TypeScript SDKs
+  run this server, so their schedules change with it. A schedule that is
+  to reach a session behind its running turn names
+  `"overlap_policy": "allow_concurrent"`: its occurrence is delivered
+  while the turn runs, as before. A redelivery of an occurrence the
+  target already admitted is not ended by a busy target under either
+  policy. The state says what this process runs: a session that another
+  process runs still probes ready here. Not changed: for a mob member
+  target and for an identity target no host's probe answers busy, so
+  `skip_if_running` skips nothing there. By source the probe and the
+  state it reads have had this form since 0.8.42; the defect was run on
+  the development tree only. No wire, schema or SDK type changes.
+
 - A stop and resume of a mob in one process no longer answers an internal
   error when the mob has an owner and an external member. An external
   member is bound to a peer process and to no local session; it is spawned

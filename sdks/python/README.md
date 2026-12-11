@@ -348,9 +348,13 @@ discriminated `websocket` or `webrtc` bootstrap. Only the WebSocket variant has
 `live_webrtc_answer(channel_id, token, offer_sdp)`.
 
 WebRTC requires `connect(live_webrtc=True)` and an `rkat-rpc` binary compiled
-with its non-default `live-webrtc` Cargo feature. The 0.8.24 auto-downloaded
-release binary omits that feature. Build a custom binary with
-`./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`, and add an
+with its non-default `live-webrtc` Cargo feature. The release binaries the SDK
+downloads for Linux and macOS are compiled with it. The Windows
+`rkat-rpc.exe` is not: it serves the WebSocket transport only. (A release
+built on the project's GitHub-hosted fallback backend has the feature on no
+platform, and its release notes say so.) To build a binary with the feature
+from the Meerkat repository, run
+`./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`. Add an
 audio track or the `meerkat.live` data channel before the browser creates its
 offer. Set the local description, wait for ICE gathering to complete, and send
 `peer.localDescription.sdp`; there is no candidate-trickle RPC. Install the

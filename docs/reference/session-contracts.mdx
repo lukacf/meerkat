@@ -1309,6 +1309,22 @@ may still be admitted: resubmit it with the same idempotency key, or read it
 after the reload. Sessions without durable state, and stores that declare no
 deadline, admit as before.
 
+An admission whose store write could not begin is written again in place.
+Where the store answers `RuntimeStoreError::WriteNotBegun`, nothing of the
+batch was written, and the admission writes the same rows again without
+authenticating the input again: at most twice more, and not once its
+deadline has passed (an attempt that starts as the deadline fires can still
+run). The SQLite runtime store answers it where the write transaction's
+`BEGIN IMMEDIATE` found the database busy for its whole busy wait of 60
+seconds, and its deadline is 120 seconds from the start of the write, so
+there the admission gets one further attempt: a database that is busy for
+60 to 120 seconds admits the input, and one that stays busy longer has the
+admission refused at the deadline as above. Resubmit the input with the same
+idempotency key, as for any admission past its deadline. A store that
+answers at once gets both further attempts; if the write still has not
+begun, the session needs a reload (`admission_commit`), as it does at once
+after any other failed admission write.
+
 Writes that no deadline covers still hold the session's gate until the store
 answers: registration, unregister, control writes, recovery, the runtime
 loop's writes other than a run's boundary commit and terminalization (a run's

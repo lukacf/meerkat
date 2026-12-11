@@ -515,6 +515,22 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- A tool configuration notice states its change once. The text of a
+  `tool_scope` system notice repeated the change: the notice's own line,
+  `Tool configuration changed at turn boundary: <status>`, was followed by
+  the rendering of its typed block, `Tool configuration changed: <status>`,
+  with the same status. Where the notice's own line already holds the
+  block's status, the block's line is left out. The same holds for a stored
+  `mcp` notice of an earlier session whose own line holds its block's
+  status word: `MCP server <name> is pending.` loses the line
+  `Tool configuration changed: pending`. This is the text every
+  reader of a notice is given: the model in its next request, a stored
+  transcript, the CLI, hooks and compaction see one line less. The typed
+  block and its payload are unchanged, and a notice whose own line does not
+  hold the block's status still carries both lines. Connect's product
+  checks recognise the notice in both forms, the one line and the two lines
+  an earlier Core writes.
+
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   mob member's session is woken as that member (see Fixed), which changes
   what a deployment reads for such a holder. A holder that is a session no
@@ -807,6 +823,24 @@ them.
   calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
   shared build machine under load).
 
+- A model call no longer serializes every assistant row of the transcript
+  to estimate it. An estimate of a transcript's pressure serializes each
+  assistant row to take its length, and a model call makes two estimates
+  where the session's model declares a context window: one for the
+  compaction check and one for the budget of its request. The transcript
+  now keeps the sums of the assistant rows it has measured, so each row is
+  serialized once while the session is in memory, and a later estimate
+  measures only the other rows and the rows added since. The estimates are
+  the same, value for value, and so are the request sent to the model and
+  the measures a `Compactor` is given; the kept sums are never stored or
+  sent, and no public type or signature changes. The first model call after
+  a session is restored still serializes each assistant row, once.
+  Measured on a transcript of about 16,500 rows (96 MB), a turn with one
+  model call took 198 ms where it took 363 ms, and a turn with five model
+  calls and four tool rounds 690 ms where it took 1519 ms; the first turn
+  after a restore took 261 ms where it took 376 ms, and 1041 ms where it
+  took 1562 ms (medians on one shared build machine under load).
+
 - A process that has not read a session's event log answers a bounded read
   of the log's last rows from the end of the log. A restore reads the last
   sixteen rows of every restored session's log, and a process that had not
@@ -1074,6 +1108,32 @@ them.
   session created with a deferred first turn (`initial_turn: "deferred"`)
   whose first turn fails this way is kept and runs its next turn, where it
   was torn down and the next `turn/start` was answered `session not found`.
+
+- An input is admitted when its session's SQLite runtime store was busy at
+  the moment the admission wrote its rows. Where the write transaction could
+  not begin because another writer held the database for the whole busy
+  wait, nothing was written, yet the session was marked as needing a
+  durability reload (`admission_commit`) and refused every later input until
+  its registration was reloaded. The store now answers that case as a typed
+  fact, `RuntimeStoreError::WriteNotBegun` (a new variant of the
+  non-exhaustive enum, with the backend's answer inside), raised only where
+  the write transaction did not begin, and the admission writes the same
+  rows again in place, with no second authentication of the input: at most
+  twice more, and not once its commit outcome deadline has passed (an
+  attempt that starts as the deadline fires can still run). On the SQLite
+  runtime store an attempt waits up to 60 seconds for the database and the
+  deadline is 120 seconds from the start of the write, so there the
+  admission gets one further attempt. A database that is busy for 60 to 120
+  seconds now admits the input. One that stays busy longer has the
+  admission refused at the deadline: after 120 seconds where it was 60, and
+  with the deadline's retryable refusal and `runtime_admission_deadline`
+  where it was `admission_commit`. As for any admission past its deadline,
+  resubmit the input with the same idempotency key. A store that answers at
+  once gets both further attempts and then marks the session
+  `admission_commit` as before, and every other failed write marks it at
+  once. The driver's other input writes that meet a busy begin fail as
+  before; their reason text now carries `Store write did not begin:` before
+  the store's answer.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -1630,6 +1690,23 @@ them.
   keep their labels on the live handle only. No wire type, schema or SDK
   changes; `docs/reference/session-contracts.mdx` (Labels) states the
   rules.
+
+- A stored session in a run is listed as active. Where sessions are stored,
+  the session list took `is_active` from the session's stored runtime state,
+  and no stored state says that a run is under way: a run is a fact of the
+  live session alone. So `session/list`, `GET /sessions`, the MCP server's
+  session list and the Rust `list` and `session_summary` answered `is_active:
+  false` for a session in the middle of a run, while `session/read` of that
+  session answered `true`. The list and the summary now take the flag from the
+  session's live actor, as a read does that the live session answers: `true`
+  while this process runs a turn of the session and `false` otherwise, also
+  for a session that another process runs. The flag costs no read of the store
+  and waits for no save, so a summary still answers at once while the
+  session's save is outstanding. In Rust, `SessionRuntime::session_state` and
+  `SessionRuntime::list_sessions` of `meerkat-rpc` answer
+  `SessionState::Running` for such a session, where they answered `Idle`.
+  `session/read` of a session in a run answers what it answered, and so does
+  the service's `read`. No wire, schema or SDK type changes.
 
 - A wait on a detached job no longer stays running after its job ended
   while the session had no runtime registration. A job's delivery tells the

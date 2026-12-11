@@ -3927,7 +3927,7 @@ where
                     }
                 };
                 let profile = self.request_model_profile(*controller_feedback);
-                let request_context_budget = self.context_budget_fact_for_profile(
+                let request_context_budget = self.composed_request_budget_fact_for_profile(
                     &current_messages,
                     &current_tools,
                     current_max_tokens,
@@ -5279,7 +5279,10 @@ where
                         None => {
                             let model_messages = self.session.messages_for_model_boundary()?;
                             (
-                                crate::agent::compact::BoundaryMeasures::of(&model_messages),
+                                crate::agent::compact::BoundaryMeasures::of_session(
+                                    &self.session,
+                                    &model_messages,
+                                ),
                                 Some(model_messages),
                             )
                         }
@@ -10103,7 +10106,7 @@ where
             match attempt.attempt.request_pressure() {
                 Ok(pressure) => {
                     let profile = self.request_model_profile(*ctx.controller_feedback);
-                    let budget = self.context_budget_fact_for_profile(
+                    let budget = self.composed_request_budget_fact_for_profile(
                         &request_messages,
                         &call_tool_defs,
                         prepared.effective_max_tokens,
@@ -10745,7 +10748,7 @@ where
         let Some(active_model_profile) = profile else {
             return Ok(None);
         };
-        let fact_result = match provider_request_pressure {
+        Self::classified_context_budget_fact(match provider_request_pressure {
             Some(pressure) => crate::context_budget_fact_for_provider_request(
                 messages,
                 tools,
@@ -10759,7 +10762,40 @@ where
                 max_output_tokens,
                 active_model_profile,
             ),
+        })
+    }
+
+    /// [`Self::context_budget_fact_for_profile`] for a request composed
+    /// from this session's transcript: the same fact, whose transcript
+    /// estimate takes the sums the session's buffer keeps of its assistant
+    /// rows instead of serializing them again
+    /// ([`crate::context_budget::context_budget_fact_for_session_request`]).
+    fn composed_request_budget_fact_for_profile(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_output_tokens: u32,
+        provider_request_pressure: Option<crate::ProviderRequestPressure>,
+        profile: Option<&crate::ModelProfileWitness>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
+        let Some(active_model_profile) = profile else {
+            return Ok(None);
         };
+        Self::classified_context_budget_fact(
+            crate::context_budget::context_budget_fact_for_session_request(
+                &self.session,
+                messages,
+                tools,
+                max_output_tokens,
+                active_model_profile,
+                provider_request_pressure,
+            ),
+        )
+    }
+
+    fn classified_context_budget_fact(
+        fact_result: Result<crate::ContextBudgetFact, crate::ContextBudgetFactError>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
         match fact_result {
             Ok(fact) => Ok(Some(fact)),
             // Custom/self-hosted models may intentionally omit a declared
@@ -32348,10 +32384,13 @@ mod tests {
     }
 
     /// A model that calls `kept` in its first request and ends in its second,
-    /// and records the tools each request offered.
+    /// and records the tools each request offered and the text a provider
+    /// sends of each tool-scope notice in the request.
     #[cfg(feature = "workspace-tests")]
+    #[derive(Default)]
     struct CallsKeptThenEndsClient {
         seen_tools: Mutex<Vec<Vec<String>>>,
+        seen_tool_scope_texts: Mutex<Vec<Vec<String>>>,
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -32359,12 +32398,25 @@ mod tests {
     impl AgentLlmClient for CallsKeptThenEndsClient {
         async fn stream_response(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             tools: &[Arc<ToolDef>],
             _max_tokens: u32,
             _temperature: Option<f32>,
             _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
         ) -> Result<super::LlmStreamResult, AgentError> {
+            self.seen_tool_scope_texts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::SystemNotice(notice)
+                            if notice.kind == SystemNoticeKind::ToolScope =>
+                        {
+                            Some(notice.model_projection_text())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let mut seen = self.seen_tools.lock().unwrap();
             let first = seen.is_empty();
             seen.push(tools.iter().map(|tool| tool.name.to_string()).collect());
@@ -32425,9 +32477,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_not_offered_pushes_no_tool_scope_notice() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -32486,9 +32536,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_offered_pushes_the_tool_scope_notice_once() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -32517,6 +32565,16 @@ mod tests {
                  boundary_applied(base_changed=true,visible_changed=true,"
             ),
             "{notices:?}"
+        );
+
+        // What the model is sent of that notice is its statement, once: the
+        // notice's typed block carries the same change and adds no second
+        // line to the text.
+        let sent = client.seen_tool_scope_texts.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [Vec::new(), vec![notices[0].clone()]],
+            "the request after the boundary states the change once"
         );
     }
 

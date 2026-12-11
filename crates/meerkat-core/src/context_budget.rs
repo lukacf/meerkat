@@ -228,12 +228,56 @@ fn context_budget_fact_for_messages_with_pressure(
     active_model_profile: &ModelProfileWitness,
     provider_request_pressure: Option<ProviderRequestPressure>,
 ) -> Result<ContextBudgetFact, ContextBudgetFactError> {
+    context_budget_fact_from_transcript_estimate(
+        messages,
+        crate::agent::compact::estimate_tokens,
+        visible_tools,
+        reserved_output_tokens,
+        active_model_profile,
+        provider_request_pressure,
+    )
+}
+
+/// The fact for a request the agent composed from `session`'s transcript:
+/// the fact [`context_budget_fact_for_messages`] or
+/// [`context_budget_fact_for_provider_request`] makes of `messages`, with
+/// the transcript estimate taking the sums the session's buffer keeps of
+/// its assistant rows instead of serializing them again
+/// ([`crate::agent::compact::estimate_session_rows_tokens`]).
+pub(crate) fn context_budget_fact_for_session_request(
+    session: &Session,
+    messages: &[Message],
+    visible_tools: &[Arc<ToolDef>],
+    reserved_output_tokens: u32,
+    active_model_profile: &ModelProfileWitness,
+    provider_request_pressure: Option<ProviderRequestPressure>,
+) -> Result<ContextBudgetFact, ContextBudgetFactError> {
+    context_budget_fact_from_transcript_estimate(
+        messages,
+        |rows| crate::agent::compact::estimate_session_rows_tokens(session, rows),
+        visible_tools,
+        reserved_output_tokens,
+        active_model_profile,
+        provider_request_pressure,
+    )
+}
+
+/// The fact for `messages`, whose token estimate `transcript_tokens` makes
+/// once the profile is known to declare a context window.
+fn context_budget_fact_from_transcript_estimate(
+    messages: &[Message],
+    transcript_tokens: impl FnOnce(&[Message]) -> Result<u64, crate::agent::compact::CompactionError>,
+    visible_tools: &[Arc<ToolDef>],
+    reserved_output_tokens: u32,
+    active_model_profile: &ModelProfileWitness,
+    provider_request_pressure: Option<ProviderRequestPressure>,
+) -> Result<ContextBudgetFact, ContextBudgetFactError> {
     let context_window_tokens = active_model_profile
         .context_window()
         .ok_or(ContextBudgetFactError::ContextWindowUnavailable)?;
     let max_input_tokens = active_model_profile.max_input_tokens();
 
-    let estimated_input_tokens = crate::agent::compact::estimate_tokens(messages)
+    let estimated_input_tokens = transcript_tokens(messages)
         .map_err(|error| ContextBudgetFactError::InputEstimationFailed {
             detail: error.to_string(),
         })?

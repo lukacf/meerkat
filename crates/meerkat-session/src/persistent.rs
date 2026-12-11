@@ -4724,11 +4724,12 @@ fn listed_session_summary(
         updated_at: entry.updated_at(),
         message_count: entry.message_count(),
         total_tokens: entry.total_tokens(),
-        // `SessionSummary::is_active` means that a turn is in progress, not
-        // merely that the runtime is live and ready. Idle and Attached
-        // remain catalog-visible but must project as inactive so read-side
-        // callers can take the rich idle snapshot path.
-        is_active: matches!(entry.runtime_state(), Some(RuntimeState::Running)),
+        // `SessionSummary::is_active` means that a turn is in progress. The
+        // catalog cannot say so: the runtime state it records is the
+        // committed one, and a run in progress is never committed as
+        // running. The list and the summary set it from the session's live
+        // actor.
+        is_active: false,
         labels: entry.labels().clone(),
     })
 }
@@ -5727,9 +5728,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                      {error}"
                 )))
             })?;
-        Ok(entry
+        let Some(mut summary) = entry
             .filter(|entry| entry.session_id() == id)
-            .and_then(listed_session_summary))
+            .and_then(listed_session_summary)
+        else {
+            return Ok(None);
+        };
+        summary.is_active = self.inner.live_actor_runs_a_turn(id).await;
+        Ok(Some(summary))
     }
 
     fn runtime_id_for_session(id: &SessionId) -> LogicalRuntimeId {
@@ -21542,9 +21548,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     "failed to list runtime-owned session catalog: {error}"
                 )))
             })?;
+        // Which sessions run a turn is the live actors' to say: one pass over
+        // the live registry, no read of the store.
+        let running = self.inner.sessions_running_a_turn().await;
         let mut summaries: Vec<SessionSummary> = catalog
             .into_iter()
             .filter_map(listed_session_summary)
+            .map(|mut summary| {
+                summary.is_active = running.contains(&summary.session_id);
+                summary
+            })
             .collect();
 
         // Filter by labels if specified (all k/v pairs must match).
@@ -40108,6 +40121,87 @@ mod tests {
 
         builder.release_notify.add_permits(1);
         active_turn.await.unwrap().unwrap();
+    }
+
+    /// The list and the summary of a stored session say that it is active
+    /// while its turn runs, and that it is not before the turn and after it.
+    #[tokio::test]
+    async fn a_session_in_a_turn_is_listed_and_summarized_as_active() {
+        async fn flags(
+            service: &PersistentSessionService<BlockingRunBuilder>,
+            id: &SessionId,
+        ) -> (Option<bool>, Option<bool>) {
+            let listed = service
+                .list(SessionQuery::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.is_active);
+            let summarized = service
+                .session_summary(id)
+                .await
+                .unwrap()
+                .map(|summary| summary.is_active);
+            (listed, summarized)
+        }
+
+        let builder = BlockingRunBuilder::new();
+        let service = Arc::new(PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(false), Some(false)),
+            "before its turn"
+        );
+
+        let admission = service.reserve_runtime_turn_admission(&id).await.unwrap();
+        let turn_service = Arc::clone(&service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+        });
+        builder.wait_for_entered_runs(1).await;
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(true), Some(true)),
+            "while its turn runs"
+        );
+
+        builder.release_notify.add_permits(1);
+        held_turn.await.unwrap().unwrap();
+        // The session's task says that its turn has ended as the apply
+        // returns or a moment after it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while flags(&service, &id).await != (Some(false), Some(false)) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("after its turn the session is not listed as active");
     }
 
     /// The stores a read of a running session is asked over.

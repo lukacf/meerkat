@@ -17,6 +17,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
   added later changes the list and not the constant's type.
 
+- **Schedules that create a session, on a gateway (behavior change):**
+  Meerkat's rule for a schedule's create spec applies on a gateway (see
+  Meerkat's changelog for this release: what is refused, and what answers
+  at each door), and a gateway adds two things. A host or an agent that
+  wrote such a spec notices.
+  - A create spec carries none of the labels only Meta writes on a session
+    (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+    `side_chat_creator`), as a label or a `peer_meta` label, in any letter
+    case. An agent's schedule tools refuse a create or an update that
+    carries one, and the resume of a schedule that holds one, as a policy
+    denial with the code `schedule_session_spec_not_allowed`; a write
+    through the gateway's schedule service is refused as an invalid
+    schedule; and a schedule stored earlier with one builds no session when
+    it fires.
+  - The gateway's schedule service states the gateway's own realm, the
+    meerkat-level realm of its installation (`meta`, or `mobkit` for an
+    adopted installation). A create spec that names another `realm_id` is
+    refused when it is written. A schedule stored earlier that names
+    another realm fired until now and built its session in the realm it
+    named; from this release each of its occurrences ends `delivery_failed`
+    with failure class `target_materialization_failed`. A spec that names
+    the gateway's own realm, or none, is taken and built as before. A
+    runtime built over a caller's schedule store
+    (`UnifiedRuntimeBuilder::schedule_store`) fires nothing itself and
+    states no realm: there a create spec that names a `realm_id` is refused
+    when it is written.
+  - A stored schedule is not changed, paused or deleted by this. To repair
+    one, read its occurrences for the member the detail names and write its
+    `target` again without it.
+
 ### Added
 
 - The gateway writes a line for each member its start leaves broken, with
@@ -561,6 +591,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   A host that checks the request's params against a closed set of names
   must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
   deduplicate, and the call is still sent again.
+
+- Schedules that create a session: the labels only Meta writes on a
+  session (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+  `side_chat_creator`) are kept by the gateway's schedule service, and the
+  service states the gateway's own realm; both are stated once, where the
+  schedule tools are attached (`ScheduleService::reserve_session_label`,
+  `ScheduleService::stand_in_realm`), so a create spec no longer decides
+  them. What is refused is under Breaking.
+
 - Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
   `initDeadline(ms)`) no longer fails an init that the gateway settled while
   the host's event loop was busy. The deadline is noticed on the host's
@@ -599,6 +638,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
 
 ## [0.9.22] - 2026-12-10
 

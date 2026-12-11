@@ -129,3 +129,34 @@ test("the door sends an event stream's headers before its first event", async ()
     abort.abort();
   });
 });
+
+test("switching access control off ends the streams listed origins hold open, with no last event, and refuses their reopening", async () => {
+  await withDoor({ listed: () => [LISTED], accessOn: true }, async (door) => {
+    const abort = new AbortController();
+    const stream = `${door.baseUrl}/console/timeline/stream`;
+    const listed = await fetch(stream, { headers: { origin: LISTED, ...signedIn }, signal: abort.signal });
+    const own = await fetch(stream, { headers: signedIn, signal: abort.signal });
+    assert.deepEqual([listed.status, own.status], [200, 200]);
+    const listedReader = listed.body.getReader();
+    const ownReader = own.body.getReader();
+    const ownRead = ownReader.read().then(() => "ended", () => "ended");
+
+    door.switchAccess(false);
+    // The listed origin's stream is over, and it said nothing before it ended.
+    const end = await Promise.race([listedReader.read(), new Promise((resolve) => setTimeout(() => resolve(null), 5_000))]);
+    assert.deepEqual(end, { done: true, value: undefined }, "the listed origin's stream ended with no event");
+    // The request that opens it again is refused like any other.
+    const again = await fetch(stream, { headers: { origin: LISTED, ...signedIn } });
+    assert.equal(again.status, 403);
+    assert.equal(again.headers.get("access-control-allow-origin"), LISTED);
+    assert.equal((await again.json()).error, "remote_reach_refused");
+    // The stream of the gateway's own page stays open.
+    assert.equal(await Promise.race([ownRead, new Promise((resolve) => setTimeout(() => resolve("open"), 300))]), "open");
+
+    // Switched on again, a listed origin's stream opens as before.
+    door.switchAccess(true);
+    const reopened = await fetch(stream, { headers: { origin: LISTED, ...signedIn }, signal: abort.signal });
+    assert.equal(reopened.status, 200);
+    abort.abort();
+  });
+});

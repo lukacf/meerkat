@@ -13,7 +13,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const {
   scenarios, PLAN, GATEWAYS, ADA, OWNER, SITE,
-  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, foreignCredentialFault,
+  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, quietFor, foreignCredentialFault,
 } = require("./real-listed-gateways.cjs");
 
 test("the scenario is one real-backend console scenario, run from its own file: the default list does not hold it", () => {
@@ -123,6 +123,29 @@ test("a turn is held by what holds its note and its answer, and anything of it b
   assert.equal(holdsAnyOf(null, turn), false);
   assert.equal(holdsAnyOf(undefined, turn), false);
   assert.equal(holdsTurn(undefined, turn), false);
+});
+
+test("a front is quiet for a page once that page has asked it nothing for the time given", async () => {
+  let now = 1_000;
+  const home = "http://home.gw.localhost:1";
+  const front = { records: [{ origin: home, at_ms: 100 }, { origin: "http://other.gw.localhost:2", at_ms: 900 }], clock: () => now };
+  const pauses = [];
+  const pause = async (ms) => { pauses.push(ms); now += ms; };
+  // Asked from the page 900 ms ago: quiet for half a second already, with no wait.
+  assert.equal(await quietFor(front, home, 500, pause), 900);
+  assert.deepEqual(pauses, []);
+  // Not yet quiet for three seconds: the wait goes on, in short steps, until
+  // it is. What another origin asked does not count.
+  assert.ok(await quietFor(front, home, 3_000, pause) >= 3_000);
+  assert.ok(now - 100 >= 3_000);
+  assert.ok(pauses.length > 1 && pauses.every((ms) => ms > 0 && ms <= 250));
+  // A new request of the page starts the wait again.
+  front.records.push({ origin: home, at_ms: now });
+  const asked = now;
+  await quietFor(front, home, 1_000, pause);
+  assert.ok(now - asked >= 1_000);
+  // A front that page never asked is quiet for it.
+  assert.equal(await quietFor({ records: [], clock: () => 5_000 }, home, 3_000, pause), 5_000);
 });
 
 /** A gateway stand-in: records each request and answers as `answer(request)` says. */

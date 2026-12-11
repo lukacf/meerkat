@@ -187,7 +187,8 @@ function rosterFault(keys, names) {
  *   not know of the pages its gateway lists.
  *
  * `records` holds one entry per request that is not the sign-in or an asset:
- * what was asked, from which origin, the names of the cookies it carried,
+ * what was asked and when (milliseconds since the front started), from which
+ * origin, the names of the cookies it carried,
  * whether the browser sent an `Authorization` header, whose session it was,
  * whether it was passed on, and how it was answered. No cookie value and no
  * token is recorded.
@@ -196,6 +197,7 @@ async function startFront({ name, assetsDir, upstream, mint, admitted }) {
   const cookieName = cookieNameOf(name);
   const sessions = new Map();
   const records = [];
+  const started = Date.now();
   let unsignedAnsweredHere = false;
   const assets = new Map(assetsDir ? [
     ["/console", ["index.html", "text/html; charset=utf-8"]],
@@ -226,7 +228,7 @@ async function startFront({ name, assetsDir, upstream, mint, admitted }) {
       return;
     }
     const record = {
-      seq: records.length, front: name, method: req.method, path: url.pathname,
+      seq: records.length, at_ms: Date.now() - started, front: name, method: req.method, path: url.pathname,
       origin: typeof req.headers.origin === "string" ? req.headers.origin : null,
       cookies: [...cookies.keys()].sort(), browser_authorization: typeof req.headers.authorization === "string",
       session: person, forwarded: false, refused_by_front: null, status: null, allow_origin: null,
@@ -284,11 +286,28 @@ async function startFront({ name, assetsDir, upstream, mint, admitted }) {
     answersUnsignedItself(on) { unsignedAnsweredHere = on; },
     mark: () => records.length,
     since: (mark) => records.slice(mark),
+    /** Milliseconds since the front started: the clock its records are kept by. */
+    clock: () => Date.now() - started,
     async close() {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     },
   };
+}
+
+/**
+ * Wait until `front` has been asked nothing from `origin` for `ms`: a page
+ * of that origin has finished starting there, and asks again only on its
+ * timers. `pause(ms)` waits that long. Answers how long the front had been
+ * quiet when the wait ended.
+ */
+async function quietFor(front, origin, ms, pause) {
+  for (;;) {
+    const last = front.records.filter((record) => record.origin === origin).at(-1);
+    const idle = front.clock() - (last ? last.at_ms : 0);
+    if (idle >= ms) return idle;
+    await pause(Math.min(ms - idle + 10, 250));
+  }
 }
 
 /**
@@ -861,13 +880,19 @@ async function runListedGateways() {
       await stripEntry("east").click();
       await eventually(async () => JSON.stringify(await rosterOf()) === JSON.stringify(evidence.rosters.east_in_page), "the page shows EAST's agents again", 30_000);
       await eventually(() => fronts.east.since(shownMark).some((record) => streamOf(record) && record.status === 200), "the page has a stream open at EAST", 30_000);
+      // EAST is switched off at a moment when the page has asked it nothing
+      // for a while: its start there is over, and its own reads of EAST are
+      // a quarter of a minute apart, the first that far from the moment EAST
+      // was shown. What the page does in the next seconds, it does because
+      // EAST ended its stream.
+      await quietFor(fronts.east, fronts.home.origin, 3_000, delay);
 
       const offMark = fronts.east.mark();
       const revisionOff = await switchAccess(false);
       // EAST ends the stream and refuses its reopening; the page says so,
       // and shows nothing of EAST.
       const state = page.getByTestId("console-reach-refused");
-      await state.waitFor({ timeout: 12_000 });
+      await state.waitFor({ timeout: 5_000 });
       const reopened = fronts.east.since(offMark).filter(streamOf);
       assert(reopened.length > 0, "the page opened its stream at EAST again after EAST ended it");
       assert(reopened.every((record) => record.status === 403 && record.allow_origin === fronts.home.origin),
@@ -939,7 +964,7 @@ async function runListedGateways() {
 module.exports = {
   scenarios: [{ id: "real-listed-gateways", family: "console", backend: "real", run: runListedGateways }],
   PLAN, GATEWAYS, ADA, OWNER, SITE,
-  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, foreignCredentialFault,
+  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, quietFor, foreignCredentialFault,
 };
 if (require.main === module) {
   require("../scenario-registry.cjs").runScenarios(module.exports.scenarios).catch((error) => {

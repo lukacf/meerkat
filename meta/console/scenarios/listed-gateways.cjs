@@ -24,7 +24,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { buildSync } = require("esbuild");
 const { eventually } = require("../acceptance-runtime.cjs");
-const { startFront, foreignCredentialFault, SITE, ADA } = require("./real-listed-gateways.cjs");
+const { startFront, quietFor, foreignCredentialFault, SITE, ADA } = require("./real-listed-gateways.cjs");
 
 const consoleDir = path.join(__dirname, "..");
 
@@ -54,6 +54,10 @@ const tokenFor = (person) => `${TOKEN_PREFIX}${person}`;
  *   included.
  * - A request without a sign-in (the token a front mints) is answered 401.
  * - Everything else is the fake's own answer, the event stream included.
+ * - `switchAccess(false)` switches access control off: every stream a listed
+ *   origin holds open ends there, with no last event, and the request that
+ *   opens it again is refused like any other; a stream of the gateway's own
+ *   page stays open. `switchAccess(true)` switches it on again.
  *
  * `listed()` are the origins the gateway lists. `seen` records each request:
  * its method, path, origin and status.
@@ -61,6 +65,9 @@ const tokenFor = (person) => `${TOKEN_PREFIX}${person}`;
 async function serveListedGateway(gateway, { listed, accessOn }) {
   const seen = [];
   const open = new Set();
+  /** The readers of the streams listed origins hold open. */
+  const openForListed = new Set();
+  let accessIsOn = accessOn;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -86,7 +93,7 @@ async function serveListedGateway(gateway, { listed, accessOn }) {
       } else answer(405, { ...readable, allow: "GET,HEAD" });
       return;
     }
-    if (isListed && !accessOn) {
+    if (isListed && !accessIsOn) {
       answer(403, { "content-type": "application/json", ...readable },
         JSON.stringify({ error: "remote_reach_refused", reason: "access_control_off", message: "This gateway's access control is off." }));
       return;
@@ -111,7 +118,8 @@ async function serveListedGateway(gateway, { listed, accessOn }) {
       res.flushHeaders();
       const reader = served.body.getReader();
       open.add(reader);
-      res.on("close", () => { open.delete(reader); reader.cancel().catch(() => {}); });
+      if (isListed) openForListed.add(reader);
+      res.on("close", () => { open.delete(reader); openForListed.delete(reader); reader.cancel().catch(() => {}); });
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -127,6 +135,16 @@ async function serveListedGateway(gateway, { listed, accessOn }) {
   return {
     baseUrl: `http://127.0.0.1:${server.address().port}`,
     seen,
+    /** Switch access control on or off; switching it off ends the streams listed origins hold open. */
+    switchAccess(on) {
+      accessIsOn = on;
+      if (on) return;
+      for (const reader of [...openForListed]) {
+        openForListed.delete(reader);
+        // The read in flight answers "done": the answer ends as a stream that is over ends.
+        reader.cancel().catch(() => {});
+      }
+    },
     async close() {
       for (const reader of open) await reader.cancel().catch(() => {});
       server.closeAllConnections?.();
@@ -316,7 +334,39 @@ async function runListedGatewaysOnePage() {
     await page.getByTestId("console-gateway-home").click();
     await page.getByTestId("chat-composer:planner").first().waitFor();
 
-    // 9. No front was sent another front's cookie, and none a token from the browser.
+    // 9. EAST's access control is switched off while the page shows EAST.
+    // EAST ends the page's stream and refuses its reopening, and the page
+    // says so because of that: it is switched off at a moment when the page
+    // has asked EAST nothing for a while (its start there is over, and its
+    // own reads of EAST are a quarter of a minute apart, the first that far
+    // from the moment EAST was shown), and the page says so within seconds.
+    const streamOf = (record) => record.path === "/console/timeline/stream";
+    const fromThePage = (mark) => fronts.east.since(mark).filter((record) => record.origin === fronts.home.origin && record.method !== "OPTIONS");
+    const shownMark = fronts.east.mark();
+    await page.getByTestId("console-gateway-east").click();
+    await page.getByTestId("sidebar-agent:east-only").waitFor({ timeout: 30_000 });
+    await eventually(() => fromThePage(shownMark).some((record) => streamOf(record) && record.status === 200), "the page has a stream open at EAST");
+    await quietFor(fronts.east, fronts.home.origin, 3_000, (ms) => page.waitForTimeout(ms));
+    const offMark = fronts.east.mark();
+    servers.east.switchAccess(false);
+    const switchedOff = page.getByTestId("console-reach-refused");
+    await switchedOff.waitFor({ timeout: 5_000 });
+    assert.equal(await switchedOff.getAttribute("data-reason"), "access_control_off");
+    assert.ok((await switchedOff.innerText()).includes("East operations does not answer this console"));
+    assert.equal(await page.getByTestId("meerkat-console").count(), 0, "nothing of a console is shown");
+    const reopened = fromThePage(offMark).filter(streamOf);
+    assert.ok(reopened.length > 0 && reopened.every((record) => record.status === 403 && record.allow_origin === fronts.home.origin),
+      `the page opened its stream at EAST again, and EAST refused that readably: ${JSON.stringify(fromThePage(offMark))}`);
+    await shot("8-east-switched-off");
+    // Switched on again, EAST is shown once the person asks.
+    servers.east.switchAccess(true);
+    await switchedOff.getByRole("button", { name: "Try again" }).click();
+    await page.getByTestId("sidebar-agent:east-only").waitFor({ timeout: 30_000 });
+    assert.deepEqual(await roster(), eastOwnRoster, "the page shows EAST's agents again");
+    await page.getByTestId("console-gateway-home").click();
+    await page.getByTestId("chat-composer:planner").first().waitFor();
+
+    // 10. No front was sent another front's cookie, and none a token from the browser.
     const all = Object.values(fronts);
     for (const front of all) {
       assert.equal(foreignCredentialFault(front, all.filter((item) => item !== front)), null, `${front.name}'s front`);

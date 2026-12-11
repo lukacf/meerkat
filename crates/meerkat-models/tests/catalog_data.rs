@@ -2841,6 +2841,7 @@ mod schema {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
@@ -3185,4 +3186,151 @@ fn gpt_6_2_astra_and_sol_never_offer_effort_none() {
     }
     assert_eq!(default_model(Provider::OpenAI), Some("gpt-6-astra"));
     assert_eq!(global_default_model(), "gpt-6-astra");
+}
+
+/// GPT-6.3 Astra. OpenAI's model page gives it the limits of GPT-6.2 Astra
+/// (1,050,000 context window, 922,000 max input tokens, 128,000 max output
+/// tokens), text output, the Responses endpoint and no Realtime endpoint, and
+/// the fixed reasoning efforts `low`, `medium`, `high`, `xhigh` and `max`.
+/// The row is therefore the GPT-6.2 Astra row under its own id and display
+/// name, in the recommended tier. The page also lists audio input, which the
+/// catalog has no member for and the row does not offer.
+/// Sources:
+///   - https://developers.openai.com/api/docs/models/gpt-6.3-astra
+///   - https://developers.openai.com/api/docs/guides/latest-model
+///   - https://developers.openai.com/api/docs/guides/reasoning
+#[test]
+fn gpt_6_3_astra_row_is_the_gpt_6_2_astra_row_under_its_own_id_and_tier() {
+    use meerkat_core::model_profile::capabilities::ModelCapabilities;
+
+    let caps =
+        capabilities_for(Provider::OpenAI, "gpt-6.3-astra").expect("GPT-6.3 Astra capabilities");
+    let previous =
+        capabilities_for(Provider::OpenAI, "gpt-6.2-astra").expect("GPT-6.2 Astra capabilities");
+    let expected = ModelCapabilities {
+        id: "gpt-6.3-astra",
+        display_name: "GPT-6.3 Astra",
+        tier: ModelTier::Recommended,
+        ..*previous
+    };
+    // Every member of the row, compared whole.
+    assert_eq!(format!("{caps:#?}"), format!("{expected:#?}"));
+
+    // The members a request is shaped by, stated outright.
+    assert_eq!(caps.model_family, "gpt-6");
+    assert_eq!(caps.context_window, Some(1_050_000));
+    assert_eq!(caps.max_input_tokens, Some(922_000));
+    assert_eq!(caps.max_output_tokens, Some(128_000));
+    assert_eq!(
+        caps.effort_levels,
+        &[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+            EffortLevel::Max,
+        ]
+    );
+    assert!(caps.supports_reasoning && caps.supports_forced_tool_choice);
+    assert!(caps.vision && caps.image_tool_results);
+    assert!(!caps.inline_video && !caps.realtime && !caps.image_generation);
+    assert!(caps.supports_web_search && caps.supports_structured_output);
+    assert!(!caps.supports_temperature && !caps.supports_top_p && !caps.supports_top_k);
+    assert_eq!(caps.call_timeout_secs, Some(600));
+}
+
+/// What the catalog, the model profile and the registry project from the
+/// GPT-6.3 Astra row: a recommended OpenAI entry with the separate input
+/// ceiling, a parameter schema with the five efforts and none of the
+/// GPT-5.6-only reasoning controls or sampling parameters, and the row's
+/// limits on the registry witness.
+#[test]
+fn gpt_6_3_astra_is_cataloged_as_recommended_with_the_astra_projection() {
+    let entry =
+        entry_for(Provider::OpenAI, "gpt-6.3-astra").expect("gpt-6.3-astra must be in the catalog");
+    assert_eq!(entry.provider, "openai");
+    assert_eq!(entry.display_name, "GPT-6.3 Astra");
+    assert_eq!(entry.tier, ModelTier::Recommended);
+    assert_eq!(entry.context_window, Some(1_050_000));
+    assert_eq!(entry.max_input_tokens, Some(922_000));
+    assert_eq!(entry.max_output_tokens, Some(128_000));
+    assert!(allowed_models(Provider::OpenAI).any(|id| id == "gpt-6.3-astra"));
+    assert_eq!(infer_provider("gpt-6.3-astra"), Some(Provider::OpenAI));
+
+    let profile = profile_for(Provider::OpenAI, "gpt-6.3-astra").expect("GPT-6.3 Astra profile");
+    assert_eq!(profile.params_schema["additionalProperties"], false);
+    assert_eq!(
+        profile.params_schema["properties"]["reasoning_effort"]["enum"],
+        serde_json::json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    for unsupported in [
+        "temperature",
+        "top_p",
+        "logprobs",
+        "reasoning_mode",
+        "reasoning_context",
+    ] {
+        assert!(
+            profile.params_schema["properties"]
+                .get(unsupported)
+                .is_none(),
+            "{unsupported}"
+        );
+    }
+    assert_eq!(
+        profile.params_schema,
+        profile_for(Provider::OpenAI, "gpt-6.2-astra")
+            .expect("GPT-6.2 Astra profile")
+            .params_schema,
+        "the parameter schema is the GPT-6.2 Astra schema"
+    );
+
+    let registry = meerkat_core::Config::default()
+        .model_registry(canonical())
+        .expect("registry");
+    let witness = registry
+        .profile_witness_for_provider(Provider::OpenAI, "gpt-6.3-astra")
+        .expect("GPT-6.3 Astra witness");
+    assert_eq!(witness.context_window(), Some(1_050_000));
+    assert_eq!(witness.max_input_tokens(), Some(922_000));
+    assert_eq!(witness.max_output_tokens(), Some(128_000));
+    for other in [Provider::SelfHosted, Provider::Other] {
+        assert!(
+            registry
+                .profile_witness_for_provider(other, "gpt-6.3-astra")
+                .is_none()
+        );
+    }
+}
+
+/// A configuration that defined `gpt-6.3-astra` itself, to run the model
+/// before the catalog had the row, no longer builds a registry: model ids
+/// are unique across the catalog, `[models.<id>]` entries and self-hosted
+/// models, and the refusal names the id.
+#[test]
+fn a_configuration_that_defines_gpt_6_3_astra_itself_is_refused() {
+    let mut config = meerkat_core::Config::default();
+    config.models.custom.insert(
+        "gpt-6.3-astra".to_string(),
+        meerkat_core::config::CustomModelConfig {
+            provider: Provider::OpenAI,
+            display_name: None,
+            context_window: Some(1_050_000),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            vision: None,
+            web_search: None,
+            call_timeout_secs: None,
+        },
+    );
+    let refusal = match config.model_registry(canonical()) {
+        Ok(_) => panic!("a second definition of a catalog id must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refusal.contains(
+            "model id 'gpt-6.3-astra' must be unique across built-in, custom, and self-hosted entries"
+        ),
+        "{refusal}"
+    );
 }

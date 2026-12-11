@@ -7318,6 +7318,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `destroyed_mob_holds_no_member_lifecycle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `wake_retrying_members_are_dormant_or_waking`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `custody_unrestored_members_are_seated`
   - anchors: (unclaimed)
   - scenarios: `member-custody-degraded`

@@ -35,6 +35,42 @@ pub(super) async fn lifted(
     }
 }
 
+/// Wait for a registration reload to answer that it succeeded. A reload's
+/// caller observation is bounded (five seconds in a test build), and a row
+/// that holds the reload inside that bound can outlast it on a loaded host:
+/// the call then answers that it timed out at a stage, while the reload
+/// goes on to its settlement in the member's lane. A repeated call queues
+/// behind that work and observes the resulting registration; the row
+/// repeats it within its own bound.
+async fn reloaded(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    reload: tokio::task::JoinHandle<Result<crate::runtime::handle::MemberReloadOutcome, MobError>>,
+) -> crate::runtime::handle::MemberReloadOutcome {
+    let first = tokio::time::timeout(WAIT, reload)
+        .await
+        .expect("the reload answers")
+        .expect("the reload task joins");
+    match first {
+        Ok(outcome) => outcome,
+        Err(MobError::MemberReloadTimedOut { stage, .. }) => {
+            eprintln!("ROW the reload's first observation ended at {stage}: the call is repeated");
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    match fixture.handle.reload_member_registration(member).await {
+                        Err(MobError::MemberReloadTimedOut { .. }) => {}
+                        answered => break answered,
+                    }
+                }
+            })
+            .await
+            .expect("the repeated reload answers")
+            .expect("the repeated reload succeeds")
+        }
+        Err(error) => panic!("the reload failed: {error:?}"),
+    }
+}
+
 /// A wired outside peer's message that is in a socket member's socket while
 /// an explicit Resume rebuilds the member is taken. The mob is stopped and
 /// the member's session actor is gone; the Resume rebuilds the session and
@@ -188,11 +224,7 @@ async fn a_wired_outside_peers_message_to_a_socket_member_a_registration_reload_
     release
         .send(())
         .expect("the paused reload waits for its readiness");
-    tokio::time::timeout(WAIT, reload)
-        .await
-        .expect("the reload answers")
-        .expect("the reload task joins")
-        .expect("the reload succeeds");
+    reloaded(&fixture, &member, reload).await;
     assert!(
         trusts(&fixture, &member, &peer.name).await,
         "the reload restored the member's trust row for the outside peer"

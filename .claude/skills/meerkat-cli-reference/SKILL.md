@@ -458,7 +458,8 @@ There is no root `rkat live` CLI group. Ordinary session live channels are contr
 `live/playback_complete`, `live/refresh`, `live/media_health`, and
 `live/webrtc/answer`. Start `rkat-rpc` with `--live-ws <ADDR>` for the
 WebSocket transport; WebRTC signaling needs an `rkat-rpc` built with the
-`live-webrtc` feature (not in the default build) and started with
+`live-webrtc` feature (not in the default build; the Linux and macOS release
+binaries have it, the Windows one does not) and started with
 `--live-webrtc`. Mob members, local or placed, have a separate identity-addressed
 surface under `rkat mob live` (WebSocket only), listed below.
 

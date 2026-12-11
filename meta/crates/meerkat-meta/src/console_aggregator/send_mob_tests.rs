@@ -3919,6 +3919,8 @@ struct AfterALag {
     event_frames_before_the_gap: usize,
     /// How often the log was handed the frame it never writes.
     handed_the_never_written: usize,
+    /// How many frames of events the log was handed in all.
+    event_frames: usize,
 }
 
 /// One lag of a registration. The registration reads an event store of its
@@ -3993,12 +3995,13 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
         .await;
     let read =
         |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::SeqCst);
-    let (gap_markers, event_frames_before_the_gap, handed_the_never_written) =
-        counted.at_a_lag.as_ref().map_or((0, 0, 0), |at| {
+    let (gap_markers, event_frames_before_the_gap, handed_the_never_written, event_frames) =
+        counted.at_a_lag.as_ref().map_or((0, 0, 0, 0), |at| {
             (
                 read(&at.gap_writes),
                 read(&at.event_frames_before_the_first_gap),
                 read(&at.handed_the_never_written),
+                read(&at.event_frames),
             )
         });
     runtime.shutdown().await;
@@ -4010,6 +4013,7 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
         gap_markers,
         event_frames_before_the_gap,
         handed_the_never_written,
+        event_frames,
     }
 }
 
@@ -4167,7 +4171,11 @@ async fn a_hosted_mobs_recovery_loses_no_event_made_while_it_replays() {
 /// held are part of the loss it said and are not written late. The log
 /// refuses the frame of one of them and counts that it was never handed it:
 /// by the time the one later event is written, a receiver that had been
-/// kept would have handed the log every event its channel held.
+/// kept would have handed the log every event its channel held. The log
+/// also counts every event frame it is handed: the one made before the lag,
+/// the 4096 the store kept and the later one, no other. A kept receiver
+/// that lagged again at the later event, before it reached the refused one,
+/// would still add to that count.
 ///
 /// RED on the base, which keeps the receiver that lagged: the log is handed
 /// that event, as it is handed the 4096 others, each after the gap marker
@@ -4194,11 +4202,13 @@ async fn a_recovery_goes_on_from_the_newest_event(of: EventOf, tag: &str) {
         (
             found.gap_markers,
             found.event_frames_before_the_gap,
-            found.handed_the_never_written
+            found.handed_the_never_written,
+            found.event_frames
         ),
-        (1, 1, 0),
-        "{of:?}: the loss is said in one gap marker, before what the store still holds, and \
-         an event that only the channel still held is not handed to the log after it"
+        (1, 1, 0, 1 + 4096 + 1),
+        "{of:?}: the loss is said in one gap marker, before what the store still holds; an \
+         event that only the channel still held is not handed to the log after it; the log \
+         is handed the event made before the lag, the 4096 the store kept and the later one"
     );
 }
 

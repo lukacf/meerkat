@@ -40819,6 +40819,113 @@ auth_profile = "inline"
         );
     }
 
+    /// A mobpack's `definition.json` may give a profile's placed members the
+    /// work order tools (`tools.placed_work_orders`). The definition a
+    /// verified pack hands to the mob that is built from it states the key
+    /// for the profile that set it and for no other, and the mob that
+    /// `rkat mob run` creates from the pack in the realm's mob state holds
+    /// each profile so.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mobpack_keeps_a_profiles_placed_work_orders_key() {
+        fn stated<D: serde::Serialize>(definition: &D, profile: &str) -> Option<bool> {
+            let definition = serde_json::to_value(definition).expect("the definition serializes");
+            definition["profiles"][profile]["tools"]
+                .get("placed_work_orders")
+                .and_then(serde_json::Value::as_bool)
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut scope = test_scope_with_context(temp.path().to_path_buf());
+        scope.user_config_root = Some(temp.path().to_path_buf());
+        let mob_id = unique_test_mob_id("placed-work-orders");
+        let profile = |tools: serde_json::Value| {
+            serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "skills": [],
+                "tools": tools,
+                "peer_description": "Member",
+                "external_addressable": true
+            })
+        };
+        let mob_dir = write_mobpack_fixture_dir(
+            temp.path(),
+            "placed-work-orders-mob",
+            &serde_json::json!({
+                "id": mob_id,
+                "orchestrator": {"profile": "lead"},
+                "profiles": {
+                    "lead": profile(serde_json::json!({"comms": true})),
+                    "keeper": profile(
+                        serde_json::json!({"comms": true, "placed_work_orders": true})
+                    )
+                },
+                "skills": {}
+            }),
+            false,
+        );
+        let pack_out = temp.path().join("placed-work-orders.mobpack");
+        execute_mob_pack(&mob_dir, &pack_out, None)
+            .await
+            .expect("pack should succeed");
+
+        // `rkat mob deploy` and `rkat mob run` build their mob from the
+        // definition the verified pack parsed.
+        let VerifiedMobpack {
+            archive,
+            digest,
+            trust_warnings,
+            ..
+        } = load_verified_mobpack(
+            &scope,
+            &pack_out,
+            Some(TrustPolicyArg::Permissive),
+            "mob run failed",
+        )
+        .await
+        .expect("the pack verifies");
+        assert_eq!(
+            stated(&archive.definition, "keeper"),
+            Some(true),
+            "the pack's definition states the key where the pack set it"
+        );
+        assert_eq!(
+            stated(&archive.definition, "lead"),
+            None,
+            "and no key where it did not"
+        );
+
+        // `rkat mob run` creates the pack's mob in the realm's mob state with
+        // that definition; the mob it serves holds the key.
+        let state = load_cli_mob_state(&scope).await.expect("the mob state");
+        let created = state
+            .mob_create_from_mobpack(
+                archive.definition.clone(),
+                archive.skills.clone(),
+                meerkat_mob::MobDefinitionSourceIdentity::mobpack(
+                    digest.to_string(),
+                    trust_warnings,
+                ),
+            )
+            .await
+            .expect("the pack's mob is created");
+        assert_eq!(created.as_str(), mob_id.as_str());
+        let handle = state
+            .handle_for(&created)
+            .await
+            .expect("the created mob is served");
+        assert_eq!(
+            stated(&handle.definition(), "keeper"),
+            Some(true),
+            "the mob holds the key the pack stated"
+        );
+        assert_eq!(
+            stated(&handle.definition(), "lead"),
+            None,
+            "a profile that does not state the key holds none"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn test_e2e_signed_deploy_strict() {

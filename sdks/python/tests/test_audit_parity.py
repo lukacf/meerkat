@@ -669,7 +669,78 @@ async def test_high_level_spawn_forwards_model_override():
         override_profile=None,
         model_override="gpt-5.4",
         auth_binding=None,
+        kickoff_notices=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_high_level_spawn_forwards_kickoff_notices():
+    client = MagicMock()
+    client.spawn_mob_member = AsyncMock(
+        return_value={
+            "mob_id": "mob1",
+            "agent_identity": "m1",
+            "member_ref": _make_member_ref("mob1", "m1"),
+        }
+    )
+
+    mob = Mob(client, "mob1")
+    await mob.spawn(profile="worker", agent_identity="m1", kickoff_notices="off")
+
+    assert client.spawn_mob_member.await_args.kwargs["kickoff_notices"] == "off"
+
+
+@pytest.mark.asyncio
+async def test_spawn_sends_kickoff_notices_only_when_it_is_stated():
+    """A spawn states ``kickoff_notices`` on ``mob/spawn`` and on a spec of
+    ``mob/spawn_many``; a spawn that states nothing sends the request a
+    server always took, with no such member."""
+    client = MeerkatClient()
+    sent: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_request(method: str, params: dict[str, object]):
+        sent.append((method, params))
+        if method == "mob/spawn":
+            identity = params["agent_identity"]
+            return {
+                "mob_id": "mob1",
+                "agent_identity": identity,
+                "member_ref": _make_member_ref("mob1", str(identity)),
+            }
+        return {
+            "results": [
+                {
+                    "status": "spawned",
+                    "result": {
+                        "agent_identity": spec["agent_identity"],
+                        "member_ref": _make_member_ref("mob1", spec["agent_identity"]),
+                    },
+                }
+                for spec in params["specs"]  # type: ignore[union-attr]
+            ]
+        }
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    await client.spawn_mob_member(
+        "mob1", profile="worker", agent_identity="quiet", kickoff_notices="off"
+    )
+    await client.spawn_mob_member("mob1", profile="worker", agent_identity="plain")
+    await client.spawn_mob_members(
+        "mob1",
+        [
+            {"profile": "worker", "agent_identity": "quiet-2", "kickoff_notices": "off"},
+            {"profile": "worker", "agent_identity": "plain-2"},
+        ],
+    )
+
+    assert [method for method, _ in sent] == ["mob/spawn", "mob/spawn", "mob/spawn_many"]
+    assert sent[0][1]["kickoff_notices"] == "off"
+    assert "kickoff_notices" not in sent[1][1]
+    assert sent[2][1]["specs"] == [
+        {"profile": "worker", "agent_identity": "quiet-2", "kickoff_notices": "off"},
+        {"profile": "worker", "agent_identity": "plain-2"},
+    ]
 
 
 @pytest.mark.asyncio

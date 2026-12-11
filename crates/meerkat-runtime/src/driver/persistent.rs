@@ -763,6 +763,17 @@ impl PersistentRuntimeDriver {
         }
     }
 
+    /// Whether the session was marked as needing a durability reload while
+    /// a write of this driver is in flight. A write starts only on a ready
+    /// session, and while it runs it holds the session's gate and this
+    /// driver, so the one mark that can appear is its own commit outcome
+    /// deadline passing: the caller was answered then.
+    fn marked_while_writing(&self) -> bool {
+        self.durability_health
+            .as_ref()
+            .is_some_and(|health| health.require_ready().is_err())
+    }
+
     /// Clone the shared fail-closed handle for a cancellation guard that must
     /// outlive a borrow of this driver across an async durable commit.
     pub(crate) fn durability_health_handle(
@@ -2809,11 +2820,47 @@ impl PersistentRuntimeDriver {
             let _ = reached.send(());
             let _ = release.await;
         }
-        if let Err(error) = self
+        // How many more times an admission's rows are written when the
+        // store answers that their write did not begin.
+        const ADMISSION_WRITE_FURTHER_ATTEMPTS: usize = 2;
+        let mut written = self
             .store
             .persist_input_states_atomically(&self.runtime_id, &records)
-            .await
+            .await;
+        // A write the store refused before it began wrote nothing, and
+        // `records` is still the exact delta of this admission, so it is
+        // written again in place: no rollback and no second authentication.
+        // Each attempt is bounded by the store's own busy wait, and none is
+        // started once this admission's commit outcome deadline has passed:
+        // its caller was answered then, and a further attempt could only
+        // admit the input late or fail later. Any other failure may have
+        // reached the store and is never written again.
+        let mut further_attempts = 0;
+        while further_attempts < ADMISSION_WRITE_FURTHER_ATTEMPTS
+            && matches!(
+                written,
+                Err(crate::store::RuntimeStoreError::WriteNotBegun { .. })
+            )
+            && !self.marked_while_writing()
         {
+            further_attempts += 1;
+            tracing::warn!(
+                runtime_id = %self.runtime_id,
+                further_attempt = further_attempts,
+                "the store did not begin an admission's write; writing the same rows again"
+            );
+            written = self
+                .store
+                .persist_input_states_atomically(&self.runtime_id, &records)
+                .await;
+        }
+        if let Err(error) = written {
+            // A write that still did not begin is a failed write, and is
+            // said with the backend's own answer as a failed write is.
+            let error = match error {
+                crate::store::RuntimeStoreError::WriteNotBegun { refusal } => *refusal,
+                other => other,
+            };
             // #1813 (ADR R6): the duplicate check above found no durable
             // holder of this key, and this driver admits serially, so a
             // conflict on the idempotency index after the transition is
@@ -6117,6 +6164,79 @@ mod tests {
             ],
             "the host saw exactly the undecided live check, then the durable retained \
              replay; never a first authentication"
+        );
+    }
+
+    /// An admission whose write did not begin is written again in place
+    /// without another authentication: the installed host is handed for it
+    /// exactly the lookups it is handed for an admission whose first write
+    /// went through.
+    #[tokio::test]
+    async fn an_admission_written_again_is_not_authenticated_again() {
+        use crate::input_authority::NativeReplayLookup;
+        let owner = crate::meerkat_machine::MeerkatMachine::ephemeral();
+        let host = Arc::new(crate::input_authority::tests::TestIngress::isolated(
+            owner.generated_auth_lease_handle(),
+        ));
+        let slot = Arc::new(std::sync::OnceLock::new());
+        assert!(
+            slot.set(
+                crate::meerkat_machine::credential_custody::NativeWorkAuthorizationAttachment::new(
+                    host.clone(),
+                    &owner,
+                )
+            )
+            .is_ok()
+        );
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let mut driver = PersistentRuntimeDriver::new(
+            LogicalRuntimeId::new("native-test"),
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        );
+        driver.inner.set_work_authorization_host(slot);
+        driver.inner.set_executor_work_authorization_support(true);
+
+        let control = host.input("caller-a");
+        let control_id = control.id().clone();
+        let admitted = driver.accept_input(control).await.expect("the control");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the control is admitted: {admitted:?}"
+        );
+        let told_for_the_control = host.observed_replay(&control_id);
+        assert!(
+            told_for_the_control.contains(&Some(NativeReplayLookup::FirstAuthentication)),
+            "the host authenticated the control as a first authentication: \
+             {told_for_the_control:?}"
+        );
+
+        store.refuse_next_atomic_input_persists([crate::store::RuntimeStoreError::WriteNotBegun {
+            refusal: Box::new(crate::store::RuntimeStoreError::WriteFailed(
+                "the database stayed busy".into(),
+            )),
+        }]);
+        let asked_before = store.atomic_input_persist_attempts();
+        let written_again = host.input("caller-b");
+        let written_again_id = written_again.id().clone();
+        let admitted = driver
+            .accept_input(written_again)
+            .await
+            .expect("the admission whose write began at the second attempt");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the admission is admitted: {admitted:?}"
+        );
+        assert_eq!(
+            store.atomic_input_persist_attempts() - asked_before,
+            2,
+            "the store was asked twice for the one admission"
+        );
+        assert_eq!(
+            host.observed_replay(&written_again_id),
+            told_for_the_control,
+            "the host is handed for it what it is handed for an admission whose first write \
+             went through"
         );
     }
 

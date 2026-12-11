@@ -127,8 +127,11 @@ names of those manifests, each with the version, in
 `meta/.release-hook-moved-pins`, a file Git ignores, beside the hook's
 sentinel. Put right what the check lists and run the hook again for the same
 version: that run stages the kept manifests with its own files and removes the
-file. A name kept for another version is passed over, so the file of a release
-that was given up changes nothing in a later one and can be deleted.
+file. The same holds when the bump itself ends with an error after it has
+moved some of them: the check names each manifest as it writes it, and the
+hook keeps those names before it ends with the bump's status. A name kept for
+another version is passed over, so the file of a release that was given up
+changes nothing in a later one and can be deleted.
 
 ## Release Checks
 
@@ -378,7 +381,26 @@ tag's archives with `main`'s check. `make release-doctor` checks these lines
 line is the bare command, its step starts with `set -euo pipefail`, and
 neither the step nor its job sets `continue-on-error`); for a publisher,
 that the step right before each upload of archives is that read and nothing
-else, under no condition. The stamp's self-test runs each job's commands in
+else, under no condition. A comment in a step's script ends at its line's
+end, as bash reads it: the line after a comment that ends in a backslash is
+a command. The check joins the two and keeps the joined line as a command,
+so what stands on the second line is read. It does not decide whether bash
+takes the first line for a comment: such a line is refused where a step is
+held to its commands, before a step's strict mode line and right before a
+read, and a comment there is reworded so that it does not end in a
+backslash. A line that starts with `#` right
+after a continued line is the rest of that line, and the rules read it like
+any other. Six rules step over no line at all, so a comment does not name
+what they look for either: the three that read a name (a variable that
+changes what a read runs, in the jobs that pack or publish, above the
+workflow's jobs and in the Windows action; the files the runner takes later
+steps' environment and search path from, and `PATH`, in a publisher; the
+action's variable for the check), the two that count what writes an
+archive (after the read in a packing step, and a build job's steps that
+pack), and the one that names a `gh release` subcommand, in every step of
+the workflow. A comment counts against a script there and not for it: the
+packing a step must do stands on a line that does not start with `#`. The
+stamp's self-test runs each job's commands in
 a directory that holds exactly what the job checks out, and each publisher's
 read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
@@ -386,30 +408,50 @@ that carries an extended attribute there and reads it back, and reports what
 the plain command packed.
 
 The check reads the workflow by lines, so it refuses a line it cannot read: a
-quoted key, a space before a key's colon, a flow mapping, an alias, or a step
-whose dash is followed by more than one space, in `release.yml` and in the
-Windows action's steps. YAML reads `"if": false` as `if: false`; a check that
+quoted key, a space before a key's colon, a flow mapping, an alias, a step
+whose dash is followed by more than one space, a job whose keys do not stand
+at column 4, a name under the workflow's or a job's `env` in another form or
+at another column, and an input under `with` that is named twice, in
+`release.yml` and in the Windows action's steps. The runner takes an input's
+name in any case, and the check reads it so: `Files` is the release action's
+`files`. YAML reads `"if": false` as `if: false`; a check that
 stepped over that line would pass a read the runner skips. It also holds what
-else could put an unread archive on a release or change what the read runs:
+else could put an unread archive on a release or change what the read runs.
+Where a list of what to refuse kept growing, it holds a list of what is
+there, and a step, a key or a name added to the workflow is added to the
+check's list in the change that adds it:
 
 - an upload's condition and patterns are read as the runner and the release
-  action read them (a status function's name in any case, `files` split on
-  commas as well as on line ends), and the condition names none of the four
-  status functions: `success()` too, negated or compared, runs the upload
-  after a failed read;
-- a file reaches a release through the release action, or through the semver
-  baseline's `gh release upload`; the workflow runs no other `gh release`
-  subcommand but `download`, `view` and `list`, and a publisher uses no
-  action but its checkout, the artifact download and the release action;
+  action read them (a status function's name and an input's name in any
+  case, `files` split on commas as well as on line ends), and the condition
+  names none of the four status functions: `success()` too, negated or
+  compared, runs the upload after a failed read;
+- as far as a command's own words show it, a file reaches a release through
+  the release action, or through the semver baseline's `gh release upload`;
+  the workflow runs no other `gh release` subcommand but `download`, `view`
+  and `list`, a publisher uses no action but its checkout, the artifact
+  download and the release action, and a job calls no reusable workflow of
+  another repository;
 - every checkout before a publisher's read counts, and the one there is
   takes only the options that leave it this repository's tree at the
   workflow's own commit;
-- a publisher's steps before its read are the ones the check holds by name:
-  a step added there is refused until its name is added to the check, in the
-  change that adds the step;
+- a publisher's job keys are the ones the check names (no container, service,
+  matrix or job-level `env`), its `runs-on` is the one label that is there
+  (`ubuntu-24.04`, an Ubuntu image GitHub hosts; `ubuntu-latest` is another
+  image after each move), and the names under the workflow's own `env`,
+  which every job's environment holds, are the ones the check names;
+- a publisher's step that uses an action (its checkout, a download, an
+  upload) has the keys the check names and no `env`, which would be in the
+  action's own process;
+- a publisher's steps before its read and after its upload are the ones the
+  check holds by name: a step before the read runs in the tree and the
+  environment the read runs in, and a step after the upload runs with a
+  token that writes to the release;
 - neither a job that packs or publishes, nor the workflow above its jobs, nor
-  the action names `BASH_ENV` or a `PYTHON*` variable, and no step of a
-  publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
+  the action names a variable that changes what the shell, the interpreter
+  or the loader runs before the read (`BASH_ENV`, a `BASH_FUNC_` function,
+  `SHELLOPTS`, `BASHOPTS`, the `PYTHON*`, `LD_*` and `DYLD_*` variables), and
+  no step of a publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
 - no archive is written again after its read, in any of tar's spellings or
   by `zip`.
 
@@ -417,10 +459,25 @@ A pass says no more than that. A packing step that is skipped packs nothing,
 so no unread archive leaves it. Inside a packing step the check holds the
 read's line and the step's strict mode, not the shell around the read (a
 `set +e`, a condition or a subshell around it, a file copied over the
-archive after it). The list of a publisher's step names sees a step that is
-added, renamed or removed, not an edit inside one of them. The publisher's
+archive after it). The lists of a publisher's step names see a step that is
+added, renamed or removed, not an edit inside one of them: a line that
+rewrites the check before the read, or one that uploads with a quoted or a
+computed `gh`, is shell, which no rule reads. The publisher's
 read is the one held whole: its step is
-the strict mode line and the read, and nothing else. The release action's
+the strict mode line and the read, and nothing else. Of the semver
+baseline's attach job, the third job whose token writes to a release, the
+checks hold when it runs and what it waits for, that it takes the artifact
+the build job uploaded, and that its `gh release upload` names no `--clobber`
+(check `semver-baseline`); they do not hold its steps, its runner, its
+environment or the words of its upload. An action is held by its name, not
+by its commit: that each `uses` names a full commit is the action pins
+check's, and which commit it names is no check's. Of the release action's
+inputs the checks read `files`, `working_directory` and `overwrite_files`;
+no list holds the others, which say where an upload goes and under which
+token. What a reusable
+workflow of this repository does is not read by this check, and of where a
+publisher runs it reads the `runs-on` label, not the runners the repository
+has registered. The release action's
 patterns also match dot-named files, which the shell's do not; the step
 before each publisher's read fills its directory with exactly the expected
 names.

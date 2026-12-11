@@ -718,7 +718,9 @@ fn a_start_after_a_kill_still_refuses_a_gate_that_names_a_tool_nothing_provides(
          {error}"
     );
 
-    let warnings = second.stderr_lines_with("left this member broken");
+    // The warning was written before the init was answered and arrives on
+    // another pipe: the row waits for it before it reads it.
+    let warnings = second.stderr_lines_with_at_least("left this member broken", 1, SETTLE_TIMEOUT);
     eprintln!("ROW misspelt gate at the start after a kill: the start's warnings: {warnings:?}");
     assert_eq!(
         warnings.len(),
@@ -794,8 +796,11 @@ fn the_start_writes_a_warning_for_each_of_the_first_eight_members_it_leaves_brok
         "the start leaves all nine members broken: {broken:?}\n{}",
         second.stderr_tail()
     );
-    let ready = second.stderr_lines_with("left members broken");
-    let warnings = second.stderr_lines_with("left this member broken");
+    // The gateway writes its warnings before it answers the init, but they
+    // arrive here on another pipe, read by a thread of its own: the row
+    // waits for them before it reads them.
+    let ready = second.stderr_lines_with_at_least("left members broken", 1, SETTLE_TIMEOUT);
+    let warnings = second.stderr_lines_with_at_least("left this member broken", 8, SETTLE_TIMEOUT);
     eprintln!(
         "ROW nine members left broken: the ready warning: {ready:?}; {} line(s) of a member's \
          own",
@@ -816,16 +821,45 @@ fn the_start_writes_a_warning_for_each_of_the_first_eight_members_it_leaves_brok
         "the start writes a line of its own for each of the eight members its ready warning \
          names: {warnings:?}"
     );
-    for warning in &warnings {
+    // The lines stand in the order of the init result's broken members, one
+    // for each of its first eight.
+    let named: Vec<&str> = broken
+        .iter()
+        .take(8)
+        .filter_map(|entry| entry["member_id"].as_str())
+        .collect();
+    assert_eq!(
+        named.len(),
+        8,
+        "the init result names each broken member: {broken:?}"
+    );
+    for (warning, member) in warnings.iter().zip(&named) {
         assert!(
             warning.contains("WARN")
-                && warning.contains("member=worker-")
+                && warning.contains(&format!("member={member} "))
                 && warning.contains("code=none")
                 && warning.contains(&format!("'{MISSPELT}' is grant-gated")),
-            "each line names its member and gives the reason: {warning}"
+            "each line names its member, in the init result's order ({member} here), and \
+             gives the reason: {warning}"
         );
     }
     second.shutdown_and_reap();
+    // The process has ended, so its whole standard error is read: the two
+    // counts are of everything it wrote.
+    assert_eq!(
+        second
+            .whole_stderr_lines_with("left this member broken", SETTLE_TIMEOUT)
+            .len(),
+        8,
+        "the gateway wrote eight such lines in all"
+    );
+    assert_eq!(
+        second
+            .whole_stderr_lines_with("left members broken", SETTLE_TIMEOUT)
+            .len(),
+        1,
+        "the gateway wrote one ready warning in all"
+    );
 }
 
 /// A gate of an identity tool on a launch that offers no identity tool

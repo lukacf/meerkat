@@ -784,6 +784,11 @@ pub struct RecordedMemberCreate {
     /// The operator-instruction target the session the create mints is born
     /// with: the target its build's session carrier holds, if any.
     pub born_instruction_target: Option<meerkat_core::SessionInstructionState>,
+    /// The id of the session carrier the create's build holds, if it holds
+    /// one: the session the build mints or continues.
+    pub carried_session_id: Option<meerkat_core::SessionId>,
+    /// What the create's build does with its session.
+    pub session_build_intent: Option<meerkat_core::SessionBuildIntent>,
     /// The web search switch the create's build names.
     pub override_web_search: Option<meerkat_core::ToolCategoryOverride>,
 }
@@ -808,6 +813,11 @@ impl RecordedMemberCreate {
                         .instruction_target_state()
                         .expect("a build's session carrier reads its instruction target")
                 }),
+            carried_session_id: build
+                .and_then(|build| build.resume_session.as_ref())
+                .map(|session| session.id().clone()),
+            session_build_intent: build
+                .map(meerkat_core::service::SessionBuildOptions::session_build_intent),
             override_web_search: build.map(|build| build.override_web_search),
         }
     }

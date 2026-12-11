@@ -1,6 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "schema": "TemporaryCouncilLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
     "admission_profile": "ci",

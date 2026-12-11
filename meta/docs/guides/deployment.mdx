@@ -282,6 +282,44 @@ set the worker count well below the limit, for example
 Tokio's blocking pool, MCP stdio servers and shell commands, which count
 against the same limit.
 
+## Idle memory return
+
+A gateway with many members frees most of what a burst of turns allocates,
+but its resident memory stays near the peak of the burst, because the C
+library (glibc) keeps freed memory inside its arenas. `rpc_gateway` and
+`meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS` as the Meerkat host
+binaries do. It is off when unset or `0`. With a number of seconds the
+gateway looks at its members' sessions that often and, once two looks in a
+row find them unchanged and none in a run, asks the C library to return what
+it holds free to the system. A member that is not in a run does not keep the
+gateway from returning memory, whatever stands open for it: a background job,
+or an input that has not been taken up. The gateway's own work after a burst
+takes part of that memory back, so a later look of the same idle stretch
+returns memory again once the gateway has grown, since the last return, by an
+eighth of what that return left and by 64 MiB at least; two returns are never
+less than a minute apart. A value that is not a whole number of seconds is
+refused at startup rather than guessed at. The recommended value is `60`.
+
+Both gateways show the feature's log lines by default, and only a gateway
+that turned it on writes them: one line at INFO at the latest five seconds
+after the start (`idle memory return is on`), and one at INFO for each return
+of 64 MiB or more, with `returned_mib` and `took_ms`. A smaller return is
+logged at DEBUG.
+
+Measured on a release build of `rpc_gateway` with 128 members and the
+variable at `60`: the first return gave 981 MiB of 2,895 MiB back in 215 ms,
+three fifths of what the C library held free. The gateway then worked on for
+eight minutes on what the burst had left behind and touched about 500 MiB of
+the returned memory again each minute, and each minute the return handed
+that back: seven returns in all. At rest the level then rose by 189 MiB and
+stood at 1,997 MiB, under an eighth of what the last return had left, and
+memory was not returned again in the twelve minutes that followed. The next
+burst takes the memory back within a few turns: the return lowers the level
+between bursts, not the next peak, and a gateway that is never idle returns
+nothing. glibc only. The other figures, what was not measured, and the calls
+for a Rust host that builds its own runtime are in
+[Idle Memory Return](https://docs.rkat.ai/guides/deploying#idle-memory-return).
+
 ## Resume behaviour (`meta_gateway`)
 
 The HTTP listen address and the advertised `http_public_base_url` are both
@@ -559,7 +597,9 @@ member's interrupted command is run again.
 - **Tools that start no process** (an MCP tool, a host callback tool) are
   called again under the same call id and dedupe key: see
   [Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
-  in Meerkat's durable runs guide.
+  in Meerkat's durable runs guide. A host callback tool reads the key on
+  its call: see
+  [A tool call that is sent again](/sdks/python#a-tool-call-that-is-sent-again).
 
 ### What else changes for a command
 

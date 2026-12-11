@@ -140,7 +140,7 @@ of this full catalog.
 | `meta/jobs/complete` | Host jobs | `MetaJobCompleteParams` | `MetaJobMutationResult` | Commit successful terminality under exact attempt/fence authority |
 | `meta/jobs/fail` | Host jobs | `MetaJobFailParams` | `MetaJobMutationResult` | Commit failed terminality under exact attempt/fence authority |
 | `meta/jobs/cancel_ack` | Host jobs | `MetaJobCancelAckParams` | `MetaJobMutationResult` | Acknowledge cancellation under exact attempt/fence authority |
-| `session/create` | Session | `CreateSessionParams` | `WireRunResult \| DeferredCreateResult` | Create session and run first turn |
+| `session/create` | Session | `CreateSessionParams` | `WireRunAnswer \| DeferredCreateResult` | Create session and run first turn |
 | `session/list` | Session | `ListSessionsParams` | `ListSessionsResult` | List active sessions |
 | `session/read` | Session | `ReadSessionParams` | `WireSessionInfo` | Get session state |
 | `session/history` | Session | `ReadSessionHistoryParams` | `WireSessionHistory` | Get committed session transcript messages |
@@ -187,7 +187,7 @@ of this full catalog.
 | `session/input_status` | Session | `SessionInputStateParams` | `SessionInputStateResult` | Read an input's stored runtime state (terminal outcome, run association) by input id or idempotency key |
 | `session/recall_input` | Session | `RecallInputParams` | `RecallInputResult` | Withdraw one input only while it is still queued; a run that has taken it is never interrupted (from 0.9.15) |
 | `session/compact` | Session | `CompactSessionParams` | `CompactSessionResult` | Ask a live session's next compaction check to compact, without a rebuild |
-| `turn/start` | Turn | `StartTurnParams` | `WireRunResult` | Start a new turn on existing session |
+| `turn/start` | Turn | `StartTurnParams` | `WireRunAnswer` | Start a new turn on existing session |
 | `turn/interrupt` | Turn | `InterruptParams` | `InterruptResult` | Cancel in-flight turn |
 | `turn/stop_run` | Turn | `StopRunParams` | `StopRunResult` | Stop one exact run and terminalize every contributor bound to it |
 | `live/open` | Live | `LiveOpenParams` | `LiveOpenResult` | Open a live channel; optionally bound its serialized seed messages |
@@ -968,11 +968,26 @@ During execution, `session/event` notifications are emitted (see
   Schema compatibility warnings. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on. Written
+  only on the answers of the first turn after a build that ends with a run
+  result, only to a request that sent `"session_events": false`, and only
+  when the build left a skill out; a request that takes its events reads the
+  same from the `skill_resolution_failed` event. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful run result can retain committed `text` even when post-turn
 structured-output extraction fails. Inspect `structured_output` together with
 `extraction_error`; absence of structured output does not prove extraction was
 never requested. These optional fields in `WireRunResult` are omitted when
 absent, not filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### session/history
 
@@ -1806,6 +1821,21 @@ field. A server before 0.9.5 refuses it on `turn/start` and `mob/turn_start`,
 so the Python and TypeScript SDKs send it, from calls that do not stream
 their turn, only to a server whose contract version is 0.9.5 or later.
 
+Since 0.9.23, a `turn/start` or `session/create` that sent
+`"session_events": false` reads one thing from its answer that the events
+would have told it: `skill_resolution_failures`, the preloaded skills the
+session's build left out. The answering turn is the first turn after the
+build that ends with a run result: every answer whose request that turn
+applied at its start carries the list, read by the request's runtime input
+id, and no later turn's answer does. A turn that ends in an error has no run
+result to carry the list and does not use it up. A `keep_alive` create,
+which answers when its session is built, reads the list for that answer
+without an id, and that answer stands in the answering turn's place: once it
+has named the skills no turn's answer names them again, also when the
+create's own first turn fails.
+`mob/turn_start` answers the run result only: a member's build reports on the
+member's event stream.
+
 A turn that fails returns the JSON-RPC code of its typed cause, as the
 [session error mapping](/reference/capability-matrix#error-codes) does for the
 same causes: `-32010` (provider error) for `llm_failure` and
@@ -1820,7 +1850,7 @@ one:
 
 | `kind` | When | `retryable` | `reason` |
 |--------|------|-------------|----------|
-| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `llm_invalid_model` or `llm_context_exceeded` |
+| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `auth_reauth_required` (with `binding_key` and `message`: the session's sign-in must be made again), `llm_invalid_model` or `llm_context_exceeded` |
 | `retry_exhausted` | A provider failure of a class Meerkat retries, after the retries its [retry policy](/concepts/configuration#retry-and-stream-watchdog-settings) allowed | `true` | The typed reason of the last failed attempt: `llm_rate_limited` (with `retry_after_ms` when the provider sent a hint), `llm_network_timeout`, `llm_call_timeout` (a call timeout or a stalled stream), or `llm_provider_error` with `provider_error_kind` such as `server_overloaded`, `server_error` or `connection_reset` |
 
 `provider` and `reason` describe the attempt that ended the retries: after a
@@ -5596,7 +5626,7 @@ live transport's realtime observations. See
 | `boundary_append_applied` | A durable steer's typed appends were written into the running turn at a model boundary; carries `run_id`, `input_id`, model-projected `content`, `append_count`, optional canonical `notices`, and optional application-time `transcript_start` offset |
 | `boundary_appends_discarded` | Exact discarded application facts (`session_id`, `run_id`, `input_ids`), published after any required requeue persistence succeeds |
 | `live_channel_closed` | One of the session's live channels closed; published after every committed close with `session_id`, `channel_id`, a typed `reason` (`LiveChannelCloseReason`) and `reopen_recommended` |
-| `request_reasoning_lowered` | One provider attempt of a turn that carries a reasoning-effort preference: the batch's `requested` disposition, the attempt's `baseline` effort, and the `outcome` judged for it (`applied` with the level, or `not_applied` with a typed reason; absent when the batch applies no level). `turn_number` or `fallback_attempt` names the attempt; a fallback attempt is reported also when it is then skipped and no request is sent for it |
+| `request_reasoning_lowered` | One provider attempt of a turn that carries a reasoning-effort preference: the batch's `requested` disposition, the attempt's `baseline` effort, and the `outcome` judged for it (`applied` with the level, or `not_applied` with a typed reason; absent when the batch applies no level). `turn_number` or `fallback_attempt` names the attempt. A model-fallback attempt is reported once its fallback is committed, after `model_fallback_committed`, and is judged as every request on the target is, on the route the target's client observes; an attempt that is skipped before its request reports nothing (before 0.9.23 it was reported before the fallback was decided, on the direct route of the target's provider, also when the attempt was then skipped) |
 | `request_reasoning_effort_resolved` | From 0.9.15: one request was handed to the provider client with the session's provider-neutral `reasoning_effort` level. `resolution` holds the level the request named (`requested`), the `level` sent, the `provider`, `model` and `route` (`backend`, `api`), the provider `fields` it was written to, the source of the route's levels (`facts`) and who decided the level (`decided_by`: `request`, or `preference` when the turn's reasoning preference replaced the session's level). Published once for each request handed to the provider client, after the call settled: it states the level the request was handed over with. A call that failed after the hand-over is counted even when nothing reached the provider (a connection error, for example), and a request refused before the hand-over reports nothing. `turn_number` is absent for a compaction summary request; `fallback_attempt` names a model-fallback attempt. The run result's `reasoning_effort` block (`requested`, `sent`) counts the same requests per distinct resolution; a run resumed from its durable run cursor after a restart counts the requests it sends from the resume on |
 | `interaction_complete` | Interaction-scoped stream completed |
 | `interaction_callback_pending` | Interaction reached a callback boundary and is waiting for tool results |
@@ -5982,8 +6012,8 @@ that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
 
-An account that needs a new sign-in is answered in one of two typed forms,
-and both tell the caller to sign in again. A turn at a level the live
+An account that needs a new sign-in is answered in one of three typed forms,
+and all three tell the caller to sign in again. A turn at a level the live
 session already holds is refused with this error and
 `cause: "new_sign_in_required"`: the session's client exists, and its
 account has no model list to read. A request that makes Meerkat build a
@@ -6008,6 +6038,20 @@ terminal receipt (after a restart, for example) shows the sentence and not
 the typed failure. Every
 other provider-auth kind (for example `interactive_login_required`) is
 answered in the same form.
+
+The third form is a failed turn. A turn of a live session that reaches its
+provider request on such an account (the session holds no level, or its
+level was not refused) fails with the provider failure code `-32010`, and
+`data.error` is the turn error: `kind` `llm_failure`, `retryable` `false`,
+and `reason` with `reason_type` `auth_reauth_required`, `binding_key` (the
+session's binding, as `<realm>/<binding>`) and `message`, the sentence the
+provider-auth failure has for that binding. Earlier releases answered
+`reason_type` `llm_auth_error` there; the code and the kind are unchanged.
+The reason is given when Meerkat's own record of the sign-in says that a new
+one is required, for every sign-in kept in the managed store. A credential
+the provider refuses while that record still holds it as usable (a rejected
+API key, for one) keeps `llm_auth_error`. The SDKs read the reason with
+`sign_in_required(error)` (Python) and `signInRequired(error)` (TypeScript).
 
 A `source_unavailable` failure can carry one more member, `detail`. The
 built-in Copilot backend sets `detail: "token_exchange_refused"` when the

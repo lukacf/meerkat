@@ -7943,6 +7943,18 @@ pub struct SpawnMemberSpec {
     /// `MemberSpawned` row and roster entry record it, and its restore and
     /// respawn keep it. A placed member cannot be exempt.
     pub definition_wiring: crate::DefinitionWiring,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (see [`crate::KickoffNotices`]). The default,
+    /// [`crate::KickoffNotices::WiredPeers`], sends each phase to every peer
+    /// wired to the member, as before this member existed; each notice is
+    /// shown to the receiving agent and costs it a turn.
+    /// [`crate::KickoffNotices::Off`] sends them nothing. Nothing else about
+    /// the kickoff changes: [`Self::initial_message`] is recorded with the
+    /// membership and run once, also after a process death, and the phase
+    /// stays readable in the member's status. The member's `MemberSpawned`
+    /// row and the roster record the choice, and its respawn and rotation
+    /// keep it. It is the host's: no agent-facing spawn tool sets it.
+    pub kickoff_notices: crate::KickoffNotices,
     /// Whether the request acts for the identity entry of its name (see
     /// [`crate::IdentityEntryRead`]). A spawn or a dormant seat with entry
     /// custody may take a name that is an identity entry, and the member it
@@ -8157,6 +8169,7 @@ impl std::fmt::Debug for SpawnMemberSpec {
             .field("budget_limits", &self.budget_limits)
             .field("auto_wire_parent", &self.auto_wire_parent)
             .field("definition_wiring", &self.definition_wiring)
+            .field("kickoff_notices", &self.kickoff_notices)
             .field("entry_custody", &self.entry_custody)
             .field("created_custody", &self.created_custody)
             .field("additional_instructions", &self.additional_instructions)
@@ -8260,6 +8273,7 @@ impl SpawnMemberSpec {
             budget_limits: None,
             auto_wire_parent: false,
             definition_wiring: crate::DefinitionWiring::Applies,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             entry_custody: false,
             additional_instructions: None,
             shell_env: None,
@@ -8369,6 +8383,14 @@ impl SpawnMemberSpec {
     #[must_use]
     pub fn with_definition_wiring(mut self, definition_wiring: crate::DefinitionWiring) -> Self {
         self.definition_wiring = definition_wiring;
+        self
+    }
+
+    /// Set whether this member's kickoff phases are told to its wired peers
+    /// (see [`Self::kickoff_notices`]).
+    #[must_use]
+    pub fn with_kickoff_notices(mut self, kickoff_notices: crate::KickoffNotices) -> Self {
+        self.kickoff_notices = kickoff_notices;
         self
     }
 
@@ -13187,6 +13209,18 @@ impl MobHandle {
         // guard must never cross an await).
         let machine_state = self.machine_state_watch_rx.borrow();
         self.project_member_list_entries_from_machine_state(entries, &machine_state)
+    }
+
+    /// Whether the kickoff phases of the member `identity` are told to its
+    /// wired peers: the host's choice at the spawn that seated its current
+    /// incarnation ([`SpawnMemberSpec::kickoff_notices`]), as the mob
+    /// recorded it. A member the mob does not hold reads as the default.
+    ///
+    /// An observation of the shared roster projection, like
+    /// [`Self::list_members_observation_snapshot`]: nothing decides from
+    /// this read.
+    pub async fn member_kickoff_notices(&self, identity: &AgentIdentity) -> crate::KickoffNotices {
+        self.roster.read().await.kickoff_notices(identity)
     }
 
     async fn inflight_retiring_member_list(&self) -> Option<Vec<MobMemberListEntry>> {

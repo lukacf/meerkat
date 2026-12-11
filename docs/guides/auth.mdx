@@ -286,6 +286,32 @@ strict reasoning level refused during it names the cause
 build that fails during it carries `detail: "token_exchange_refused"` on
 its `source_unavailable` failure, whose message says the same.
 
+A GitHub sign-in whose own token expires is renewed with its refresh token
+when it is due (a sign-in whose token does not expire is never renewed).
+While that renewal cannot be reached, turns do not fail either: the request
+timed out or failed on the network before any answer, or GitHub's token
+endpoint answered 408, 429 or a 5xx. The Copilot token minted from the
+sign-in keeps serving until it expires, and the renewal is tried again 30
+seconds later, not for every request. Once no valid token is left, a turn
+fails with a retryable error (network timeout, connection reset, rate
+limited, server error, or, for a request that failed another way before any
+answer, the failure's own words), which the agent loop retries, and the
+first renewal that succeeds brings the sign-in's own new Copilot token. A
+token Copilot rejects with a 401 during such an outage cannot be replaced
+(the sign-in a new one would be minted from is due): the renewal is tried
+again at once, and if it still cannot be reached the turn fails with the
+same retryable error. A session build during such an outage fails as
+`source_unavailable`, as before. Every other failure of the renewal fails
+the turn as before and keeps no token serving: a refusal requires a new
+sign-in (see [Refresh coordination](#refresh-coordination) for what counts
+as one), and an answer Meerkat cannot use, a redirect, or a destination the
+host's egress profile refuses leaves the sign-in due for its renewal. All of
+this is for a session whose own binding is the sign-in. A session that runs
+on it as a model fallback target is held before a request while the renewal
+is pending (reason `model_fallback_resume_held`, see
+[the providers page](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in)),
+until the sign-in has been renewed or a person has signed in again.
+
 <Warning>
 GitHub does not currently publish a stable third-party Copilot inference
 contract. This native integration uses the observed GitHub device client
@@ -1310,6 +1336,39 @@ On resolve, the runtime:
    `source_unavailable`, and a mob member whose first wake meets it stays
    dormant. It passes only once the host's configuration or the endpoint's
    answer changes; until then each resolve tries the refresh again.
+
+What the token endpoint says decides which of the two it is. A refusal is
+permanent: HTTP 401 or 403, or the OAuth `error` code `invalid_grant`,
+`invalid_client`, `unauthorized_client`, `invalid_scope`, `access_denied`,
+`permission_denied` or `expired_token`, whatever HTTP status carries the
+code. Some endpoints answer a refused grant with a success status and the
+`error` member in the body: that answer is read as the refusal it carries,
+not as an answer that could not be decoded. A refusal with any other code is
+held as transient, because the code does not say that a new sign-in is
+needed: the sign-in stays due for its refresh, each use tries it again, and
+a turn that meets it fails and is not retried. If such a code keeps coming
+back, sign in again.
+
+A turn that fails because the sign-in requires a new one says so in its
+typed reason, `auth_reauth_required`, with the session's binding (see
+[A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in),
+which holds for every managed sign-in).
+
+A host takes a later sign-in of the same credential that another process
+stored only once its own lease requires a new sign-in. While the host's
+lease is still in use, a sign-in or a renewed token that another process
+stores for that credential is not taken: the host's uses of the credential
+fail as stale until a person signs in through the host itself or the host is
+restarted. A long-lived host that shares one stored sign-in with another
+process (a second host, or a command-line run that renews or replaces the
+sign-in) can meet this when the sign-in is renewed elsewhere. The sessions
+of one host process share one lease and are not affected by each other.
+
+A static API key is read when a session's client is built, and that client
+keeps it. A key replaced afterwards is used by clients built from then on (a
+new session, a resumed one, a live switch of model or binding). A running
+session that the provider refuses with the old key fails its turn with the
+reason `llm_auth_error` until its client is rebuilt.
 
 The lifecycle is TLC-verified in `specs/machines/auth/`.
 

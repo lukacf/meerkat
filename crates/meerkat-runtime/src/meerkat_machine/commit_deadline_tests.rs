@@ -817,6 +817,150 @@ async fn an_admission_the_store_never_answers_refuses_typed_at_the_deadline_and_
     );
 }
 
+/// The store's answer that a write did not begin.
+fn write_not_begun() -> crate::store::RuntimeStoreError {
+    crate::store::RuntimeStoreError::WriteNotBegun {
+        refusal: Box::new(crate::store::RuntimeStoreError::WriteFailed(
+            "the database stayed busy".into(),
+        )),
+    }
+}
+
+/// Three busy windows of a slow store: past the deadline `machine_over`
+/// gives it, which is two.
+const PAST_THE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// An admission whose write the store refuses before it began, but only
+/// after the commit outcome deadline has passed. The deadline has answered
+/// the caller and degraded the session by then, so no further attempt is
+/// started: the write ends as a failed one, the gate comes back, the reload
+/// replaces the registration, and the store holds no row for the input.
+#[tokio::test]
+async fn a_write_refused_after_the_deadline_is_not_made_again() {
+    let inner = crate::store::InMemoryRuntimeStore::new();
+    let store = Arc::new(RuntimeCommitAtomicityStore::pass_through(Arc::new(
+        inner.clone(),
+    )));
+    store.declare_commit_outcome_deadline(DEFAULT_COMMIT_OUTCOME_DEADLINE);
+    let machine = machine_over(&store, HUNG_BUSY_WINDOW);
+    let session_id = register_session(&machine).await;
+    let input = keyed_prompt(HELD_ADMISSION_TEXT, HELD_ADMISSION_KEY);
+    let input_id = input.id().clone();
+    // The held write reaches the inner store when it is released, and the
+    // inner store answers that it did not begin.
+    inner.refuse_next_atomic_input_persists([write_not_begun()]);
+    let asked_before = inner.atomic_input_persist_attempts();
+    let hold = admission_past_its_deadline(&machine, &store, &session_id, input).await;
+    let witness = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("exact registration");
+
+    hold.release(HeldStoreCommitRelease::Commit);
+    eventually("the refused write hands the gate back", || {
+        let machine = Arc::clone(&machine);
+        let session_id = session_id.clone();
+        async move { !gate_is_held(&machine, &session_id).await }
+    })
+    .await;
+    assert_eq!(
+        inner.atomic_input_persist_attempts() - asked_before,
+        1,
+        "no further attempt is started after the deadline"
+    );
+    let disposition = tokio::time::timeout(
+        Duration::from_secs(30),
+        machine.recover_or_discard_reload_required_registration_if_current(&witness),
+    )
+    .await
+    .expect("the reload ends")
+    .expect("the reload runs once the store has answered");
+    assert_eq!(
+        disposition,
+        ReloadRequiredRegistrationDisposition::Discarded
+    );
+    assert_eq!(
+        stored_rows(&store, &session_id, &input_id).await,
+        0,
+        "a write that did not begin admitted nothing"
+    );
+}
+
+/// The shape of a store that waits out a busy database. The first attempt
+/// is refused before the deadline, so a second one is started; that one is
+/// refused only after the deadline has passed. The admission answers the
+/// deadline's typed refusal, the session needs a reload for the deadline,
+/// and no third attempt is started. The deadline here is a slow store's two
+/// seconds, so that the first refusal is handled well inside it also on a
+/// loaded host.
+#[tokio::test]
+async fn a_second_attempt_refused_after_the_deadline_is_the_last() {
+    let inner = crate::store::InMemoryRuntimeStore::new();
+    let store = Arc::new(RuntimeCommitAtomicityStore::pass_through(Arc::new(
+        inner.clone(),
+    )));
+    store.declare_commit_outcome_deadline(DEFAULT_COMMIT_OUTCOME_DEADLINE);
+    let machine = machine_over(&store, SLOW_BUSY_WINDOW);
+    let session_id = register_session(&machine).await;
+    let input = keyed_prompt(HELD_ADMISSION_TEXT, HELD_ADMISSION_KEY);
+    let input_id = input.id().clone();
+    inner.refuse_next_atomic_input_persists([write_not_begun()]);
+    inner.refuse_next_atomic_input_persist_after(PAST_THE_DEADLINE, write_not_begun());
+    let asked_before = inner.atomic_input_persist_attempts();
+
+    let admitted = tokio::time::timeout(
+        TYPED_END_BOUND,
+        machine.accept_input_with_completion(&session_id, input),
+    )
+    .await
+    .expect("the admission answers at its deadline");
+    let refused = match admitted {
+        Ok((outcome, _)) => panic!("the admission answered before its deadline: {outcome:?}"),
+        Err(error) => error,
+    };
+    assert!(
+        admission_outcome_unknown(&refused, &input_id),
+        "the admission answers the deadline's typed refusal: {refused:?}"
+    );
+    let required = machine
+        .durability_reload_required(&session_id)
+        .await
+        .expect("the deadline degraded the session");
+    assert_eq!(required.operation, "runtime_admission_deadline");
+    let witness = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("exact registration");
+
+    eventually("the second attempt's refusal hands the gate back", || {
+        let machine = Arc::clone(&machine);
+        let session_id = session_id.clone();
+        async move { !gate_is_held(&machine, &session_id).await }
+    })
+    .await;
+    assert_eq!(
+        inner.atomic_input_persist_attempts() - asked_before,
+        2,
+        "one further attempt before the deadline, none after it"
+    );
+    let disposition = tokio::time::timeout(
+        Duration::from_secs(30),
+        machine.recover_or_discard_reload_required_registration_if_current(&witness),
+    )
+    .await
+    .expect("the reload ends")
+    .expect("the reload runs once the store has answered");
+    assert_eq!(
+        disposition,
+        ReloadRequiredRegistrationDisposition::Discarded
+    );
+    assert_eq!(
+        stored_rows(&store, &session_id, &input_id).await,
+        0,
+        "neither attempt began"
+    );
+}
+
 /// The store answers a past-deadline admission with an error. Once it has,
 /// the reload replaces the registration and the store holds no row for the
 /// input.

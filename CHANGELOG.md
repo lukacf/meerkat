@@ -433,7 +433,14 @@ them.
   `runs-on` label is what stands between its quotes. A comment in a step's
   script ends at its line's end, as bash reads it: the check read the line
   after a comment that ends in a backslash as more of the comment, and now
-  reads it as the command it is. The
+  reads it as the command it is. A line that starts with `#` right after a
+  continued line is the rest of that line, and the rules that read a
+  packing script by lines now read it so. The rules that read a name now
+  read every line, so a comment that names one is refused and is reworded:
+  a variable that changes what a read runs (in the jobs that pack or
+  publish, above the workflow's jobs and in the Windows action), the
+  runner's environment and search path files and `PATH` (in a publisher),
+  and the action's variable for the check. The
   release guide lists what a pass of the check does not say; it now says
   there that the semver baseline's attach job is held by less than a
   publisher, that an action is held by its name and not by its commit, and

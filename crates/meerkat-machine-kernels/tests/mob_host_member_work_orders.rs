@@ -873,6 +873,58 @@ fn a_host_may_drop_its_declaration_while_the_member_admitted_under_it_is_placed_
             "{input} of the host that holds the member must be refused: {refused:?}"
         );
     }
+
+    // A replacement bind of the host that holds no such member may drop the
+    // declaration as well: the member admitted under one sits on the other
+    // host, and the guard counts the members placed on the host it binds.
+    let revoked = mob
+        .input(
+            &placed,
+            "RevokeHost",
+            vec![
+                ("host_id", host()),
+                ("binding_generation", KernelValue::U64(1)),
+            ],
+        )
+        .next_state;
+    let requested = mob
+        .input(
+            &revoked,
+            "BeginHostBind",
+            vec![
+                ("host_id", host()),
+                (
+                    "expected_endpoint",
+                    named_string("PeerAddress", HOST_ENDPOINT),
+                ),
+                ("binding_generation", KernelValue::U64(2)),
+            ],
+        )
+        .next_state;
+    let mut replacement: Members = host_facts(1, false)
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "binding_generation" {
+                (name, KernelValue::U64(2))
+            } else {
+                (name, value)
+            }
+        })
+        .collect();
+    replacement.push(("endpoint", named_string("PeerAddress", HOST_ENDPOINT)));
+    let rebound = mob.input(&requested, "CommitHostBind", replacement);
+    assert_eq!(
+        declared(&rebound.next_state),
+        Some(false),
+        "a replacement bind of the host that holds no such member is taken"
+    );
+    assert_eq!(
+        declared_by_other(&rebound.next_state),
+        Some(true),
+        "a replacement bind of one host leaves the other host's declaration"
+    );
+    assert_eq!(placed_on(&rebound.next_state), Some(OTHER_HOST));
+    assert_eq!(admitted_with_requirement(&rebound.next_state), Some(true));
 }
 
 /// A replacement bind must keep the declaration. The host is revoked while

@@ -882,7 +882,21 @@ pub(crate) async fn apply_with_execution_start_bound(
     let observed = progress.observe(&run_id);
     let staged_secs = staged_at.elapsed().as_secs();
     if !observed.proves_execution_never_started() {
-        if observed.execution_start_is_unobservable() {
+        if observed.closes_execution_start_window() {
+            // The window this bound measures is over: the run began
+            // executing, or the machine moved on from it. A turn takes as
+            // long as it takes, so the passing of the bound is no fault here
+            // and is not reported as one. The line stays at DEBUG, with the
+            // fields of the lines below, for an operator who looks for it.
+            tracing::debug!(
+                %run_id,
+                observed = observed.as_str(),
+                staged_secs,
+                bound_secs = bound.as_secs(),
+                "staged run passed its execution-start bound with its start window closed; \
+                 leaving the run in flight"
+            );
+        } else if observed.execution_start_is_unobservable() {
             tracing::warn!(
                 %run_id,
                 observed = observed.as_str(),
@@ -892,6 +906,9 @@ pub(crate) async fn apply_with_execution_start_bound(
                  leaving the run in flight"
             );
         } else {
+            // What is left is an authority that could not be read: nothing
+            // was proven either way, and the holder of its lock is the first
+            // suspect for a run that never began.
             tracing::error!(
                 %run_id,
                 observed = observed.as_str(),

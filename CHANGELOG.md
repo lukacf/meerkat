@@ -1090,18 +1090,22 @@ them.
   member until a lifecycle step builds it again; a name a tool source that
   is still connecting may provide is not refused, as at a build. Two limits
   of the release's judgment: it reads the tool catalog the member's session
-  service answers (`MobSessionService::tool_catalog_view`, which both stock
-  services answer), so on a host whose own service answers none no name is
-  refused for being provided nowhere, and the release logs a warning that
-  says so; and a missing name that only the member's declared tool
+  service answers (`MobSessionService::tool_catalog_view`; the ephemeral and
+  the persistent session service answer one, and so do the services the
+  stock surfaces put over them), so with a service that answers none (a
+  host's own, or the in-memory service of `MobMcpState::new_in_memory()`) no
+  name is refused for being provided nowhere, and the release logs a warning
+  that says so; and a missing name that only the member's declared tool
   vocabulary knows is refused as unknown, where a build says it is not
-  mounted. A release that arrives while the build that left the names is
-  still in flight (the mob is still waking the member) is refused
-  with `MobError::Internal` and keeps the hold, where a release before
-  registration otherwise cancels the staged hold: released then, that build
-  would end under no hold with its names judged by nobody. The host
-  releases again once the member is live; a member the mob holds Dormant is
-  released as before. A host that
+  mounted. A release that arrives while the mob is still waking the member
+  under the hold is refused with `MobError::Internal` and keeps the hold,
+  where a release before registration otherwise cancels the staged hold:
+  released then, the wake's build would end under no hold with its names
+  judged by nobody, or find no hold and judge its own gate before its
+  host's tools exist. The host releases again once the member is live. A
+  member the mob holds Dormant is released as before, and so is one whose
+  waking build has read its hold and left no name (its own gate names no
+  tool). A host that
   never releases keeps the member held: it starts no run, and its gate is
   not judged. A build under no such hold judges its own gate itself, as
   before, and so do the families and MCP servers of a held build's gate. The

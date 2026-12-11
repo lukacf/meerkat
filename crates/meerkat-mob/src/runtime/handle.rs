@@ -10454,18 +10454,25 @@ impl MobHandle {
     ///   that nothing provides, or one the build's tool policy refused): the
     ///   member is recorded Broken, and every later release of it answers
     ///   that failure again until a lifecycle step builds the member again;
-    /// - [`MobError::Internal`] when the member's session did not answer the
-    ///   read of its tools within 10 s;
-    /// - [`MobError::Internal`] when the build that left names is not live
-    ///   yet: the mob is still waking the member, or a live member's session
-    ///   does not answer in this process. Here the staged hold is not
-    ///   cancelled, since that build would then end under no hold with its
-    ///   names judged by nobody.
+    /// - [`MobError::Internal`] when the read of the member's tools from its
+    ///   session failed: it did not answer within 10 s, or it answered an
+    ///   error;
+    /// - [`MobError::Internal`] when the member's held build is not live
+    ///   yet: the mob is still waking the member under the hold and that
+    ///   wake's build has left names or has not read its hold yet, or a
+    ///   build left names and the live member's session does not answer in
+    ///   this process. Here the staged hold is not cancelled: that build
+    ///   would then end under no hold with its names judged by nobody, or
+    ///   find no hold and judge its own gate before its host's tools exist.
+    ///   (A wake's build that has read its hold and left nothing, its own
+    ///   gate naming no tool, is released as before.)
     ///
     /// After either `Internal` the host releases again. A member the mob
-    /// holds Dormant has no build in flight: a session an earlier wake left
-    /// live is judged, and with none the release goes on as before, and the
-    /// member's next build, under no hold, judges its own gate.
+    /// holds Dormant has no wake open: a session an earlier wake left live
+    /// is judged, and with none the release goes on as before, and the
+    /// member's next build, under no hold, judges its own gate. (A step of
+    /// a wake that was closed while it still ran may still be building
+    /// then; what it builds is rolled back when it ends.)
     ///
     /// A kickoff a Shutdown kept in flight for the member waits for this
     /// release while the host holds the member: the release re-attaches it,

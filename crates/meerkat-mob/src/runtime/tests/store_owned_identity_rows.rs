@@ -1723,6 +1723,147 @@ async fn a_release_while_a_held_build_is_in_flight_is_refused_and_keeps_the_hold
     assert!(held().is_empty(), "the release ended the hold");
 }
 
+/// Row: a held build reads its hold, and the release reads what the build
+/// kept, each in one step under one lock. Held at the provisioner, where
+/// both steps are: no host call lies between the staging of a hold and the
+/// build's read of it, so no mob row can stop a build there.
+///
+/// - A release while the mob is waking the member, with the hold staged and
+///   no build having read it, is answered that the build has not read, and
+///   the hold stays staged.
+/// - The build then finds the hold staged and leaves its gate's tool name:
+///   the release reads that name, and the hold is still staged.
+/// - A build whose own gate names no tool leaves nothing, and the release
+///   cancels the staged hold, as before.
+/// - A release with no wake open cancels the staged hold in its own step: a
+///   build that reads after it finds no hold, keeps its gate's names for
+///   itself to judge, and leaves nothing.
+///
+/// Pin: before, a release in the first case found nothing left and
+/// cancelled the staged hold, and the build then found no hold and judged
+/// its own gate before its host's tools existed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_builds_hold_is_read_in_one_step_by_the_build_and_by_the_release() {
+    use crate::runtime::member_grant_gate::{HeldBuildGate, HeldBuildGateAtRelease};
+    use crate::runtime::provisioner::MobProvisioner as _;
+    const HOLD: meerkat_runtime::RunStartHoldReason =
+        meerkat_runtime::RunStartHoldReason::ToolsNotPublished;
+    let service = Arc::new(MockSessionService::new());
+    let adapter = service.enable_runtime_adapter();
+    let backend = crate::runtime::provisioner::SessionBackend::new(
+        service.clone(),
+        Some(adapter.clone()),
+        None,
+    );
+    // A member build's options whose own grant gate names `names`.
+    let gated = |names: &[&str]| {
+        let mut gate = meerkat_core::tool_grant::GrantGatedTools::default();
+        for name in names {
+            gate = gate.with_tool(*name);
+        }
+        meerkat_core::service::SessionBuildOptions {
+            grant_gated_tools: Some(gate),
+            ..Default::default()
+        }
+    };
+    // The tool names a build's own gate still holds.
+    let own_names = |build: &meerkat_core::service::SessionBuildOptions| -> Vec<String> {
+        build
+            .grant_gated_tools
+            .as_ref()
+            .map(|gate| gate.tools.iter().map(ToString::to_string).collect())
+            .unwrap_or_default()
+    };
+    let staged = |session: &SessionId| adapter.registration_run_start_hold_staged(session, HOLD);
+
+    // The mob is waking the member, its hold is staged, and the wake's build
+    // has not read it.
+    let session = SessionId::new();
+    let member = crate::event::MemberRef::from_bridge_session_id(session.clone());
+    adapter.stage_registration_run_start_hold_only(&session, HOLD);
+    assert_eq!(
+        backend.held_build_gate_at_release(&member, true),
+        HeldBuildGateAtRelease::BuildNotRead,
+        "a release before the waking build has read its hold is answered so"
+    );
+    assert!(staged(&session), "and it leaves the hold staged");
+
+    // The build reads: it finds the hold and leaves its gate's name.
+    let mut build = gated(&["notes_lookup"]);
+    backend.read_held_build_hold(&session, &mut build);
+    assert!(
+        own_names(&build).is_empty(),
+        "the held build's own gate keeps no tool name"
+    );
+    assert_eq!(
+        build
+            .grant_gated_tools_where_mounted
+            .as_ref()
+            .map(|gate| gate
+                .tools
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()),
+        Some(vec!["notes_lookup".to_string()]),
+        "the name is gated where the build mounts its tool"
+    );
+    assert_eq!(
+        backend.held_build_gate_at_release(&member, true),
+        HeldBuildGateAtRelease::Left(HeldBuildGate {
+            names: [meerkat_core::types::ToolName::from("notes_lookup")]
+                .into_iter()
+                .collect(),
+            sources_may_follow: false,
+        }),
+        "the release reads the name the build left"
+    );
+    assert!(staged(&session), "and the hold is still staged");
+
+    // A build whose own gate names no tool leaves nothing: the release
+    // cancels the staged hold, as before.
+    let quiet = SessionId::new();
+    let quiet_member = crate::event::MemberRef::from_bridge_session_id(quiet.clone());
+    adapter.stage_registration_run_start_hold_only(&quiet, HOLD);
+    let mut build = gated(&[]);
+    backend.read_held_build_hold(&quiet, &mut build);
+    assert_eq!(
+        backend.held_build_gate_at_release(&quiet_member, true),
+        HeldBuildGateAtRelease::NothingLeft,
+        "a build that left no name leaves nothing to the release"
+    );
+    assert!(
+        !staged(&quiet),
+        "the release cancelled the hold staged for it"
+    );
+
+    // No wake is open: the release cancels the staged hold in its own step,
+    // and a build that reads after it finds no hold.
+    let late = SessionId::new();
+    let late_member = crate::event::MemberRef::from_bridge_session_id(late.clone());
+    adapter.stage_registration_run_start_hold_only(&late, HOLD);
+    assert_eq!(
+        backend.held_build_gate_at_release(&late_member, false),
+        HeldBuildGateAtRelease::NothingLeft,
+        "with no wake open and nothing kept, nothing is left to the release"
+    );
+    assert!(
+        !staged(&late),
+        "the release cancelled the staged hold in that step"
+    );
+    let mut build = gated(&["notes_lookup"]);
+    backend.read_held_build_hold(&late, &mut build);
+    assert_eq!(
+        own_names(&build),
+        vec!["notes_lookup".to_string()],
+        "a build under no hold keeps its gate's names to judge them itself"
+    );
+    assert_eq!(
+        backend.held_build_gate_at_release(&late_member, true),
+        HeldBuildGateAtRelease::NothingLeft,
+        "and it left nothing"
+    );
+}
+
 /// A host build preparer that keeps the trait's default seat composition.
 struct DefaultSeatPreparer;
 

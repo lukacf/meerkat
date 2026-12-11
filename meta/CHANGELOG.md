@@ -551,7 +551,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `broken` and names no unpublished customizer tools
   (`customizer_tools_pending` is null), and a message to it is refused with
   that reason, without the host's customizer being asked for the member
-  again. While the host's customizer gives no tools (it
+  again. A message that reaches such a member while the gateway is still
+  waking it is answered `-32052` (`identity_wake_retryable`, retryable),
+  where it was admitted before: the member's gate is judged once its build
+  is live, so retry the message. While the host's customizer gives no tools (it
   answers the member's build with an error), nothing is published and the
   member stays held, as before: it starts no run, and it is not broken.
   One thing is judged by name only there: a tool the profile's tool policy

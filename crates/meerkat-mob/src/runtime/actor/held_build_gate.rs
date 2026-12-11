@@ -23,23 +23,38 @@
 //! release of that member is answered the same failure and judges nothing:
 //! the member stays Broken and held until a lifecycle step builds it again.
 //! A host that never releases keeps the member held: it starts no run, and
-//! nothing is judged. A release that comes while the build that left the
-//! names is still in flight (the mob holds the member Waking) is refused
-//! with the hold kept: released then, that build would end under no hold
-//! with its names judged by nobody. A member the mob holds Dormant has no
-//! build in flight: a session an earlier wake left live is judged, and
-//! with none the release goes on as before, and the member's next build,
-//! under no hold, judges its own gate.
+//! nothing is judged.
+//!
+//! A release that comes while the mob is waking the member under the hold
+//! is refused with the hold kept, and the host releases again once the
+//! member is live. Released while the wake's build was in flight, that build
+//! would end under no hold with the names it left judged by nobody; released
+//! before that build had read its hold, the build would find none and judge
+//! its own gate before its host's tools exist, which is the refusal a held
+//! build is spared. (A wake's build that has read its hold and left nothing,
+//! its own gate naming no tool, is released as before.) A build reads its
+//! hold and keeps what it found in one
+//! step, and the release reads that and cancels a staged hold in one step
+//! under the same lock (`MobProvisioner::held_build_gate_at_release`), so a
+//! build either has what it left read by the release or finds no hold. A
+//! member the mob holds Dormant has no wake open: a session an earlier wake
+//! left live is judged, and with none the release goes on as before, and the
+//! member's next build, under no hold, judges its own gate. A step of a wake
+//! that was closed while it still ran (a stop, the wake's bound) may still be
+//! building then; what it builds is rolled back when it ends.
 //!
 //! Two limits. A missing name is judged from the tool catalog the member's
-//! session service answers (`MobSessionService::tool_catalog_view`), which
-//! both stock services answer. A host's own service that answers none has no
-//! missing name refused, at the held build or here: a misspelt name then
-//! gates nothing and is refused nowhere, and the release logs a warning that
-//! the names were not checked. And a missing name that only the member's
-//! declared tool vocabulary knows is refused as unknown here, where a build
-//! refuses it as not mounted: a host may add to that vocabulary after the
-//! mob has made the build's options, so the mob does not keep it.
+//! session service answers (`MobSessionService::tool_catalog_view`). The
+//! ephemeral and the persistent session service answer one, and so do the
+//! services the stock surfaces put over them. A service that answers none
+//! (a host's own, or the in-memory service of
+//! `MobMcpState::new_in_memory()`) has no missing name refused, at the held
+//! build or here: a misspelt name then gates nothing and is refused nowhere,
+//! and the release logs a warning that the names were not checked. And a
+//! missing name that only the member's declared tool vocabulary knows is
+//! refused as unknown here, where a build refuses it as not mounted: a host
+//! may add to that vocabulary after the mob has made the build's options,
+//! so the mob does not keep it.
 //!
 //! What the build left is kept by the member's provisioner in this process,
 //! as the hold is, until the release judged it, a later build of the session
@@ -72,7 +87,10 @@ impl MobActor {
     /// ([`MobError::MemberRestoreFailed`]), that failure again for a member
     /// the mob already holds Broken, or, breaking nothing and judged again
     /// by the next release, the failure to read the member's tools and a
-    /// build that is not live yet ([`Self::held_build_not_live`]).
+    /// build that is not live yet ([`Self::held_build_not_live`]): one the
+    /// mob is still waking the member with, which left names or has not
+    /// read its hold yet, and a live member's whose session does not answer
+    /// here.
     pub(super) async fn judge_held_build_gate_at_release(
         &mut self,
         agent_identity: &AgentIdentity,
@@ -87,7 +105,38 @@ impl MobActor {
             .await
             .get(agent_identity)
             .map(|entry| entry.member_ref.clone())?;
-        let left = self.provisioner.held_build_gate(&member_ref)?;
+        // What the mob holds of the member's residency. Waking: a wake of
+        // the member is open and its build is in flight or about to be.
+        // Dormant: no wake attempt of the member is open. A step of an
+        // attempt that was closed while it still ran (a stop, the wake's
+        // bound) may still be building; what it builds is rolled back when
+        // it ends, since the machine no longer holds that attempt
+        // (`resolve_member_wake_ready`), so it never stands under no hold.
+        let residency = self
+            .dsl_authority
+            .state()
+            .member_materialization
+            .get(&mob_dsl::AgentIdentity::from_domain(agent_identity))
+            .copied();
+        let waking = matches!(residency, Some(mob_dsl::MemberMaterializationPhase::Waking));
+        // What the member's held build left, read in one step with what the
+        // release does where nothing was left: the provisioner cancels the
+        // staged hold there, under the lock a build reads that hold and
+        // keeps what it found under. A wake's build that has not read its
+        // hold yet is about to: released now, it would find no hold and
+        // judge its own gate before its host's tools exist, which is the
+        // refusal a held build is spared. That release is refused and the
+        // hold stays.
+        let left = match self
+            .provisioner
+            .held_build_gate_at_release(&member_ref, waking)
+        {
+            crate::runtime::member_grant_gate::HeldBuildGateAtRelease::NothingLeft => return None,
+            crate::runtime::member_grant_gate::HeldBuildGateAtRelease::BuildNotRead => {
+                return Some(Self::held_build_not_live(agent_identity));
+            }
+            crate::runtime::member_grant_gate::HeldBuildGateAtRelease::Left(left) => left,
+        };
         let session_id = member_ref.bridge_session_id()?.clone();
         // A member the mob already holds Broken stays so until a lifecycle
         // step builds it again: an earlier release refused its gate, or its
@@ -109,24 +158,18 @@ impl MobActor {
                 cause_data: None,
             });
         }
-        // What the mob holds of the member's residency says whether its build
-        // can be read. Waking: a wake's build is in flight, and its session
+        // A build left names. Whether it can be judged follows the member's
+        // residency. Waking: that build is in flight, and its session
         // answers nothing certain yet (the runtime may hold its registration
-        // before the build has installed its gate). Released now, that build
-        // would end under no hold with the names it left judged by nobody:
-        // the release is refused and the hold stays. Dormant: no build of
-        // the member is in flight. A session an earlier wake left live is
-        // judged as a live member's is; with no live session nothing stands
-        // to be judged, so the release goes on, it cancels the staged hold,
-        // and the member's next build, under no hold, judges its own gate.
-        // The actor alone moves a member's residency, in its command order,
-        // so no build starts between this answer and the release.
-        let dormant = match self
-            .dsl_authority
-            .state()
-            .member_materialization
-            .get(&mob_dsl::AgentIdentity::from_domain(agent_identity))
-        {
+        // before the build has installed its gate). Released now, it would
+        // end under no hold with the names it left judged by nobody: the
+        // release is refused and the hold stays. Dormant: a session an
+        // earlier wake left live is judged as a live member's is; with no
+        // live session nothing stands to be judged, so the release goes on,
+        // it cancels the staged hold, and the member's next build, under no
+        // hold, judges its own gate. The actor alone opens a wake, in its
+        // command order, so none opens between this answer and the release.
+        let dormant = match residency {
             Some(mob_dsl::MemberMaterializationPhase::Waking) => {
                 return Some(Self::held_build_not_live(agent_identity));
             }
@@ -219,10 +262,12 @@ impl MobActor {
     }
 
     /// What the release of a `ToolsNotPublished` hold answers, with the hold
-    /// kept, when a build left names to it and that build cannot be read: a
-    /// wake's build in flight, or a live member whose session does not
-    /// answer in this process. Nothing is broken; the host releases again
-    /// once the member is live.
+    /// kept, when the member's held build is not live to be judged: the mob
+    /// is still waking the member under the hold (the wake's build left
+    /// names and is in flight, or has not read its hold yet), or a build
+    /// left names and the live member's session does not answer in this
+    /// process. Nothing is broken; the host releases again once the member
+    /// is live.
     fn held_build_not_live(agent_identity: &AgentIdentity) -> MobError {
         MobError::Internal(format!(
             "the grant gate of '{agent_identity}' could not be judged at the release of its run \

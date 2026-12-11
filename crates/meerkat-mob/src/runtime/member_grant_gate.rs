@@ -133,6 +133,36 @@ impl HeldBuildGate {
     }
 }
 
+/// What a member build found where it read its host's `ToolsNotPublished`
+/// hold staged, as the member's provisioner keeps it for the release of
+/// that hold. A build that found no such hold keeps nothing.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeldBuildRead {
+    /// The build left these tool names of its own gate to the release.
+    Left(HeldBuildGate),
+    /// The build's own gate names no tool: nothing is left to the release.
+    NothingLeft,
+}
+
+/// What the release of a member's `ToolsNotPublished` hold finds of the
+/// member's held build, read in one step with what the release does where
+/// nothing is left to it.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeldBuildGateAtRelease {
+    /// A build left these names to this release, which judges them.
+    Left(HeldBuildGate),
+    /// The mob is waking the member, its hold stands staged, and the wake's
+    /// build has not read the hold yet. Released now, that build would find
+    /// no hold and judge its own gate before its host's tools exist: the
+    /// release is refused, and the staged hold is left as it is.
+    BuildNotRead,
+    /// Nothing is left to judge. The hold staged for the member's next
+    /// registration, if one was, has been cancelled: the release goes on.
+    NothingLeft,
+}
+
 /// The gate a member's next build resolves, split into what that build
 /// gates and the role entries it ignores as not mounted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

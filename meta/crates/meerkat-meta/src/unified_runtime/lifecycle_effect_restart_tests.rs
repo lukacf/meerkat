@@ -3109,3 +3109,131 @@ async fn a_declared_label_is_the_declaration_s_over_the_build_step_s_value() {
     );
     let _ = second.runtime.shutdown().await;
 }
+
+/// A respawn seats a declared agent again from its roster entry as it
+/// stands, on the agent's conversation. The roster stops naming a label
+/// between two starts: the member the second start keeps still carries it,
+/// since a seat does not record which of its labels the roster named. The
+/// agent is then respawned. Its successor is seated with the build the host
+/// composes now, so the label the roster stopped naming is gone, and the
+/// member names the declared group where the host's build step gives that
+/// key another value. The successor is on the agent's session, one
+/// generation on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respawn_seats_a_declared_agent_from_its_roster_entry_as_it_stands() {
+    const MOB: &str = "declared-labels-respawn";
+    let temp = tempfile::tempdir().expect("temp dir");
+    let alpha = AgentIdentity::parse(ALPHA).expect("identity");
+    let build_step = [("built", "yes"), ("group", "Customized")];
+    let named = |labels: &BTreeMap<String, String>| {
+        (
+            labels.get("group").cloned(),
+            labels.get("team").cloned(),
+            labels.get("built").cloned(),
+        )
+    };
+    let text = |value: &str| Some(value.to_string());
+
+    let first_step = Arc::new(LabellingBuilds::setting(&build_step));
+    let first = boot_declaring(
+        temp.path(),
+        MOB,
+        &[("group", "Research"), ("team", "Research")],
+        &first_step,
+    )
+    .await;
+    assert_eq!(
+        named(&member_labels(&first, &alpha).await),
+        (text("Research"), text("Research"), text("yes")),
+        "the seat names the declared labels and keeps the build step's own key"
+    );
+    let session = first.session_of(&alpha).await;
+    let generation = first.generation_of(&alpha).await;
+    let _ = first.runtime.shutdown().await;
+
+    let step = Arc::new(LabellingBuilds::setting(&build_step));
+    let second = boot_declaring(temp.path(), MOB, &[("group", "Research")], &step).await;
+    assert_eq!(
+        named(&member_labels(&second, &alpha).await),
+        (text("Research"), text("Research"), text("yes")),
+        "a kept member keeps the label its roster entry stopped naming"
+    );
+    assert_eq!(step.asked(), 0, "the start composed no build");
+
+    // As the gateways compose it: the identity runtime holds the host's
+    // build step too, and composes a successor's build with it.
+    second
+        .identities
+        .set_agent_customizer(Some(Arc::clone(&step) as Arc<dyn AgentCustomizer>))
+        .await;
+    second
+        .identities
+        .respawn_tracked(&alpha)
+        .await
+        .expect("the agent respawns");
+    assert_eq!(
+        named(&member_labels(&second, &alpha).await),
+        (text("Research"), None, text("yes")),
+        "the successor names the declared group and no longer the label the roster stopped naming"
+    );
+    assert!(step.asked() > 0, "the successor's build was composed");
+    assert_eq!(
+        second.session_of(&alpha).await,
+        session,
+        "the successor is on the agent's session"
+    );
+    assert_eq!(
+        second.generation_of(&alpha).await,
+        generation + 1,
+        "one generation on"
+    );
+    let _ = second.runtime.shutdown().await;
+}
+
+/// The fresh life of a reset names the declared labels at once. A host
+/// whose build step sets another group than its roster declares, and adds
+/// a key of its own, resets the agent: the fresh life is seated on a new
+/// session with the build the host composes now, and names the declared
+/// group and the build step's own key from that seat on, with no roster
+/// pass in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_s_fresh_life_names_the_declared_labels_at_once() {
+    const MOB: &str = "declared-labels-reset";
+    let temp = tempfile::tempdir().expect("temp dir");
+    let alpha = AgentIdentity::parse(ALPHA).expect("identity");
+    let build_step = [("built", "yes"), ("group", "Customized")];
+    let named = |labels: &BTreeMap<String, String>| {
+        (labels.get("group").cloned(), labels.get("built").cloned())
+    };
+    let as_declared = (Some("Research".to_string()), Some("yes".to_string()));
+
+    let step = Arc::new(LabellingBuilds::setting(&build_step));
+    let booted = boot_declaring(temp.path(), MOB, &[("group", "Research")], &step).await;
+    assert_eq!(named(&member_labels(&booted, &alpha).await), as_declared);
+    let session = booted.session_of(&alpha).await;
+    let asked = step.asked();
+
+    // As the gateways compose it: the identity runtime holds the host's
+    // build step too, and composes a fresh life's build with it.
+    booted
+        .identities
+        .set_agent_customizer(Some(Arc::clone(&step) as Arc<dyn AgentCustomizer>))
+        .await;
+    booted
+        .identities
+        .reset_tracked(&alpha)
+        .await
+        .expect("the agent is reset");
+    assert_eq!(
+        named(&member_labels(&booted, &alpha).await),
+        as_declared,
+        "the fresh life names the declared group and keeps the build step's own key"
+    );
+    assert!(step.asked() > asked, "the fresh life's build was composed");
+    assert_ne!(
+        booted.session_of(&alpha).await,
+        session,
+        "the fresh life is on a new session"
+    );
+    let _ = booted.runtime.shutdown().await;
+}

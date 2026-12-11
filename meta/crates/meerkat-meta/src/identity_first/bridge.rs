@@ -9424,12 +9424,13 @@ fn lifecycle_facts_spawn_spec(spec: &DurableAgentSpec) -> SpawnMemberSpec {
 const ROSTER_SEAT_MARK_KEYS: [&str; 2] = ["agent_identity", "profile_name"];
 
 /// The labels `spec` names, as a roster declaration states them to Core
-/// ([`meerkat_mob::DeclaredEntry::with_declared_labels`]): every label of the
-/// spec but the two a roster seat is marked with
+/// ([`meerkat_mob::DeclaredEntry::with_declared_labels`]) and as every
+/// roster seat's lowering sets them over its draft's ([`lower_build_draft`]):
+/// every label of the spec but the two a roster seat is marked with
 /// ([`ROSTER_SEAT_MARK_KEYS`]). A label key the roster declares is the
-/// declaration's: Core seats the identity's member with them, over the value
-/// the host's build step gave such a key, and a member Core keeps or
-/// restamps takes them on its roster entry. No build is composed and no
+/// declaration's: every seat of the identity's member carries them, over
+/// the value the host's build step gave such a key, and a member Core keeps
+/// or restamps takes them on its roster entry. No build is composed and no
 /// customizer is asked for them, and a key only the host's build step adds
 /// stays as the member's seat carries it.
 fn declared_seat_labels(spec: &DurableAgentSpec) -> BTreeMap<String, String> {
@@ -10020,9 +10021,11 @@ pub(crate) fn build_spawn_spec(
 /// What a lowered draft does with a seat's labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftLabels {
-    /// The seat takes the draft's labels with a roster spawn's marks (the
-    /// `agent_identity` and `profile_name` labels): the seat of an identity
-    /// whose record is its host's roster.
+    /// The seat takes the draft's labels, the labels its roster entry names
+    /// set over them (a declared key is the declaration's at every seat:
+    /// `SpawnMemberSpec::seat_declared_labels`), and a roster spawn's marks
+    /// (the `agent_identity` and `profile_name` labels): the seat of an
+    /// identity whose record is its host's roster.
     RosterMarked,
     /// The seat takes the draft's labels as they are, with none of a roster
     /// spawn's marks: the seat of an identity whose record is its row. Core
@@ -10060,6 +10063,13 @@ fn lower_build_draft(
         labels.insert(profile_mark.to_string(), spec.profile.as_str().to_string());
     }
     spawn_spec.labels = Some(labels);
+    if marks == DraftLabels::RosterMarked {
+        // A label key the roster entry names is the declaration's at every
+        // seat, also where the host's build step gave the draft another
+        // value for it: the rule Core's declared apply seats by, through
+        // the same call.
+        spawn_spec.seat_declared_labels(&declared_seat_labels(spec));
+    }
     if !draft.additional_instructions.is_empty() {
         spawn_spec.additional_instructions = Some(draft.additional_instructions.clone());
     }
@@ -15607,6 +15617,48 @@ mod tests {
             spawn.role_name.as_str(),
             "worker",
             "SpawnMemberSpec role remains the authoritative mob profile"
+        );
+    }
+
+    /// A roster seat's labels as the one lowering gives them: the labels
+    /// the roster entry names are set over the draft's
+    /// (`SpawnMemberSpec::seat_declared_labels`), so a key the host's build
+    /// step gave another value reads as declared, a key the draft lacks is
+    /// added, and the build step's own key stays. The two marks are the
+    /// seat's own: a roster entry that names a mark's key does not move it.
+    /// Every roster seat is lowered here: the declared apply's, the create
+    /// of an agent hosted on its first use (`create_session`, the held
+    /// create, the resume of a first-boot row), a respawn's successor and a
+    /// reset's fresh life.
+    #[test]
+    fn a_roster_seat_lowers_the_declared_labels_over_the_drafts() {
+        let labels = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let mut spec = durable_spec();
+        spec.labels = labels(&[
+            ("group", "Research"),
+            ("profile_name", "named by the roster"),
+            ("team", "Research"),
+        ]);
+        let mut draft = draft_with_provider_params(None);
+        draft.labels = labels(&[("built", "yes"), ("group", "Customized")]);
+
+        let seat = build_spawn_spec(&spec, &draft, None).expect("the draft lowers");
+
+        assert_eq!(
+            seat.labels,
+            Some(labels(&[
+                ("agent_identity", "agent:alpha"),
+                ("built", "yes"),
+                ("group", "Research"),
+                ("profile_name", "worker"),
+                ("team", "Research"),
+            ])),
+            "the declared keys as declared, the build step's own key and the two marks"
         );
     }
 

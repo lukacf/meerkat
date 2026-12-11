@@ -678,24 +678,24 @@ What to know:
   run time, or adopted from the roster, has its labels in its record: change
   them with [`meta/identity/update`](/api/rpc#meta%2Fidentity%2Fupdate). A
   candidate launch changes no member.
-- **A label key the roster declares is the declaration's.** The member is
-  seated with the declared value and reads it from then on, also where a
-  build customizer sets another value for that key. A customizer that is
-  meant to own a key must not find it declared in the roster. Labels the
-  entry does not name stay as the member's seat carries them: the ones a
-  customizer adds, and the two Meta sets itself (`agent_identity`,
-  `profile_name`).
-- **An agent hosted on its first use takes the declared value one pass
-  later.** A placed agent, or one bound to an external backend, is seated
-  with its build's labels. Where a build customizer sets another value for
-  a declared key, such a member reads the customizer's value until the
-  next roster pass and the declared value from then on.
-- **A label taken out of the entry stays until the member's next seat.**
+- **A label key the roster declares is the declaration's.** Every seat of
+  the agent carries the declared value, and the member reads it from then
+  on, also where a build customizer sets another value for that key: the
+  agent's first seat, the seat of an agent hosted on its first use (a
+  placed agent, or one bound to an external backend), a respawn's and a
+  reset's. A customizer that is meant to own a key must not find it
+  declared in the roster. Labels the entry does not name stay as the
+  member's seat carries them: the ones a customizer adds, and the two
+  Meta sets itself (`agent_identity`, `profile_name`).
+- **A label taken out of the entry stays until the agent is respawned.**
   Removing a key from the roster entry does not remove it from the member:
-  a seat does not record which of its labels the entry named. The label
-  goes when the agent is next seated, for example after `meta/retire`, when
-  the next roster pass seats the agent again on its conversation. To change
-  what the label says before that, keep the key and declare another value.
+  a seat does not record which of its labels the entry named, and a member
+  restamped for a mode or profile change keeps its labels. A respawn
+  (`meta/respawn`) seats the agent again from its roster entry, on the
+  same conversation, and the label is gone. `meta/retire` releases the
+  member's runtime and keeps its seat, so the label stays. To change what
+  the label says before a respawn, keep the key and declare another
+  value.
 - **A label alone rewrites no stored seat.** The member's seat keeps the
   labels it was seated with. Each start reads the roster again and sets
   what it names, so the member reads the declared labels after every start.

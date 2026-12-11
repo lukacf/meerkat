@@ -271,15 +271,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
 - Configured agents: a label key the roster declares is the declaration's.
-  A member is seated with the declared value of such a key and reads it
-  from then on, also where the host's build customizer sets another value
-  for that key; before, the seat carried the customizer's value. A
-  customizer that is meant to own a label key must not find it declared in
-  the roster. Labels the roster entry does not name stay as the member's
-  seat carries them. An agent hosted on its first use (placed, or bound to
-  an external backend) is seated with its build's labels and reads the
-  declared value from the roster pass after its seat. This comes with the
-  change under Fixed for a configured agent's labels after a restart.
+  Every seat of a configured agent carries the declared value of such a
+  key (its first seat, the seat of an agent hosted on its first use, a
+  respawn's and a reset's), and the member reads it from then on, also
+  where the host's build customizer sets another value for that key;
+  before, the seat carried the customizer's value. A customizer that is
+  meant to own a label key must not find it declared in the roster. Labels
+  the roster entry does not name stay as the member's seat carries them.
+  This comes with the change under Fixed for a configured agent's labels
+  after a restart.
 - Forge: a start that finds another pairing than its package records stops
   with one line that names both sides, for example `This Forge 0.3.1 runs
   its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
@@ -402,9 +402,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a host changed the labels of an agent its roster declares and started the
   gateway again, the agent's record read the new labels while its member,
   and with it the member list and the Console's roster, sidebar groups and
-  topology, kept the labels the member was seated with, until the member
-  was seated again. The member now takes each label its roster entry names
-  at the roster pass: at a start, and at a roster refresh
+  topology, kept the labels the member was seated with, until the agent
+  was respawned. The member now takes each label its roster entry names at
+  the roster pass: at a start, and at a roster refresh
   (`meta/reconcile_identity`) of a running gateway. It keeps its
   conversation, session and generation. Nothing is built, woken or
   released for a label, a pass whose labels agree changes nothing and
@@ -412,13 +412,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   runtime mode or profile is carried out in the same pass: the label takes
   effect at that pass even where the mode or profile change waits for the
   member's work. A label only taken out of the roster entry stays on the
-  member until its next seat.
+  member until the agent is respawned (`meta/respawn`, which keeps its
+  conversation); `meta/retire` releases the member's runtime and keeps its
+  seat, and so the label.
   Agents created at run time or adopted are unchanged: their labels are
   their record's. See "Changing a configured agent's labels" in the roster
   concept page. Shown by a named case of each SDK over the real gateway
   (the record, the member, the Console's identity list and its sidebar row
   after a restart and after a refresh, on the same seat) and by rows of
-  the runtime that count the build customizer's calls.
+  the runtime that count the build customizer's calls and take the agent
+  through a respawn and a reset.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)

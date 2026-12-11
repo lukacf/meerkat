@@ -2589,6 +2589,40 @@ async fn a_seat_is_made_with_the_labels_its_declaration_names() {
     assert_eq!(mob.generation("scout").await, Some(Generation::new(0)));
 }
 
+/// The one statement of the seat rule
+/// (`SpawnMemberSpec::seat_declared_labels`): the labels a declaration
+/// names are set over a spec's own. A key the spec holds under another
+/// value takes the declared one, a key it lacks is added, every other key
+/// stays, and naming none leaves a spec as it is, also one that carries no
+/// labels.
+///
+/// RED: keep the spec's own value of a key it already holds (insert only
+/// where the key is vacant): the spec reads the build's group.
+#[test]
+fn a_spec_seats_the_labels_a_declaration_names_over_its_own() {
+    let mut spec = spec_as("scout", "worker", crate::MobRuntimeMode::TurnDriven);
+    spec.labels = Some(label_map(&[("built", "yes"), ("group", "Customized")]));
+    spec.seat_declared_labels(&label_map(&[("group", "Research"), ("team", "Research")]));
+    assert_eq!(
+        spec.labels,
+        Some(label_map(&[
+            ("built", "yes"),
+            ("group", "Research"),
+            ("team", "Research"),
+        ]))
+    );
+
+    let mut bare = spec_as("scout", "worker", crate::MobRuntimeMode::TurnDriven);
+    bare.labels = None;
+    bare.seat_declared_labels(&label_map(&[]));
+    assert_eq!(
+        bare.labels, None,
+        "naming none leaves a spec without labels as it is"
+    );
+    bare.seat_declared_labels(&label_map(&[("group", "Research")]));
+    assert_eq!(bare.labels, Some(label_map(&[("group", "Research")])));
+}
+
 /// A declaration that moves a member's runtime mode and names other labels
 /// is carried out in one apply: the member is restamped on its own session
 /// at its next generation, and its roster entry reads the declared labels
@@ -2731,12 +2765,13 @@ async fn a_restamp_that_waits_for_its_members_work_leaves_the_declared_labels_re
 }
 
 /// An identity hosted on its first use is created by its host's own spawn,
-/// outside the declared apply, so it is seated with that spawn's labels:
-/// the value its host's build gives a declared key stands until the next
-/// apply. That apply keeps the member and sets the labels its declaration
-/// names on its roster entry, beside the label only its build carried.
-/// The row holds a stated limit: the declared apply seats no such member,
-/// so its seat is not made with the declared labels.
+/// outside the declared apply, so it is seated with the labels that spawn
+/// states. A host that states the declared labels on its spawn
+/// (`SpawnMemberSpec::seat_declared_labels`) seats them at once. This host
+/// does not: the value its build gives a declared key stands until the
+/// next apply, which keeps the member and sets the labels its declaration
+/// names on its roster entry, beside the label only its build carried. The
+/// row holds what the apply does for a member it did not seat.
 ///
 /// RED: follow no label of a kept identity (return from
 /// `MobActor::follow_declared_labels` at once): the hosted member keeps the
@@ -2816,12 +2851,14 @@ async fn an_identity_hosted_on_its_first_use_takes_its_declared_labels_at_the_ne
     drop(external);
 }
 
-/// A label a declaration stops naming stays on the member until its next
-/// seat. What a declaration named when its member was seated is recorded
-/// nowhere, so a key the declaration no longer names is not told from one
-/// the host's build step set, and both stay on a kept member. The member's
-/// next seat is made from the declaration as it stands then: the label the
-/// declaration stopped naming is not among its labels.
+/// A label a declaration stops naming stays on the member until the apply
+/// seats the identity again from its spec. What a declaration named when
+/// its member was seated is recorded nowhere, so a key the declaration no
+/// longer names is not told from one the host's build step set, and both
+/// stay on a kept member. A seat the apply makes for the identity again
+/// (here after its member was retired) is made from the declaration as it
+/// stands then: the label the declaration stopped naming is not among its
+/// labels.
 ///
 /// RED: let a kept member read the labels its declaration names and no
 /// others (replace the entry's labels in `Roster::follow_declared_labels`):

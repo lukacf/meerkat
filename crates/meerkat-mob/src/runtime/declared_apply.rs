@@ -281,11 +281,19 @@ pub struct DeclaredEntry {
     ///   [`DeclaredEntryOutcome::RoleMigrated`]) takes them on its roster
     ///   entry in the same step, and its successor's seat row carries them.
     ///
+    /// A member its host seats itself, outside the apply (an identity
+    /// hosted on its first use, a successor the host respawns or rotates
+    /// in), carries the labels of that spawn: the host states the declared
+    /// ones on it with [`SpawnMemberSpec::seat_declared_labels`], and
+    /// without that call the member takes them at the next apply that
+    /// keeps it.
+    ///
     /// Every other key of the member is left as its seat has it: a label
     /// only the host's build step sets, and a label the declaration stops
-    /// naming, which stays until the member's next seat. `None` declares
-    /// nothing about labels; a candidate composition follows none; and a
-    /// store-owned identity's labels are its row's.
+    /// naming. A restamp carries such a label over, and it goes when the
+    /// member is seated again from a spec. `None` declares nothing about
+    /// labels; a candidate composition follows none; and a store-owned
+    /// identity's labels are its row's.
     pub declared_labels: Option<BTreeMap<String, String>>,
 }
 
@@ -313,23 +321,17 @@ impl DeclaredEntry {
 
     /// Set the labels a roster-owned identity's declaration names over the
     /// labels of the member build its spec carries
-    /// ([`Self::declared_labels`]): every member the apply builds from the
-    /// spec is then seated with them. A declaration of lifecycle facts only
-    /// builds no member, and a store-owned identity's labels are its row's.
+    /// ([`Self::declared_labels`], by the one seat rule:
+    /// [`SpawnMemberSpec::seat_declared_labels`]): every member the apply
+    /// builds from the spec is then seated with them. A declaration of
+    /// lifecycle facts only builds no member, and a store-owned identity's
+    /// labels are its row's.
     fn seat_declared_labels(&mut self) {
         if self.spec.created_custody || !self.build.carries_member_build() {
             return;
         }
-        let Some(named) = self
-            .declared_labels
-            .as_ref()
-            .filter(|named| !named.is_empty())
-        else {
-            return;
-        };
-        let labels = self.spec.labels.get_or_insert_with(BTreeMap::new);
-        for (key, value) in named {
-            labels.insert(key.clone(), value.clone());
+        if let Some(named) = self.declared_labels.as_ref() {
+            self.spec.seat_declared_labels(named);
         }
     }
 

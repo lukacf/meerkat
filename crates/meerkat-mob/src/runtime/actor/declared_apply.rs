@@ -22,11 +22,11 @@ use crate::runtime::identity_change::{
 };
 
 impl MobActor {
-    /// One declaration step ([`Self::decide_identity_entries`]), and then
+    /// One declaration step ([`Self::declare_identity_entries`]), and then
     /// the labels each roster declaration of the step names, set on the
     /// roster entry of every identity whose member the step leaves on its
     /// seat ([`Self::follow_declared_labels`]).
-    pub(super) async fn declare_identity_entries(
+    pub(super) async fn declare_and_follow_identity_entries(
         &mut self,
         mut declarations: Vec<IdentityDeclaration>,
         change: Option<Box<DeclaredChangeWrite>>,
@@ -45,7 +45,7 @@ impl MobActor {
                     .map(|labels| (declaration.agent_identity.clone(), labels))
             })
             .collect();
-        let step = self.decide_identity_entries(declarations, change).await?;
+        let step = self.declare_identity_entries(declarations, change).await?;
         self.follow_declared_labels(&declared_labels, &step.verdicts)
             .await;
         Ok(step)
@@ -53,13 +53,13 @@ impl MobActor {
 
     /// Set, on the roster entry of each identity of `declared` whose member
     /// the step leaves on its seat, the labels its host's declaration names
-    /// ([`crate::roster::Roster::follow_declared_labels`]): a Declared
-    /// entry the step answered `Kept`, `RuntimeModeRestamp` or
-    /// `RoleMigrate`. Only the roster entry changes here: no row is
-    /// written, no member step is taken, and nothing is built, woken or
-    /// released, so a member that holds work is left as it is. The
-    /// machine-state watchers are woken once when an entry changed, since
-    /// what lists a member's labels reads the roster.
+    /// ([`crate::roster::Roster::follow_declared_labels`]): an entry the
+    /// step answered `Kept`, `RuntimeModeRestamp` or `RoleMigrate`. Only
+    /// the roster entry changes here: no row is written, no member step is
+    /// taken, and nothing is built, woken or released, so a member that
+    /// holds work is left as it is. The machine-state watchers are woken
+    /// once when an entry changed, since what lists a member's labels reads
+    /// the roster.
     ///
     /// A restamp's successor is seated with its member's labels as the
     /// roster reads them, so its seat row carries the labels set here: a
@@ -72,9 +72,10 @@ impl MobActor {
     /// the labels the declaration names
     /// ([`crate::runtime::declared_apply::DeclaredEntry::declared_labels`]);
     /// a held or pending identity has no member; a held role move and a
-    /// member step in flight are the next apply's; and a candidate
-    /// composition's refusal declares nothing: a candidate follows no
-    /// label.
+    /// member step in flight are the next apply's; a roster's listing of a
+    /// store-owned name is noted and changes nothing, since that identity's
+    /// labels are its row's; and a candidate composition's refusal declares
+    /// nothing: a candidate follows no label.
     async fn follow_declared_labels(
         &mut self,
         declared: &[(AgentIdentity, BTreeMap<String, String>)],
@@ -83,8 +84,8 @@ impl MobActor {
         if declared.is_empty() {
             return;
         }
-        // The identities to follow, read off the step's verdicts and the
-        // committed machine state before the roster is taken.
+        // The identities to follow, read off the step's verdicts before the
+        // roster is taken.
         let seated: std::collections::BTreeSet<&AgentIdentity> = verdicts
             .iter()
             .filter(|verdict| {
@@ -100,19 +101,10 @@ impl MobActor {
             })
             .map(|verdict| &verdict.agent_identity)
             .collect();
-        let followed: Vec<&(AgentIdentity, BTreeMap<String, String>)> = {
-            let state = self.dsl_authority.state();
-            declared
-                .iter()
-                .filter(|(identity, _)| {
-                    seated.contains(identity)
-                        && state
-                            .identity_entry_origins
-                            .get(&mob_dsl::AgentIdentity::from_domain(identity))
-                            == Some(&mob_dsl::IdentityEntryOrigin::Declared)
-                })
-                .collect()
-        };
+        let followed: Vec<&(AgentIdentity, BTreeMap<String, String>)> = declared
+            .iter()
+            .filter(|(identity, _)| seated.contains(identity))
+            .collect();
         if followed.is_empty() {
             return;
         }
@@ -152,7 +144,7 @@ impl MobActor {
     /// store-owned update whose identity's member step is in flight (a
     /// spawn, wake, retirement, removal, archive or held construction) is
     /// refused retryable, with nothing written.
-    async fn decide_identity_entries(
+    pub(super) async fn declare_identity_entries(
         &mut self,
         declarations: Vec<IdentityDeclaration>,
         change: Option<Box<DeclaredChangeWrite>>,

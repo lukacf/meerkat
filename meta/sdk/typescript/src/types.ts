@@ -3503,10 +3503,10 @@ export interface DurableAgentSpec {
   /**
    * The agent's labels. For the keys named here a roster provider's entry
    * is the authority, also over the value a build customizer gives such a
-   * key: the agent's member is seated with them, and at the next roster
-   * pass (a start, or `reconcileIdentity`) each label named here is set on
-   * the member, which keeps its conversation. A label only taken out stays
-   * on the member until its next seat.
+   * key: every seat of the agent's member carries them, and at the next
+   * roster pass (a start, or `reconcileIdentity`) each label named here is
+   * set on the member, which keeps its conversation. A label only taken
+   * out stays on the member until the agent is respawned.
    */
   readonly labels: Readonly<Record<string, string>>;
   readonly context: unknown | null;

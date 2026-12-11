@@ -833,9 +833,8 @@ async fn a_declared_listing_of_a_created_name_is_refused_for_that_identity_alone
 /// store-owned identity's labels are its row's.
 ///
 /// RED: follow the declared labels of every listing a declaration step
-/// answers (drop the verdict guard and the Declared-origin guard of
-/// `MobActor::follow_declared_labels`): the created owner's entry takes the
-/// roster's label.
+/// answers (drop the verdict guard of `MobActor::follow_declared_labels`):
+/// the created owner's entry takes the roster's label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_listing_of_a_created_name_follows_no_declared_label() {
     let mut mob = CreatedMob::new("created-declared-labels").await;

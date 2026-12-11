@@ -648,7 +648,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   name is answered `tool_not_found`. A profile that both denies an identity
   tool and gates it builds its member, and the deny wins: the tool is not
   offered and a call of it is refused `access_denied`. A gate that names a
-  tool of the host's agent customizer is repaired by the next entry. Shown
+  tool of the host's agent customizer is repaired too: see the entry on a
+  member whose own profile puts a tool of the host's agent customizer
+  behind a grant. Shown
   by rows over the real gateway with a scripted model (a
   command in flight at the kill, a model turn at the kill alone and with an
   input queued, two kills in a row, a misspelt gate at the first build and

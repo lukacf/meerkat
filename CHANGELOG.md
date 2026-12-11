@@ -285,6 +285,36 @@ them.
   lacks the member: it can neither refresh nor revoke such a host until the
   record is written without the member (see Upgrade notes).
 
+- **Rust hosts that write the MobMachine state or its inputs in full, or
+  match the generated MobMachine vocabulary exhaustively:** the mob machine
+  records, for each bound host, whether it declared member work orders,
+  and which placed members were admitted with that requirement (see
+  Added). In the catalog
+  (`meerkat-machine-schema`, `catalog::dsl::mob_machine`), `MobMachineState`
+  gains the public fields `host_member_work_orders`, a map from a `HostId`
+  to a `bool`, and `placed_members_with_work_orders`, a set of
+  `AgentIdentity`; the `MobMachineInput` variant `BeginSpawnExec` gains the
+  field `member_work_orders_required`; its variants `CommitHostBind`,
+  `HostRebound` and `RefreshHostCapabilities` and the `MobMachineSignal`
+  variants `RecoverHostBinding` and `RecoverCommittedPlacedSpawn` gain the
+  field `member_work_orders`; each of these fields is a `bool`; and
+  `MobMachineEffect` and `MobMachineEffectVariant` gain
+  `SpawnMemberWorkOrdersNotDeclared`, after every variant already published.
+  In the kernel (`meerkat-machine-kernels`, `generated::mob`), `State` gains
+  the same two fields; the payload structs `inputs::BeginSpawnExec`,
+  `inputs::CommitHostBind`, `inputs::HostRebound`,
+  `inputs::RefreshHostCapabilities`, `signals::RecoverHostBinding` and
+  `signals::RecoverCommittedPlacedSpawn` gain the same fields as their
+  catalog variants; `effects::SpawnMemberWorkOrdersNotDeclared` is new;
+  `Effect` and `EffectKind` gain `SpawnMemberWorkOrdersNotDeclared`; and
+  `TransitionId` gains
+  `BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders`, each after every
+  variant already published, so no existing variant's discriminant moves. A
+  struct literal or a struct variant that names every field no longer
+  compiles until it names the new one (`false`, an empty map, an empty
+  set), a pattern that names every field needs the new one or `..`, and
+  exhaustive matches must add the new variants.
+
 - Behaviour-only (not measured by the gate): a turn that fails because the
   session refused a tool call's session effect is answered with
   `data.error.kind` `fatal_failure`, where it was `runtime_apply_failure`

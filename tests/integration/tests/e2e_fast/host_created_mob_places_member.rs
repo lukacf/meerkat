@@ -1,7 +1,7 @@
 //! A mob its host created places a member on a bound member host, where the
 //! host gives its mobs no tools of its own.
 //!
-//! Two rows, each with a real in-process member host bound over loopback:
+//! Three rows, each with a real in-process member host over loopback:
 //!
 //! - a host that composes the shared mob surface (`MobMcpState`) itself, as
 //!   an embedding host does: it creates a mob for itself (no session owns
@@ -12,7 +12,9 @@
 //!   drives it (`mob/create`, `mob/bind_host`, then `mob/spawn` with the
 //!   bind report's host id as `placement`). That server gives every mob a
 //!   tools provider of its own, so the placement is refused, with
-//!   MobMachine's own word for the cause, and nothing is placed.
+//!   MobMachine's own word for the cause, and nothing is placed;
+//! - the shared host bind of a mob that is not running: the owner the bind
+//!   offers first is refused, and the bind's own answer stands.
 //!
 //! Deterministic: scripted clients, loopback listeners, no provider.
 
@@ -359,5 +361,73 @@ async fn the_stock_rpc_server_refuses_a_placement_for_its_mobs_own_tools() {
     assert!(
         !members.to_string().contains("placed-one"),
         "a refused placement seats nobody: {members}"
+    );
+}
+
+/// The shared host bind of a mob that is not running answers as the bind
+/// itself does.
+///
+/// The shared bind offers the mob an owner first, and only a running mob
+/// takes one. That refusal is not the bind's answer: the bind below it
+/// decides, as it did before the shared bind gave any mob an owner. So a
+/// stopped mob answers the shared bind what its handle answers the same
+/// request, and it has no owner afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_host_bind_of_a_stopped_mob_answers_as_the_bind_itself_does() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = CouncilFixture::new_with(
+        |_request| ScriptedTurn::Text("no member is seated".to_string()),
+        |state, _root| {
+            let acceptor = meerkat_mob::ControllingAcceptorConfig::for_session_service(
+                "127.0.0.1:0".parse().expect("loopback controller acceptor"),
+                None,
+                state.session_service(),
+            );
+            state.with_controlling_acceptor(acceptor)
+        },
+    );
+    let mob_id = fixture.source_mob_id();
+    let host = spawn_host_daemon_fixture(HostFixtureOptions::named("stopped-mob-host"))
+        .await
+        .expect("real member host");
+
+    fixture
+        .state
+        .mob_create_definition(portable_definition(mob_id.as_str()))
+        .await
+        .expect("the host creates its mob");
+    fixture.state.mob_stop(&mob_id).await.expect("stop the mob");
+    let handle = fixture
+        .state
+        .handle_for(&mob_id)
+        .await
+        .expect("the mob's handle");
+
+    let by_the_handle = match handle
+        .bind_host(descriptor_to_bind_request(&host.current_descriptor()))
+        .await
+    {
+        Ok(_) => panic!("a stopped mob took a host through its handle"),
+        Err(error) => error.to_string(),
+    };
+    let by_the_shared_bind = match fixture
+        .state
+        .mob_bind_host(
+            &mob_id,
+            descriptor_to_bind_request(&host.current_descriptor()),
+        )
+        .await
+    {
+        Ok(_) => panic!("a stopped mob took a host through the shared bind"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        by_the_shared_bind, by_the_handle,
+        "the shared bind answers the bind's own refusal"
+    );
+    assert_eq!(
+        handle.owner_bridge_session_lifecycle_authority(),
+        None,
+        "a mob that is not running took no owner"
     );
 }

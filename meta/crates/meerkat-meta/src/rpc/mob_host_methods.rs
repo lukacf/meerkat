@@ -5,11 +5,14 @@
 //! materializes the members a mob places on it. Meerkat owns the three verbs
 //! on the mob handle (`MobHandle::bind_host`, `hosts` and `revoke_host`) and
 //! serves them over its own RPC as `mob/bind_host`, `mob/hosts` and
-//! `mob/revoke_host`. Each method here is one call of that handle for the
-//! mob the request names, with no semantics of its own: an answer is
-//! Meerkat's own wire type (`MobHostsResult`, `MobBindHostResult`,
+//! `mob/revoke_host`. Each method here is that handle's verb for the mob the
+//! request names, with no semantics of its own: an answer is Meerkat's own
+//! wire type (`MobHostsResult`, `MobBindHostResult`,
 //! `MobRevokeHostResult`), and a refusal Meerkat gives is answered with the
-//! code and data Meerkat's own RPC gives it.
+//! code and data Meerkat's own RPC gives it. The bind is made as Meerkat's
+//! own `mob/bind_host` makes it: a mob that has no owner of its placed
+//! members' operations is given one first
+//! (`MobHandle::ensure_owner_bridge_session`), then the host is bound.
 //!
 //! The SDK host on the gateway's stdio is the mob's operator: it already
 //! runs the mob's other host verbs (operator instructions, tool grants)
@@ -167,6 +170,14 @@ fn list(handle: &meerkat_mob::MobHandle, response_id: Value, params: &Value) -> 
 /// descriptor whose identity does not resolve is Meerkat's own error for
 /// it. The ceremony, its retries and what a failed bind leaves behind are
 /// the mob's.
+///
+/// A member placed on the bound host keeps its operations with the mob's
+/// owner bridge session, and a mob this gateway created for itself has
+/// none. So the mob is given one before the bind, as Meerkat's own
+/// `mob/bind_host` gives it: a session minted here, which no agent holds
+/// and which makes nobody the mob's owner. A mob that has an owner keeps
+/// it. Only a running mob takes the binding, and none that a lifecycle
+/// operation is closing: for those two answers the bind below answers.
 async fn bind(
     handle: &meerkat_mob::MobHandle,
     response_id: Value,
@@ -182,6 +193,17 @@ async fn bind(
     };
     // The descriptor is done with: the request holds what the bind needs.
     drop(descriptor);
+    match handle
+        .ensure_owner_bridge_session(meerkat_core::types::SessionId::new())
+        .await
+    {
+        Ok(_)
+        | Err(
+            meerkat_mob::MobError::InvalidTransition { .. }
+            | meerkat_mob::MobError::LifecycleOperationPending { .. },
+        ) => {}
+        Err(error) => return super::mob_methods::mob_declaration_error(response_id, &error),
+    }
     match handle.bind_host(request).await {
         Ok(report) => answered(
             response_id,

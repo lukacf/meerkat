@@ -66,6 +66,17 @@
  * the ninth offers to names no member holds: each is refused with the one
  * value, the answers do not differ, and nothing is written.
  *
+ * The tenth and eleventh rows are one life of a DECLARED acceptor, read
+ * whole: an exchange declaration names the member, the host seats the member
+ * under its name, and the same declaration is applied again. A declared
+ * member takes no offer until an apply reaches its seat. The tenth row
+ * writes the declaration with a name that is no member id; the eleventh
+ * writes it with the member id, and its readings are the ones the tenth
+ * must equal. The tenth needs a gateway that reads a declared name as it
+ * reads a name in an offer: a gateway that reads the declared name as a
+ * member id never finds the member seated, and the member takes offers that
+ * no apply admitted.
+ *
  * Which gateway. The TypeScript SDK's rows read META_RPC_GATEWAY_BIN (the
  * Python SDK's rows read META_GATEWAY_BIN; neither SDK reads the other's
  * variable). The rows run when META_RPC_GATEWAY_BIN names a built
@@ -668,6 +679,113 @@ async function theMemberFindsAndAccepts(
   assert.equal(accepted.receipt?.state, "accepted", shown);
   const held = await handle.workgraphOrdersGet(orderId);
   assert.deepEqual([held.state, held.knownState], ["accepted", true], JSON.stringify(held));
+}
+
+/**
+ * A declaration with one row: the acceptor of the pair is `member` of this
+ * mob, in the words the host wrote: a name, or a member id.
+ */
+function declarationNaming(mobId: string, member: string): string {
+  return `[work_order_exchange]
+revision = 1
+
+[[work_order_exchange.pair]]
+id = "${PAIR}"
+offerer_mob = "front-desk"
+offerer_members = ["clerk"]
+acceptor_mob = "${mobId}"
+acceptor_member = "${member}"
+`;
+}
+
+// What a declared member reads and answers, whichever way the declaration
+// names it: it takes no offer before an apply reaches its seat.
+const A_DECLARED_MEMBER_IS_HELD: Json = {
+  "apply 1": ["applied", false, "no_live_seat"],
+  "read after the seat": [false, "no_apply_in_this_load"],
+  "offer before the apply, by member id": "refused authority_not_live",
+  "offer before the apply, by name": "refused authority_not_live",
+  "orders written before the apply": 0,
+  "apply 2": ["unchanged", true, null, true],
+  "offer after the apply, by member id": "committed",
+  "offer after the apply, by name": "committed",
+  "orders under the member's key after the apply": 2,
+};
+
+/**
+ * One life of a declared acceptor, as readings: the declaration names the
+ * member `declaredAs`, the host seats the member under its name, and the
+ * same declaration is applied a second time. Each reading is taken whatever
+ * the one before it was, so a run that differs shows every cell.
+ *
+ * The member's row is looked up under the text the host declared it by. An
+ * offer names the member by its member id and by its name, from the host's
+ * door.
+ */
+async function whatADeclaredMemberReadsAndAnswers(
+  handle: MobHandle,
+  mobId: string,
+  declaredAs: string,
+): Promise<Json> {
+  const text = declarationNaming(mobId, declaredAs);
+  const readings: Json = {};
+  const rowOf = (exchange: WorkOrderExchange) =>
+    exchange.members.find((one) => one.member === declaredAs);
+  const offer = async (
+    when: string,
+    spelling: string,
+    how: string,
+  ): Promise<string | undefined> => {
+    const reading = `offer ${when} the apply, ${how}`;
+    try {
+      const committed = await handle.workgraphOrdersOffer(
+        `${when}-the-apply-${how.replaceAll(" ", "-")}`,
+        workOrderAssign(spelling, "Check the figures"),
+      );
+      readings[reading] = committed.outcome;
+      return committed.receipt?.orderId ?? undefined;
+    } catch (error) {
+      if (!(error instanceof WorkOrderRefusedError)) throw error;
+      readings[reading] = `refused ${error.kind}`;
+      return undefined;
+    }
+  };
+
+  // The first apply: the member is not seated yet.
+  const declared = await handle.workgraphExchangesApply(text);
+  let row = rowOf(declared);
+  readings["apply 1"] = [declared.outcome, row?.pinned ?? null, row?.reason ?? null];
+
+  // The host seats the member under its name; no apply has reached the seat.
+  await handle.ensureMember(NAMED, "worker");
+  row = rowOf(await handle.workgraphExchangesGet());
+  readings["read after the seat"] = [row?.pinned ?? null, row?.reason ?? null];
+  await offer("before", NAMED_ID, "by member id");
+  await offer("before", NAMED, "by name");
+  readings["orders written before the apply"] = (await handle.workgraphOrdersList()).orders.length;
+
+  // The same declaration again is an apply to the seat the member has now.
+  const again = await handle.workgraphExchangesApply(text);
+  row = rowOf(again);
+  readings["apply 2"] = [
+    again.outcome,
+    row?.pinned ?? null,
+    row?.reason ?? null,
+    (row?.seat ?? null) !== null,
+  ];
+  const key = theKeyOf(mobId, NAMED_ID);
+  let underTheKey = 0;
+  for (const orderId of [
+    await offer("after", NAMED_ID, "by member id"),
+    await offer("after", NAMED, "by name"),
+  ]) {
+    if (orderId === undefined) continue;
+    const stored = await handle.workgraphOrdersGet(orderId);
+    const storedKey = stored.acceptor?.key as Json | undefined;
+    if (storedKey?.kind === key.kind && storedKey?.id === key.id) underTheKey += 1;
+  }
+  readings["orders under the member's key after the apply"] = underTheKey;
+  return readings;
 }
 
 describe("the work order calls against a real gateway", { skip }, () => {
@@ -1697,6 +1815,28 @@ describe("the work order calls against a real gateway", { skip }, () => {
       assert.deepEqual(told, [told[0], told[0], told[0]]);
       assert.equal((await handle.workgraphOrdersPending()).orders.length, 0);
       assert.equal((await handle.workgraphOrdersList()).orders.length, 0);
+    });
+  });
+
+  it("a declaration by a member's name holds the member until an apply reaches its seat", async () => {
+    // A declaration that names its acceptor by a name that is no member id
+    // holds that member as one written with the member id does. On a gateway
+    // that reads the declared name as a member id, the row never leaves
+    // `no_live_seat` and the member takes offers that no apply admitted.
+    const mobId = "work-orders-by-name-typescript";
+    await withAGateway(mobId, async (handle) => {
+      const readings = await whatADeclaredMemberReadsAndAnswers(handle, mobId, NAMED);
+      assert.deepEqual(readings, A_DECLARED_MEMBER_IS_HELD, JSON.stringify(readings));
+    });
+  });
+
+  it("a declaration by the member id holds the member until an apply reaches its seat", async () => {
+    // The same life with the declaration written with the member id: the
+    // readings a declaration by the name must equal.
+    const mobId = "work-orders-by-id-typescript";
+    await withAGateway(mobId, async (handle) => {
+      const readings = await whatADeclaredMemberReadsAndAnswers(handle, mobId, NAMED_ID);
+      assert.deepEqual(readings, A_DECLARED_MEMBER_IS_HELD, JSON.stringify(readings));
     });
   });
 });

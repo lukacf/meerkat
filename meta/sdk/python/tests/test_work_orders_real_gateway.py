@@ -64,6 +64,16 @@ same member on every gateway that serves the order doors, and the ninth offers
 to names no member holds: each is refused with the one value, the answers do
 not differ, and nothing is written.
 
+The tenth and eleventh rows are one life of a DECLARED acceptor, read whole:
+an exchange declaration names the member, the host seats the member under
+its name, and the same declaration is applied again. A declared member takes
+no offer until an apply reaches its seat. The tenth row writes the
+declaration with a name that is no member id; the eleventh writes it with
+the member id, and its readings are the ones the tenth must equal. The tenth
+needs a gateway that reads a declared name as it reads a name in an offer: a
+gateway that reads the declared name as a member id never finds the member
+seated, and the member takes offers that no apply admitted.
+
 Which gateway. The Python SDK's rows read ``META_GATEWAY_BIN`` (the
 TypeScript SDK's rows read ``META_RPC_GATEWAY_BIN``; neither SDK reads the
 other's variable). When ``META_GATEWAY_BIN`` is set, the rows run against
@@ -1498,3 +1508,141 @@ async def test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing(
         assert told[0] == told[1] == told[2], told
         assert (await handle.workgraph_orders_pending()).orders == ()
         assert (await handle.workgraph_orders_list()).orders == ()
+
+
+# -- a declaration that names its acceptor by a name that is no member id -----
+
+
+def _declaration_naming(mob_id: str, member: str) -> str:
+    """A declaration with one row: the acceptor of the pair is ``member`` of
+    this mob, in the words the host wrote: a name, or a member id."""
+    return f"""\
+[work_order_exchange]
+revision = 1
+
+[[work_order_exchange.pair]]
+id = "{_PAIR}"
+offerer_mob = "front-desk"
+offerer_members = ["clerk"]
+acceptor_mob = "{mob_id}"
+acceptor_member = "{member}"
+"""
+
+
+# What a declared member reads and answers, whichever way the declaration
+# names it: it takes no offer before an apply reaches its seat.
+_A_DECLARED_MEMBER_IS_HELD = {
+    "apply 1": ["applied", False, "no_live_seat"],
+    "read after the seat": [False, "no_apply_in_this_load"],
+    "offer before the apply, by member id": "refused authority_not_live",
+    "offer before the apply, by name": "refused authority_not_live",
+    "orders written before the apply": 0,
+    "apply 2": ["unchanged", True, None, True],
+    "offer after the apply, by member id": "committed",
+    "offer after the apply, by name": "committed",
+    "orders under the member's key after the apply": 2,
+}
+
+
+async def _what_a_declared_member_reads_and_answers(
+    handle, mob_id: str, declared_as: str
+) -> dict[str, Any]:
+    """One life of a declared acceptor, as readings: the declaration names
+    the member ``declared_as``, the host seats the member under its name, and
+    the same declaration is applied a second time. Each reading is taken
+    whatever the one before it was, so a run that differs shows every cell.
+
+    The member's row is looked up under the text the host declared it by. An
+    offer names the member by its member id and by its name, from the host's
+    door."""
+    text = _declaration_naming(mob_id, declared_as)
+    readings: dict[str, Any] = {}
+
+    async def offer(when: str, spelling: str, how: str) -> str | None:
+        reading = f"offer {when} the apply, {how}"
+        try:
+            committed = await handle.workgraph_orders_offer(
+                f"{when}-the-apply-{how.replace(' ', '-')}",
+                WorkOrderOffer.assign(spelling, "Check the figures"),
+            )
+        except WorkOrderRefusedError as refused:
+            readings[reading] = f"refused {refused.kind}"
+            return None
+        readings[reading] = committed.outcome
+        return committed.receipt.order_id
+
+    # The first apply: the member is not seated yet.
+    declared = await handle.workgraph_exchanges_apply(text)
+    row = declared.member(declared_as)
+    readings["apply 1"] = [
+        declared.outcome,
+        getattr(row, "pinned", None),
+        getattr(row, "reason", None),
+    ]
+
+    # The host seats the member under its name; no apply has reached the seat.
+    await handle.ensure_member(_NAMED, "worker")
+    row = (await handle.workgraph_exchanges_get()).member(declared_as)
+    readings["read after the seat"] = [getattr(row, "pinned", None), getattr(row, "reason", None)]
+    await offer("before", _NAMED_ID, "by member id")
+    await offer("before", _NAMED, "by name")
+    readings["orders written before the apply"] = len(
+        (await handle.workgraph_orders_list()).orders
+    )
+
+    # The same declaration again is an apply to the seat the member has now.
+    again = await handle.workgraph_exchanges_apply(text)
+    row = again.member(declared_as)
+    readings["apply 2"] = [
+        again.outcome,
+        getattr(row, "pinned", None),
+        getattr(row, "reason", None),
+        getattr(row, "seat", None) is not None,
+    ]
+    key = _the_key_of(mob_id, _NAMED_ID)
+    under_the_key = 0
+    for order_id in (
+        await offer("after", _NAMED_ID, "by member id"),
+        await offer("after", _NAMED, "by name"),
+    ):
+        if order_id is None:
+            continue
+        stored = await handle.workgraph_orders_get(order_id)
+        if stored.acceptor is not None and stored.acceptor.get("key") == key:
+            under_the_key += 1
+    readings["orders under the member's key after the apply"] = under_the_key
+    return readings
+
+
+async def test_a_declaration_by_a_members_name_holds_the_member_until_an_apply_reaches_its_seat(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """A declaration that names its acceptor by a name that is no member id
+    (``identity:lead-1``, seated under ``mk--identity_clead-1``) holds that
+    member as a declaration written with the member id does: once the member
+    is seated its row says that no apply has reached it in this load, it
+    takes no offer by either spelling and nothing is written, and the second
+    apply pins it, after which both offers are admitted under its key. On a
+    gateway that reads the declared name as a member id, the row never leaves
+    ``no_live_seat`` and the member takes offers that no apply admitted."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-by-name-python"
+    async with _gateway(tmp_path, mob_id, _OfferingModel, keyless_gateway_transport) as (runtime, _fake):
+        readings = await _what_a_declared_member_reads_and_answers(
+            runtime.mob_handle(), mob_id, _NAMED
+        )
+    assert readings == _A_DECLARED_MEMBER_IS_HELD, readings
+
+
+async def test_a_declaration_by_the_member_id_holds_the_member_until_an_apply_reaches_its_seat(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """The same life with the declaration written with the member id: the
+    readings a declaration by the name must equal."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-by-id-python"
+    async with _gateway(tmp_path, mob_id, _OfferingModel, keyless_gateway_transport) as (runtime, _fake):
+        readings = await _what_a_declared_member_reads_and_answers(
+            runtime.mob_handle(), mob_id, _NAMED_ID
+        )
+    assert readings == _A_DECLARED_MEMBER_IS_HELD, readings

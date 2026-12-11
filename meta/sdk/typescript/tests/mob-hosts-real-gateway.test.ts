@@ -7,7 +7,7 @@
  * running: its roster and every agent's session are the same before and
  * after.
  *
- * Two kinds of rows:
+ * Three kinds of rows:
  *
  * - Rows that need the gateway only (META_RPC_GATEWAY_BIN names a built
  *   rpc_gateway). A bind to an address nothing listens on is refused and
@@ -24,25 +24,36 @@
  *   expected: a host another mob holds, a host that takes a bind or a revoke
  *   and does not answer, a bound host that is down when it is revoked, and a
  *   gateway that starts again on the state a bind and a revoke left.
+ * - Rows that place an agent on the member host (the last `describe`): the
+ *   host's configuration declares an agent on the bound host, the agent is
+ *   built there, the mob lists it, and a message to it runs its turn on the
+ *   member host. One of them has no skill and is built with the gateway's
+ *   base prompt. One runs under a host that composes an agent customizer:
+ *   the customizer is asked for the placed agent and is told its placement,
+ *   the tool it registers is offered to the local agent, and the placed
+ *   agent is built without it. One runs with agent memory on: the local
+ *   agent's turn is given the `memory` tool and its protocol, and the placed
+ *   agent is built without either.
  *
  * The gateway of every row logs at `debug` into a file, and keeps its home
  * under the row's scratch directory: the rows that hand it a bootstrap token
  * then search its log and every file it wrote for the token.
  *
- * No row makes a model call.
+ * No row calls a model provider. The rows that place an agent need a model
+ * in both processes, and run them on a stand-in: a chat-completions endpoint
+ * of this file on a loopback port, reached over the self-hosted route with
+ * no credential.
  *
  * What these rows do not show. A candidate launch's refusal: the SDK builder
  * starts no candidate launch, so that refusal is a row of the gateway's own
  * suite (`-32047`, `candidate_launch`) and of `mob-hosts.test.ts` (the SDK's
- * reading of it). A member placed on the bound host: no row places one, so a
- * count of placed members above 0 and a revoke's released members are read
- * in `mob-hosts.test.ts` only, and a placed member running a turn is not run
- * at all (the member host would need a model).
+ * reading of it). A revoke of a host that holds a placed agent: the released
+ * members of a revoke are read in `mob-hosts.test.ts` only.
  */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -55,12 +66,15 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import type { Server as HttpServer } from "node:http";
 import { connect, createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 
 import { Meta, MobHostOutcomeUncertainError, RpcError } from "../src/index.js";
-import type { MetaRuntime } from "../src/index.js";
+import type { AgentCustomizer, MetaRuntime } from "../src/index.js";
 
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
@@ -323,7 +337,11 @@ class MemberHost {
     this.log = join(home, "member-host.log");
   }
 
-  start(): void {
+  /**
+   * The host's own environment: this process's, without any provider key,
+   * with every home under the host's directory.
+   */
+  private environment(): Record<string, string> {
     mkdirSync(this.home, { recursive: true });
     const environment: Record<string, string> = {};
     for (const [name, value] of Object.entries(process.env)) {
@@ -341,6 +359,46 @@ class MemberHost {
     environment.XDG_STATE_HOME = join(this.home, "xdg-state");
     environment.XDG_DATA_HOME = join(this.home, "xdg-data");
     environment.XDG_CACHE_HOME = join(this.home, "xdg-cache");
+    return environment;
+  }
+
+  /** The arguments that name the host's realm. */
+  private realm(): string[] {
+    return [
+      "--state-root",
+      join(this.home, "realms"),
+      "--realm",
+      "member-host-row",
+      "--realm-backend",
+      "sqlite",
+    ];
+  }
+
+  /**
+   * Give the host's realm `configToml` as its configuration, before the host
+   * starts: an agent built on the host is built from the host's own
+   * configuration, its model route included.
+   */
+  setConfig(configToml: string): void {
+    const environment = this.environment();
+    const config = join(this.home, "host-config.toml");
+    writeFileSync(config, configToml);
+    const log = openSync(this.log, "a");
+    try {
+      const done = spawnSync(rkatBin as string, [...this.realm(), "config", "set", config], {
+        cwd: this.home,
+        env: environment,
+        stdio: ["ignore", log, log],
+        timeout: 120_000,
+      });
+      assert.equal(done.status, 0, `rkat config set ended with ${done.status ?? done.signal}`);
+    } finally {
+      closeSync(log);
+    }
+  }
+
+  start(): void {
+    const environment = this.environment();
     const where =
       this.address === undefined
         ? ["--listen-tcp", "127.0.0.1:0"]
@@ -351,12 +409,7 @@ class MemberHost {
       const child = spawn(
         rkatBin as string,
         [
-          "--state-root",
-          join(this.home, "realms"),
-          "--realm",
-          "member-host-row",
-          "--realm-backend",
-          "sqlite",
+          ...this.realm(),
           "mob",
           "host",
           ...where,
@@ -1268,6 +1321,504 @@ describe("a mob's member hosts on a real gateway", () => {
             assert.deepEqual(await mob.hosts(), []);
           });
         });
+      });
+    },
+  );
+});
+
+// -- an agent placed on a bound member host ----------------------------------
+//
+// These rows build an agent on the member host, so both processes need a
+// model: the self-hosted route with no credential, against a chat-completions
+// endpoint of this file. The gateway is given the route as its configuration;
+// the member host's realm is given the same route (`rkat config set`) before
+// the host starts, since an agent built on a host is built from that host's
+// own configuration.
+
+const PLACED_MODEL = "mob-hosts-row-fake";
+const PLACED = "outpost";
+const LOCAL = "clerk";
+const LOCAL_OPERATOR = "steward";
+
+/**
+ * The mob of the placed rows: one profile on the self-hosted route. With
+ * `skill` the profile has a skill of its own; without, an agent built
+ * elsewhere needs the gateway's base system prompt. With `memory` the
+ * profile's memory switch is on. With `operator` the mob has a second
+ * profile, `operator`, that gives its agents the mob tools.
+ */
+function placedMobToml(skill: boolean, memory = false, operator = false): string {
+  const operatorProfile = operator
+    ? `
+[profiles.operator]
+model = "${PLACED_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+${skill ? 'skills = ["post"]\n' : ""}
+[profiles.operator.tools]
+comms = true
+mob = true
+`
+    : "";
+  return `[mob]
+id = "${MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+model = "${PLACED_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+${skill ? 'skills = ["post"]\n' : ""}
+[profiles.researcher.tools]
+comms = true
+${memory ? "memory = true\n" : ""}${operatorProfile}`;
+}
+
+/** The configuration that reaches the stand-in model: the self-hosted route, no credential. */
+function standInConfigToml(baseUrl: string): string {
+  return `[self_hosted]
+default_model = "${PLACED_MODEL}"
+
+[self_hosted.servers.local]
+transport = "openai_compatible"
+base_url = "${baseUrl}"
+api_style = "chat_completions"
+
+[self_hosted.models.${PLACED_MODEL}]
+server = "local"
+remote_model = "${PLACED_MODEL}"
+
+[realm.global]
+default_binding = "local"
+
+[realm.global.backend.local]
+provider = "self_hosted"
+backend_kind = "self_hosted"
+server = "local"
+
+[realm.global.auth.local_auth]
+provider = "self_hosted"
+auth_method = "none"
+source = { kind = "platform_default" }
+
+[realm.global.binding.local]
+backend_profile = "local"
+auth_profile = "local_auth"
+`;
+}
+
+/** The model request of one turn: its messages, as text, and the names of the tools it offers. */
+interface TurnRequest {
+  text: string;
+  tools: string[];
+}
+
+/**
+ * A chat-completions endpoint on a loopback port that answers every request
+ * with fixed text and keeps, of every request, the messages, as text, and
+ * the names of the tools it offers.
+ */
+class StandInModel {
+  readonly requests: TurnRequest[] = [];
+
+  private constructor(private readonly server: HttpServer) {}
+
+  static async start(): Promise<StandInModel> {
+    const server = createHttpServer();
+    const model = new StandInModel(server);
+    server.on("request", (request, response) => {
+      const parts: Buffer[] = [];
+      request.on("data", (part: Buffer) => parts.push(part));
+      request.on("end", () => {
+        const body = JSON.parse(Buffer.concat(parts).toString("utf-8") || "{}") as {
+          messages?: unknown;
+          tools?: Array<{ function?: { name?: string } }>;
+          stream?: boolean;
+        };
+        model.requests.push({
+          text: JSON.stringify(body.messages ?? []),
+          tools: (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
+        });
+        const message = { role: "assistant", content: "observed" };
+        const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+        if (body.stream) {
+          const base = {
+            id: "fake",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: PLACED_MODEL,
+          };
+          response.writeHead(200, { "Content-Type": "text/event-stream" });
+          for (const chunk of [
+            { ...base, choices: [{ index: 0, delta: message, finish_reason: null }] },
+            { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+            { ...base, choices: [], usage },
+          ]) {
+            response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          }
+          response.end("data: [DONE]\n\n");
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            id: "fake",
+            object: "chat.completion",
+            created: 1,
+            model: PLACED_MODEL,
+            choices: [{ index: 0, message, finish_reason: "stop" }],
+            usage,
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    return model;
+  }
+
+  get baseUrl(): string {
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+  }
+
+  /** Wait for the model request of the turn whose message holds `token`. */
+  async theTurnThatReports(token: string): Promise<TurnRequest> {
+    const deadline = Date.now() + 90_000;
+    for (;;) {
+      const asked = this.requests.filter((request) => request.text.includes(token));
+      if (asked.length > 0) {
+        return asked[asked.length - 1];
+      }
+      assert.ok(Date.now() < deadline, `no turn asked the model with ${token}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
+  async close(): Promise<void> {
+    await new Promise<void>((resolve) => {
+      this.server.close(() => resolve());
+      this.server.closeAllConnections();
+    });
+  }
+}
+
+/**
+ * The agents the host's configuration declares: one local agent, and one
+ * placed on a member host from the moment the row knows that host's id.
+ * `placedProfile` is the placed agent's profile; with `localOperator` a
+ * second local agent runs on the `operator` profile.
+ */
+class PlacedRoster {
+  placement: string | null = null;
+
+  constructor(
+    private readonly placedProfile = "researcher",
+    private readonly localOperator = false,
+  ) {}
+
+  async roster() {
+    const agent = (identity: string, profile = "researcher") => ({
+      identity,
+      profile,
+      addressability: "addressable",
+      displayName: null,
+      labels: {},
+      context: null,
+      additionalInstructions: [],
+      runtimeModeOverride: "turn_driven",
+    });
+    const local = this.localOperator
+      ? [agent(LOCAL), agent(LOCAL_OPERATOR, "operator")]
+      : [agent(LOCAL)];
+    return this.placement === null
+      ? local
+      : [...local, { ...agent(PLACED, this.placedProfile), placement: this.placement }];
+  }
+}
+
+/** What a placed row launches its gateway with, beside the roster. */
+interface PlacedLaunch {
+  /** The profile has a skill of its own. */
+  skill: boolean;
+  /** The host's agent customizer, when the row has one. */
+  customizer?: AgentCustomizer;
+  /** Agent memory is on, for a profile whose memory switch is on. */
+  memory?: boolean;
+  /** The mob has the `operator` profile, which gives its agents the mob tools. */
+  operator?: boolean;
+}
+
+/**
+ * Run `run` over a gateway on a state directory under `dir` whose agents run
+ * on the stand-in model at `baseUrl`, launched as `launch` says.
+ */
+async function withGatewayAndModel(
+  dir: string,
+  baseUrl: string,
+  roster: PlacedRoster,
+  launch: PlacedLaunch,
+  run: (runtime: MetaRuntime) => Promise<void>,
+): Promise<void> {
+  mkdirSync(dir, { recursive: true });
+  const mobToml = join(dir, "mob.toml");
+  writeFileSync(
+    mobToml,
+    placedMobToml(launch.skill, launch.memory === true, launch.operator === true),
+  );
+  const config = join(dir, "config.toml");
+  writeFileSync(config, standInConfigToml(baseUrl));
+  let builder = Meta.builder()
+    .gateway(gatewayBin as string)
+    .mob(mobToml)
+    .meerkatConfig(config)
+    .persistentState(join(dir, "state"))
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    .rosterProvider(roster as any);
+  if (launch.customizer !== undefined) {
+    builder = builder.agentCustomizer(launch.customizer);
+  }
+  if (launch.memory === true) {
+    builder = builder.agentMemory(true);
+  }
+  const runtime = await builder.build();
+  try {
+    await runtime.waitIdentityBootstrap({ timeoutMs: 120_000 });
+    await run(runtime);
+  } finally {
+    await runtime.shutdown();
+  }
+}
+
+const PLACED_TOKEN = "outpost-report-5d1c";
+const LOCAL_TOKEN = "clerk-report-51c2";
+
+/**
+ * Bind a member host, declare an agent placed on it, and send that agent a
+ * message: the agent is built on the host, the host holds it, and its turn
+ * asks the model. A row with a `check` also sends the local agent a message,
+ * and the check is given the bound host's id and the model request of each
+ * agent's turn.
+ */
+async function aPlacedAgentIsBuiltOnItsHostAndTakesAMessage(
+  launch: PlacedLaunch,
+  check?: (hostId: string, placedTurn: TurnRequest, localTurn: TurnRequest) => void,
+): Promise<void> {
+  await inScratch(async (dir) => {
+    const model = await StandInModel.start();
+    const host = new MemberHost(join(dir, "member-host"));
+    try {
+      host.setConfig(standInConfigToml(model.baseUrl));
+      host.start();
+      const descriptor = await host.descriptor();
+      const roster = new PlacedRoster();
+      await withGatewayAndModel(dir, model.baseUrl, roster, launch, async (runtime) => {
+        const mob = runtime.mobHandle();
+        const bound = await mob.bindHost(descriptor);
+
+        // The host's configuration now declares an agent on that host.
+        roster.placement = bound.hostId;
+        const reconciled = (await runtime.reconcileIdentity()) as {
+          outcomes: Record<string, { error?: unknown }>;
+        };
+        const placed = reconciled.outcomes[PLACED];
+        assert.ok(placed, JSON.stringify(reconciled));
+        assert.equal(placed.error ?? null, null, JSON.stringify(placed));
+
+        // The member host holds the agent, and the mob lists it beside the
+        // local one.
+        const listed = await mob.hosts();
+        assert.equal(listed.length, 1);
+        assert.equal(listed[0].materializedMemberCount, 1, JSON.stringify(listed[0]));
+        assert.deepEqual(
+          (await mob.listMembers()).map((member) => member.agentIdentity).sort(),
+          [LOCAL, PLACED],
+        );
+
+        // A message to the placed agent runs its turn on the member host:
+        // the model is asked with the message.
+        await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
+        const placedTurn = await model.theTurnThatReports(PLACED_TOKEN);
+        if (check !== undefined) {
+          await runtime.send(LOCAL, `Report ${LOCAL_TOKEN} in one word.`);
+          check(bound.hostId, placedTurn, await model.theTurnThatReports(LOCAL_TOKEN));
+        }
+      });
+    } finally {
+      try {
+        await host.stop();
+      } finally {
+        await model.close();
+      }
+    }
+  });
+}
+
+describe("an agent placed on a bound member host", () => {
+  it(
+    "an agent placed on a bound host is built there and takes a message",
+    { skip: skipMemberHost },
+    async () => {
+      await aPlacedAgentIsBuiltOnItsHostAndTakesAMessage({ skill: true });
+    },
+  );
+
+  it(
+    "an agent without a skill is placed with the gateway's base prompt",
+    { skip: skipMemberHost },
+    async () => {
+      await aPlacedAgentIsBuiltOnItsHostAndTakesAMessage({ skill: false });
+    },
+  );
+
+  // A host that composes an agent customizer places an agent too. The
+  // customizer is asked for the placed agent and is told its placement; the
+  // tools it registers are dispatchers of the host's own process, so the
+  // local agent's turn is offered the tool and the placed agent, built on its
+  // host, is offered its other tools without it.
+  //
+  // The row pins what this release does, not what a placed agent is meant to
+  // have: a placed agent does not get the tools a build callback registers
+  // yet. When it does, this row changes with it.
+  it(
+    "an agent placed under a host customizer is built without the customizer's tools",
+    { skip: skipMemberHost },
+    async () => {
+      const hostTool = "outpost_ledger";
+      const asked: Array<[string, string | null]> = [];
+      const customizer: AgentCustomizer = {
+        customizeBuild: async (_context, spec, draft) => {
+          asked.push([spec.identity, spec.placement ?? null]);
+          draft.registerTool(hostTool, async (args) => ({ ledger: "ok", echo: args }), {
+            description: "Read the outpost's ledger.",
+            inputSchema: { type: "object", properties: {} },
+          });
+        },
+      };
+      await aPlacedAgentIsBuiltOnItsHostAndTakesAMessage(
+        { skill: true, customizer },
+        (hostId, placedTurn, localTurn) => {
+          assert.ok(
+            asked.some(([identity, placement]) => identity === PLACED && placement === hostId),
+            JSON.stringify(asked),
+          );
+          assert.ok(
+            asked.some(([identity, placement]) => identity === LOCAL && placement === null),
+            JSON.stringify(asked),
+          );
+          assert.ok(localTurn.tools.includes(hostTool), JSON.stringify(localTurn.tools));
+          assert.ok(placedTurn.tools.length > 0, "the placed agent's turn offered no tool at all");
+          assert.ok(!placedTurn.tools.includes(hostTool), JSON.stringify(placedTurn.tools));
+        },
+      );
+    },
+  );
+
+  // Agent memory is kept by the gateway's process: an agent's `memory` tool
+  // is a dispatcher of that process, and the protocol text of its build tells
+  // it to use that tool. The local agent's turn is given both. The agent
+  // placed on a member host is built there without the tool and without a
+  // word about it.
+  //
+  // The row pins what this release does, not what a placed agent is meant to
+  // have: a placed agent does not get agent memory yet. When it does, this
+  // row changes with it.
+  it(
+    "an agent placed under agent memory is built without the memory surface",
+    { skip: skipMemberHost },
+    async () => {
+      const memoryTool = "memory";
+      const recorderProtocol = "Memory recorder protocol";
+      await aPlacedAgentIsBuiltOnItsHostAndTakesAMessage(
+        { skill: true, memory: true },
+        (_hostId, placedTurn, localTurn) => {
+          assert.ok(localTurn.tools.includes(memoryTool), JSON.stringify(localTurn.tools));
+          assert.ok(localTurn.text.includes(recorderProtocol), localTurn.text.slice(0, 2000));
+          assert.ok(placedTurn.tools.length > 0, "the placed agent's turn offered no tool at all");
+          assert.ok(!placedTurn.tools.includes(memoryTool), JSON.stringify(placedTurn.tools));
+          assert.ok(!placedTurn.text.includes(recorderProtocol), placedTurn.text.slice(0, 2000));
+        },
+      );
+    },
+  );
+
+  // This release does not place an agent whose profile gives the mob tools
+  // (`tools.mob`): built on a member host, such an agent would hold the mob's
+  // operator tools with nothing of the gateway bounding them. The reconcile
+  // answers that agent refused, with the refusal's kind and the profile in
+  // its text, and nothing reaches the member host. An agent of the same
+  // profile that stays on the gateway's host is built as before.
+  //
+  // The row pins a limit of this release: an agent placed on a member host is
+  // meant to differ from a local one as little as it can.
+  it(
+    "an agent whose profile gives the mob tools is not placed yet",
+    { skip: skipMemberHost },
+    async () => {
+      const refusalKind = "placed_member_mob_tools_unsupported";
+      await inScratch(async (dir) => {
+        const model = await StandInModel.start();
+        const host = new MemberHost(join(dir, "member-host"));
+        try {
+          host.setConfig(standInConfigToml(model.baseUrl));
+          host.start();
+          const descriptor = await host.descriptor();
+          const roster = new PlacedRoster("operator", true);
+          await withGatewayAndModel(
+            dir,
+            model.baseUrl,
+            roster,
+            { skill: true, operator: true },
+            async (runtime) => {
+              const mob = runtime.mobHandle();
+              const bound = await mob.bindHost(descriptor);
+
+              // The host's configuration now declares an agent of the
+              // operator profile on that host.
+              roster.placement = bound.hostId;
+              const reconciled = (await runtime.reconcileIdentity()) as {
+                outcomes: Record<string, { outcome?: string; error?: { message?: string } | null }>;
+              };
+              const refused = reconciled.outcomes[PLACED];
+              assert.ok(refused, JSON.stringify(reconciled));
+              assert.equal(refused.outcome, "refused", JSON.stringify(refused));
+              const message = refused.error?.message ?? "";
+              assert.ok(message.includes(refusalKind), JSON.stringify(refused));
+              assert.ok(message.includes("'operator'"), JSON.stringify(refused));
+
+              // Nothing was built on the member host.
+              const listed = await mob.hosts();
+              assert.equal(listed.length, 1);
+              assert.equal(listed[0].materializedMemberCount, 0, JSON.stringify(listed[0]));
+
+              // The same profile on the gateway's own host is built as
+              // before, and the local agents are the mob's members.
+              const local = reconciled.outcomes[LOCAL_OPERATOR];
+              assert.ok(local, JSON.stringify(reconciled));
+              assert.equal(local.error ?? null, null, JSON.stringify(local));
+              const members = (await mob.listMembers()).map((member) => member.agentIdentity);
+              assert.ok(members.includes(LOCAL), JSON.stringify(members));
+              assert.ok(members.includes(LOCAL_OPERATOR), JSON.stringify(members));
+            },
+          );
+        } finally {
+          try {
+            await host.stop();
+          } finally {
+            await model.close();
+          }
+        }
       });
     },
   );

@@ -73,7 +73,7 @@ function runGatewayCases() {
       "tests/schedule-fire-restart-real-gateway.test.ts",
       "tests/schedule-fire-gated-real-gateway.test.ts",
       "tests/session-identity-config-root-real-gateway.test.ts",
-      // Three of this file's rows. Its other twelve need an rkat built from
+      // Three of this file's rows. Its other seventeen need an rkat built from
       // the tree, which this check does not name, and are skipped here.
       "tests/mob-hosts-real-gateway.test.ts",
     ], {
@@ -107,6 +107,10 @@ function runGatewayCases() {
     "an order between two mobs of one gateway, and the refusals that tell nothing",
     "the same declaration applied again leaves the receiving half as it was",
     "the offerer reads the result the other side closed with",
+    "a member whose name is no member id is offered work by its name",
+    "a colleague offers work to a member by the key of its name",
+    "a member offered work by its member id is the member its name names",
+    "an offer to a name no member holds is refused and writes nothing",
     "a presentation given as a record is recorded by the gateway",
     "a typed presentation built from the rendering is recorded by the gateway",
     "a typed presentation that shows nothing is refused incomplete by the gateway",

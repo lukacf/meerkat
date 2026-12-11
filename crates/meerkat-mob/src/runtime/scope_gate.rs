@@ -206,6 +206,9 @@ impl MobCommand {
             | Self::IssueHostBindingDescriptor { .. }
             | Self::RevokeHost { .. }
             | Self::RotateSupervisor { .. }
+            // The owner of the mob's placed members' operations is bound for
+            // the hosts the mob binds: the same host-plane administration.
+            | Self::EnsureOwnerBridgeSession { .. }
             | Self::SetOperatorInstruction { .. }
             | Self::RevokeOperatorInstruction { .. } => Some(ControlScope::AdminHost),
             // A scoped tool grant to a member identity is the host's
@@ -441,7 +444,12 @@ impl MobCommand {
             Some(ControlScope::WireTopology) => {
                 matches!(self, Self::Wire { .. } | Self::WireMembersBatch { .. })
             }
-            Some(ControlScope::AdminHost) => matches!(self, Self::BindHost { .. }),
+            // A closed mob binds no host and places no member, so it takes
+            // no owner for placed operations either.
+            Some(ControlScope::AdminHost) => matches!(
+                self,
+                Self::BindHost { .. } | Self::EnsureOwnerBridgeSession { .. }
+            ),
             Some(ControlScope::Retire) => matches!(
                 self,
                 Self::Respawn { .. }
@@ -555,7 +563,10 @@ impl MobCommand {
             // The build preparation the host asked to retry is the host's.
             | Self::ResolveMemberBuildPreparation { .. }
             // Only the host keeps a mob past its owner's archive.
-            | Self::ClearOwnerArchiveCleanup { .. } => AgentLaneAdmission::HostOnly,
+            | Self::ClearOwnerArchiveCleanup { .. }
+            // Only the host says which session owns the mob's placed
+            // members' operations.
+            | Self::EnsureOwnerBridgeSession { .. } => AgentLaneAdmission::HostOnly,
             // No agent grants a member tools.
             #[cfg(feature = "runtime-adapter")]
             Self::GrantMemberTool { .. } => AgentLaneAdmission::HostOnly,
@@ -848,6 +859,9 @@ impl MobCommand {
                 let _ = reply_tx.send(Err(error));
             }
             Self::ClearOwnerArchiveCleanup { reply_tx } => {
+                let _ = reply_tx.send(Err(error));
+            }
+            Self::EnsureOwnerBridgeSession { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
             Self::PlanDormantSeats { reply_tx, .. } => {
@@ -1703,6 +1717,43 @@ mod tests {
         match reply_rx.await {
             Ok(Err(MobError::ScopeDenied(denial))) => {
                 assert_eq!(denial.required, ControlScope::Retire);
+            }
+            other => panic!("expected typed ScopeDenied reply, got {other:?}"),
+        }
+    }
+
+    // The owner of a mob's placed members' operations is bound by the host
+    // that binds the mob's member hosts: the binding needs the host
+    // administration scope, a closed mob takes none (it places no member),
+    // and the agent lane never runs it, whoever the agent is. It is denied
+    // typed on its own reply channel.
+    #[tokio::test]
+    async fn the_owner_of_placed_operations_classifies_as_a_host_verb_of_host_administration() {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let command = MobCommand::EnsureOwnerBridgeSession {
+            offered: meerkat_core::types::SessionId::new(),
+            reply_tx,
+        };
+        assert_eq!(
+            command.required_control_scope(),
+            Some(ControlScope::AdminHost),
+            "the owner binding needs the scope a host bind needs"
+        );
+        assert!(
+            command.refused_while_admission_closed(),
+            "a closed mob takes no owner for placed operations"
+        );
+        assert!(
+            matches!(command.agent_lane_admission(), AgentLaneAdmission::HostOnly),
+            "the agent lane never binds the owner of placed operations"
+        );
+        command.reject_scope_denied(ScopeDenial {
+            required: ControlScope::AdminHost,
+            presented: BTreeSet::new(),
+        });
+        match reply_rx.await {
+            Ok(Err(MobError::ScopeDenied(denial))) => {
+                assert_eq!(denial.required, ControlScope::AdminHost);
             }
             other => panic!("expected typed ScopeDenied reply, got {other:?}"),
         }

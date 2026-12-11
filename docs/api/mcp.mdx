@@ -865,7 +865,11 @@ open the URL in a browser such a tool drives.
 
 ### Connecting other clients
 
-You can connect any MCP-capable client to a Meerkat MCP server. Run a server process that exposes the `meerkat_*` tools (stdio or HTTP), then point the client at it.
+You can connect any MCP client that launches stdio servers. The bundled
+`rkat-mcp` binary serves the `meerkat_*` tools over stdio only: the client
+starts it as a command and speaks to it on its standard input and output. No
+bundled binary serves these tools over HTTP (see
+[Hosting the MCP server](#hosting-the-mcp-server)).
 
 <Tabs>
   <Tab title="Claude Code">
@@ -897,15 +901,10 @@ You can connect any MCP-capable client to a Meerkat MCP server. Run a server pro
     `[mcp_servers.<name>]`.
   </Tab>
   <Tab title="Gemini CLI">
-    Gemini CLI can add MCP servers via CLI or config. Example:
-
-    ```bash
-    # HTTP/streamable HTTP
-    gemini mcp add --scope=project --transport=http meerkat https://your-mcp-server.example.com
-    ```
-
-    Or configure in `.gemini/settings.json` (project-scoped) with an `mcpServers`
-    map that points to your server URL.
+    Gemini CLI reads MCP servers from the `mcpServers` map of
+    `.gemini/settings.json` (project-scoped). Add a stdio entry whose `command`
+    is `rkat-mcp`, as in the Claude Code example. A URL entry does not apply:
+    no bundled binary serves the Meerkat tools over HTTP.
   </Tab>
 </Tabs>
 

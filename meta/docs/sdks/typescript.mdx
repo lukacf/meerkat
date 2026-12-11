@@ -1762,6 +1762,27 @@ was refused or is unfinished, has `null` for all of them.
   is not an object (the file's text, for one) is refused with a `TypeError`
   that quotes nothing. The host writes a new descriptor once a bind has used
   its token, so read the file again for a later bind.
+- **The mob's owner.** An agent placed on a host keeps its operations with
+  one session of the gateway, and the mob places an agent only while it has
+  one. A mob the gateway created for itself has none until its first
+  `bindHost`, which gives it one before the bind: a session the gateway
+  mints, which no agent holds and which makes nobody the mob's owner. The
+  mob's journal records it once (`mob_owner_bridge_session_bound`), whatever
+  the bind then answers. See
+  [Member hosts of a mob](/api/rpc#member-hosts-of-a-mob-stdio-gateway).
+- **An agent placed on a host** (a roster entry whose `placement` is the
+  bound host's `hostId`) is built there at the next `reconcileIdentity()`,
+  with that host's own Meerkat configuration, and `send` runs its turn
+  there. It is meant to differ from a local agent as little as it can, and
+  this release has four limits. It is offered its profile's tools and not
+  yet this process's: an agent customizer is still asked for it and reads
+  `spec.placement`, and the tools it registers go to local agents only. It
+  is offered no `ask_user` and no `alert_user` yet, which a local agent of
+  its profile is. It does not get agent memory yet. And an agent whose
+  profile sets `tools.mob` is not placed yet: `reconcileIdentity()` answers
+  it `refused`, with
+  `placed_member_mob_tools_unsupported` in the error's message. See
+  [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host).
 - **Access.** The calls reach what the gateway's own connection may already
   do with the mob and no more. What the mob answers rejects with the
   `RpcError` the gateway answered, with the mob's code, data and message. A
@@ -2161,7 +2182,17 @@ whole of an item the caller holds, as it is at that revision;
 `workOrderAssign(acceptor, title, { description })` proposes an item that is
 created when the offer is accepted. `acceptor` is the name of a member of
 the handle's mob, or a designation object: `workOrderMember(name)`, or
-Core's `{ kind: "local", key }` for another owner of this graph. The gateway
+Core's `{ kind: "local", key }` for another owner of this graph. A member is
+named by its name or by its member id. The gateway reads a name by the mob's
+name rule, so a name that is no member id (`team:alice`: a colon, a dot or a
+non-ASCII letter in it, or a digit first) names the member seated under the
+id the rule gives it (`mk--team_calice`); a name that begins with `mk--` is
+read as a member id. A 0.9.21 or 0.9.22 gateway admitted only the member id
+for such a member. A list filter is different: the `acceptor` and `offerer`
+of `workgraphOrdersList` take Core's designation, and its key is compared as
+an order stores it, with the member id in it as the order answers show it
+(`mk--team_calice`). A name is not read there in this release: a key that
+holds one selects no order, and no error is answered. The gateway
 refuses a `counterpart` designation as invalid params: an order between two
 mobs is offered by a member's own tool, never through these calls. `terms` (`offer_expires_at`, `holder_lease_seconds`, `note`),
 `parent` and `supersedes` are optional; the objects of Core's request are

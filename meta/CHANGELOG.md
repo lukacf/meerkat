@@ -693,6 +693,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A work order can be offered to a member by its name where the name is no
+  member id. A member id starts with an ASCII letter or `_` and holds ASCII
+  letters, digits, `-` and `_`. A member whose name has another shape (a
+  colon, a dot or a non-ASCII letter in it, or a digit first) is seated
+  under the member id the mob's name rule gives the name (`team:alice`
+  under `mk--team_calice`). A host whose members are all named in the shape
+  of a member id was not affected. 0.9.21 and 0.9.22 answered an offer that
+  named such a member by its name `authority_not_live`, as for a name no
+  member holds: at the order door (`meta/workgraph/orders/offer` with
+  `acceptor: {kind: "member", member}`, the form the SDKs'
+  `work_order_member` and `workOrderMember` send) and at a member's own
+  `workgraph_order_offer` with the name in the acceptor's key. Only the
+  member id was admitted. The door and a member's offer tool now read the
+  acceptor's member before the offer is decided: a name by the name rule,
+  and a member id (a string that begins with `mk--`) as written, so an
+  offer by the member id is admitted as before. A name that itself begins
+  with `mk--` is read as a member id, as it was. The order is stored under
+  the member's own key, and the member finds it pending and can accept it.
+  The door reads a name inside Core's own designation
+  (`{kind: "local", key}`) the same way. A name no member holds is still
+  answered `authority_not_live`, with the same bytes. Elsewhere a key that
+  names a member is still read as written and takes the member id: the
+  `acceptor` and `offerer` filters of an order list, at a member's tool and
+  at `orders/list` (a key that holds a name selects no order and answers no
+  error), the designations of the register tools (`to`, `participant`,
+  `decider`), and the targets of `workgraph_attention_reassign` and
+  `workgraph_policy_escalate`.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's
@@ -910,6 +937,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Member hosts: an agent placed on a bound member host is built there and
+  takes a message. A gateway could bind a member host and could not place an
+  agent on it: an agent declared with a `placement` was refused when it was
+  built, and after that a message to it was refused. Four things stood in
+  the way.
+  - The mob had no owner of its placed agents' operations. A placed agent
+    keeps its provisioning and the outcome of each of its turns with one
+    session of the gateway, the mob's owner bridge session, and the mob
+    places an agent only while it has one. A mob the gateway created for
+    itself had none (`-32603`, "requires a generated owner-bridge ops
+    binding"). `meta/mob_hosts/bind` (`bind_host`, `bindHost`) now gives
+    such a mob its owner before the bind, as Meerkat's `mob/bind_host`
+    does: a session the gateway mints, which no agent holds and which makes
+    nobody the mob's owner. The first bind writes one event,
+    `mob_owner_bridge_session_bound`, into the mob's journal, before the
+    bind itself and whatever the bind then answers; a later bind, and a
+    gateway started again on the same state, find that owner and write
+    nothing. A mob that has an owner keeps it, and a bind refused before
+    the mob is asked (params that do not read, a descriptor whose identity
+    is no key, a candidate launch) gives it none.
+  - A placed agent whose profile has no skill and no prompt of its own is
+    built with the gateway's base system prompt, and no source for it was
+    wired ("needs the controlling host's base system prompt"). The gateway
+    now resolves it from the config its agents are built with.
+  - A host that composes an agent customizer, or agent memory, attached
+    each agent's tool dispatcher to its build, and a build on another host
+    cannot carry a dispatcher of the gateway host's process (`-32603`,
+    `NonPortablePerSpawnExternalTools`), also when the customizer
+    registered no tool. A placed agent's build now carries none, so the
+    agent is built: the build callback is still asked for a placed agent,
+    and is told its `placement`, and a tool it registers is offered to
+    local agents only for now. A placed agent does not get agent memory
+    yet either: no `memory` tool, none of its protocol text and no memory
+    section in its prompt.
+  - `meta/send` and `meta/status_identity` refused a placed agent as a
+    stale binding (`-32000`, `stale_identity_runtime_binding`): the guard
+    before an identity control call compared the session the identity is
+    registered under with the session of the mob roster's member entry,
+    and that entry holds none for an agent whose session lives on another
+    host. The guard now reads the session the mob binds such an agent to.
+  Limits of this release, none of them the design: an agent placed on a
+  member host is meant to differ from a local one as little as it can. It
+  does not get the tools a build callback registers, or agent memory, yet
+  (the third point above), and it is offered neither `ask_user` nor
+  `alert_user` yet, which are tools of the gateway's process too. An agent
+  whose profile sets `tools.mob` is not placed yet: built on a member host
+  it would hold the mob's operator tools with nothing of the gateway
+  bounding them, so the reconcile answers it `refused` (`-32603`, with
+  `placed_member_mob_tools_unsupported` and the profile's name in the
+  message) and nothing is sent to the member host; an agent of that profile
+  that is not placed is built as before. `meta/identity/warm` answers
+  `-32603` for a placed agent (it is built on its host when it is
+  declared), a profile with WorkGraph tools is refused at the build
+  (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
+  agent customizer set a compaction curator (Meerkat refuses one on a
+  placed spawn). Held by a row of the gateway's own suite and five rows in
+  each SDK's member host suite, against a real gateway and a real
+  `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1401,6 +1486,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+- Member hosts bound by a 0.9.22 gateway. Such a bind gave the mob
+  no owner of its placed agents' operations, and the mob's state holds the
+  host without one: an agent placed on it stays refused. Call `bind_host`
+  (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
+  host holds now: the mob is given its owner before the bind, whatever the
+  bind then answers. What an agent placed on the host does not get yet:
+  agent memory, the tools a build callback registers, the stock tools
+  `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
+  reconcile answers such an agent `refused`). Parity with a local agent is
+  the aim; plan a placed agent without the four for now.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,

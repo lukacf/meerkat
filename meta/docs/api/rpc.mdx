@@ -7720,7 +7720,7 @@ A mob can place members on other machines: each runs a member host
 [Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
 The stdio gateway serves its SDK host three methods for the member hosts of
 the mob a request names (see [Addressing a mob](#addressing-a-mob)). Each is
-one call of that mob's own handle, on the running mob: the mob is not stopped,
+the verb of that mob's own handle, on the running mob: the mob is not stopped,
 recreated or built again, and its members are left as they are. The Console
 never serves these methods (`-32601`), and no agent tool, mob tool or callback
 reaches them.
@@ -7750,6 +7750,19 @@ The answers are Meerkat's own wire types for the same verbs (`mob/hosts`,
   `placement` of an agent to be placed on the host, and what `revoke` takes.
   The host writes a new descriptor once a bind has used its token. A bind of
   a host that is already bound to this mob answers the same binding.
+- A member placed on a host keeps its operations (its provisioning and the
+  outcome of each of its turns) with one session of the gateway, the mob's
+  owner bridge session, and the mob places a member only while it has one. A
+  mob created for a session has that session. A mob the gateway created for
+  itself has none, so `bind` gives it one before the bind, as Meerkat's
+  `mob/bind_host` does: a session the gateway mints, which no agent holds and
+  which makes nobody the mob's owner. The mob's journal records it once, as
+  `mob_owner_bridge_session_bound` (see [Mob events](#mob-events)), whatever
+  the bind then answers, and a gateway started again on the same state has it
+  again. A mob that has an owner keeps it, and a `bind` writes nothing for
+  it. A `bind` that is refused before the mob is asked (params that do not
+  read, a descriptor whose identity is no key, a candidate launch) gives the
+  mob nothing.
 - `revoke` takes a host's `host_id`. A bound host is told first and ends the
   members the mob placed on it; `released_members` names them. Their
   placement stays recorded: the mob does not move them to another host. A
@@ -7776,6 +7789,56 @@ No access is added by these methods. They reach what the gateway's own
 connection may already do with the mob it serves, the same handle its other
 methods use, and what the mob answers is passed on as Meerkat's own RPC
 answers it for the same verb, with the same code, data and message.
+
+### An agent placed on a member host
+
+An agent whose roster entry names a bound host's `host_id` as its
+`placement` is built on that host at the next reconcile, from its profile
+and with that host's own Meerkat configuration: the member host resolves the
+agent's model route, not the gateway. The mob lists the agent beside its
+other members, `list` counts it in the host's `materialized_member_count`,
+`meta/send` to it runs its turn on the member host and
+`meta/status_identity` answers for it.
+
+What a placed agent is built with, and what it does not get yet. An agent
+placed on a member host is meant to differ from a local one as little as it
+can: the four "not yet" entries are limits of this release, not the design.
+
+- **The gateway's base prompt.** A placed agent whose profile has no skill of
+  its own is built with the base system prompt of the gateway's Meerkat
+  configuration.
+- **Not yet: the tools a build callback registers.** The tools a build
+  callback registers (`callback/build_agent`, the SDKs' agent customizer)
+  are served by the gateway's host process, and no tool of that process
+  reaches a member host yet, so they are offered to local agents only. The
+  callback is still asked for a placed agent and is told its `placement`, so
+  a host can tell which agent it is building. The placed agent is offered
+  its profile's own tools.
+- **Not yet: `ask_user` and `alert_user`.** The two stock tools with which an
+  agent reaches a person ([question sets](/concepts/gating#question-sets)
+  and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
+  too. A placed agent is offered neither, where a local agent of the same
+  profile is offered both.
+- **Not yet: agent memory.** Agent memory is kept by the gateway's process
+  and does not follow an agent to a member host yet. A placed agent is given
+  no `memory` tool, none of its protocol text and no memory section in its
+  prompt, whatever its profile's memory switch says.
+- **Not yet: a profile with the mob tools.** An agent whose profile sets
+  `tools.mob` is not placed: built on a member host, it would hold the mob's
+  operator tools with nothing of the gateway bounding what it spawns or
+  manages. The reconcile's outcome for such an agent is `refused` (`-32603`),
+  and its message holds the kind `placed_member_mob_tools_unsupported` and
+  the profile's name. Nothing is sent to the member host, and an agent of
+  the same profile that is not placed is built as before. Place the agent
+  under a profile without `tools.mob`, or leave it on the gateway's host.
+
+Also not served for a placed agent: `meta/identity/warm` (`-32603`); a
+profile with WorkGraph tools, which Meerkat refuses to place (the reconcile's
+outcome for the agent is `refused`, `-32603`, naming
+`NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
+agent customizer sets on the agent's build, which is passed on with the
+spawn and which Meerkat refuses on a placed spawn ("compaction curator
+overrides are in-process host behavior").
 
 ### When a bind or a revoke is refused
 
@@ -8181,7 +8244,7 @@ Offers a work order as the caller, exactly once under `operation_key`.
 |-------|---------|
 | `operation_key` | Required, a non-empty string the caller chooses. It makes the offer happen once (see [Sending a write twice](#sending-a-write-twice)) |
 | `kind` | Required. `transfer`: the subject is an existing item the caller holds the claim of, and accepting moves the whole item to the acceptor. `assign`: the subject is an item the offer proposes, and accepting creates it, claimed by the acceptor |
-| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name, and takes no other key. Core's own local designation is accepted as it is: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`). An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
+| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
 | `subject` | Required. For a transfer `{item: {item_id, item_revision}}`: the item and the revision the offer pins. For an assign `{proposed: {title, description?}}` |
 | `terms` | Optional `{offer_expires_at?, holder_lease_seconds?, note?}`. `offer_expires_at` (RFC 3339, whole milliseconds) is when the offer runs out; `holder_lease_seconds` is the lease the acceptor's claim gets at acceptance; `note` is free text for the acceptor |
 | `parent` | Optional, on an assign only: `{item_id, order_id?}`, the parent item the caller holds, under which the accepted item is linked |
@@ -8645,7 +8708,7 @@ an operator's list of every order of the mob (`all`, below).
 | `all` | `true`: every order of the mob, for an operator of the host (below). `false`, `null` or absent: the caller's own orders. Any other value is refused (`-32602`) |
 | `states` | Orders in one of these states; every state when absent |
 | `item_id`, `parent_item_id` | Orders about this item; orders delegated under this parent item |
-| `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only |
+| `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only. The key is compared as an order stores it: a mob member's key holds its member id, as the order answers show it (`mk--team_calice` for a member named `team:alice`). A name is not read in a filter in this release: a key that holds one selects no order, and no error is answered |
 | `exchange`, `counterpart_order` | Orders that are a half of this exchange; the order that is the receiving half of this order of the other side |
 | `limit`, `cursor`, `namespace` | Paging and the WorkGraph namespace |
 

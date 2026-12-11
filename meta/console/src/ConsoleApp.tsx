@@ -1143,6 +1143,9 @@ function ConsoleAppAuthority(props: ConsoleAppProps & { gateway: ConsoleGatewayS
   // A gateway the host lists refused this page while its access control is
   // off: no view of it is shown until a read of it answers.
   const [reachRefused, setReachRefused] = React.useState(false);
+  // The listed gateway this authority shows; null for the page's own.
+  const listedRef = React.useRef(props.gateway.listed);
+  listedRef.current = props.gateway.listed;
   // The caller of the current instance, and the last one any instance knew.
   const callerRef = React.useRef<string | undefined>(undefined);
   const lastCallerRef = React.useRef<string | undefined>(undefined);
@@ -1232,6 +1235,10 @@ function ConsoleAppAuthority(props: ConsoleAppProps & { gateway: ConsoleGatewayS
     },
     onCallerChanged: () => restart(true),
     onRemoteReachRefused: () => {
+      // The refusal is a listed gateway's. From the page's own gateway it is
+      // the request's own error and nothing more: this console is the only
+      // view the page has of that gateway, and it is not taken away.
+      if (!listedRef.current) return;
       retireInstance();
       setReachRefused(true);
     },

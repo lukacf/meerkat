@@ -290,6 +290,50 @@ describe("a listed gateway whose access control is off", () => {
   });
 });
 
+describe("the page's own gateway", () => {
+  it("is never put into the refused state: its typed refusal is the request's own error, and the console goes on", async () => {
+    // A host that lists its own console's origin, behind a front that rewrites
+    // the Host header, has its own page's writes refused while its access
+    // control is off. That is the host's to cure. The page keeps its console:
+    // nothing of it is taken away, and later requests still leave.
+    const home = homeGateway({});
+    let refusing = false;
+    const refused: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      // While refusing, the gateway answers a message of the page the refusal.
+      if (refusing && (init.method ?? "GET") === "POST" && String(init.body ?? "").includes("Refused note")) {
+        refused.push(String(input).replace(/\?.*$/, ""));
+        return json({ error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: CONSOLE_REMOTE_REACH_REFUSAL.reason, message: "words" }, CONSOLE_REMOTE_REACH_REFUSAL.status);
+      }
+      return home.fetch(input, init);
+    });
+    const write = async (text: string) => {
+      const textarea = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+      await act(async () => {
+        fireEvent.change(textarea, { target: { value: text } });
+        fireEvent.keyDown(textarea, { key: "Enter" });
+        await Promise.resolve();
+      });
+      await settle();
+    };
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await settle(500);
+    refusing = true;
+    await write("Refused note");
+    await waitFor(() => expect(refused.length, "the page's own gateway refused a write of the page").toBeGreaterThan(0));
+    expect(screen.queryByTestId("console-reach-refused")).toBeNull();
+    expect(screen.getByTestId("meerkat-console")).toBeTruthy();
+    // The console still works: it takes the next frame of its stream and
+    // reads its gateway again for it.
+    refusing = false;
+    home.clear();
+    act(() => { home.push({ identity: "planner", kind: "state_changed", payload: {} }); });
+    await waitFor(() => expect(home.requests.some((request) => request.route === "GET /console/experience")).toBe(true));
+    expect(screen.queryByTestId("console-reach-refused")).toBeNull();
+  });
+});
+
 describe("a listed gateway the page cannot read", () => {
   /** EAST gives the page no answer it may read until `answers` is set. The
    * browser reports a failed request, the same for a gateway that is down

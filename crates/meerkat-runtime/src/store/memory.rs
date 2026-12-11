@@ -881,6 +881,10 @@ pub struct InMemoryRuntimeStore {
     /// Observability seam for the length-gate regression tests only.
     #[cfg(test)]
     snapshot_byte_probe_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// While set, a read of a WholeBlob provisional tail fails, as a store
+    /// that cannot be read answers it.
+    #[cfg(any(test, feature = "test-support"))]
+    whole_blob_provisional_tail_reads_refused: Arc<std::sync::atomic::AtomicBool>,
     /// The self-fence a row set for the store to report.
     #[cfg(any(test, feature = "test-support"))]
     self_fence_for_test: SelfFenceForTest,
@@ -1269,8 +1273,21 @@ impl InMemoryRuntimeStore {
             #[cfg(test)]
             snapshot_byte_probe_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-support"))]
+            whole_blob_provisional_tail_reads_refused: Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
+            #[cfg(any(test, feature = "test-support"))]
             self_fence_for_test: SelfFenceForTest::default(),
         }
+    }
+
+    /// Test support: while `refused`, every read of a WholeBlob provisional
+    /// tail fails as a store that cannot be read answers it (`ReadFailed`);
+    /// the tail itself is untouched, and `false` ends the failure.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_whole_blob_provisional_tail_reads_for_test(&self, refused: bool) {
+        self.whole_blob_provisional_tail_reads_refused
+            .store(refused, Ordering::SeqCst);
     }
 
     /// Total candidate bytes this store has shipped into the snapshot
@@ -3148,6 +3165,15 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<CommittedWholeBlobProvisionalTail>, RuntimeStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .whole_blob_provisional_tail_reads_refused
+            .load(Ordering::SeqCst)
+        {
+            return Err(RuntimeStoreError::ReadFailed(
+                "a row refused the read of the WholeBlob provisional tail".to_string(),
+            ));
+        }
         let inner = self.inner.lock().await;
         let Some(stored) = inner.whole_blob_provisional_tails.get(&runtime_id.0) else {
             return Ok(None);

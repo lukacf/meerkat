@@ -47574,6 +47574,103 @@ mod tests {
         .await;
     }
 
+    /// The three stops a re-based run's replaying failure keeps, each asked
+    /// of the decision itself over a tail that records the run's re-base,
+    /// the tail over which an ordinary failure goes on as the run's error:
+    /// - a re-base whose outcome the store could not settle holds: the
+    ///   executor stops whatever the run's tail holds;
+    /// - a failure that requires a reload stops: such a run writes nothing
+    ///   more, so nothing would hand its inputs back;
+    /// - a tail the store cannot read stops: nothing shows that the runtime
+    ///   loop, which asks the same store, would settle the run.
+    /// Without one of them the failure would go on to a loop that may not
+    /// settle the run and would then replay inputs that the committed body
+    /// already holds.
+    #[tokio::test]
+    async fn a_rebased_runs_failure_keeps_its_three_stops() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    1,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                tail.set_run_cursor(&cursor)
+                    .expect("the round's commit carries the run's cursor");
+            })
+            .await;
+        let ordinary = || {
+            SessionError::Agent(AgentError::InternalError(
+                "the run's model call failed".to_string(),
+            ))
+        };
+        let needs_a_reload =
+            SessionError::Agent(AgentError::session_durable_projection_authority_unknown(
+                "the projection's authority can no longer be proved",
+            ));
+
+        assert!(
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: over a tail that records the re-base an ordinary failure goes on"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Hold,
+                    &ordinary()
+                )
+                .await,
+            "a re-base whose outcome the store could not settle stops the executor"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &needs_a_reload
+                )
+                .await,
+            "a failure that requires a reload stops the executor, whatever the tail holds"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(true);
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "a tail the store cannot read stops the executor"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(false);
+        assert!(
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: read again, the same tail lets the same failure go on"
+        );
+    }
+
     /// A runtime turn request stamped as `kind`, for a WholeBlob replay row.
     fn runtime_turn_request_of_kind(
         prompt: &str,

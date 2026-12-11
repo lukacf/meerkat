@@ -3574,6 +3574,86 @@ async fn a_steer_kept_in_the_image_of_a_failed_ordinary_run_is_left_for_the_next
     );
 }
 
+/// The loop asks the store whether the failed run's tail holds committed
+/// work, and the store cannot be read. The question stays open, so the loop
+/// settles nothing of the run and replays nothing: it asks for a reload of
+/// this registration (`failed_run_tail_read`), the run's waiter is answered
+/// that the durable outcome is unknown, no second dispatch follows, the
+/// executor is asked for no stop, the tail stands, and the run's input
+/// keeps the row it had, not ended, for the next start. With the unread
+/// answer taken as "holds none" the run's input would be dispatched again
+/// over a round that may have carried a call out.
+#[tokio::test]
+async fn a_failed_ordinary_run_whose_tail_cannot_be_read_is_left_for_the_next_start() {
+    let memory = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let store: Arc<dyn crate::store::RuntimeStore> = memory.clone();
+    let rig = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let prompt = queued_prompt("the run whose tail the store cannot read");
+    let batch = prompt.id().clone();
+    let waiter = rig
+        .admit(prompt)
+        .await
+        .expect("the run's admission answers with a waiter");
+    rig.wait_for_apply_calls(1).await;
+    let run_id = rig
+        .script
+        .active_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the run is inside its apply");
+    stand_a_tail_with_a_call(
+        &store,
+        &rig.session_id,
+        &run_id,
+        StoodTail::ClosingSave,
+        &[],
+    )
+    .await;
+    memory.refuse_whole_blob_provisional_tail_reads_for_test(true);
+
+    rig.script.step(RunnerStep::FailDiscardingImage);
+
+    assert_eq!(
+        reload_asked_by(&rig).await.as_deref(),
+        Some("failed_run_tail_read"),
+        "the loop asks for a reload of this registration, for the tail it could not read"
+    );
+    let answered = tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+        .await
+        .expect("the run's waiter is answered");
+    assert!(
+        matches!(
+            &answered,
+            Err(crate::completion::CompletionWaitError::DurableOutcomeUnknown { run_id: unknown })
+                if *unknown == run_id
+        ),
+        "the run's waiter is told that the durable outcome is unknown: {answered:?}"
+    );
+    memory.refuse_whole_blob_provisional_tail_reads_for_test(false);
+    assert_a_later_admission_is_refused(&rig, &store).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![batch.clone()]],
+        "counted once the reload was asked and an admission refused: nothing is dispatched \
+         after the failed run"
+    );
+    assert!(
+        !rig_executor_stopped(&rig).await,
+        "the executor is asked for no stop: nothing is abandoned"
+    );
+    assert_eq!(
+        standing_tail_run(&store, &rig.session_id).await,
+        Some(run_id),
+        "the run's tail stands for the next start"
+    );
+    let batch_row = stored_row(&store, &rig.session_id, &batch).await;
+    assert_eq!(
+        batch_row.1, None,
+        "the run's input is not ended: {batch_row:?}"
+    );
+}
+
 /// CONTROL: an ordinary run whose tail holds no call keeps its replay. The
 /// tail stood here holds user rows only, as the tail of a run that asked
 /// for no tool does; the loop reads that it holds no committed work and
@@ -3611,10 +3691,12 @@ async fn an_ordinary_run_that_fails_with_no_call_in_its_tail_is_still_replayed()
 
 /// The one answer to whether a run's WholeBlob tail holds committed work of
 /// the run, asked of the store as the session layer and the runtime loop
-/// ask it: no tail and another run's tail hold none; a tail without a call
-/// holds none, with or without a cursor; a call of the run in the tail's
-/// document, a cursor that stages one, and a cursor that records the run's
-/// re-base each hold it.
+/// ask it: no tail and another run's tail hold none, whatever that other
+/// tail's document holds; a tail without a call holds none, with or without
+/// a cursor; a call of the run in the tail's document, a cursor that stages
+/// one, and a cursor that records the run's re-base each hold it; and a
+/// tail of the run whose cursor names another run counts, since nothing
+/// proves whose work its document holds.
 #[tokio::test]
 async fn the_store_is_asked_whether_a_runs_tail_holds_committed_work() {
     async fn asked(
@@ -3663,6 +3745,34 @@ async fn the_store_is_asked_whether_a_runs_tail_holds_committed_work() {
     assert!(
         !asked(Some(&a_call), true).await,
         "the tail of another run holds none of this run's"
+    );
+    assert!(
+        !asked(
+            Some(&|session, tail_run| a_cursor(
+                session,
+                tail_run,
+                meerkat_core::RunResumePoint::AwaitingModel,
+                false
+            )),
+            true
+        )
+        .await,
+        "another run's round commit holds none of this run's: the tail is that run's, and its \
+         document is not read for this one"
+    );
+    assert!(
+        asked(
+            Some(&|session, _run_id| a_cursor(
+                session,
+                &RunId::new(),
+                meerkat_core::RunResumePoint::AwaitingModel,
+                false
+            )),
+            false
+        )
+        .await,
+        "a tail of this run whose cursor names another run counts: nothing proves whose work \
+         the document holds"
     );
     assert!(
         !asked(Some(&|_session, _run_id| {}), false).await,

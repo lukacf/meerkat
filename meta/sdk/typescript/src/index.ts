@@ -675,6 +675,7 @@ export {
 
 export type {
   StatusResult,
+  RetryingMember,
   StorageDoctorResult,
   StorageDoctorFinding,
   StorageSummary,

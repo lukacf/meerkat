@@ -1969,6 +1969,21 @@ pub enum StoppedRegistrationTakeover {
     StopCleanupPending,
 }
 
+/// What
+/// [`MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`]
+/// did for one session.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBindingsOrStoppedResidue {
+    /// The session is registered and these are its local bindings, as
+    /// [`MeerkatMachine::prepare_local_session_bindings`] answers them.
+    Bindings(meerkat_core::SessionRuntimeBindings),
+    /// The session's registration was the completed residue of a stopped
+    /// attachment. It was taken over: its canonical unregister completed,
+    /// and nothing was registered in its place.
+    TookOverStoppedResidue,
+}
+
 /// Where a detached registration's machine-owned unregister stands.
 #[derive(Debug, Clone)]
 pub enum RuntimeDetachedUnregister {

@@ -1072,6 +1072,20 @@ them.
   points, and the host store reference (Reads While A Save Is In Flight)
   says what Core keeps to answer this way.
 
+- Over a host store, the warning about a store call's wait that lasts says
+  which call waits. The line named the lock and what the call waits behind
+  (the call that holds a scope; for the runtime store's gate the call that
+  has it whole, the call that has waited longest to have it whole, or the
+  call inside it that has held a scope longest), and not the call whose wait
+  it reported: a log with several stalled calls named the holders alone.
+  While a wait for a scope, for a share of the gate or for the gate whole
+  still lasts, the line's `scope` field now ends with `, waited for by
+  <store method>`, and for a call that takes its scopes through the realm
+  without a name with `, waited for by a call that gave no name`. The line
+  that ends a reported wait is unchanged and names the lock alone. The
+  method is the runtime store's own (`load_input_states`, for example), not
+  the surface method that asked for it, and the wait for the end of a
+  controller custody of the in-memory image is reported as before.
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
   on the network before any answer, or GitHub's token endpoint answered

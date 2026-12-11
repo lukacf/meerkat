@@ -3,8 +3,9 @@
 //! call only while it holds the scope: a scope let go for a call queued for
 //! it is said to be let go until one of them has it. A call that waits for
 //! the store's gate, or for the end of a controller custody of the
-//! in-memory image, says what it waits behind in the same way. The line
-//! that ends a reported wait names the lock alone.
+//! in-memory image, says what it waits behind in the same way. A line about
+//! a wait for a scope or for the gate that still lasts ends with the call
+//! that waits. The line that ends a reported wait names the lock alone.
 
 use super::*;
 use crate::store::release_thread::ReleaseThread;
@@ -247,7 +248,7 @@ async fn a_scope_whose_release_is_on_its_way_is_named_as_let_go() {
     let store = Arc::new(store);
     let scope = ScopeId::new(RUNTIME_FAMILY, "on-its-way");
     let cell = realm.cell(&scope);
-    let wait = ScopeWait::new(realm.handoff(), &scope, &cell);
+    let wait = ScopeWait::new(realm.handoff(), &scope, &cell, None);
 
     let call = store
         .locked_for_test(std::slice::from_ref(&scope))
@@ -277,7 +278,10 @@ async fn a_scope_whose_release_is_on_its_way_is_named_as_let_go() {
     let on_its_way = wait.to_string();
     assert!(
         on_its_way.starts_with("rt:on-its-way, let go ")
-            && on_its_way.ends_with(" ms ago and not yet taken by a call queued for it"),
+            && on_its_way.ends_with(
+                " ms ago and not yet taken by a call queued for it, \
+                 waited for by a call that gave no name"
+            ),
         "a scope on its way to the call queued for it is not named as let go: {on_its_way}"
     );
 
@@ -301,14 +305,14 @@ async fn a_scope_whose_release_is_on_its_way_is_named_as_let_go() {
 // with no call queued for it is not named as let go at all.
 #[tokio::test]
 async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued() {
-    const NOT_ON_RECORD: &str = "rt:taken-again held by a call that is not on record";
+    const NOT_ON_RECORD: &str = "rt:taken-again held by a call that is not on record, waited for by a call that gave no name";
     let host = Arc::new(TestHost::new());
     let (realm, store) = open(&host).await;
     let store = Arc::new(store);
     let scope = ScopeId::new(RUNTIME_FAMILY, "taken-again");
     let cell = realm.cell(&scope);
     let record = realm.handoff();
-    let wait = ScopeWait::new(record, &scope, &cell);
+    let wait = ScopeWait::new(record, &scope, &cell, None);
     let queued_calls = || record.queued_for(&LockKey::Scope(scope.clone()));
     let named = || async {
         store
@@ -403,7 +407,7 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
     // made, and nothing is left to end a mark on it.
     let beside = ScopeId::new(RUNTIME_FAMILY, "taken-again-beside");
     let beside_cell = realm.cell(&beside);
-    let beside_wait = ScopeWait::new(record, &beside, &beside_cell);
+    let beside_wait = ScopeWait::new(record, &beside, &beside_cell, None);
     let both = store
         .locked_for_test(&[scope.clone(), beside.clone()])
         .await
@@ -428,7 +432,7 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
     );
     assert_eq!(
         beside_wait.to_string(),
-        "rt:taken-again-beside held by a call that is not on record",
+        "rt:taken-again-beside held by a call that is not on record, waited for by a call that gave no name",
         "a scope that no call was queued for is named as let go"
     );
     queued
@@ -449,7 +453,7 @@ async fn a_scope_stays_let_go_while_another_call_is_still_queued_for_it() {
     let scope = ScopeId::new(RUNTIME_FAMILY, "two-queued");
     let cell = realm.cell(&scope);
     let record = realm.handoff();
-    let wait = ScopeWait::new(record, &scope, &cell);
+    let wait = ScopeWait::new(record, &scope, &cell, None);
     let queued_calls = || record.queued_for(&LockKey::Scope(scope.clone()));
 
     let call = store
@@ -502,7 +506,7 @@ async fn a_scope_poisoned_for_a_stray_touch_is_let_go_through_the_record() {
     let stray = ScopeId::new(RUNTIME_FAMILY, "stray");
     let cell = realm.cell(&stray);
     let record = realm.handoff();
-    let wait = ScopeWait::new(record, &stray, &cell);
+    let wait = ScopeWait::new(record, &stray, &cell, None);
 
     // A call is counted for the scope, and the scope is free: its holder let
     // it go before the counted call joined the lock's own queue.
@@ -516,7 +520,7 @@ async fn a_scope_poisoned_for_a_stray_touch_is_let_go_through_the_record() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         wait.to_string(),
-        "rt:stray, let go 1000 ms ago and not yet taken by a call queued for it"
+        "rt:stray, let go 1000 ms ago and not yet taken by a call queued for it, waited for by a call that gave no name"
     );
 
     // A call that locked another runtime's scope and changed this one.
@@ -541,7 +545,7 @@ async fn a_scope_poisoned_for_a_stray_touch_is_let_go_through_the_record() {
     );
     assert_eq!(
         wait.to_string(),
-        "rt:stray, let go 0 ms ago and not yet taken by a call queued for it",
+        "rt:stray, let go 0 ms ago and not yet taken by a call queued for it, waited for by a call that gave no name",
         "the poison's lock was not let go through the record"
     );
     drop(counted);

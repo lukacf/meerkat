@@ -53,8 +53,9 @@
 //! The record also keeps, per scope, the store call that holds it and since
 //! when, for a call that gave its name
 //! ([`super::realm::SpiRealm::lock_scopes_for`]). A call whose wait for a
-//! scope lasts is reported with that holder ([`ScopeWait`]), so a stalled
-//! process says who holds what.
+//! scope lasts is reported with that holder and with its own name
+//! ([`ScopeWait`]), so a stalled process says who holds what and who waits
+//! for it.
 //!
 //! A holder is on record from its take to its release. A scope that is let
 //! go with a call queued for it has no holder for a while: the call that
@@ -106,15 +107,19 @@
 //!   whole and for how long; a call that waits for the gate whole is told
 //!   which method inside the gate has held a scope longest, and for how
 //!   long. Of the image it says for how long a controller custody has held
-//!   it.
+//!   it. A line about a wait for a scope or for the gate ends with the call
+//!   that waits ([`WaitedForBy`]).
 //!
-//! A line names other calls only, never the call whose wait it reports.
-//! The line that ends a wait names the lock alone ([`WaitEnded`]): by then
-//! the record speaks of the call that waited, which has the lock, or of
-//! calls behind it. No stored value reaches a line. One part of a scope's
-//! id is left out of every line about a wait: the key of a continuation key
-//! binding, which holds the binding's owner and a key that a caller
-//! supplied. Such a scope is named by its family alone ([`ScopeInLine`]).
+//! A line about a wait that still lasts names the call whose wait it
+//! reports last, after what it waits behind: the store method that call
+//! gave, or that it gave none. Of several stalled calls a log then says
+//! which waits for what. The line that ends a wait names the lock alone
+//! ([`WaitEnded`]): by then the record speaks of the call that waited, which
+//! has the lock, or of calls behind it. No stored value reaches a line. One
+//! part of a scope's id is left out of every line about a wait: the key of
+//! a continuation key binding, which holds the binding's owner and a key
+//! that a caller supplied. Such a scope is named by its family alone
+//! ([`ScopeInLine`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -220,26 +225,52 @@ impl std::fmt::Display for ScopeInLine<'_> {
     }
 }
 
+/// The call whose wait a line reports, as the line's last words name it
+/// while the wait lasts: the store method the call gave
+/// ([`super::realm::SpiRealm::lock_scopes_for`], and every call of the
+/// runtime store at its gate), or that it gave none
+/// ([`super::realm::SpiRealm::lock_scopes`]). A method's name is fixed text
+/// of this crate: no stored value and no caller's value is in it.
+#[derive(Debug, Clone, Copy)]
+struct WaitedForBy(Option<&'static str>);
+
+impl std::fmt::Display for WaitedForBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(call) => write!(f, "waited for by {call}"),
+            None => f.write_str("waited for by a call that gave no name"),
+        }
+    }
+}
+
 /// A wait for a scope, as a line about it names it: the scope
-/// ([`ScopeInLine`]), and what the record says of it: the store call that
+/// ([`ScopeInLine`]), what the record says of it: the store call that
 /// holds it and for how long, or since when it is let go and not taken, or
-/// that its holder is not on record. Read when the line is written, so each
-/// line speaks of that moment. Once the wait is over ([`Self::finish`]) it
-/// is the scope alone. The call whose wait the line reports is never named
-/// by it.
+/// that its holder is not on record; and last the call that waits
+/// ([`WaitedForBy`]). Read when the line is written, so each line speaks of
+/// that moment. Once the wait is over ([`Self::finish`]) it is the scope
+/// alone.
 pub(crate) struct ScopeWait<'a> {
     record: &'a HandoffRecord,
     id: &'a ScopeId,
     cell: usize,
+    waiter: WaitedForBy,
     ended: WaitEnded,
 }
 
 impl<'a> ScopeWait<'a> {
-    pub(crate) fn new(record: &'a HandoffRecord, id: &'a ScopeId, cell: &Arc<ScopeCell>) -> Self {
+    /// `call` is the store method of the call that waits, when it gave one.
+    pub(crate) fn new(
+        record: &'a HandoffRecord,
+        id: &'a ScopeId,
+        cell: &Arc<ScopeCell>,
+        call: Option<&'static str>,
+    ) -> Self {
         Self {
             record,
             id,
             cell: cell_key(cell),
+            waiter: WaitedForBy(call),
             ended: WaitEnded::default(),
         }
     }
@@ -262,34 +293,42 @@ impl std::fmt::Display for ScopeWait<'_> {
                 "{scope} held by {} for {} ms",
                 holder.call,
                 holder.millis()
-            ),
+            )?,
             ScopeNow::LetGo(since) => write!(
                 f,
                 "{scope}, let go {} ms ago and not yet taken by a call queued for it",
                 since.elapsed().as_millis()
-            ),
-            ScopeNow::NotOnRecord => write!(f, "{scope} held by a call that is not on record"),
+            )?,
+            ScopeNow::NotOnRecord => write!(f, "{scope} held by a call that is not on record")?,
         }
+        write!(f, ", {}", self.waiter)
     }
 }
 
 /// A call's wait for a share of an adapter's gate, as a line about it names
 /// it: the call that has the gate whole or, with none, the call that has
-/// waited longest to have it whole (a share queues behind it). Read when
-/// the line is written. Once the wait is over ([`Self::finish`]) it is the
-/// gate alone: a call that waits to have it whole by then waits behind this
-/// call's share.
+/// waited longest to have it whole (a share queues behind it); and last the
+/// call that waits ([`WaitedForBy`]). Read when the line is written. Once
+/// the wait is over ([`Self::finish`]) it is the gate alone: a call that
+/// waits to have it whole by then waits behind this call's share.
 pub(crate) struct GateShareWait<'a> {
     record: &'a HandoffRecord,
     gate: usize,
+    waiter: WaitedForBy,
     ended: WaitEnded,
 }
 
 impl<'a> GateShareWait<'a> {
-    pub(crate) fn new(record: &'a HandoffRecord, gate: &Arc<RwLock<()>>) -> Self {
+    /// `call` is the store method of the call that waits.
+    pub(crate) fn new(
+        record: &'a HandoffRecord,
+        gate: &Arc<RwLock<()>>,
+        call: &'static str,
+    ) -> Self {
         Self {
             record,
             gate: gate_key(gate),
+            waiter: WaitedForBy(Some(call)),
             ended: WaitEnded::default(),
         }
     }
@@ -311,34 +350,43 @@ impl std::fmt::Display for GateShareWait<'_> {
                 "the gate, held whole by {} for {} ms",
                 holder.call,
                 holder.millis()
-            ),
+            )?,
             (None, Some(waiting)) => write!(
                 f,
                 "the gate, which {} has waited {} ms to take whole",
                 waiting.call,
                 waiting.millis()
-            ),
-            (None, None) => f.write_str("the gate"),
+            )?,
+            (None, None) => f.write_str("the gate")?,
         }
+        write!(f, ", {}", self.waiter)
     }
 }
 
 /// A call's wait for an adapter's gate whole, as a line about it names it:
 /// another call that has the gate whole or, with none, the calls inside the
-/// gate, of which it names the one that has held a scope longest. Read when
-/// the line is written. Once the wait is over ([`Self::finish`]) it is the
-/// gate alone: the call that has it whole by then is this one.
+/// gate, of which it names the one that has held a scope longest; and last
+/// the call that waits ([`WaitedForBy`]). Read when the line is written.
+/// Once the wait is over ([`Self::finish`]) it is the gate alone: the call
+/// that has it whole by then is this one.
 pub(crate) struct GateWholeWait<'a> {
     record: &'a HandoffRecord,
     gate: usize,
+    waiter: WaitedForBy,
     ended: WaitEnded,
 }
 
 impl<'a> GateWholeWait<'a> {
-    pub(crate) fn new(record: &'a HandoffRecord, gate: &Arc<RwLock<()>>) -> Self {
+    /// `call` is the store method of the call that waits.
+    pub(crate) fn new(
+        record: &'a HandoffRecord,
+        gate: &Arc<RwLock<()>>,
+        call: &'static str,
+    ) -> Self {
         Self {
             record,
             gate: gate_key(gate),
+            waiter: WaitedForBy(Some(call)),
             ended: WaitEnded::default(),
         }
     }
@@ -355,22 +403,24 @@ impl std::fmt::Display for GateWholeWait<'_> {
             return f.write_str("the gate");
         }
         if let (Some(holder), _) = self.record.whole_of(self.gate) {
-            return write!(
+            write!(
                 f,
                 "the gate, held whole by {} for {} ms",
                 holder.call,
                 holder.millis()
-            );
+            )?;
+        } else {
+            match self.record.longest_held_scope() {
+                Some(holder) => write!(
+                    f,
+                    "the gate, behind the calls inside it: {} has held a scope for {} ms",
+                    holder.call,
+                    holder.millis()
+                )?,
+                None => f.write_str("the gate, behind the calls inside it")?,
+            }
         }
-        match self.record.longest_held_scope() {
-            Some(holder) => write!(
-                f,
-                "the gate, behind the calls inside it: {} has held a scope for {} ms",
-                holder.call,
-                holder.millis()
-            ),
-            None => f.write_str("the gate, behind the calls inside it"),
-        }
+        write!(f, ", {}", self.waiter)
     }
 }
 

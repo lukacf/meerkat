@@ -25278,14 +25278,14 @@ pub enum TransitionId {
     ResolveRuntimeCompletionCleanupArchivedRetired,
     ResolveRuntimeCompletionCleanupArchivedStopped,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedInitializing,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedIdle,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedAttached,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRunning,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRetired,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedStopped,

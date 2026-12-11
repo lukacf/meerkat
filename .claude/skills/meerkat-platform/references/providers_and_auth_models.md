@@ -439,6 +439,8 @@ run with `rkat run --no-web-search`, or in config with
   `gpt-image-2.6-sunburst` (default since 0.9.11), `gpt-image-2.6-flare`,
   `gpt-image-2` (the default before 0.9.11; select it by model to keep it);
   Gemini `gemini-nano-banana-2.1` (default since 0.9.1),
+  `gemini-nano-banana-3` (used only when a request names it; Google offers
+  it on the paid tier of the Gemini API only),
   `gemini-3.1-flash-image-preview` (the 0.9.0 default; select it by model to
   keep it), `gemini-3-pro-image-preview`, `gemini-2.5-flash-image`.
 

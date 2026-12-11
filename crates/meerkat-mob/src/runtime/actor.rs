@@ -33747,9 +33747,19 @@ impl MobActor {
                         let _ = reply_tx.send(Err(error));
                         return ActorLoopControl::SkipBoundary;
                     }
+                    // MobMachine admits a worker reconcile only while the mob
+                    // runs. Its refusal in any other phase is answered as a
+                    // spawn on a mob that does not run is answered.
+                    let reconcile = matches!(&*input, mob_dsl::MobMachineInput::Reconcile { .. });
                     let result = self
                         .apply_dsl_input(*input, "project_machine_input")
                         .map(|()| self.dsl_authority.state().clone());
+                    let result = match result {
+                        Err(_) if reconcile && self.state() != MobState::Running => {
+                            Err(self.invalid_transition_to(MobState::Running))
+                        }
+                        result => result,
+                    };
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::ApplyMachineInputEffects { input, reply_tx } => {

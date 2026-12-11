@@ -119,6 +119,22 @@ const IMAGE_GENERATION_MODELS: &[ImageGenerationModelProfile] = &[
             image_size_parameter: ImageGenerationSizeParameter::Supported,
         },
     },
+    // Gemini Nano Banana 3 (GA 2026-12-08) is offered beside the default and
+    // selected by model only. Google serves it on the paid tier alone, on
+    // generateContent and on the Interactions API; 1K (default), 2K and 4K
+    // output are asked for as with Nano Banana 2.1. Its 8K output and its
+    // editing additions are not offered here.
+    // Sources: https://aistudio.google.com/docs/changelog (2026-12-08)
+    // https://aistudio.google.com/docs/models/gemini-nano-banana-3
+    ImageGenerationModelProfile {
+        provider: Provider::Gemini,
+        model_id: "gemini-nano-banana-3",
+        display_name: "Gemini Nano Banana 3",
+        tier: ModelTier::Supported,
+        route: ImageGenerationModelRoute::GeminiNativeModel {
+            image_size_parameter: ImageGenerationSizeParameter::Supported,
+        },
+    },
     // Gemini image default until 0.9.1. Google announced its shutdown
     // (2026-06-25) and deprecated its GA successor in favor of Nano Banana
     // 2.1; the row stays so recorded selections keep resolving.

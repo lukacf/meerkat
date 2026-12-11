@@ -1247,9 +1247,15 @@ impl GeminiClient {
         };
         let llm_request = LlmRequest::new(&request.model, messages);
         let mut body = self.build_request_body(&llm_request)?;
-        body["generationConfig"]["responseModalities"] =
-            Value::Array(vec![Value::String("IMAGE".into())]);
-        body["generationConfig"]["imageConfig"] = gemini_image_config(output);
+        // The generation config of an image request is its own: the image
+        // modality and the image config. What the shared builder writes for a
+        // text request is not carried over, an output token limit least of
+        // all: no image request chose one, and an image model need not take
+        // one.
+        body["generationConfig"] = serde_json::json!({
+            "responseModalities": ["IMAGE"],
+            "imageConfig": gemini_image_config(output),
+        });
         Ok(body)
     }
 
@@ -4007,6 +4013,35 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    /// A stub that answers every POST with one canned image answer and
+    /// records the path and the body of each request.
+    async fn spawn_gemini_image_path_stub(
+        response: Value,
+        seen: Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        async fn reply(
+            State((response, seen)): State<(Value, Arc<Mutex<Vec<(String, Value)>>>)>,
+            uri: axum::http::Uri,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            seen.lock()
+                .expect("seen mutex")
+                .push((uri.path().to_owned(), body));
+            Json(response)
+        }
+        let app = Router::new()
+            .fallback(post(reply))
+            .with_state((response, seen));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        (format!("http://{addr}"), handle)
+    }
+
     async fn spawn_code_assist_stream_stub(
         payload: String,
         seen: Arc<Mutex<Vec<Value>>>,
@@ -4735,14 +4770,15 @@ mod tests {
 
         let bodies = seen.lock().expect("seen mutex");
         let body = bodies.first().expect("captured Gemini image request");
+        // The whole object: an image request asks for the image modality and
+        // its image config, and carries nothing else of a text request.
         assert_eq!(
-            body["generationConfig"]["responseModalities"],
-            serde_json::json!(["IMAGE"])
-        );
-        assert_eq!(
-            body["generationConfig"]["imageConfig"],
+            body["generationConfig"],
             serde_json::json!({
-                "aspectRatio": "16:9"
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "16:9"
+                }
             })
         );
         assert_eq!(
@@ -4823,11 +4859,116 @@ mod tests {
         let bodies = seen.lock().expect("seen mutex");
         let body = bodies.first().expect("captured Gemini image request");
         assert_eq!(
-            body["generationConfig"]["imageConfig"],
+            body["generationConfig"],
             serde_json::json!({
-                "aspectRatio": "9:16",
-                "imageSize": "1K"
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "9:16",
+                    "imageSize": "1K"
+                }
             })
+        );
+
+        handle.abort();
+        Ok(())
+    }
+
+    /// Nano Banana 3, planned from its catalog row, is asked for under its
+    /// own name on the `generateContent` route, and the image bytes of the
+    /// answer are the bytes the executor hands on.
+    #[tokio::test]
+    async fn gemini_native_image_executor_runs_nano_banana_3_from_its_catalog_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const MODEL: &str = "gemini-nano-banana-3";
+        const IMAGE_BASE64: &str = "Y2FubmVkIGltYWdlIGJ5dGVzIGZvciB0aGUgbmFtZWQgbW9kZWw=";
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let response = serde_json::json!({
+            "responseId": "gem_resp_named_model",
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": IMAGE_BASE64
+                        }
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let (base_url, handle) = spawn_gemini_image_path_stub(response, seen.clone()).await;
+        let client = GeminiClient::new_with_base_url("test-key".to_string(), base_url);
+
+        // The plan is the one the provider profile makes of the catalog's row.
+        let profile = meerkat_models::image_generation_model(Provider::Gemini, MODEL)
+            .expect("Nano Banana 3 must be cataloged");
+        let mut request = gemini_image_executor_request_json();
+        request.generate_request.size = meerkat_core::ImageSizePreference::Square1024;
+        let resolution = GeminiImageGenerationProfile
+            .resolve_execution_plan(
+                request.operation_id,
+                &profile,
+                &request.generate_request,
+                request.execution_plan.capabilities.clone(),
+                std::num::NonZeroU32::MIN,
+            )
+            .map_err(|err| std::io::Error::other(format!("resolve plan: {err:?}")))?;
+        request.model = resolution.provider_call_model.to_string();
+        request.execution_plan = resolution.execution_plan;
+
+        let output = client.execute_image_generation(request).await?;
+
+        assert_eq!(
+            output.terminal_observation,
+            ImageProviderTerminalObservation::Generated
+        );
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].base64_data, IMAGE_BASE64);
+        assert_eq!(output.images[0].media_type.as_str(), "image/jpeg");
+        assert_eq!(
+            (output.images[0].width, output.images[0].height),
+            (1024, 1024)
+        );
+        assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+        let ProviderImageMetadata::Gemini(metadata) = &output.native_metadata else {
+            panic!(
+                "expected Gemini image metadata, got {:?}",
+                output.native_metadata
+            );
+        };
+        assert_eq!(metadata.target_model, MODEL);
+        assert_eq!(
+            metadata.response_id.as_deref(),
+            Some("gem_resp_named_model")
+        );
+
+        // One request went out, on the named model's own route, in the body
+        // the Gemini image route sends: the prompt and a generation config of
+        // the image modality and the image config alone. Nothing of a text
+        // request rides along, an output token limit least of all: the model
+        // refuses a request that carries one.
+        let requests = seen.lock().expect("seen mutex");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let (path, body) = &requests[0];
+        assert_eq!(path, "/v1beta/models/gemini-nano-banana-3:generateContent");
+        assert_eq!(
+            body.as_object()
+                .map(|members| members.keys().map(String::as_str).collect::<Vec<_>>()),
+            Some(vec!["contents", "generationConfig"])
+        );
+        assert_eq!(
+            body["generationConfig"],
+            serde_json::json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "1:1",
+                    "imageSize": "1K"
+                }
+            })
+        );
+        assert_eq!(
+            body["contents"][0]["parts"][0]["text"],
+            "draw a small blue boat"
         );
 
         handle.abort();
@@ -6771,6 +6912,17 @@ mod tests {
         assert_eq!(
             generate_bodies[0]["contents"][0]["parts"][0]["fileData"]["fileUri"],
             "https://generativelanguage.googleapis.com/v1beta/files/registered-video"
+        );
+        // A projected transcript changes the contents alone: the generation
+        // config stays the image modality and the image config.
+        assert_eq!(
+            generate_bodies[0]["generationConfig"],
+            json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "16:9"
+                }
+            })
         );
         Ok(())
     }

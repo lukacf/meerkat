@@ -192,8 +192,8 @@ All notable changes to the Python SDK are documented here.
   Listing an origin lets that origin's pages act at this gateway as whoever
   is signed in here, within its rules, and only while access control is on.
   A gateway older than the option refuses the launch as an unsupported
-  runtime option. `MetaBuilderConfig.console_allowed_origins` is the new
-  last field of the config.
+  runtime option. `MetaBuilderConfig` gains the field
+  `console_allowed_origins`, after the fields it had.
 
 ### Changed
 

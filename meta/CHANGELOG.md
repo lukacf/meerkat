@@ -534,10 +534,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shows beside its own. `meta_gateway` reads them from
   `config/console.toml`, `rpc_gateway` from the file
   `runtime_options.console_config_path` names. The list reaches the page as
-  `gateways` of `GET /console/experience`, the same for every caller, and
-  grants nothing: each listed gateway decides what it answers. A list
-  outside its form, or one that names the gateway's own address, fails the
-  start. A Rust host reads it with
+  `gateways` of `GET /console/experience`, the same for every caller the
+  route answers, and grants nothing: each listed gateway decides what it
+  answers. A list outside its form, or one that names the gateway's own
+  address, fails the start. A Rust host reads it with
   `ConsoleListedGateways::from_console_config_path` and hands it to
   `UnifiedRuntimeBuilder::console_listed_gateways`. See
   `docs/reference/configuration.mdx`, "Listed gateways".

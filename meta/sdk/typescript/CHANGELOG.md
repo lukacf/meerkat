@@ -73,6 +73,32 @@
     `AgentRecord.displayGroup` does.
   - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
     members, `display_group` and `clear_display_group`, with the same rule.
+- `rt.listIdentities()`: the roster as the Console lists it
+  (`meta/console/list_identities`), one `ConsoleIdentityRecord` per member.
+  Each record names the member's current session (`sessionId`), which makes
+  the listing the identity to session map. Beside it a record holds
+  `identity`, `displayName`, `memberId`, `runtimeKey`, `runtimeMemberId`,
+  `visibility`, `addressable`, `health`, `topologyPeers` and `labels`. The
+  Python SDK has the call as `list_identities()`; the TypeScript SDK had
+  none.
+  - The gateway serves the listing on its Console HTTP route alone, and the
+    call carries no token. So only a Console the host opened
+    (`consoleAuthRequired(false)`) answers it. A Console that requires a
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
+  - Before the gateway is started the call rejects with `NotConnectedError`.
+    An answer that is no JSON-RPC answer is a `TransportError`, as is a
+    route that cannot be reached. A record that names no identity is a
+    `ContractMismatchError`.
+  - `labels` are display data: under `role` the Console lists the member's
+    role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
+  - The listing is the host's whichever mob is named: the call is on the
+    runtime, not on a `MobHandle`.
+  - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.
 - `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
   handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
   `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,
@@ -85,6 +111,29 @@
   call. `ToolCallDedupeKey` and `parseToolCallDedupeKey`, which reads the
   `dedupe_key` object of a `callback/call_tool` request, are exported. A
   handler that takes fewer arguments is called as before.
+- `MobHandle.spawnProfileMember(profile, meerkatId, options?)`: the typed
+  call for the member form of `meta/spawn_member`, which spawns a member
+  from a profile of the mob's definition that no roster row declares.
+  `options` is a `ProfileMemberSpawnOptions` (`initialMessage`,
+  `kickoffNotices`); the call answers a `ProfileMemberSpawnResult`
+  (`accepted`, and `meerkatId`, the member the gateway seated).
+  - `kickoffNotices` is `"wired_peers"` or `"off"` (the type
+    `KickoffNotices`; `KICKOFF_NOTICES` holds the two): whether the phases
+    of the member's kickoff are told to its wired peers. Left out, the spawn
+    states nothing and the peers are told. With `"off"` they are told
+    nothing, and nothing else changes: the first message is recorded and run
+    as before. A value outside the two throws a `TypeError` before anything
+    is sent. A gateway of 0.9.22 or earlier does not read the option: the
+    request is served and the notices are sent.
+  - The option is per spawn and exists on this method only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    `ensureMember()` spawns.
+- `RichMemberSnapshot.kickoff`: the member's kickoff state as the gateway
+  answers it in `meta/member_status` (`phase`, `error` when the kickoff
+  failed, `updated_at`), or `null` for a member that has no kickoff. The
+  typed snapshot left it out before; the member is optional in the type, and
+  `memberStatus()` always sets it. It is where a host that turned a member's
+  kickoff notices off reads the kickoff's outcome.
 - `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
   `InitProgressHandler`: a host observes the gateway's startup phases while
   `connect()` waits. The handler is called once for each

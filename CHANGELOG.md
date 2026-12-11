@@ -520,10 +520,7 @@ them.
   `Tool configuration changed at turn boundary: <status>`, was followed by
   the rendering of its typed block, `Tool configuration changed: <status>`,
   with the same status. Where the notice's own line already holds the
-  block's status, the block's line is left out. The same holds for a stored
-  `mcp` notice of an earlier session whose own line holds its block's
-  status word: `MCP server <name> is pending.` loses the line
-  `Tool configuration changed: pending`. This is the text every
+  block's status, the block's line is left out. This is the text every
   reader of a notice is given: the model in its next request, a stored
   transcript, the CLI, hooks and compaction see one line less. The typed
   block and its payload are unchanged, and a notice whose own line does not
@@ -823,14 +820,30 @@ them.
   calls and four tool rounds 1509 ms where it took 2017 ms (medians on one
   shared build machine under load).
 
+- `meerkat-mob`: a member lookup (`MobHandle::get_member`, which
+  `MobHandle::member` calls) no longer copies the mob's whole machine
+  state, whose size follows the mob's, and a status read of a member that
+  is not retiring (`MobHandle::member_status`) makes one such copy fewer
+  (the handle now makes none for a member with a session of its own and
+  one for an external member): measured in a mob of 1,000 members, a
+  lookup took 0.1 ms and about 50 allocations where it took 8.5 to 12 ms
+  and 32,000 to 36,000, and a status read of a member with a session of
+  its own 9 to 10 ms and 17,000 to 20,500 allocations where it took 15 to
+  18 ms and 48,000 to 55,000 (in a mob of 100 members a lookup took 0.03
+  to 0.04 ms where it took 0.4 to 0.6 ms; unoptimised test build, one
+  shared build machine under load), with the same answers and no change
+  to a signature.
+
 - A model call no longer serializes every assistant row of the transcript
   to estimate it. An estimate of a transcript's pressure serializes each
   assistant row to take its length, and a model call makes two estimates
   where the session's model declares a context window: one for the
   compaction check and one for the budget of its request. The transcript
   now keeps the sums of the assistant rows it has measured, so each row is
-  serialized once while the session is in memory, and a later estimate
-  measures only the other rows and the rows added since. The estimates are
+  serialized once for as long as the transcript is only added to, and a
+  later estimate measures only the other rows and the rows added since; a
+  rewrite of the transcript, as a compaction makes one, has its rows
+  measured again. The estimates are
   the same, value for value, and so are the request sent to the model and
   the measures a `Compactor` is given; the kept sums are never stored or
   sent, and no public type or signature changes. The first model call after
@@ -1497,6 +1510,32 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- JSON-RPC: an occurrence of a schedule under `skip_if_running` is skipped
+  while its session is in a turn. `skip_if_running` is the overlap policy
+  of a schedule whose create names none. On the JSON-RPC server the
+  schedule's probe of a session target reads the session's state, and
+  that state said that a session runs only while its first turn was
+  bringing the session up: for a stored session in a turn it said idle.
+  So the occurrence was delivered and queued behind the running turn,
+  where the policy skips it. The state now says that the session runs for
+  the whole of a turn (the entry "A stored session in a run is listed as
+  active" in this section), the probe answers busy, and the occurrence
+  ends `skipped` with failure class `target_busy` and nothing is
+  delivered, as it does on REST, the MCP server and the CLI, whose probes
+  ask the session's read. A skipped occurrence is not delivered later,
+  and a one-time schedule plans no other. The Python and TypeScript SDKs
+  run this server, so their schedules change with it. A schedule that is
+  to reach a session behind its running turn names
+  `"overlap_policy": "allow_concurrent"`: its occurrence is delivered
+  while the turn runs, as before. A redelivery of an occurrence the
+  target already admitted is not ended by a busy target under either
+  policy. The state says what this process runs: a session that another
+  process runs still probes ready here. Not changed: for a mob member
+  target and for an identity target no host's probe answers busy, so
+  `skip_if_running` skips nothing there. By source the probe and the
+  state it reads have had this form since 0.8.42; the defect was run on
+  the development tree only. No wire, schema or SDK type changes.
 
 - A stop and resume of a mob in one process no longer answers an internal
   error when the mob has an owner and an external member. An external

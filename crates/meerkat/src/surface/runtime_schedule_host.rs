@@ -4140,7 +4140,7 @@ mod tests {
             .await
             .expect("the schedule is created");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
         let occurrence = loop {
             let occurrence = schedules
                 .list_occurrences(&schedule.schedule_id)

@@ -3722,11 +3722,11 @@ export class MetaRuntime {
    *
    * The gateway serves it on its Console HTTP route alone, so the call
    * needs `rustHttpBaseUrl` (set once the gateway is started) and throws
-   * {@link NotConnectedError} without it. The call carries no token: a
-   * Console the host opened (`consoleAuthRequired(false)`) answers it, and
-   * a Console that requires a signed-in caller refuses it with the
-   * gateway's error (an {@link RpcError}, `-32600`, data `kind`
-   * `unauthenticated`).
+   * {@link NotConnectedError} without it. The call carries no token, so
+   * only a Console the host opened (`consoleAuthRequired(false)`) answers
+   * it. A Console that requires a signed-in caller, which is the default,
+   * refuses it with the gateway's error (an {@link RpcError}, `-32600`,
+   * data `kind` `unauthenticated`).
    *
    * The listing is a read model, and for a moment after a change it can
    * lag: an answer can predate an agent created a moment before, or hold

@@ -82,10 +82,11 @@
   Python SDK has the call as `list_identities()`; the TypeScript SDK had
   none.
   - The gateway serves the listing on its Console HTTP route alone, and the
-    call carries no token. A Console the host opened
+    call carries no token. So only a Console the host opened
     (`consoleAuthRequired(false)`) answers it. A Console that requires a
-    signed-in caller refuses it, and the call rejects with the gateway's
-    error: an `RpcError` (`-32600`, data `kind` `unauthenticated`).
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
   - Before the gateway is started the call rejects with `NotConnectedError`.
     An answer that is no JSON-RPC answer is a `TransportError`, as is a
     route that cannot be reached. A record that names no identity is a

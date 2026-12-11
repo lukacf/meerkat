@@ -1053,11 +1053,12 @@ carries; an agent with no live member is listed with its profile there,
 unless its declared labels name a role. No label is instruction authority.
 
 The gateway serves the listing on its Console HTTP route alone, and the call
-carries no token. A Console the host opened (`consoleAuthRequired(false)`)
-answers it. A Console that requires a signed-in caller refuses it, and the
-call rejects with the gateway's error: an `RpcError` with the code `-32600`
-and the data `kind` `unauthenticated`. Before the gateway is started the call
-rejects with `NotConnectedError`. An answer that is no JSON-RPC answer is a
+carries no token. So only a Console the host opened
+(`consoleAuthRequired(false)`) answers it. A Console that requires a
+signed-in caller, which is the default, refuses it, and the call rejects
+with the gateway's error: an `RpcError` with the code `-32600` and the data
+`kind` `unauthenticated`. Before the gateway is started the call rejects
+with `NotConnectedError`. An answer that is no JSON-RPC answer is a
 `TransportError`, as is a route that cannot be reached.
 
 The listing is a read model, and for a moment after a change it can lag. An

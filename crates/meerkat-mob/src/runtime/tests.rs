@@ -99355,6 +99355,9 @@ fn mob_runtime_parity_field_value(
         // The fork lineage for operator instructions: the parity probes seat
         // no fork.
         "member_instruction_lineage" => Some(MobRuntimeParityExprValue::Map(BTreeMap::new())),
+        // The kind the last retryable wake of a member ended with: the
+        // parity probes end no wake retryable.
+        "member_wake_retrying" => Some(MobRuntimeParityExprValue::Map(BTreeMap::new())),
         // The members whose operation owner ended, and the members their
         // host released from their owner: the parity probes end no owner
         // and release no member.

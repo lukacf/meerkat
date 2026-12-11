@@ -117,6 +117,8 @@ impl SessionGeneration {
 }
 
 #[cfg(test)]
+mod abandoned_scan_tests;
+#[cfg(test)]
 mod activation_places_tests;
 mod activation_retirement;
 #[cfg(test)]
@@ -6795,7 +6797,12 @@ impl Session {
         // index. `None` means the buffer is byte-identical, so the retained
         // midstate stays valid. Either way audited graph metadata is
         // independent and remains untouched.
-        let buffer = self.messages.begin_in_place_scan();
+        //
+        // The scan changes no row below `start`, and says so as it begins:
+        // a caller that drops this future between two rows leaves a scan
+        // that never reports, and the next scan resolves it from that row
+        // on, as the error return below does.
+        let buffer = self.messages.begin_in_place_scan_from(start);
         let lowest_mutated = match crate::image_content::externalize_messages_from_reporting_lowest(
             blob_store, buffer, start,
         )

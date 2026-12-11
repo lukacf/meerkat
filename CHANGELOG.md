@@ -708,7 +708,11 @@ them.
   (`tools.placed_work_orders` on the wire, left out when false): each placed
   spawn reads it from the role's profile as the definition holds it then, it
   is stored with the definition, and a spawn's own profile cannot switch it
-  on. A Rust host can name profiles on its builder as well
+  on. The key is taken wherever a definition or a realm profile is written:
+  a definition file, JSON-RPC `mob/create`, `mob/profile/create` and
+  `mob/profile/update`, the MCP and the agent mob tools, and a mobpack's
+  `definition.json`; REST takes neither. A Rust host can name profiles on
+  its builder as well
   (`MobBuilder::with_placed_member_work_order_tools`), which is kept nowhere
   else; a placed member is given the tools when either names its profile. A
   mob that names no profile

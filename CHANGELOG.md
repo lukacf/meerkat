@@ -1303,6 +1303,12 @@ them.
 
 ### Fixed
 
+- Reject a queued live delegation worker start after its interaction was
+  abandoned. The public generated authority returns a typed refusal without
+  changing state, including after recovery from the generated state. Valid
+  non-abandoned starts after channel close remain accepted.
+
+
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
   checked a notice's kind and its blocks' types against lists written by hand
@@ -2315,6 +2321,14 @@ them.
   the other source's tool as usual.
 
 ### Upgrade notes
+
+- Rust hosts that apply `AuthorizeLiveDelegationWorkerStart` directly to the
+  generated MeerkatMachine authority must handle
+  `MeerkatMachineTransitionError::GuardRejected` after
+  `AbandonLiveInteraction`. The same queued start could previously be
+  accepted and violate worker custody. Do not retry the abandoned
+  interaction as a valid worker start. This change adds no public fields
+  or variants and requires no stored-state conversion.
 
 - Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
   A 0.9.22 process ignores the key: its sessions are told again when a

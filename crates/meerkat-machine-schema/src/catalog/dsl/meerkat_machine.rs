@@ -35581,6 +35581,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_delegation_interaction_by_operation.get_cloned(operation_id) == Some(interaction_id)
                 && self.live_delegation_provider_turn_by_operation.get_cloned(operation_id) == Some(provider_turn_correlation)
             }
+            guard "interaction_not_abandoned" { !self.live_abandoned_interactions.contains(interaction_id) }
             guard "canonical_final_transcript_confirmed" {
                 self.live_delegation_reconciliation_by_operation.get_copied(operation_id)
                     == Some(LiveDelegationReconciliation::Confirmed)

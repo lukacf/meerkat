@@ -49,17 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **A person's Console message to an agent on another host is refused
   (behavior change):** `POST /console/send` and `meta/console/send` on the
-  console route answered accepted for an agent whose record places it on
+  console RPC answered accepted for an agent whose record places it on
   another host. The gateway's runtime does not serve such an agent's
   member, so nothing reached the agent and the send ended as a failed
   delivery in the timeline. The send is now refused before anything is
-  recorded for it: HTTP 400 `invalid_request` on the route and `-32602` on
-  the console RPC, with the text "invalid request: this agent runs on
-  another host; a person's message is not delivered to an agent on another
-  host". No send frame is written, and a repeat under the same idempotency
-  key is refused the same way. So is a repeat of a key whose send an
-  earlier release accepted for such an agent: the refusal comes before the
-  key is looked up, and the frames that send left are not touched. A
+  recorded for it: HTTP 400 `invalid_request` on `POST /console/send` and
+  `-32602` on the console RPC, with the text "invalid request: this agent
+  runs on another host; a person's message is not delivered to an agent on
+  another host". No send frame is written, and a repeat under the same
+  idempotency key is refused the same way. So is a repeat of a key whose
+  send an earlier release accepted for such an agent: the refusal comes
+  before the key is looked up, and the frames that send left are not
+  touched. A
   console schedule defined for such an agent sends through the same path:
   its fire is refused the same way, and the occurrence ends
   `delivery_failed` with failure class `runtime_rejected`, where it ended

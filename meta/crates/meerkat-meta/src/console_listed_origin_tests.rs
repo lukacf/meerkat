@@ -595,6 +595,23 @@ fn door_findings(source: &str) -> Vec<String> {
                 .to_string(),
         );
     }
+    // This reading follows `.route(` alone. A route that reaches the router
+    // another way would stand outside the rows' list unseen, so each such
+    // way is a finding.
+    for joined in [
+        ".merge(",
+        ".nest(",
+        ".nest_service(",
+        ".route_service(",
+        ".fallback(",
+        ".fallback_service(",
+    ] {
+        if body.contains(joined) {
+            findings.push(format!(
+                "the router takes routes through `{joined}`, which this reading does not follow"
+            ));
+        }
+    }
     findings
 }
 
@@ -627,7 +644,9 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
 /// list is the router's: the source that builds the router mounts exactly
 /// the listed routes, in the listed order, and applies the layer that
 /// answers listed origins after the last of them. A route mounted later
-/// joins the list, and with it every row above, or fails this row.
+/// joins the list, and with it every row above, or fails this row. So does
+/// a router merged or nested into this one, a route service and a fallback:
+/// the reading follows `.route(` alone and fails on every other way in.
 #[test]
 fn the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer() {
     assert_eq!(
@@ -637,8 +656,9 @@ fn the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer() {
 }
 
 /// The reading of the router's source finds a route the rows do not list,
-/// a route mounted after the layer, and a router without the layer. It
-/// finds nothing in a source that mounts the listed routes under the layer.
+/// a route mounted after the layer, a router without the layer, and a
+/// router merged into this one. It finds nothing in a source that mounts
+/// the listed routes under the layer.
 #[test]
 fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
     assert_eq!(
@@ -676,6 +696,17 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
         "a router without the layer: {findings:?}"
     );
     assert!(findings[0].starts_with("the layer "), "{findings:?}");
+
+    // A router merged in is a way in that the reading does not follow.
+    let merged = router_source(&DOORS, Some(DOORS.len())).replace(
+        "    served_hosts_only(",
+        "    let router = router.merge(another_router());\n    served_hosts_only(",
+    );
+    assert_eq!(
+        door_findings(&merged),
+        ["the router takes routes through `.merge(`, which this reading does not follow"],
+        "a router merged in after the layer"
+    );
 
     assert_eq!(
         door_findings("fn another_router() {}\n"),

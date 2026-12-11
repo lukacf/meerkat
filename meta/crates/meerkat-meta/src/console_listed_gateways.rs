@@ -1634,6 +1634,7 @@ mod tests {
         assert!(origins.lists("https://console.example.com"));
         assert!(origins.lists("http://127.0.0.1:8080"));
         assert!(!origins.lists("https://console.example.com:443"));
+        assert!(!origins.lists("https://console.example.com/"));
         assert!(!origins.lists("https://CONSOLE.example.com"));
         assert!(!origins.lists("http://127.0.0.1:8081"));
         assert!(!origins.lists("null"));
@@ -1735,6 +1736,9 @@ mod tests {
         ));
         assert!(own("http://console.example.com:80", "console.example.com"));
         assert!(!own("https://console.example.com", "other.example.com"));
+        // A trailing dot names the same host, on either side.
+        assert!(own("https://console.example.com", "console.example.com."));
+        assert!(own("https://console.example.com.", "console.example.com"));
         assert!(own("http://[::1]:8080", "[::1]:8080"));
         assert!(!own("http://[::1]:8080", "[::1]:8081"));
         assert!(!own("null", "127.0.0.1:8080"));

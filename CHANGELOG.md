@@ -1261,10 +1261,11 @@ them.
   serves on; a later respawn of the member runs as usual. A retirement that
   fails after its start was recorded is handled as before. A respawn of a
   member that is already retiring stopped the actor in the same way when the
-  mob was stopped or completed. It is now refused, with an invalid state
-  transition, wherever the mob takes no member operations: when it is not
-  running, and while a stop, complete, reset, retire-all or destroy of the
-  mob is under way.
+  mob was stopped or completed, and when a stop that was waiting for a
+  member's turn completed while that respawn ran. It is now refused, with an
+  invalid state transition, wherever the mob takes no member operations: when
+  it is not running, and while a stop, complete, reset, retire-all or destroy
+  of the mob is under way.
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

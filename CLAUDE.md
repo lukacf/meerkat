@@ -1784,7 +1784,7 @@ When running tests or demos that involve multiple LLM providers/models, use thes
 
 | Provider | Model Name |
 |----------|------------|
-| OpenAI | `gpt-6-astra` or `gpt-6-sol` or `gpt-6.1-sol` or `gpt-6.1-terra` or `gpt-6.2-astra` or `gpt-6.2-sol` or `gpt-6.3-astra` or `gpt-6-luna` or `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
+| OpenAI | `gpt-6-astra` or `gpt-6-sol` or `gpt-6.1-sol` or `gpt-6.1-terra` or `gpt-6.2-astra` or `gpt-6.2-sol` or `gpt-6-luna` or `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
 | Gemini | `gemini-4-carbon` (paid Gemini API tier) or `gemini-4-argon` (paid Gemini API tier) or `gemini-4-hydrogen` or `gemini-4-neon` (paid Gemini API tier; low/medium/high only) or `gemini-3.8-flash` or `gemini-3.7-flash` (deprecated by Google, which routes it to `gemini-3.8-flash`) or `gemini-3.6-flash` or `gemini-3.5-flash` (deprecated by Google, which routes it to `gemini-3.6-flash`) or `gemini-3.5-flash-lite` or `gemini-3.1-pro-preview` or `gemini-3.1-flash-lite` or `gemini-3.1-flash-lite-preview` |
 | Anthropic | `claude-fable-5-2` or `claude-fable-5-1` or `claude-fable-5` or `claude-opus-5-5` or `claude-opus-5` or `claude-opus-4-8` or `claude-opus-4-7` or `claude-sonnet-5-5` or `claude-sonnet-5` (legacy, still available) or `claude-sonnet-4-6` or `claude-sonnet-4-5` or `claude-haiku-5-5` or `claude-haiku-4-5-20251001` or `claude-haiku-4-5` or `claude-opus-4-5` |
 

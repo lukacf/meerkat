@@ -10480,6 +10480,17 @@ where
         } else {
             crate::TurnErrorMetadata::from_agent_error(error)
         };
+        // A credential the provider refused: when the AuthMachine's own
+        // verdict on the session's credential is that a new sign-in is
+        // required, the turn error names the session's binding in place of
+        // the bare refusal. Read before the terminal is committed, so the
+        // witness and every surface's answer carry the one reason; a read
+        // that gives nothing leaves the reason of the LLM failure.
+        if let Some(reason) = self.required_sign_in_reason(error)
+            && let Some(metadata) = self.terminal_error_metadata.as_mut()
+        {
+            metadata.reason = Some(reason);
+        }
         let transition = self.apply_turn_input(TurnExecutionInput::FatalFailure {
             run_id: ctx.run_id.clone(),
             failure,
@@ -10489,6 +10500,32 @@ where
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
+    }
+
+    /// The reason `auth_reauth_required` for `error`, a turn-ending LLM
+    /// failure, when the provider refused the credential and the
+    /// AuthMachine's verdict on the session's credential is that a new
+    /// sign-in is required
+    /// ([`super::sign_in_reason::required_sign_in_reason`]). It names the
+    /// binding the session records. `None` for any other failure, and for a
+    /// session whose metadata cannot be read or names no binding.
+    /// Synchronous and kept out of line: the session-metadata decode and its
+    /// temporaries never sit in the turn loop's poll frame.
+    #[inline(never)]
+    fn required_sign_in_reason(
+        &self,
+        error: &AgentError,
+    ) -> Option<crate::event::AgentErrorReason> {
+        if !super::sign_in_reason::failed_on_authentication(error) {
+            return None;
+        }
+        let metadata = self.session.try_session_metadata().ok().flatten()?;
+        super::sign_in_reason::required_sign_in_reason(
+            self.auth_lease_handle.as_ref(),
+            self.auth_credential_identity.as_ref(),
+            metadata.auth_binding.as_ref(),
+            metadata.provider,
+        )
     }
 
     /// Anchor the projection of the next request's input on the request the
@@ -33972,6 +34009,44 @@ mod tests {
         );
     }
 
+    /// Control. A runtime turn that fails on a refused credential while the
+    /// agent holds no auth lease handle: nothing says that a new sign-in is
+    /// required, so the witness keeps the auth reason, although the session
+    /// names a credential.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason() {
+        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
+        agent.config.max_turns = Some(1);
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent.auth_credential_identity = Some(crate::AuthCredentialIdentity::from_auth_binding(
+            &crate::AuthBindingRef {
+                realm: crate::RealmId::parse("team").expect("a valid realm"),
+                binding: crate::BindingId::parse("sign_in").expect("a valid binding"),
+                profile: None,
+                origin: crate::BindingOrigin::Configured,
+            },
+        ));
+        assert!(
+            agent.auth_lease_handle.is_none(),
+            "control: the agent holds no lease handle"
+        );
+
+        agent
+            .run("runtime prompt".to_string().into())
+            .await
+            .expect_err("a refused credential fails the turn");
+        let witness = agent
+            .take_runtime_terminal_failure_witness()
+            .expect("runtime witness projection should succeed")
+            .expect("the failed turn carries a witness");
+        assert_eq!(witness.kind, crate::TurnTerminalCauseKind::LlmFailure);
+        assert_eq!(
+            witness.reason,
+            Some(crate::event::AgentErrorReason::LlmAuthError)
+        );
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn runtime_invalid_model_witness_preserves_model_metadata() {
@@ -40874,6 +40949,316 @@ mod tests {
                 crate::reasoning_effort::explicit_provider_effort(run.served[1].1.as_ref()),
                 Some(EffortLevel::Low),
                 "the attempt is sent at the preferred level"
+            );
+        }
+
+        const FIRST_TARGET: &str = "backup-one";
+        const SECOND_TARGET: &str = "backup-two";
+
+        /// A fallback-capable client with a chain of two targets, for a turn
+        /// that carries a reasoning preference. The session's model `primary`
+        /// and the first target fail recoverably; the second target answers.
+        /// All three are custom OpenAI-family models on an account's route
+        /// that states `low`, so each request takes a preference of `low` as
+        /// the provider's effort field. It records every request with the
+        /// params it is handed and, for each fallback admission, the target
+        /// and the params of the request the admission is handed.
+        struct TwoTargetPreferenceClient {
+            registry: Arc<crate::ModelRegistry>,
+            active: std::sync::atomic::AtomicUsize,
+            served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            admitted: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+        }
+
+        impl TwoTargetPreferenceClient {
+            const MODELS: [&'static str; 3] = ["primary", FIRST_TARGET, SECOND_TARGET];
+
+            fn new() -> Arc<Self> {
+                let mut config = crate::Config::default();
+                for model in Self::MODELS {
+                    config.models.custom.insert(
+                        model.to_string(),
+                        crate::config::CustomModelConfig {
+                            provider: crate::Provider::OpenAI,
+                            display_name: None,
+                            context_window: Some(128_000),
+                            max_input_tokens: None,
+                            max_output_tokens: Some(8192),
+                            vision: Some(true),
+                            web_search: Some(false),
+                            call_timeout_secs: None,
+                        },
+                    );
+                }
+                let empty_catalog = crate::ModelCatalog {
+                    entries: &[],
+                    capabilities: &[],
+                    provider_defaults: &[],
+                    image_generation_models: &[],
+                    providers: &[],
+                    default_models: &[],
+                    image_generation_defaults: &[],
+                    global_default_model: "",
+                    provider_priority: &[],
+                };
+                Arc::new(Self {
+                    registry: Arc::new(
+                        crate::ModelRegistry::from_config(&config, empty_catalog)
+                            .expect("two-target fallback registry"),
+                    ),
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn active_index(&self) -> usize {
+                self.active.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn identity(model: &str) -> crate::SessionLlmIdentity {
+                crate::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: crate::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params: None,
+                    auth_binding: None,
+                }
+            }
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl AgentLlmClient for TwoTargetPreferenceClient {
+            fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
+                use crate::model_profile::capabilities::EffortLevel;
+                Some(if self.active_index() == 0 {
+                    leveled_account_route(crate::ModelApi::ChatCompletions, &[EffortLevel::Low])
+                } else {
+                    leveled_account_route(
+                        crate::ModelApi::Responses,
+                        &[EffortLevel::Low, EffortLevel::High],
+                    )
+                })
+            }
+
+            fn request_pressure(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _params: Option<&LeveledParams>,
+            ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                Ok(Some(crate::ProviderRequestPressure::new(0, None)))
+            }
+
+            async fn stream_response(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                provider_params: Option<&LeveledParams>,
+            ) -> Result<crate::LlmStreamResult, AgentError> {
+                let model = Self::MODELS[self.active_index()];
+                self.served
+                    .lock()
+                    .unwrap()
+                    .push((model, provider_params.cloned()));
+                if model != SECOND_TARGET {
+                    return Err(AgentError::llm(
+                        "mock",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "busy"}),
+                        )),
+                        "mock overloaded",
+                    ));
+                }
+                Ok(crate::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok after two fallbacks".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::OpenAI
+            }
+
+            fn model(&self) -> &'static str {
+                Self::MODELS[self.active_index()]
+            }
+
+            fn prepare_model_fallback(
+                &self,
+                _failure: &AgentError,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
+            ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
+            {
+                let current = self.active_index();
+                let Some(target) = Self::MODELS.get(current + 1).copied() else {
+                    return Err(Vec::new());
+                };
+                self.admitted
+                    .lock()
+                    .unwrap()
+                    .push((target, request.provider_params.cloned()));
+                Ok(crate::AgentLlmFallbackSwitch {
+                    policy: crate::config::ModelFallbackPolicy {
+                        cross_provider: true,
+                        require_tool_parity: false,
+                        min_context_headroom: 0.0,
+                        ..Default::default()
+                    },
+                    previous_identity: Self::identity(Self::MODELS[current]),
+                    new_identity: Self::identity(target),
+                    target_profile: self
+                        .registry
+                        .profile_witness_for_provider(crate::Provider::OpenAI, target)
+                        .expect("registered target profile"),
+                    request_policy: crate::SessionLlmRequestPolicy {
+                        model: target.to_string(),
+                        credential_identity: None,
+                        provider_native_tools: crate::ProviderNativeToolPolicy::Inherit,
+                        operator_instruction_lowering:
+                            crate::InstructionLowering::LeadingPrefixOnly,
+                        provider_params: None,
+                        provider_tool_defaults: None,
+                    },
+                    skipped_targets: Vec::new(),
+                })
+            }
+
+            fn commit_model_fallback(
+                &self,
+                previous_identity: &crate::SessionLlmIdentity,
+                target_identity: &crate::SessionLlmIdentity,
+            ) -> Result<(), AgentError> {
+                let target = Self::MODELS
+                    .iter()
+                    .position(|model| *model == target_identity.model);
+                match target {
+                    Some(target)
+                        if Self::identity(Self::MODELS[self.active_index()])
+                            == *previous_identity =>
+                    {
+                        self.active
+                            .store(target, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                    _ => Err(AgentError::ConfigError(
+                        "fallback test client identity mismatch".to_string(),
+                    )),
+                }
+            }
+
+            fn active_model_fallback_identity(&self) -> Option<crate::SessionLlmIdentity> {
+                Some(Self::identity(Self::MODELS[self.active_index()]))
+            }
+        }
+
+        /// A second fallback in one call is admitted on the request without
+        /// the turn's reasoning preference too. The first target's attempt
+        /// took the preference as the provider's effort field and failed.
+        /// The admission of the next target is handed the request as the
+        /// caller made it, not the request that attempt was sent with, at
+        /// selection and before the commit. The second target's own attempt
+        /// then takes the preference on its route and is sent at the level.
+        #[tokio::test]
+        async fn a_second_fallback_is_admitted_without_the_first_attempts_preference() {
+            use crate::lifecycle::run_primitive::{
+                ReasoningBatchDisposition, ReasoningLoweringOutcome,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::retry::RetryPolicy;
+
+            let client = TwoTargetPreferenceClient::new();
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            let mut agent = with_test_turn_state_handle_for_session(
+                AgentBuilder::new(),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_effective_model_registry(Arc::clone(&client.registry))
+            .max_tokens_per_turn(777)
+            .with_tool_visibility_owner(generated_visibility_owner)
+            .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+            .with_sticky_model_fallback_commit_coordinator(Arc::new(
+                RecordingStickyFallbackCoordinator::default(),
+            ))
+            .retry_policy(RetryPolicy {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(
+                Arc::clone(&client),
+                Arc::new(FullToolDispatcher::new(&["shell"])),
+                Arc::new(NoopStore),
+            )
+            .await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::Low,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            agent
+                .run_with_events("trigger two fallbacks".to_string().into(), tx)
+                .await
+                .expect("the second target answers");
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+            let served = client.served.lock().unwrap().clone();
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                served.iter().map(|(model, _)| *model).collect::<Vec<_>>(),
+                vec!["primary", FIRST_TARGET, SECOND_TARGET],
+                "each model of the chain is asked once"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(FIRST_TARGET.to_string()), applied),
+                    (false, Some(2), Some(SECOND_TARGET.to_string()), applied),
+                ],
+                "the failing model's request and both attempts apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the first target's attempt carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted.lock().unwrap().clone(),
+                vec![
+                    (FIRST_TARGET, None),
+                    (FIRST_TARGET, None),
+                    (SECOND_TARGET, None),
+                    (SECOND_TARGET, None),
+                ],
+                "no admission is handed the preference, at the first fallback or the second"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[2].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the second target's request carries the preferred level"
             );
         }
     }

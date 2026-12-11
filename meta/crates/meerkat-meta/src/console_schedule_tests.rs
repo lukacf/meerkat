@@ -55,10 +55,13 @@ struct Fixture {
 
 impl Fixture {
     async fn stop(self) {
-        let databases = self
-            .owner
-            .as_ref()
-            .map(|_| self._temp_dir.path().join("event_log.sqlite3"));
+        let databases = self.owner.as_ref().map(|_| {
+            crate::storage_layout::MetaStorageLayout::with_injected_roots(
+                self._temp_dir.path().to_path_buf(),
+                None,
+            )
+            .event_log_db()
+        });
         let released = match &self.owner {
             Some(owner) => Some(shutdown_runtime(owner, Duration::from_secs(30)).await),
             None => {

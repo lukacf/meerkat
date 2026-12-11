@@ -98,9 +98,9 @@ fn send(key: &str, timestamp_ms: u64) -> NewConsoleFrame {
 }
 
 /// The kinds retention removes once they are old, each with the source that
-/// writes it. A temporary member's spawn and retire rows are among them,
-/// and so is the transcript row of what a person wrote, which has the kind
-/// of a send record and is none.
+/// writes it. A temporary member's spawn and retire rows and the records of
+/// a member's kickoff are among them, and so is the transcript row of what a
+/// person wrote, which has the kind of a send record and is none.
 fn removable_kinds() -> Vec<(&'static str, ConsoleFrameSourceKind)> {
     vec![
         ("text_delta", ConsoleFrameSourceKind::ConsoleEvent),
@@ -113,6 +113,10 @@ fn removable_kinds() -> Vec<(&'static str, ConsoleFrameSourceKind)> {
         ("run_started", ConsoleFrameSourceKind::ConsoleEvent),
         ("member_spawned", ConsoleFrameSourceKind::ConsoleEvent),
         ("member_retired", ConsoleFrameSourceKind::ConsoleEvent),
+        (
+            "member_kickoff_updated",
+            ConsoleFrameSourceKind::ConsoleEvent,
+        ),
         ("text_complete", ConsoleFrameSourceKind::SessionHistory),
         (
             "tool_execution_completed",
@@ -1009,13 +1013,14 @@ async fn a_start_walks_on_from_the_cursor_the_newest_record_holds() -> TestResul
     );
 
     // A record whose cursor lies past the log's newest frame says nothing
-    // about this log.
+    // about this log. It names this release's rule, so nothing but its
+    // cursor sets it aside.
     store.clear_frames().await?;
     store
         .append_if_absent(NewConsoleFrame {
             identity: crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string(),
             conversation_id: None,
-            payload: json!({ "walked_through": reached, "keep_rule": 1 }),
+            payload: json!({ "walked_through": reached, "keep_rule": 2 }),
             ..frame(
                 "console-log-pruned:of-another-log",
                 CONSOLE_LOG_PRUNED_FRAME_KIND,
@@ -1031,6 +1036,47 @@ async fn a_start_walks_on_from_the_cursor_the_newest_record_holds() -> TestResul
         watched.walked_on_after().last(),
         Some(&None),
         "a cursor past the log's newest frame is not walked on from"
+    );
+    Ok(())
+}
+
+/// A record names the rule its run's walk went by. This release names a
+/// kind as removable that the rule before it kept (the records of a
+/// member's kickoff), so a walk by that rule stepped over every frame of the
+/// kind it met, and those frames lie before the cursor its record holds. A
+/// start does not walk on from such a record: it walks the old end again.
+#[tokio::test]
+async fn a_record_of_the_rule_before_this_one_is_not_walked_on_from() -> TestResult {
+    let watched = Arc::new(WatchedStore::new(true));
+    let store: Arc<dyn ConsoleLogStore> = watched.clone();
+    seed(store.as_ref()).await?;
+    let newest = store
+        .latest_cursor()
+        .await?
+        .ok_or("the seeded log holds frames")?;
+    // The record of a run by the rule before this one: its cursor names a
+    // frame this log holds, so nothing but the rule it names sets it aside.
+    store
+        .append_if_absent(NewConsoleFrame {
+            identity: crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string(),
+            conversation_id: None,
+            payload: json!({ "walked_through": newest, "keep_rule": 1 }),
+            ..frame(
+                "console-log-pruned:by-the-rule-before",
+                CONSOLE_LOG_PRUNED_FRAME_KIND,
+                ConsoleFrameSourceKind::Synthetic,
+                ConsoleFrameStatus::Completed,
+                OLD_MS,
+            )
+        })
+        .await?;
+
+    let console = removing(&store)?;
+    run_at(&console, NOW_MS).await?;
+    assert_eq!(
+        watched.walked_on_after().first(),
+        Some(&None),
+        "the walk begins at the old end, not after the cursor of a record by the rule before"
     );
     Ok(())
 }

@@ -29678,8 +29678,8 @@
         ],
         "type": "object"
       },
-      "WireRunResult": {
-        "description": "Canonical run result for wire protocol.",
+      "WireRunAnswer": {
+        "description": "What a session create or a turn answers: the run result and, beside it,\nthe skills the session's build left out.\n\nThe run result's members are this object's own members, so an answer\nwith nothing left out is the JSON of [`WireRunResult`] itself: the list\nis written only when it holds something. It is written on the answers of\nthe first turn after a build, and only to a request that did not take\nthat turn's events, where the `skill_resolution_failed` event says the\nsame. Nothing of it is part of the run result or is stored with it.",
         "properties": {
           "extraction_error": {
             "anyOf": [
@@ -29748,6 +29748,13 @@
               }
             ]
           },
+          "skill_resolution_failures": {
+            "description": "The skills the session's build asked for and left out. The run went\non without them.",
+            "items": {
+              "$ref": "#/components/schemas/WireSkillResolutionFailure"
+            },
+            "type": "array"
+          },
           "structured_output": true,
           "terminal_cause_kind": {
             "anyOf": [
@@ -29784,7 +29791,7 @@
           "tool_calls",
           "usage"
         ],
-        "title": "WireRunResult",
+        "title": "WireRunAnswer",
         "type": "object"
       },
       "WireRunStopCompletion": {
@@ -30376,6 +30383,30 @@
           "message_count",
           "total_tokens",
           "is_active"
+        ],
+        "type": "object"
+      },
+      "WireSkillResolutionFailure": {
+        "description": "A skill that a session's build asked for and left out: the skill and why.\n\nThese are the two members of the `skill_resolution_failed` event. A\ncaller that takes a turn's events reads the event; a caller that reads\nonly the answer reads this.",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/SkillResolutionFailureReason",
+            "description": "Why it did not resolve."
+          },
+          "skill_key": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The skill that was asked for, when the resolution had one."
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -34007,7 +34038,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WireRunResult"
+                  "$ref": "#/components/schemas/WireRunAnswer"
                 }
               }
             },
@@ -34438,7 +34469,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WireRunResult"
+                  "$ref": "#/components/schemas/WireRunAnswer"
                 }
               }
             },

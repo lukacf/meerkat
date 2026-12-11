@@ -7309,8 +7309,10 @@ mod tests {
             provider_params: None,
             auth_binding: None,
         };
-        let previous = identity(crate::Provider::Anthropic, "claude-sonnet-4-5");
-        let target = identity(crate::Provider::OpenAI, "gpt-5.5");
+        // Synthetic ids, the test catalog's: core holds no provider model
+        // name, in its tests too.
+        let previous = identity(crate::Provider::Anthropic, "test-anthropic-default");
+        let target = identity(crate::Provider::OpenAI, "test-openai-default");
         let retry = LlmRetrySchedule {
             failure: crate::retry::LlmRetryFailure {
                 provider: "anthropic".to_string(),
@@ -7337,7 +7339,9 @@ mod tests {
                 target: target.clone(),
             })
             .as_deref(),
-            Some("  ↪ Model fallback staged: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+            Some(
+                "  ↪ Model fallback staged: anthropic:test-anthropic-default → openai:test-openai-default"
+            )
         );
         assert_eq!(
             format_verbose_event(&AgentEvent::ModelFallbackCommitted {
@@ -7346,7 +7350,9 @@ mod tests {
                 target: target.clone(),
             })
             .as_deref(),
-            Some("  ↪ Model fallback committed: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+            Some(
+                "  ↪ Model fallback committed: anthropic:test-anthropic-default → openai:test-openai-default"
+            )
         );
 
         let every_reason = [
@@ -7375,7 +7381,7 @@ mod tests {
                     target: ModelFallbackSkippedTarget::new(target.clone(), reason),
                 }),
                 Some(format!(
-                    "  ↪ Model fallback skipped: openai:gpt-5.5 ({})",
+                    "  ↪ Model fallback skipped: openai:test-openai-default ({})",
                     reason.as_str()
                 ))
             );
@@ -7393,7 +7399,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "  ↪ Model fallback target failed: openai:gpt-5.5: {}",
+                "  ↪ Model fallback target failed: openai:test-openai-default: {}",
                 error.message
             )
         );

@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for AuthMachine.
 
-CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues, InputSamples_RestoreAuthoritySnapshot_last_refresh, InputSamples_RestoreAuthoritySnapshot_refresh_attempt, InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh, InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt
+CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, FallbackResumeAdmissionDispositionValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues, InputSamples_RestoreAuthoritySnapshot_last_refresh, InputSamples_RestoreAuthoritySnapshot_refresh_attempt, InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh, InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -2266,6 +2266,84 @@ ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis) ==
     /\ UnchangedFrame_fd0e07f2cab1fc7d
 
 
+ResolveFallbackResumeAdmissionAdmitValid ==
+    /\ phase = "Valid"
+    /\ credential_present
+    /\ phase' = "Valid"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionAdmitExpiring ==
+    /\ phase = "Expiring"
+    /\ credential_present
+    /\ phase' = "Expiring"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionAdmitExpired ==
+    /\ phase = "Expired"
+    /\ credential_present
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionAdmitRefreshing ==
+    /\ phase = "Refreshing"
+    /\ credential_present
+    /\ phase' = "Refreshing"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldNoCredentialValid ==
+    /\ phase = "Valid"
+    /\ (credential_present = FALSE)
+    /\ phase' = "Valid"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldNoCredentialExpiring ==
+    /\ phase = "Expiring"
+    /\ (credential_present = FALSE)
+    /\ phase' = "Expiring"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldNoCredentialExpired ==
+    /\ phase = "Expired"
+    /\ (credential_present = FALSE)
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing ==
+    /\ phase = "Refreshing"
+    /\ (credential_present = FALSE)
+    /\ phase' = "Refreshing"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired ==
+    /\ phase = "ReauthRequired"
+    /\ phase' = "ReauthRequired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveFallbackResumeAdmissionHoldAbsentReleased ==
+    /\ phase = "Released"
+    /\ phase' = "Released"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
 Next ==
     \/ (phase = "Valid" \/ phase = "Refreshing" \/ phase = "ReauthRequired" \/ phase = "Released") /\ \E expires_at_ts \in OptionU64Values : \E arg_credential_published_at_millis \in 0..2 : \E arg_credential_material_fingerprint \in OptionStringValues : Acquire(expires_at_ts, arg_credential_published_at_millis, arg_credential_material_fingerprint)
     \/ MarkExpiring
@@ -2471,6 +2549,16 @@ Next ==
     \/ (phase = "Expired") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepExpired(stored_published_at_millis)
     \/ (phase = "Refreshing") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepRefreshing(stored_published_at_millis)
     \/ (phase = "Released") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis)
+    \/ ResolveFallbackResumeAdmissionAdmitValid
+    \/ ResolveFallbackResumeAdmissionAdmitExpiring
+    \/ ResolveFallbackResumeAdmissionAdmitExpired
+    \/ ResolveFallbackResumeAdmissionAdmitRefreshing
+    \/ ResolveFallbackResumeAdmissionHoldNoCredentialValid
+    \/ ResolveFallbackResumeAdmissionHoldNoCredentialExpiring
+    \/ ResolveFallbackResumeAdmissionHoldNoCredentialExpired
+    \/ ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing
+    \/ ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired
+    \/ ResolveFallbackResumeAdmissionHoldAbsentReleased
     \/ TerminalStutter
 
 oauth_flow_membership_consistent == ((DOMAIN oauth_browser_flow_providers = oauth_browser_flow_ids) /\ (DOMAIN oauth_browser_flow_redirect_uris = oauth_browser_flow_ids) /\ (DOMAIN oauth_browser_flow_expires_at_millis = oauth_browser_flow_ids) /\ (DOMAIN oauth_device_flow_providers = oauth_device_flow_ids) /\ (DOMAIN oauth_device_flow_expires_at_millis = oauth_device_flow_ids) /\ (\A flow_id \in oauth_device_poll_ids : (flow_id \in oauth_device_flow_ids)) /\ (oauth_outstanding_flow_count = (Cardinality(oauth_browser_flow_ids) + Cardinality(oauth_device_flow_ids))))

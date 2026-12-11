@@ -111,6 +111,7 @@ _GATEWAY_CASES = {
         "test_the_host_settles_the_preparation_of_an_agent_it_created",
         "test_a_status_says_when_the_roster_lists_an_agent_served_from_its_record",
         "test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_agent",
+        "test_a_declared_agents_changed_labels_are_read_the_same_everywhere_after_a_restart",
         "test_an_agent_that_waits_for_its_host_says_so_and_names_its_create",
         "test_an_archived_agent_says_so_on_its_status",
         "test_a_held_change_of_an_agent_is_one_of_its_open_operations",

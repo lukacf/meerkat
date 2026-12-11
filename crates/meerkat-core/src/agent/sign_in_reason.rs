@@ -79,7 +79,7 @@ fn requires_new_sign_in(verdict: &Result<CredentialUseDisposition, DslTransition
 /// ([`SessionProviderAuthFailure::public_message`]). It names neither the
 /// binding's profile nor the credential account behind the binding, and it
 /// holds none of the provider's or the authorizer's own words.
-fn new_sign_in_reason(binding: &AuthBindingRef, provider: Provider) -> AgentErrorReason {
+pub(super) fn new_sign_in_reason(binding: &AuthBindingRef, provider: Provider) -> AgentErrorReason {
     let refused_build = SessionProviderAuthFailure {
         kind: AuthErrorKind::UserReauthRequired,
         provider,

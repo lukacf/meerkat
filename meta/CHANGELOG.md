@@ -448,6 +448,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   call of the name is answered `tool_not_found`. Both come with the change
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
+- Configured agents: a label key the roster declares is the declaration's.
+  Every seat of a configured agent carries the declared value of such a
+  key (its first seat, the seat of an agent hosted on its first use, a
+  respawn's and a reset's), and the member reads it from then on, also
+  where the host's build customizer sets another value for that key;
+  before, the seat carried the customizer's value. A customizer that is
+  meant to own a label key must not find it declared in the roster. Labels
+  the roster entry does not name stay as the member's seat carries them.
+  This comes with the change under Fixed for a configured agent's labels
+  after a restart.
 - Console: the chat composer's text input grows with its draft. It is two
   lines tall, and one line taller for each further line of the draft, up to
   ten; a longer draft scrolls inside the input. A line that wraps at the
@@ -648,6 +658,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `model_fallback_target_failed` event read the failure from keys this
   event does not carry and showed none. It reads the event's own report
   and names the target with it ("openai:gpt-5.5: Rate limited (429)").
+- A configured agent's member follows the labels of its roster entry. When
+  a host changed the labels of an agent its roster declares and started the
+  gateway again, the agent's record read the new labels while its member,
+  and with it the member list and the Console's roster, sidebar groups and
+  topology, kept the labels the member was seated with, until the agent
+  was respawned. The member now takes each label its roster entry names at
+  the roster pass: at a start, and at a roster refresh
+  (`meta/reconcile_identity`) of a running gateway. It keeps its
+  conversation, session and generation. Nothing is built, woken or
+  released for a label, a pass whose labels agree changes nothing and
+  calls no build customizer, and an edit that also moves the agent's
+  runtime mode or profile is carried out in the same pass: the label takes
+  effect at that pass even where the mode or profile change waits for the
+  member's work, or is held because the roster declares no migration for
+  the profile. A label only taken out of the roster entry stays on the
+  member until the agent is respawned (`meta/respawn`, which keeps its
+  conversation); `meta/retire` releases the member's runtime and keeps its
+  seat, and so the label.
+  Agents created at run time or adopted are unchanged: their labels are
+  their record's. See "Changing a configured agent's labels" in the roster
+  concept page. Shown by a named case of each SDK over the real gateway
+  (the record, the member, the Console's identity list and its sidebar row
+  after a restart and after a refresh, on the same seat) and by rows of
+  the runtime that count the build customizer's calls and take the agent
+  through a respawn and a reset.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)
@@ -678,6 +713,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `stop_mob_for_teardown` hands the refusal of a completed mob back as it
   is, and a later start over the storage of a completed mob is refused,
   because that storage holds a mob in a terminal state.
+- Reads of a member that is not materialized in the gateway's process no
+  longer read its session from the store, and the tools read of such a
+  member no longer fails. After a restart a member that holds no work is
+  seated and not materialized until something is delivered to it; five
+  reads still treated it as live. All five are in 0.9.22.
+  - `meta/identity/resolved_tools`, `meta/identity/routing_status` and
+    `meta/identity/guidance_status` of a member that is no registered
+    identity (one spawned at runtime) asked Core for the member's status
+    to learn its session. For a member that is not materialized that
+    status read reads the committed session from the store; on a slow
+    store its callers are answered at its one-second deadline while the
+    read goes on behind them. For such a member the three reads now take
+    the session from the mob's own record of its members and ask for no
+    status; every other member is read as before. The tools read of such
+    a member answered an internal error (`resolved_tools failed: internal
+    error: session not found: <session id>`) on the Console and over
+    JSON-RPC stdio; it now answers `tools_source: "no_build_recorded"`
+    with the member's session and no tools, as for a registered identity
+    with no recorded build: such a member keeps no tool record. The
+    answers of the routing and of the guidance status read are unchanged.
+    For such a member the three reads keep Core's admission of a member
+    status read: a handle without the `list` scope, and a mob whose actor
+    has ended, are refused with the reason and the text they were refused
+    with. One answer differs: while a mob's shutdown drains, the three
+    reads of such a member were refused with the mob's shutting-down
+    text, and they now answer as at any other time. That answer says
+    which session the member holds, not that the member is live.
+  - `meta/console/inspect_identity`, the Console's `meta/status_identity`
+    of a member that is no registered identity, and
+    `meta/console/list_identities` each asked for a history pass of the
+    member's session. Such a pass reads the session's committed boundary,
+    and the whole committed session where no earlier pass in the process
+    has read it. The list decided by the record's health, which reads
+    `ready` for a roster identity whose member is not materialized. They
+    ask for none for such a member now, and their answers are unchanged.
+    Its timeline is read when a read of the timeline names it
+    (`meta/console/query_timeline`, `GET /console/timeline`) and after the
+    member's next run.
+  - The Console's roster walk (when a Console router is built, at an
+    experience read and after an identity's binding moved; for a roster
+    within the progress cap, 64 members by default) read every member's
+    status. For a member that is not materialized it now takes Core's own
+    record of the member's progress, which is what that status read
+    answered (idle, healthy, the last progress recorded): the roster shows
+    the same.
+- Over JSON-RPC stdio, `meta/identity/resolved_tools` of a registered
+  identity whose status Core could not read is refused with that read's own
+  error, as the Console's read already was. It answered from the member's
+  session: the member's live tools, or an internal error for a member that
+  is not live.
 - Console: a change of a chat transcript's height in a chat panel that keeps
   its own size (the queued messages' note appearing above the composer or
   going, and now a composer that gains or loses a line) no longer makes the

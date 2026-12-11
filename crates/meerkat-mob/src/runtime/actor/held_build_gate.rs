@@ -23,7 +23,13 @@
 //! release of that member is answered the same failure and judges nothing:
 //! the member stays Broken and held until a lifecycle step builds it again.
 //! A host that never releases keeps the member held: it starts no run, and
-//! nothing is judged.
+//! nothing is judged. A release that comes while the build that left the
+//! names is still in flight (the mob holds the member Waking) is refused
+//! with the hold kept: released then, that build would end under no hold
+//! with its names judged by nobody. A member the mob holds Dormant has no
+//! build in flight: a session an earlier wake left live is judged, and
+//! with none the release goes on as before, and the member's next build,
+//! under no hold, judges its own gate.
 //!
 //! Two limits. A missing name is judged from the tool catalog the member's
 //! session service answers (`MobSessionService::tool_catalog_view`), which
@@ -64,8 +70,9 @@ impl MobActor {
     /// `Some` is what the release answers instead, with the hold kept: the
     /// member recorded Broken for a refused gate
     /// ([`MobError::MemberRestoreFailed`]), that failure again for a member
-    /// the mob already holds Broken, or the failure to read the member's
-    /// tools, which breaks nothing and is judged again by the next release.
+    /// the mob already holds Broken, or, breaking nothing and judged again
+    /// by the next release, the failure to read the member's tools and a
+    /// build that is not live yet ([`Self::held_build_not_live`]).
     pub(super) async fn judge_held_build_gate_at_release(
         &mut self,
         agent_identity: &AgentIdentity,
@@ -82,19 +89,11 @@ impl MobActor {
             .map(|entry| entry.member_ref.clone())?;
         let left = self.provisioner.held_build_gate(&member_ref)?;
         let session_id = member_ref.bridge_session_id()?.clone();
-        // The gate the member's live build runs. No live build: the build
-        // that left the names failed or its session is gone, so nothing
-        // stands to be judged, and the member's next build judges its own.
-        let running = self
-            .runtime_adapter
-            .as_ref()?
-            .tool_grant_gate(&session_id)
-            .await?;
         // A member the mob already holds Broken stays so until a lifecycle
-        // step builds it again: an earlier release refused its gate. The
-        // release answers that failure again, keeps the hold and judges
-        // nothing. A release that passed now would let a member the mob
-        // holds Broken start its runs.
+        // step builds it again: an earlier release refused its gate, or its
+        // build failed. The release answers that failure again, keeps the
+        // hold and judges nothing. A release that passed now would let a
+        // member the mob holds Broken start its runs.
         if let Some(reason) = self
             .dsl_authority
             .state()
@@ -110,9 +109,42 @@ impl MobActor {
                 cause_data: None,
             });
         }
+        // What the mob holds of the member's residency says whether its build
+        // can be read. Waking: a wake's build is in flight, and its session
+        // answers nothing certain yet (the runtime may hold its registration
+        // before the build has installed its gate). Released now, that build
+        // would end under no hold with the names it left judged by nobody:
+        // the release is refused and the hold stays. Dormant: no build of
+        // the member is in flight. A session an earlier wake left live is
+        // judged as a live member's is; with no live session nothing stands
+        // to be judged, so the release goes on, it cancels the staged hold,
+        // and the member's next build, under no hold, judges its own gate.
+        // The actor alone moves a member's residency, in its command order,
+        // so no build starts between this answer and the release.
+        let dormant = match self
+            .dsl_authority
+            .state()
+            .member_materialization
+            .get(&mob_dsl::AgentIdentity::from_domain(agent_identity))
+        {
+            Some(mob_dsl::MemberMaterializationPhase::Waking) => {
+                return Some(Self::held_build_not_live(agent_identity));
+            }
+            Some(mob_dsl::MemberMaterializationPhase::Dormant) => true,
+            Some(mob_dsl::MemberMaterializationPhase::Live) | None => false,
+        };
+        // The gate the member's live build runs.
+        let Some(running) = self
+            .runtime_adapter
+            .as_ref()?
+            .tool_grant_gate(&session_id)
+            .await
+        else {
+            return (!dormant).then(|| Self::held_build_not_live(agent_identity));
+        };
         let tools = match self.read_held_member_tools(&session_id).await {
             Ok(Some(tools)) => tools,
-            Ok(None) => return None,
+            Ok(None) => return (!dormant).then(|| Self::held_build_not_live(agent_identity)),
             Err(detail) => {
                 return Some(MobError::Internal(format!(
                     "the grant gate of '{agent_identity}' could not be judged at the release of \
@@ -184,6 +216,19 @@ impl MobActor {
             hold: None,
             cause_data: None,
         })
+    }
+
+    /// What the release of a `ToolsNotPublished` hold answers, with the hold
+    /// kept, when a build left names to it and that build cannot be read: a
+    /// wake's build in flight, or a live member whose session does not
+    /// answer in this process. Nothing is broken; the host releases again
+    /// once the member is live.
+    fn held_build_not_live(agent_identity: &AgentIdentity) -> MobError {
+        MobError::Internal(format!(
+            "the grant gate of '{agent_identity}' could not be judged at the release of its run \
+             starts, which stay held: the member's build is not live yet; release again once \
+             the member is live"
+        ))
     }
 
     /// Forget what `agent_identity`'s held build left to the release of its

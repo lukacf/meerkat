@@ -644,7 +644,13 @@ them.
   refused for being provided nowhere, and the release logs a warning that
   says so; and a missing name that only the member's declared tool
   vocabulary knows is refused as unknown, where a build says it is not
-  mounted. A host that
+  mounted. A release that arrives while the build that left the names is
+  still in flight (the mob is still waking the member) is refused
+  with `MobError::Internal` and keeps the hold, where a release before
+  registration otherwise cancels the staged hold: released then, that build
+  would end under no hold with its names judged by nobody. The host
+  releases again once the member is live; a member the mob holds Dormant is
+  released as before. A host that
   never releases keeps the member held: it starts no run, and its gate is
   not judged. A build under no such hold judges its own gate itself, as
   before, and so do the families and MCP servers of a held build's gate. The

@@ -1629,6 +1629,100 @@ async fn a_failed_kickoff_spawn_leaves_no_run_start_hold_staged() {
     );
 }
 
+/// Row: a release that comes while a held build is in flight is refused and
+/// keeps the hold. A host holds each member build for tools it has not
+/// published (`HoldUntilReleased`), and the member's own grant gate names a
+/// tool, so its build leaves that name to the release of the hold. A release
+/// that arrives while the wake's build has not registered its session is
+/// answered `MobError::Internal` and the hold stays staged, so the build
+/// ends held. The release that follows, with the member live, goes through.
+///
+/// Pin: before, the early release cancelled the staged hold. The build then
+/// ended under no hold, and the name it had left was judged by nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_while_a_held_build_is_in_flight_is_refused_and_keeps_the_hold() {
+    const HOLD: crate::HostRunStartHoldReason = crate::HostRunStartHoldReason::ToolsNotPublished;
+    let mut definition = store_owned_definition("held-build-release");
+    for binding in definition.profiles.values_mut() {
+        if let Some(profile) = binding.as_inline_mut() {
+            profile.tools.grant_gated =
+                meerkat_core::tool_grant::GrantGatedTools::default().with_tool("notes_lookup");
+        }
+    }
+    let preparer = ScriptedPreparer::new();
+    preparer.answer(Ok(crate::runtime::MemberBuildPrepared::HoldUntilReleased));
+    let mob = StoreOwnedMob::build(definition, MobStorage::in_memory(), {
+        let preparer = preparer.clone();
+        move |builder| builder.with_member_build_preparer(preparer)
+    })
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    committed(
+        mob.create(host_create("create-quiet", &["quiet"]), ALLOW)
+            .await,
+    );
+    assert!(
+        mob.seated_dormant("quiet"),
+        "the identity is seated Dormant"
+    );
+    let session = mob.session("quiet").await;
+    let held = || {
+        mob.handle
+            .members_holding_run_starts(HOLD)
+            .expect("the held members read")
+    };
+
+    // The wake's build parks inside its session's creation: it is in
+    // flight, its hold staged and its session not registered.
+    let gate = mob.service.park_session_creation(session.clone()).await;
+    let waking = tokio::spawn({
+        let handle = mob.handle.clone();
+        async move { handle.ensure_member_live(&id("quiet")).await }
+    });
+    tokio::time::timeout(STEP, async {
+        while gate
+            .boundary_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wake's build reaches its session's creation");
+
+    let early = mob
+        .handle
+        .release_member_run_starts(&id("quiet"), HOLD)
+        .await;
+    assert!(
+        matches!(
+            &early,
+            Err(MobError::Internal(detail))
+                if detail.contains("the member's build is not live yet")
+        ),
+        "a release while the held build is in flight is refused: {early:?}"
+    );
+    assert_eq!(
+        held(),
+        vec![id("quiet")],
+        "the refused release keeps the hold"
+    );
+
+    gate.release_all();
+    tokio::time::timeout(STEP, waking)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends")
+        .expect("the wake builds the member");
+    assert_eq!(held(), vec![id("quiet")], "the member's build ended held");
+    mob.handle
+        .release_member_run_starts(&id("quiet"), HOLD)
+        .await
+        .expect("the release of the live member goes through");
+    assert!(held().is_empty(), "the release ended the hold");
+}
+
 /// A host build preparer that keeps the trait's default seat composition.
 struct DefaultSeatPreparer;
 

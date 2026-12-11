@@ -10415,12 +10415,35 @@ impl MobHandle {
     /// [`MobBuilder::hold_restored_member_run_starts`](crate::MobBuilder::hold_restored_member_run_starts).
     /// The member starts runs again once nothing else holds it (a mob Stop
     /// keeps holding it until Resume). Releasing before the member's runtime
-    /// has registered cancels the hold its registration would apply. A member
+    /// has registered cancels the hold its registration would apply, with
+    /// the one exception below. A member
     /// that does not hold `reason` is an Ok no-op; a non-member is
     /// [`MobError::MemberNotFound`]. The mob's own hold of a role move
     /// ([`crate::HostRunStartHoldReason::HostPreparation`]) is never a
     /// host's to release: it is refused with [`MobError::WiringError`], and
     /// an apply that ends the role hold releases it.
+    ///
+    /// The release of a [`crate::HostRunStartHoldReason::ToolsNotPublished`]
+    /// hold first judges what the member's held build left to it: the tool
+    /// names of the build's own grant gate, against the member's live
+    /// session (`meerkat::judge_held_member_grant_gate`). Three answers
+    /// follow from that, each with the hold kept:
+    /// - [`MobError::MemberRestoreFailed`] when the gate is refused (a name
+    ///   that nothing provides, or one the build's tool policy refused): the
+    ///   member is recorded Broken, and every later release of it answers
+    ///   that failure again until a lifecycle step builds the member again;
+    /// - [`MobError::Internal`] when the member's session did not answer the
+    ///   read of its tools within 10 s;
+    /// - [`MobError::Internal`] when the build that left names is not live
+    ///   yet: the mob is still waking the member, or a live member's session
+    ///   does not answer in this process. Here the staged hold is not
+    ///   cancelled, since that build would then end under no hold with its
+    ///   names judged by nobody.
+    ///
+    /// After either `Internal` the host releases again. A member the mob
+    /// holds Dormant has no build in flight: a session an earlier wake left
+    /// live is judged, and with none the release goes on as before, and the
+    /// member's next build, under no hold, judges its own gate.
     ///
     /// A kickoff a Shutdown kept in flight for the member waits for this
     /// release while the host holds the member: the release re-attaches it,

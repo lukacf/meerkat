@@ -5577,10 +5577,10 @@ live transport's realtime observations. See
 | `tool_results_bounded_for_request` | A model request carried some of its run's own tool results shortened, for that request only: with them whole it was over the provider's request-body cap, or its forecast was over the model's context window, and no compaction made room (a compaction inside a run keeps the run's request and newest round). Carries `run_id`, `results` (each `tool_use_id`, `tool_name`, `kept_bytes` and `total_bytes`) and `axis` (`request_bytes` or `context_window`). Published before the request is sent; the stored transcript keeps every result whole. With the default compactor the next run's first check then compacts the whole transcript once; with compaction off the request is still bounded and nothing is recorded |
 | `budget_warning` | Approaching resource limits |
 | `retrying` | Retrying after transient error; the retry reuses `assistant_message_id`, so discard that id's live buffer |
-| `model_fallback_skipped` | A fallback candidate was skipped with its typed target/reason |
-| `model_fallback_staged` | A retry staged a fallback target identity before commit |
-| `model_fallback_committed` | A retry committed the fallback identity change |
-| `model_fallback_target_failed` | A selected fallback target failed; carries previous/target identity and the error |
+| `model_fallback_skipped` | A fallback target was passed over. Carries `retry` and `target`: its `identity` (provider and model), its `reason` (one of eleven values, listed under [What a fallback reports](/concepts/providers#what-a-fallback-reports)) and, for `context_fit`, the `context` estimate. From 0.9.23 a target that was staged and then not switched to, because the store refused the switch, is reported here with the reason `admission_unavailable`; earlier releases published nothing after its `model_fallback_staged` |
+| `model_fallback_staged` | A retry selected a fallback target; nothing has changed yet. Carries `retry`, `previous` and `target`. It is followed by `model_fallback_committed`, or, when the switch is not made and the run goes on with the previous model, by a `model_fallback_skipped` for the same target |
+| `model_fallback_committed` | The session now runs on `target`; only this event confirms a switch. Carries `retry`, `previous` and `target` |
+| `model_fallback_target_failed` | A model call failed on the fallback target the session runs on; carries `previous`, `target` and the typed `error` |
 | `hook_started` | Hook execution began |
 | `hook_completed` | Hook finished |
 | `hook_failed` | Hook execution failed |

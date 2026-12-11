@@ -83,6 +83,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
 
+- Python and TypeScript SDKs: a member's four `model_fallback_*` events are
+  typed. Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the event union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did, as an
+  unknown event with the wire payload in `data`: code that reads `data`
+  itself is unchanged.
+
+- The Console says which models a model fallback is about. The frame of a
+  skipped target names the target and the reason ("openai:gpt-5.5: request
+  unsupported"), the frames of a staged and a committed switch name both
+  models ("anthropic:claude-sonnet-4-5 to openai:gpt-5.5"). The frames
+  showed their title alone.
+
 - **A host can switch Meerkat's near-compaction notice off for its
   members.** A member whose context nears a compaction is told once, by a
   system notice that names `memory_handover`. A host that asks its agents
@@ -350,6 +370,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   input queued, two kills in a row, a misspelt gate at the first build and
   at the start after a kill, the two builds that were refused) and by rows
   of the hook with Core's factory.
+- The Console shows the failure of a fallback target. The frame of a
+  `model_fallback_target_failed` event read the failure from keys this
+  event does not carry and showed none. It reads the event's own report
+  and names the target with it ("openai:gpt-5.5: Rate limited (429)").
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)

@@ -56,6 +56,15 @@ All notable changes to the Python SDK are documented here.
   `ToolCallDedupeKey` is exported, and `ToolCallDedupeKey.from_wire` reads
   the `dedupe_key` object of a `callback/call_tool` request. A handler that
   does not declare `call` is called as before.
+- Typed model-fallback events: `ModelFallbackSkipped` (`target`, `reason`,
+  `context`), `ModelFallbackStaged` and `ModelFallbackCommitted`
+  (`previous`, `target`) and `ModelFallbackTargetFailed` (`previous`,
+  `target`, `error`, `error_class`), with the base `ModelFallbackEvent`
+  (`attempt`), `ModelFallbackModel` (`provider`, `model`) and the set
+  `MODEL_FALLBACK_SKIP_REASONS`. Each is a subclass of `UnknownEvent` with
+  the `type` and `data` it had, so code written against `UnknownEvent` is
+  unchanged; a payload the SDK cannot type arrives as the plain
+  `UnknownEvent`.
 - `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
   observes the gateway's startup phases while `connect()` waits. The handler
   is called once for each `meta/init_progress` phase the gateway names

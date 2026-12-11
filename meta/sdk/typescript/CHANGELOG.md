@@ -62,6 +62,18 @@
   call. `ToolCallDedupeKey` and `parseToolCallDedupeKey`, which reads the
   `dedupe_key` object of a `callback/call_tool` request, are exported. A
   handler that takes fewer arguments is called as before.
+- Typed model-fallback events: `ModelFallbackSkippedEvent`,
+  `ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+  `ModelFallbackTargetFailedEvent` (any of them: `ModelFallbackEvent`) are
+  members of the event union, with the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, the types
+  `ModelFallbackModel`, `ModelFallbackRetry` and `ModelFallbackSkipReason`,
+  and the list `MODEL_FALLBACK_SKIP_REASONS`. A skipped event names the
+  target and the reason in `data.target`. The SDK delivers the same object
+  as before, an unknown event with the wire payload in `data`, so code that
+  reads `data` itself is unchanged; a guard answers `false` for a payload
+  it cannot type.
 - `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
   `InitProgressHandler`: a host observes the gateway's startup phases while
   `connect()` waits. The handler is called once for each

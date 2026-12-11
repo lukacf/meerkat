@@ -763,6 +763,43 @@ The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
+## Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member are typed members
+of the SDK's event union: `ModelFallbackSkippedEvent`,
+`ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+`ModelFallbackTargetFailedEvent` (`ModelFallbackEvent` is any of the four).
+The SDK delivers the same object as before, an unknown event with the wire
+payload in `data`, so code that reads `data` itself keeps working unchanged;
+the types and the guards `isModelFallbackSkipped`, `isModelFallbackStaged`,
+`isModelFallbackCommitted`, `isModelFallbackTargetFailed` and
+`isModelFallbackEvent` describe it. A guard answers `false` for a payload it
+cannot type, and that event is still delivered.
+
+```typescript
+import { isModelFallbackCommitted, isModelFallbackSkipped } from "@rkat/meta-sdk";
+
+for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
+  if (isModelFallbackSkipped(event)) {
+    const { identity, reason } = event.data.target;
+    console.log(`skipped ${identity.provider}:${identity.model}: ${reason}`);
+  }
+  if (isModelFallbackCommitted(event)) {
+    console.log(`now on ${event.data.target.model} (was ${event.data.previous.model})`);
+  }
+}
+```
+
+`data` holds the wire's fields: `retry` (`retry.plan.attempt` is the number
+of the failed attempt), `previous` and `target` (`provider`, `model`), and
+on a skipped event `target.identity`, `target.reason` and `target.context`.
+`target.reason` is one of `MODEL_FALLBACK_SKIP_REASONS` (typed
+`ModelFallbackSkipReason`), or the wire string of a reason this SDK version
+does not list. A target-failed event carries `previous`, `target` and the
+failure as `error` (`class`, `message`), and no `retry`. What the events and
+the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
 ## Scope-bound dispatch
 
 Capture the identity's scope from `status()`, persist it, and dispatch

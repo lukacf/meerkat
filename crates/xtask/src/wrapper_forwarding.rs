@@ -45,7 +45,9 @@
 //!
 //! The gate checks that a method is NAMED in the wrapper's impl block. A
 //! method the wrapper answers with a body of its own passes: whether that
-//! body is right is a reader's judgment, not a parse's.
+//! body is right is a reader's judgment, not a parse's. A method named in
+//! the `forward(..)` list of a `#[whichever::dispatch(..)]` impl block
+//! counts as defined, since the macro writes the forward.
 //!
 //! What counts as production follows `storage_ambient_gate`: files under
 //! `tests`, `examples`, `benches`, `generated` and `target` directories and
@@ -910,6 +912,7 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
                         syn::ImplItem::Fn(method) => Some(method.sig.ident.to_string()),
                         _ => None,
                     })
+                    .chain(item_impl.attrs.iter().flat_map(forwarded_methods))
                     .collect();
                 self.found.push(FoundImpl {
                     trait_name,
@@ -951,6 +954,28 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
         }
         syn::visit::visit_macro(self, mac);
     }
+}
+
+/// The methods a `#[whichever::dispatch(forward(..))]` attribute lists,
+/// whose forwards the macro writes; none for any other attribute.
+fn forwarded_methods(attr: &syn::Attribute) -> Vec<String> {
+    type List<T> = syn::punctuated::Punctuated<T, syn::Token![,]>;
+    let path = &attr.path().segments;
+    if path.len() != 2 || path[0].ident != "whichever" || path[1].ident != "dispatch" {
+        return Vec::new();
+    }
+    attr.parse_args_with(List::<syn::Meta>::parse_terminated)
+        .into_iter()
+        .flatten()
+        .filter_map(|argument| match argument {
+            syn::Meta::List(list) if list.path.is_ident("forward") => list
+                .parse_args_with(List::<syn::Ident>::parse_terminated)
+                .ok(),
+            _ => None,
+        })
+        .flatten()
+        .map(|ident| ident.to_string())
+        .collect()
 }
 
 /// The self type as written, without whitespace: `Wrapper`,
@@ -1481,6 +1506,35 @@ role = "wrapper"
         assert_eq!(
             (report.traits, report.wrapper_impls, report.base_impls),
             (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_whichever_forward_list_defines_the_methods_it_names() {
+        let listed = r"
+pub struct Wrapper { inner: crate::real::Real }
+#[whichever::dispatch(forward(
+    required,
+    // The inner service answers it.
+    provided,
+))]
+impl crate::service::Service for Wrapper {
+    fn refused(&self) -> Result<u8, ()> { Ok(1) }
+}
+";
+        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}");
+        let report = check(&[("crates/demo/src/wrapper.rs", listed)], &declaration);
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+
+        // A method the list does not name and the block does not write is
+        // reported.
+        let unlisted = listed.replace("    provided,\n", "");
+        let report = check(&[("crates/demo/src/wrapper.rs", &unlisted)], &declaration);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("does not define `provided`"),
+            "{}",
+            joined(&report)
         );
     }
 

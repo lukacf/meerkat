@@ -105,6 +105,7 @@ rust_binary(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ],
@@ -140,6 +141,7 @@ rust_binary(
         "//crates/meerkat:meerkat_openai_agent_factory_build",
         "//crates/meerkat:meerkat_providers_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build",
+        "//crates/meerkat:meerkat_session_agent_factory_build",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
         "//crates/meerkat:meerkat_tools_agent_factory_build",
@@ -190,6 +192,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -303,6 +306,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -418,6 +422,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -533,6 +538,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -657,6 +663,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -781,6 +788,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -905,6 +913,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1018,6 +1027,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1130,6 +1140,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1243,6 +1254,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1356,6 +1368,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1476,6 +1489,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1589,6 +1603,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1709,6 +1724,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1822,6 +1838,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -1934,6 +1951,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2049,6 +2067,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2173,6 +2192,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2286,6 +2306,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2511,6 +2532,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2623,6 +2645,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2735,6 +2758,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2847,6 +2871,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -2960,6 +2985,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3073,6 +3099,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3185,6 +3212,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3300,6 +3328,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3412,6 +3441,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3524,6 +3554,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3637,6 +3668,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3757,6 +3789,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3872,6 +3905,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -3985,6 +4019,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4098,6 +4133,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4211,6 +4247,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4326,6 +4363,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4449,6 +4487,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4572,6 +4611,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4687,6 +4727,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4810,6 +4851,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -4925,6 +4967,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5048,6 +5091,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5161,6 +5205,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5283,6 +5328,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5405,6 +5451,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5527,6 +5574,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5649,6 +5697,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5771,6 +5820,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -5893,6 +5943,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6015,6 +6066,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6130,6 +6182,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6253,6 +6306,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6370,6 +6424,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6495,6 +6550,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6614,6 +6670,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6741,6 +6798,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6858,6 +6916,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -6983,6 +7042,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -7108,6 +7168,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -7221,6 +7282,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -7333,6 +7395,7 @@ rust_test(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ] + [
@@ -7417,6 +7480,7 @@ rust_binary(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ],
@@ -7476,6 +7540,7 @@ rust_binary(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ],
@@ -7538,6 +7603,7 @@ rust_binary(
     compile_data = [
         "Cargo.toml",
         "src/main.rs",
+        "src/mob_cli_session_service.rs",
         "tests/fixtures/doc_examples.txt",
         "tests/fixtures/v0_8_10_released_realm/config.toml",
     ],

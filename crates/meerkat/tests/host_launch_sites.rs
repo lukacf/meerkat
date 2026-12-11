@@ -1715,7 +1715,9 @@ const TEST_SUPPORT_MODULES: &[(&str, &str, &str)] = &[(
     "#[cfg(any(test, feature = \"test-support\"))]\nmod member_status_test_support;",
 )];
 
-/// One `MobSessionService` impl in scanned code.
+/// One `MobSessionService` impl in scanned code. A method named in the
+/// `forward(..)` list of the impl's `#[whichever::dispatch(..)]` counts as
+/// defined with a forward, since the macro writes one.
 #[derive(Debug, PartialEq, Eq)]
 struct SessionServiceImpl {
     /// The type the impl is for, without its path and generics (`$name` for
@@ -1798,15 +1800,23 @@ fn mob_session_service_impls(code: &str) -> Result<Vec<SessionServiceImpl>, Stri
         if target.is_empty() {
             return Err(unreadable());
         }
+        let attributes = attributes_before(code, before.len() - "impl".len());
+        let listed = |method: &str| {
+            attributes.iter().any(|attribute| {
+                attribute.starts_with("#[whichever::dispatch(forward(")
+                    && attribute
+                        .split(['(', ',', ')'])
+                        .any(|entry| entry == method)
+            })
+        };
         impls.push(SessionServiceImpl {
             target: target.to_string(),
-            answers_recorded_sections: answers_read(
-                body,
-                RECORDED_SECTIONS_READ,
-                RECORDED_SECTIONS_SOURCES,
-            ),
-            answers_archived_work: answers_read(body, ARCHIVED_WORK_READ, ARCHIVED_WORK_SOURCES),
-            defines_removed_exits_read: defines_method(body, REMOVED_EXITS_READ),
+            answers_recorded_sections: listed(RECORDED_SECTIONS_READ)
+                || answers_read(body, RECORDED_SECTIONS_READ, RECORDED_SECTIONS_SOURCES),
+            answers_archived_work: listed(ARCHIVED_WORK_READ)
+                || answers_read(body, ARCHIVED_WORK_READ, ARCHIVED_WORK_SOURCES),
+            defines_removed_exits_read: listed(REMOVED_EXITS_READ)
+                || defines_method(body, REMOVED_EXITS_READ),
         });
     }
     Ok(impls)
@@ -1992,7 +2002,10 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
             "crates/meerkat-rpc/src/session_runtime.rs",
             "RpcMobSessionService",
         ),
-        ("crates/meerkat-cli/src/main.rs", "MobCliSessionService"),
+        (
+            "crates/meerkat-cli/src/mob_cli_session_service.rs",
+            "MobCliSessionService",
+        ),
     ] {
         assert_eq!(
             found.get(&(file.to_string(), target.to_string())),
@@ -2053,7 +2066,10 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
             "RpcMobSessionService",
         ),
         ("crates/meerkat-cli/src/main.rs", "RunMobSessionService"),
-        ("crates/meerkat-cli/src/main.rs", "MobCliSessionService"),
+        (
+            "crates/meerkat-cli/src/mob_cli_session_service.rs",
+            "MobCliSessionService",
+        ),
         ("crates/meerkat-mob-mcp/src/lib.rs", "LocalSessionService"),
     ] {
         assert_eq!(
@@ -2127,7 +2143,10 @@ fn every_mob_session_service_impl_answers_the_archived_work_read() {
             "crates/meerkat-rpc/src/session_runtime.rs",
             "RpcMobSessionService",
         ),
-        ("crates/meerkat-cli/src/main.rs", "MobCliSessionService"),
+        (
+            "crates/meerkat-cli/src/mob_cli_session_service.rs",
+            "MobCliSessionService",
+        ),
     ] {
         assert_eq!(
             found.get(&(file.to_string(), target.to_string())),

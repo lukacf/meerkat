@@ -40,6 +40,9 @@ futures = "0.3"
 async-trait = "0.1"
 async-stream = "0.3"
 
+# Forwarding impls for wrapper types
+whichever = { version = "0.10.2", default-features = false }
+
 # Serialization
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

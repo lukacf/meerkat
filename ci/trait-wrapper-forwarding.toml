@@ -35,6 +35,9 @@
 #   line fails once a production impl of the trait for that type defines
 #   the method, where a written reason alone would go stale unseen.
 #
+# A method named in the `forward(..)` list of a `#[whichever::dispatch(..)]`
+# impl block counts as defined, since the macro writes the forward.
+#
 # The gate fails on an impl missing from this file, on an entry whose impl
 # is gone, on a wrapper method neither defined nor listed, on a line whose
 # method is now defined or no longer in the trait, on an also_default_in
@@ -321,7 +324,7 @@ keeps_default = [
 [[impl]]
 trait = "SessionService"
 target = "MobCliSessionService"
-file = "crates/meerkat-cli/src/main.rs"
+file = "crates/meerkat-cli/src/mob_cli_session_service.rs"
 role = "wrapper"
 keeps_default = [
   { method = "cancel_after_boundary_for_run", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
@@ -334,7 +337,7 @@ keeps_default = [
 [[impl]]
 trait = "SessionServiceCommsExt"
 target = "MobCliSessionService"
-file = "crates/meerkat-cli/src/main.rs"
+file = "crates/meerkat-cli/src/mob_cli_session_service.rs"
 role = "wrapper"
 keeps_default = [
   { method = "interaction_event_injector", reason = "inherited at the gate's landing, not yet judged", note = "reached on the wrapper; the default and the held service resolve to the same answer, by read" },
@@ -344,7 +347,7 @@ keeps_default = [
 [[impl]]
 trait = "SessionServiceControlExt"
 target = "MobCliSessionService"
-file = "crates/meerkat-cli/src/main.rs"
+file = "crates/meerkat-cli/src/mob_cli_session_service.rs"
 role = "wrapper"
 keeps_default = [
   { method = "stage_tool_results", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
@@ -353,7 +356,7 @@ keeps_default = [
 [[impl]]
 trait = "SessionServiceHistoryExt"
 target = "MobCliSessionService"
-file = "crates/meerkat-cli/src/main.rs"
+file = "crates/meerkat-cli/src/mob_cli_session_service.rs"
 role = "wrapper"
 keeps_default = [
   { method = "list_transcript_revisions", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
@@ -364,7 +367,7 @@ keeps_default = [
 [[impl]]
 trait = "MobSessionService"
 target = "MobCliSessionService"
-file = "crates/meerkat-cli/src/main.rs"
+file = "crates/meerkat-cli/src/mob_cli_session_service.rs"
 role = "wrapper"
 keeps_default = [
   { method = "fork_member_rewind_child", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },

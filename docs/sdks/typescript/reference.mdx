@@ -346,8 +346,10 @@ to complete, and send `peer.localDescription.sdp`. The 0.8.24
 `answerLiveWebrtcOffer(...)` helper does not perform that wait and sends the
 original offer SDP, so use direct `client.liveWebrtcAnswer(...)` for the
 canonical browser exchange. WebRTC also requires an `rkat-rpc` binary compiled
-with the non-default `live-webrtc` Cargo feature. The 0.8.24 release binary
-does not include that feature, so `liveWebrtc: true` requires a custom binary.
+with the non-default `live-webrtc` Cargo feature. The release binaries for
+Linux and macOS are compiled with it; the Windows `rkat-rpc.exe` is not and
+serves the WebSocket transport only (see the warning under
+[Live channel helper](/sdks/typescript/overview#live-channel-helper)).
 
 The direct helper has the same required identity:
 `client.liveSendInputImage(channelId, idempotencyKey, mime, dataBase64)`.
@@ -637,6 +639,7 @@ type AgentEvent =
   | BackgroundJobCompletedEvent
   | LiveChannelClosedEvent
   | TranscriptRewriteCommittedEvent
+  | ModelFallbackEvent // from 0.9.23: the four model_fallback_* events
   | MalformedEvent
   | UnknownEvent;
 ```
@@ -659,8 +662,8 @@ the inventory on as the generated event, so it has no `UnknownEvent` and no
 `skill_resolution_failed` event whose payload fails its structural checks,
 still throw a plain `Error` without a code.
 
-The current inventory includes `server_tool_content`, all four
-`model_fallback_*` events, `transcript_rewrite_audit_receipt_committed`,
+The current inventory includes `server_tool_content`,
+`transcript_rewrite_audit_receipt_committed`,
 `boundary_append_applied`, and `boundary_appends_discarded`. These currently
 use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `reasoning_complete`, `assistant_image_appended`,
@@ -670,6 +673,41 @@ use the raw-preserving `UnknownEvent` path, as do `reasoning_delta`,
 `tool_results_bounded_for_request`, `requested_compaction_skipped`, and
 `operator_instructions_applied`. See the
 [RPC event reference](/api/rpc#notifications) for their wire contracts.
+
+From 0.9.23 the four `model_fallback_*` events are typed members of the
+`AgentEvent` union: `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+`ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent`
+(`ModelFallbackEvent` is any of the four). The parser hands out the same
+object as before, the wire payload with its `type`, so code that reads such
+an event as an `UnknownEvent` keeps working unchanged; the types and the
+guards `isModelFallbackSkipped`, `isModelFallbackStaged`,
+`isModelFallbackCommitted`, `isModelFallbackTargetFailed` and
+`isModelFallbackEvent` describe it. A guard answers `false` for a payload
+it cannot type, and that event is still delivered.
+
+```typescript
+import { isModelFallbackCommitted, isModelFallbackSkipped } from "@rkat/sdk";
+
+for await (const event of session.stream("Summarize the incident")) {
+  if (isModelFallbackSkipped(event)) {
+    const { identity, reason } = event.target;
+    console.log(`skipped ${identity.provider}:${identity.model}: ${reason}`);
+  }
+  if (isModelFallbackCommitted(event)) {
+    console.log(`now on ${event.target.model} (was ${event.previous.model})`);
+  }
+}
+```
+
+The fields are the wire's: `retry` (`retry.plan.attempt` is the number of
+the failed attempt), `previous` and `target` (`provider`, `model`), and on a
+skipped event `target.identity`, `target.reason` and `target.context`.
+`target.reason` is one of `MODEL_FALLBACK_SKIP_REASONS` (typed
+`ModelFallbackSkipReason`), or the wire string of a reason this SDK version
+does not list. `ModelFallbackTargetFailedEvent` carries `previous`, `target`
+and the failure's report as `error`, and no `retry`. What the events and the
+reasons mean is under
+[What a fallback reports](/concepts/providers#what-a-fallback-reports).
 
 `live_channel_closed` has a handwritten parser and arrives as a typed
 `LiveChannelClosedEvent`: `sessionId`, `channelId`, `reason` and
@@ -1223,6 +1261,8 @@ console.log(CONTRACT_VERSION);  // "0.9.22"
 - From `1.0.0` onwards, standard semver applies: major versions must match.
 
 Version checking happens automatically during `connect()`. A `MeerkatError` with code `VERSION_MISMATCH` is thrown if versions are incompatible.
+
+The check accepts every patch release of the same minor, and patch releases add event types. A client of an older release that is pointed at a newer runtime therefore ends its event stream with `UNKNOWN_EVENT_TYPE` at the first event of a type it does not know (see [AgentEvent union](#agentevent-union)). The stock pairing, the SDK with the `rkat-rpc` of its own release, never meets it.
 
 ---
 

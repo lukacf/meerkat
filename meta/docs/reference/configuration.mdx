@@ -571,17 +571,20 @@ session exists (the refusal is inside `ForkMemberError::Mob`, and
 where the stored mob is running, as in the store of a process that was killed
 or in a copy of a live state directory: there the mob itself admits a spawn
 and a fork. Over a mob that a shutdown stopped, the mob refuses a spawn by
-its phase, and a fork would leave the child session it commits before the
-seat.
+its phase.
 
 Three things a Rust host can reach stay outside these refusals. The calls on
 Core's own handle of the mob (`UnifiedRuntime::mob_handle`,
-`MobRuntime::handle`), its own reconcile and fork calls included, are
-answered by the mob alone: where the stored mob is running it admits a spawn,
-a respawn and a retire, and where a shutdown stopped it, its phase refuses a
-spawn and a respawn but not a retire. A member spawned that way takes turns,
-and its agent mob tools are the only ones that run under a candidate, because
-the run starts of every stored session stay held.
+`MobRuntime::handle`) are answered by the mob alone. Where the stored mob is
+running, the handle admits a spawn, a respawn, a retire, a reconcile (which
+spawns what its list adds and retires what it leaves out) and a fork (which
+seats the child). Where a shutdown stopped the mob, its phase refuses a spawn
+and a respawn but not a retire, a reconcile answers a report with nothing
+done, and a fork fails at the seat and leaves the child session it committed
+first. Those are the calls that were run under a candidate; the handle's other
+calls are answered by the mob alone as well. A member spawned that way takes
+turns, and its agent mob tools are the only ones that run under a candidate,
+because the run starts of every stored session stay held.
 `UnifiedRuntime::spawn_member` starts a configured module's process as on any
 launch. And a temporary council that a host starts itself is refused where it
 creates its mob, after its own record was written to the council store.

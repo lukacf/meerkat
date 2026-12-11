@@ -362,14 +362,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     because the stopped mob refused that spawn.
   - Not reached: a Rust host's own calls on Core's handle of the mob
     (`UnifiedRuntime::mob_handle`, `MobRuntime::handle`), which the mob
-    answers alone, its own reconcile and fork calls included. Where the
-    stored mob is running it admits a spawn, a respawn and a retire; where a
-    shutdown stopped it, its phase refuses a spawn and a respawn but not a
-    retire. A member spawned that way has its agent mob tools. Also not
-    reached: `UnifiedRuntime::spawn_member`, which starts a configured
-    module's process; and a temporary council a host starts itself, which is
-    refused where it creates its mob and leaves its own record in the
-    council store.
+    answers alone. By runs under a candidate: where the stored mob is
+    running, the handle admits a spawn, a respawn, a retire, a reconcile
+    (which spawns what its list adds and retires what it leaves out) and a
+    fork (which seats the child); where a shutdown stopped the mob, its
+    phase refuses a spawn and a respawn but not a retire, a reconcile
+    answers a report with nothing done, and a fork fails at the seat and
+    leaves the child session it committed first. The handle's other calls
+    are answered by the mob alone as well and were not run. A member spawned
+    that way has its agent mob tools. Also not reached:
+    `UnifiedRuntime::spawn_member`, which starts a configured module's
+    process; and a temporary council a host starts itself, which is refused
+    where it creates its mob and leaves its own record in the council store.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

@@ -9211,6 +9211,32 @@ pub(super) struct RespawnOrigin {
     old_fence_token: crate::ids::FenceToken,
 }
 
+/// How the append of a retirement's start row failed.
+enum RetirementStartAppendError {
+    /// As far as this process can tell the journal does not hold the row:
+    /// the append never ran, or it failed and the journal, read back, does
+    /// not hold it.
+    NotWritten(MobError),
+    /// The append failed and the journal could not be read back: the row
+    /// may be durable.
+    Unreconciled(MobError),
+}
+
+impl From<MobError> for RetirementStartAppendError {
+    fn from(error: MobError) -> Self {
+        Self::NotWritten(error)
+    }
+}
+
+impl From<RetirementStartAppendError> for MobError {
+    fn from(error: RetirementStartAppendError) -> Self {
+        match error {
+            RetirementStartAppendError::NotWritten(error)
+            | RetirementStartAppendError::Unreconciled(error) => error,
+        }
+    }
+}
+
 enum SpawnEnqueueOrigin {
     Ordinary {
         source: super::handle::SpawnSource,
@@ -70703,6 +70729,12 @@ impl MobActor {
             .contains(&key)
     }
 
+    /// Append the retirement's start row. An append that fails is read back
+    /// from the journal: a row that is there after all counts as written,
+    /// one that is not answers [`RetirementStartAppendError::NotWritten`],
+    /// and when the journal cannot be read back the row may be durable and
+    /// the answer is [`RetirementStartAppendError::Unreconciled`]. Neither
+    /// failure puts the row into the start-row index.
     async fn append_retirement_started_event_for_entry(
         &self,
         entry: &RosterEntry,
@@ -70710,7 +70742,7 @@ impl MobActor {
         session_id: Option<mob_dsl::SessionId>,
         preserve_machine_topology: bool,
         rotation: Option<super::MemberRotationRecord>,
-    ) -> Result<(), MobError> {
+    ) -> Result<(), RetirementStartAppendError> {
         let parse_session = |session_id: mob_dsl::SessionId| {
             SessionId::parse(&session_id.0).map_err(|error| {
                 MobError::Internal(format!(
@@ -70734,7 +70766,8 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated preserving retirement-start journal omitted session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
@@ -70743,14 +70776,16 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated peer-only retirement-start journal carried session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
             other => {
                 return Err(MobError::Internal(format!(
                     "generated retirement-start append received non-start journal kind {other:?}"
-                )));
+                ))
+                .into());
             }
         };
         let machine_wired_peer_identities =
@@ -70782,7 +70817,8 @@ impl MobActor {
             return Err(MobError::RetirementTopologyIncomplete(format!(
                 "retirement-start for '{}' cannot persist wired cleanup authority without its exact peer endpoint",
                 entry.agent_identity
-            )));
+            ))
+            .into());
         }
         // The retirement of an identity entry the declared apply's seal
         // unlisted (MobMachine's identity_entry_retiring mark) records its
@@ -70819,7 +70855,16 @@ impl MobActor {
             // Resolve wrote-then-error only against this mob's current epoch;
             // another mob may use the same identity/generation in the shared
             // event store.
-            let all_events = self.events.replay_all().await?;
+            let all_events = match self.events.replay_all().await {
+                Ok(all_events) => all_events,
+                // The append failed and the journal cannot be read back:
+                // the row may be durable, and this process cannot tell.
+                Err(read_error) => {
+                    return Err(RetirementStartAppendError::Unreconciled(MobError::from(
+                        read_error,
+                    )));
+                }
+            };
             let events = all_events
                 .iter()
                 .filter(|event| event.mob_id == self.definition.id)
@@ -70832,7 +70877,9 @@ impl MobActor {
                 .iter()
                 .any(|event| event.kind == desired)
             {
-                return Err(MobError::from(error));
+                return Err(RetirementStartAppendError::NotWritten(MobError::from(
+                    error,
+                )));
             }
         }
         let key = format!("{}:{}", entry.agent_identity, entry.generation.get());

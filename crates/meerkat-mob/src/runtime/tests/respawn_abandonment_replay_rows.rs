@@ -281,6 +281,65 @@ async fn a_respawn_whose_start_row_is_durable_still_stops_the_actor_for_replay()
     resumed.shutdown().await.expect("shutdown the resumed mob");
 }
 
+/// A start row whose append failed and that the journal would not give
+/// back: the row may be durable (here it is), and this process cannot tell.
+/// Such a retirement is not one that never started: the respawn asks the
+/// abandonment as before, MobMachine refuses it, and the actor stops for
+/// cold recovery; the resume reads the journal, where the start stands.
+/// Taken for a retirement that never started, the respawn would answer and
+/// the mob serve on over a journal that says the retirement started.
+#[tokio::test]
+async fn a_respawn_whose_start_row_may_be_durable_stops_the_actor_for_replay() {
+    let mob = ResumableMob::new();
+    let handle = mob.create().await;
+    let identity = AgentIdentity::from("respawn-start-row-unread");
+    mob.spawn(&handle, &identity).await;
+
+    mob.events
+        .fail_after_append_for("MemberRetirementStarted")
+        .await;
+    mob.events.fail_replays_after_a_failed_append();
+    let respawned = tokio::time::timeout(STEP, handle.respawn(identity.clone(), None))
+        .await
+        .expect("the respawn answers within the bound");
+    assert!(
+        respawned.is_err(),
+        "the respawn does not replace the member: {respawned:?}"
+    );
+    let status = tokio::time::timeout(STEP, handle.status())
+        .await
+        .expect("the status read answers within the bound");
+    assert!(
+        status.is_err(),
+        "the actor stopped for cold recovery: {status:?}"
+    );
+
+    mob.events.allow_replays();
+    mob.events
+        .acknowledge_appends_for("MemberRetirementStarted")
+        .await;
+    let started = mob
+        .events
+        .replay_all()
+        .await
+        .expect("the journal")
+        .iter()
+        .any(|event| {
+            matches!(
+                &event.kind,
+                MobEventKind::MemberRetirementStarted { agent_identity, .. }
+                    if *agent_identity == identity
+            )
+        });
+    assert!(started, "premise: the start row was durable all along");
+    crash_stop_and_release_routes(handle).await;
+    let resumed = mob
+        .resume()
+        .await
+        .unwrap_or_else(|error| panic!("the mob resumes from its journal: {error}"));
+    resumed.shutdown().await.expect("shutdown the resumed mob");
+}
+
 /// A respawn of a member that is already retiring skips MobMachine's
 /// respawn admission, the only place the fresh-life path asks for a running
 /// mob. In a stopped mob its retirement, and the replacement after it, end

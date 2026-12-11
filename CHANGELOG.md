@@ -230,26 +230,25 @@ them.
   open background job, an input that has not been taken up) does not keep
   a host from returning memory. The host's own work after a burst takes
   part of the returned memory back, so a later look of the same idle
-  stretch returns memory again once the process has grown by 64 MiB or
-  more since the last return; a process whose memory does not grow back
-  is asked once, and two returns are never less than a minute apart.
-  Unset or `0` changes nothing; a value that is not a whole number of
-  seconds is refused at startup with exit code 2. A host that turned it
-  on says so in one line at INFO five seconds after its start, and logs
-  each return of 64 MiB or more at INFO (smaller ones at DEBUG), under
-  the target `meerkat_runtime::idle_memory_return`. With `RUST_LOG` unset
-  those lines show on `rkat-rest` (its default filter now names the
-  target), `rkat-rpc` and `rkat-mcp`, and on `rkat` with `run -v`;
-  `rkat-mob-mcp` installs no log subscriber. Measured on a release build
-  of a gateway with 128 sessions: the first return gave 1,211 MiB of
-  3,240 MiB back in 210 ms, three fifths of what the C library held free.
-  The gateway then went on working on what the burst had left behind and
-  touched about 450 MiB of the returned memory again each minute, and
-  each minute the return handed that back: nine returns in 600 idle
-  seconds. In a longer run that work ended after seven and a half minutes
-  and the level then stood between 1,912 and 2,008 MiB; at rest the
-  gateway still touched 70 to 95 MiB a minute, so small returns went on
-  about once a minute. The next burst takes the memory back within a few
+  stretch returns memory again once the process has grown, since the last
+  return, by an eighth of what that return left and by 64 MiB at least;
+  two returns are never less than a minute apart. Unset or `0` changes
+  nothing; a value that is not a whole number of seconds is refused at
+  startup with exit code 2. A host that turned it on says so in one line
+  at INFO at the latest five seconds after its start, and logs each return
+  of 64 MiB or more at INFO (smaller ones at DEBUG), under the target
+  `meerkat_runtime::idle_memory_return`. With `RUST_LOG` unset those lines
+  show on `rkat-rest` (its default filter now names the target),
+  `rkat-rpc` and `rkat-mcp`, and on `rkat` with `run -v`; `rkat-mob-mcp`
+  installs no log subscriber. Measured on a release build of a gateway
+  with 128 sessions: the first return gave 981 MiB of 2,895 MiB back in
+  215 ms, three fifths of what the C library held free. The gateway then
+  worked on for eight minutes on what the burst had left behind and
+  touched about 500 MiB of the returned memory again each minute, and each
+  minute the return handed that back: seven returns. At rest the level
+  then rose by 189 MiB and stood at 1,997 MiB, under an eighth of what the
+  last return had left, and memory was not returned again in the twelve
+  minutes that followed. The next burst takes the memory back within a few
   turns, so the return lowers the level between bursts and not the next
   peak, and a host that is never idle returns nothing. glibc only: on any
   other target the variable is validated and the host logs once that

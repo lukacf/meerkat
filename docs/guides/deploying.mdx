@@ -394,8 +394,11 @@ Idle sessions are not an idle process. After a burst the host goes on for a
 while with work the burst left behind, and that work takes part of the
 returned memory back (the figures are below). So a later look of the same
 idle stretch returns memory again when the resident anonymous memory of the
-process has grown by 64 MiB or more since the last return. A process whose
-memory does not grow back is asked once. Two returns are never less than a
+process has grown, since the last return, by an eighth of what that return
+left and by 64 MiB at least. The share is there for a large host at rest: it
+touches a little of the returned memory again every minute and is not asked
+for that. Growth is counted from what the last return left, so growth that
+does not stop still adds up to a return. Two returns are never less than a
 minute apart, and a host that cannot read its resident memory returns once
 per idle stretch.
 
@@ -407,8 +410,8 @@ while a look reads it is torn down, and its store's execution custody
 released, when that read ends, microseconds later.
 
 The feature logs under the target `meerkat_runtime::idle_memory_return`, and
-only on a host that turned it on. One line at INFO says that it is on, five
-seconds after the start whatever the period (`idle memory return is on`, with
+only on a host that turned it on. One line at INFO says that it is on, at the
+latest five seconds after the start (`idle memory return is on`, with
 `period_secs`). Each return of 64 MiB or more is one line at INFO (`idle
 memory return: free memory returned to the system`, with `returned_mib` and
 `took_ms`); a smaller return is logged at DEBUG, so a small host shows the
@@ -426,35 +429,33 @@ variable at `60`. The memory is the resident anonymous memory of the process
 
 | Sessions | Before the first return | Held free by the C library | First return | Time |
 |----------|-------------------------|----------------------------|--------------|------|
-| 4 | 266 MiB | 150 MiB | 60 MiB (40%) | 16 ms |
-| 128 | 3,240 MiB | 2,089 MiB | 1,211 MiB (58%) | 210 ms |
+| 4 | 262 MiB | 144 MiB | 52 MiB (36%) | 16 ms |
+| 128 | 2,895 MiB | 1,695 MiB | 981 MiB (58%) | 215 ms |
 
-- Two fifths to three fifths of what the C library holds free comes back at
-  the first return. The rest is free memory inside pages that still hold
-  live data.
-- The call takes about 0.2 ms per MiB returned (0.17 to 0.28 in these runs,
-  with one return of 479 MiB that took 424 ms). By that arithmetic, which
-  was not run, a host with 17 GiB held free gets 7 to 10 GiB back in one and
-  a half to two seconds.
-- With 4 sessions that return was the only one: the level stood at 212 MiB
+- Between a third and three fifths of what the C library holds free comes
+  back at the first return. The rest is free memory inside pages that still
+  hold live data.
+- The call takes about 0.2 ms per MiB returned (0.17 to 0.32 in these runs).
+  By that arithmetic, which was not run, a host with 17 GiB held free gets
+  7 to 10 GiB back in one and a half to two seconds.
+- With 4 sessions that return was the only one: the level stood at 215 MiB
   after 600 idle seconds.
-- With 128 sessions the gateway went on working after its last reply, on
-  what the burst had left behind (in these runs its Console projection
-  catching up), and each minute that work touched about 450 MiB of the
-  returned memory again. The idle return handed it back each minute: nine
-  returns in 600 idle seconds, 4,905 MiB in all, the level swinging between
-  about 2,000 MiB after a return and 2,400 to 2,580 MiB before the next. A
-  build that returned once per idle stretch left 2,001 MiB, saw the level
-  climb to 2,660 MiB during that work and kept it there.
-- In a run with 1,200 idle seconds that work ended after seven and a half
-  minutes. One return later the level stood between 1,912 and 2,008 MiB to
-  the end of the run. The gateway at rest still touched 70 to 95 MiB of the
-  returned memory within a minute, which is growth of 64 MiB or more, so
-  small returns went on about once a minute: ten in eleven minutes, 68 to
-  95 MiB and about 40 ms each, each logged at INFO. Expect that from a
-  large host at rest.
+- With 128 sessions the gateway went on working for eight minutes after its
+  last reply, on what the burst had left behind (in these runs its Console
+  projection catching up), and each minute that work touched about 500 MiB
+  of the returned memory again. The idle return handed it back each minute:
+  seven returns, 4,107 MiB in all, the level swinging between 1,810 to
+  1,970 MiB after a return and 2,340 to 2,370 MiB before the next. A build
+  that returned once per idle stretch left 2,001 MiB, saw the level climb
+  to 2,660 MiB during that work and kept it there.
+- When that work had ended, the level rose by 189 MiB within eight minutes
+  and then stood at 1,997 MiB to the end of the 1,200 idle seconds. That is
+  less than an eighth of the 1,808 MiB the last return had left, so memory
+  was not returned again: a large host at rest is left alone. A build that
+  returned again after 64 MiB of growth whatever the size made a return of
+  68 to 95 MiB there about once a minute.
 - The next burst takes the memory back within a few turns: after two rounds
-  the level was at 2,866 to 3,006 MiB again in four runs, and after ten it
+  the level was at 2,691 to 3,006 MiB again in six runs, and after ten it
   stood where the first burst had ended. Count on a lower level between
   bursts, not on a lower peak.
 - A host that is never idle never returns memory: one on which some session

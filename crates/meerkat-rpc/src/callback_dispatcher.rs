@@ -4126,9 +4126,10 @@ mod tests {
     /// declares what the active job recorded and is checked; before the send,
     /// its connection closes and a connection declaring another tool claims
     /// the slot. That new holder, never checked, is offered nothing, and the
-    /// job keeps running. The row joins the reconcile before it reads the
-    /// new holder's channel: the reconcile ends only after its send attempt,
-    /// so an empty channel then means nothing was sent there.
+    /// job keeps running. The row waits for the reconcile's answer and fails
+    /// at once if the new holder is offered a request first; it reads the
+    /// new holder's channel again after the answer, since the reconcile
+    /// answers only after its send attempt.
     #[tokio::test]
     async fn a_reconcile_sends_only_to_the_route_it_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -4146,7 +4147,12 @@ mod tests {
             second,
         );
         let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
-        let reconciled = joined_within_deadline(reconcile).await;
+        let (reconciled, offered) = answered_unless_offered(reconcile, &mut second_rx).await;
+        assert_eq!(
+            offered, None,
+            "the job is offered to a route that was never checked"
+        );
+        let reconciled = reconciled.expect("the reconcile answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
@@ -4165,12 +4171,29 @@ mod tests {
         );
     }
 
-    /// The answer of a spawned dispatcher call, awaited for at most a minute.
-    async fn joined_within_deadline<T>(task: tokio::task::JoinHandle<T>) -> T {
-        tokio::time::timeout(std::time::Duration::from_mins(1), task)
-            .await
-            .expect("the dispatcher call answers within a minute")
-            .expect("the dispatcher call does not panic")
+    /// What a spawned dispatcher call did, read for at most a minute: its
+    /// answer, or the method of a request the call offered on `callback_rx`
+    /// first (a route the call must not send to), whichever comes first.
+    /// Neither is set when the minute passes.
+    async fn answered_unless_offered<T>(
+        mut task: tokio::task::JoinHandle<T>,
+        callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>,
+    ) -> (Option<T>, Option<String>) {
+        let deadline = tokio::time::sleep(std::time::Duration::from_mins(1));
+        tokio::pin!(deadline);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                answer = &mut task => {
+                    return (Some(answer.expect("the dispatcher call does not panic")), None);
+                }
+                offered = callback_rx.recv(), if open => match offered {
+                    Some(envelope) => return (None, Some(envelope.into_parts().0.method)),
+                    None => open = false,
+                },
+                () = &mut deadline => return (None, None),
+            }
+        }
     }
 
     /// Whether `callback_rx` holds no request: called after the call that
@@ -4202,7 +4225,12 @@ mod tests {
         );
         let cancelled = job.clone();
         let cancel = tokio::spawn(async move { dispatcher.cancel_detached_job(&cancelled).await });
-        let cancel_answer = joined_within_deadline(cancel).await;
+        let (cancel_answer, offered) = answered_unless_offered(cancel, &mut second_rx).await;
+        assert_eq!(
+            offered, None,
+            "the cancel goes to a route that was never checked"
+        );
+        let cancel_answer = cancel_answer.expect("the cancel answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"

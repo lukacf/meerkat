@@ -120,6 +120,73 @@ async fn relink_delivers_a_finished_childs_result_exactly_once() {
     fixture.teardown().await;
 }
 
+/// The same restart on a host that serves a launch that does not speak for
+/// the composition of its mob storage
+/// (`MobMcpState::set_composition_authority`): told so before its first
+/// verb, the state schedules no re-link for the mob it is handed, and
+/// nothing is recorded in the forker's transcript.
+/// [`relink_delivers_a_finished_childs_result_exactly_once`] is the same
+/// restart for a launch that speaks.
+#[tokio::test]
+async fn a_host_that_does_not_speak_for_its_composition_relinks_no_fork() {
+    let fixture = CouncilFixture::new(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let handle = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .unwrap();
+    let job_id = "job-left-to-the-launch-that-speaks".to_string();
+
+    let (_fork, run) = handle
+        .fork_member_then_run_detached(
+            &AgentIdentity::from("forker"),
+            child_spec("relink-child"),
+            None,
+            "fork_off_result",
+            16 * 1024,
+            meerkat_core::DurableForkSourceAdmission::Quiescent,
+            None,
+            Some(ForkJobBinding {
+                job_id: job_id.clone(),
+                owner_session_id: owner.clone(),
+                retained_work: None,
+            }),
+        )
+        .await
+        .expect("fork");
+    assert!(matches!(
+        run.outcome().await,
+        Some(ForkChildRunOutcome::Completed(_))
+    ));
+    assert_eq!(completion_records(&fixture, &owner, &job_id).await, 0);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = Arc::new(
+        meerkat_mob_mcp::MobMcpState::new(
+            fixture.service.clone(),
+            meerkat_mob::MobControlPrincipal::Owner,
+        )
+        .expect("construct runtime authority"),
+    );
+    restarted
+        .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+        .expect("the authority is said once");
+    fixture.bind_continuations(&restarted);
+    restarted
+        .mob_insert_handle(fixture.source_mob_id(), handle.clone())
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(
+        completion_records(&fixture, &owner, &job_id).await,
+        0,
+        "a state that does not speak for its composition re-links no fork"
+    );
+    fixture.teardown().await;
+}
+
 /// The compactor's summary of a compacted child.
 const COMPACTION_SUMMARY: &str = "COMPACTED-HANDOFF-SUMMARY-7Q";
 /// Prompts of the forker's own turns before the fork.
@@ -4234,6 +4301,63 @@ async fn an_on_demand_load_relinks_the_fork_children_of_the_mob_it_loads() {
     // Something addresses the mob: it is loaded, and the load re-links it.
     restarted.mob_status(&source).await.expect("load the mob");
     assert_relinked_exactly_once(&fixture, &restarted, &owner, job_id).await;
+    fixture.teardown().await;
+}
+
+/// The eager restore of a restarted host manages the forker's mob, and the
+/// set's own re-link pass delivers the outcome of a child that finished in
+/// the earlier process to its forker, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_relinks_the_fork_children_of_the_mobs_it_manages() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let source = fixture.source_mob_id();
+    let job_id = "job-finished-before-an-eager-restore";
+    a_finished_fork_child_never_delivered(&fixture, &owner, "restored-child", job_id).await;
+
+    fixture.shut_down_predecessor().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = fixture.restart_state();
+    restarted
+        .mob_status(&source)
+        .await
+        .expect("the restore manages the mob");
+    assert_relinked_exactly_once(&fixture, &restarted, &owner, job_id).await;
+    fixture.teardown().await;
+}
+
+/// The same restart by a host that does not speak for the composition of
+/// its mob storage (`MobMcpState::set_composition_authority`), told so
+/// before its first verb: its restore manages the forker's mob and re-links
+/// nothing. The outcome stays undelivered for the launch that speaks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_does_not_speak_for_its_composition_relinks_no_fork() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let source = fixture.source_mob_id();
+    let job_id = "job-finished-before-a-restore-that-does-not-speak";
+    a_finished_fork_child_never_delivered(&fixture, &owner, "unspoken-child", job_id).await;
+
+    fixture.shut_down_predecessor().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = fixture.restart_state();
+    restarted
+        .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+        .expect("the authority is said before the first verb");
+    restarted
+        .mob_status(&source)
+        .await
+        .expect("the restore manages the mob");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        completion_records(&fixture, &owner, job_id).await,
+        0,
+        "a restore that does not speak re-links nothing"
+    );
     fixture.teardown().await;
 }
 

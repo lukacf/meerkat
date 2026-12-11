@@ -537,6 +537,19 @@ a candidate never releases them, so a run the store left open does not resume
 and an input queued for a member does not run, in the mob and in the mobs its
 members created; it binds no WorkGraph resume gate either.
 
+Its mob tools run none of the passes that take up what a process that ended
+left in their stores. A candidate seals no temporary council that was left
+unfinished, delivers no outcome of a sealed council or of a detached fork to
+the member that waits for it, sweeps no forked-participant capability, and
+sweeps or tears down no dormant mob store: an empty store's files stay, a
+child mob whose owner session is archived is held, and a mob whose history
+leaves a destroy to finish is not resumed. A mob that a member's session
+created is built, when a candidate loads it, as a candidate's: its actor
+reconciles no identity intent. A `candidate launch census` WARN
+says so once. Each record stays as it was found, and the authoritative launch
+deals with it itself. The restart reconciler of the live delegation
+coordinator is not one of these passes; a launch arms it as before.
+
 #### Sessions and members
 
 It creates no session: `meta/spawn_member`, `meta/ensure_member`,
@@ -573,7 +586,7 @@ or in a copy of a live state directory: there the mob itself admits a spawn
 and a fork. Over a mob that a shutdown stopped, the mob refuses a spawn by
 its phase.
 
-Three things a Rust host can reach stay outside these refusals. The calls on
+Two things a Rust host can reach stay outside these refusals. The calls on
 Core's own handle of the mob (`UnifiedRuntime::mob_handle`,
 `MobRuntime::handle`) are answered by the mob alone. Where the stored mob is
 running, the handle admits a spawn, a respawn, a retire, a reconcile (which
@@ -584,10 +597,16 @@ done, and a fork fails at the seat and leaves the child session it committed
 first. Those are the calls that were run under a candidate; the handle's other
 calls are answered by the mob alone as well. A member spawned that way takes
 turns, and its agent mob tools are the only ones that run under a candidate,
-because the run starts of every stored session stay held.
+because the run starts of every stored session stay held. And
 `UnifiedRuntime::spawn_member` starts a configured module's process as on any
-launch. And a temporary council that a host starts itself is refused where it
-creates its mob, after its own record was written to the council store.
+launch.
+
+A candidate records no temporary council. Its council store answers every
+read and refuses every write, so a council that a Rust host starts itself on
+a candidate launch is refused at its admission and leaves no record, and no
+council a process left is changed. Where a launch installs no council store
+(child mobs bound to the process), the mob tools keep councils in memory and
+nothing is wrapped: such a council is refused where it creates its mob.
 
 A candidate changes no stored member: its roster pass retires and respawns
 none (a member its roster no longer lists, or lists under another profile,

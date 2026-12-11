@@ -10036,6 +10036,26 @@ impl MobBootstrapSpec {
             state
                 .set_before_create(admission)
                 .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
+            // The mob tools take up what a process that ended left in the
+            // stores only for a launch that speaks. A candidate launch says
+            // that it does not, before the state's first verb: that verb
+            // schedules the passes that would seal a council, deliver a
+            // council's or a fork's outcome, sweep a forked-participant
+            // capability, and sweep or tear down a dormant mob store.
+            if !self.composition_authority.speaks_for_composition() {
+                state
+                    .set_composition_authority(
+                        meerkat_mob::MobCompositionAuthority::NonAuthoritative,
+                    )
+                    .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
+                tracing::warn!(
+                    "candidate launch census: the mob tools take up nothing a process that \
+                     ended left in the stores (no council is sealed, no council's or fork's \
+                     outcome is delivered, no forked-participant capability is swept, no \
+                     dormant mob store is swept or torn down); the authoritative launch takes \
+                     it up"
+                );
+            }
             self.private_owners.bind_child_mobs(state);
             // Before a mob is created under an id, the admission asks for
             // the release of the schedules the launch keeps under that id
@@ -10226,8 +10246,11 @@ impl MobBootstrapSpec {
         let restore = AgentMobRestore::of(self.member_restore);
         // A launch over a declared store declares its mob to the state built
         // here, so that state is always built: the one the tools were
-        // installed with declared nothing.
+        // installed with declared nothing. So is the state of a candidate
+        // launch: the tools were installed before the launch said that it
+        // does not speak, over a council store that takes writes.
         if self.declared_store.is_none()
+            && self.composition_authority.speaks_for_composition()
             && child_policy.is_empty()
             && same_store
             && same_child_root
@@ -10258,6 +10281,18 @@ impl MobBootstrapSpec {
         let council_store = match &durable {
             Some(durable) => Some(Arc::clone(&durable.council_store)),
             None => install.council_store.clone(),
+        };
+        // A candidate launch records no temporary council: its council store
+        // answers every read and refuses every write, so no council is
+        // admitted and none a process left is changed
+        // ([`crate::council_wiring::CandidateCouncilStore`]).
+        let council_store = if self.composition_authority.speaks_for_composition() {
+            council_store
+        } else {
+            council_store.map(|store| {
+                Arc::new(crate::council_wiring::CandidateCouncilStore(store))
+                    as Arc<dyn meerkat_mob::store::TemporaryCouncilStore>
+            })
         };
         let mut state = new_agent_mob_state(
             install.session_service,

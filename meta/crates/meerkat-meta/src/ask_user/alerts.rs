@@ -62,10 +62,6 @@ use super::decide_field::{self, DecideField, DecideFieldInvalid, DecideFieldReas
 use super::{AskUserSlot, MemberKeyedNotices, QuestionSetEvent, asker_requester, is_decision_id};
 use crate::durable_decisions::RuntimeDecisions;
 
-/// The boxed `Send` future an `#[async_trait]` method returns. The keyed
-/// notices below name it where they write such a method out by hand.
-type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
-
 /// The `kind` of an acknowledged alert in a `meta/gating/decide` result.
 pub const ALERT_RESULT_KIND: &str = "alert";
 
@@ -207,43 +203,16 @@ impl AlertUserHost for MemberAlertUserHost {
 /// question set goes: a keyed send to the raising member's own name, only
 /// while the member that held the name when the alert was raised holds it
 /// still.
+#[async_trait]
 impl AlertUserNotices for MemberKeyedNotices {
-    fn deliver<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        notice: &'life1 AlertUserNotice,
-    ) -> BoxedSend<'async_trait, Option<ApprovalConsentDeliveryState>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        self.deliver_boxed(notice)
-    }
-}
-
-/// The body of [`MemberKeyedNotices`]'s alert notices method.
-///
-/// The impl above carries no `#[async_trait]`: its async method is the
-/// attribute's expansion written out, and hands its body on to the method
-/// of the same name here. A body is boxed in a method without lifetime
-/// bounds, so the proof that its future is `Send` is made once for the
-/// crate; under the bounds of the trait's method the compiler makes it
-/// again for every method. A method added to that impl as an `async fn`
-/// does not compile: write it in the same two parts.
-impl MemberKeyedNotices {
-    fn deliver_boxed<'a>(
-        &'a self,
-        notice: &'a AlertUserNotice,
-    ) -> BoxedSend<'a, Option<ApprovalConsentDeliveryState>> {
-        Box::pin(async move {
-            self.deliver_keyed(
-                &notice.decision_id,
-                &notice.asker,
-                &alert_user_notice_key(notice.decision_id.as_str()),
-                alert_user_result_input(&notice.result),
-            )
-            .await
-        })
+    async fn deliver(&self, notice: &AlertUserNotice) -> Option<ApprovalConsentDeliveryState> {
+        self.deliver_keyed(
+            &notice.decision_id,
+            &notice.asker,
+            &alert_user_notice_key(notice.decision_id.as_str()),
+            alert_user_result_input(&notice.result),
+        )
+        .await
     }
 }
 

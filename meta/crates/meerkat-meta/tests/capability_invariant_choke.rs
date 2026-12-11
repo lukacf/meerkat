@@ -1965,7 +1965,7 @@ struct HandWrittenTrait {
 
 /// The traits whose implementors the row below holds. A further trait is a
 /// further entry here.
-const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 14] = [
+const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 12] = [
     HandWrittenTrait {
         name: "SessionBridge",
         declared_in: "src/identity_first/bridge.rs",
@@ -2045,18 +2045,6 @@ const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 14] = [
             ("mob_announcements/native.rs", "MobNativeDelivery"),
             ("mob_announcements/native.rs", "AnnouncementNativeDelivery"),
         ],
-    },
-    HandWrittenTrait {
-        name: "AlertUserNotices",
-        declared_in: "../../../crates/meerkat-runtime/src/alert_user.rs",
-        known_async: &["deliver"],
-        implementors: &[("ask_user/alerts.rs", "MemberKeyedNotices")],
-    },
-    HandWrittenTrait {
-        name: "AskUserNotices",
-        declared_in: "../../../crates/meerkat-runtime/src/ask_user.rs",
-        known_async: &["deliver"],
-        implementors: &[("ask_user.rs", "MemberKeyedNotices")],
     },
     HandWrittenTrait {
         name: "SessionAgentBuilder",

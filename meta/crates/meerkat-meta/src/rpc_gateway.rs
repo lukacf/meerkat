@@ -19084,7 +19084,7 @@ impl StdioCallbackAgentBuilder {
         &'a self,
         req: &'a CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> BoxedSend<'a, Result<Self::Agent, SessionError>> {
+    ) -> BoxedSend<'a, Result<<Self as SessionAgentBuilder>::Agent, SessionError>> {
         Box::pin(async move {
             if !self.has_session_builder {
                 let normalized_req = CreateSessionRequest {
@@ -19142,7 +19142,7 @@ impl StdioCallbackAgentBuilder {
         &'a self,
         req: &'a mut CreateSessionRequest,
         event_tx: mpsc::Sender<AgentEvent>,
-    ) -> BoxedSend<'a, Result<Self::Agent, SessionError>> {
+    ) -> BoxedSend<'a, Result<<Self as SessionAgentBuilder>::Agent, SessionError>> {
         Box::pin(async move {
             if !self.has_session_builder {
                 // The borrowed path's normalization copies every field unchanged;

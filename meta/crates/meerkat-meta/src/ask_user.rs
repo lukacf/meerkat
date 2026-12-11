@@ -114,10 +114,6 @@ pub(crate) mod decide_field;
 
 use decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 
-/// The boxed `Send` future an `#[async_trait]` method returns. The keyed
-/// notices below name it where they write such a method out by hand.
-type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
-
 /// The `kind` of a decided question set in a `meta/gating/decide` result.
 pub const QUESTION_SET_RESULT_KIND: &str = "question_set";
 
@@ -876,43 +872,16 @@ impl MemberKeyedNotices {
     }
 }
 
+#[async_trait]
 impl AskUserNotices for MemberKeyedNotices {
-    fn deliver<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        notice: &'life1 AskUserNotice,
-    ) -> BoxedSend<'async_trait, Option<ApprovalConsentDeliveryState>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        self.deliver_boxed(notice)
-    }
-}
-
-/// The body of [`MemberKeyedNotices`]'s question notices method.
-///
-/// The impl above carries no `#[async_trait]`: its async method is the
-/// attribute's expansion written out, and hands its body on to the method
-/// of the same name here. A body is boxed in a method without lifetime
-/// bounds, so the proof that its future is `Send` is made once for the
-/// crate; under the bounds of the trait's method the compiler makes it
-/// again for every method. A method added to that impl as an `async fn`
-/// does not compile: write it in the same two parts.
-impl MemberKeyedNotices {
-    fn deliver_boxed<'a>(
-        &'a self,
-        notice: &'a AskUserNotice,
-    ) -> BoxedSend<'a, Option<ApprovalConsentDeliveryState>> {
-        Box::pin(async move {
-            self.deliver_keyed(
-                &notice.decision_id,
-                &notice.asker,
-                &ask_user_notice_key(notice.decision_id.as_str()),
-                ask_user_result_input(&notice.result),
-            )
-            .await
-        })
+    async fn deliver(&self, notice: &AskUserNotice) -> Option<ApprovalConsentDeliveryState> {
+        self.deliver_keyed(
+            &notice.decision_id,
+            &notice.asker,
+            &ask_user_notice_key(notice.decision_id.as_str()),
+            ask_user_result_input(&notice.result),
+        )
+        .await
     }
 }
 

@@ -43,6 +43,7 @@ use meerkat::{
     ScheduledMobAction, ScheduledSessionAction, SessionAgentBuilder, SessionTargetBinding,
     SqliteScheduleStore, TargetBinding, TriggerSpec, UpdateScheduleRequest,
 };
+use meerkat_core::AgentToolDispatcher as _;
 use meerkat_core::service::SessionBuildOptions;
 use meerkat_mob::runtime::MobHandle;
 use meerkat_mob_mcp::{MobMcpScheduleHost, MobMcpState};

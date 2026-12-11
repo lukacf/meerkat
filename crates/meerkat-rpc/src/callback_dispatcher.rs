@@ -4126,7 +4126,9 @@ mod tests {
     /// declares what the active job recorded and is checked; before the send,
     /// its connection closes and a connection declaring another tool claims
     /// the slot. That new holder, never checked, is offered nothing, and the
-    /// job keeps running.
+    /// job keeps running. The row joins the reconcile before it reads the
+    /// new holder's channel: the reconcile ends only after its send attempt,
+    /// so an empty channel then means nothing was sent there.
     #[tokio::test]
     async fn a_reconcile_sends_only_to_the_route_it_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -4144,23 +4146,37 @@ mod tests {
             second,
         );
         let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
-        assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
-            "the job is offered to a route that was never checked"
-        );
+        let reconciled = joined_within_deadline(reconcile).await;
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            reconcile.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the job is offered to a route that was never checked"
+        );
+        assert!(
+            reconciled.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(
             job_phase(&job_store, &job).await,
             meerkat::JobPhase::Running
         );
+    }
+
+    /// The answer of a spawned dispatcher call, awaited for at most a minute.
+    async fn joined_within_deadline<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_mins(1), task)
+            .await
+            .expect("the dispatcher call answers within a minute")
+            .expect("the dispatcher call does not panic")
+    }
+
+    /// Whether `callback_rx` holds no request: called after the call that
+    /// could have sent one has answered, so nothing is still on its way.
+    fn nothing_offered(callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>) -> bool {
+        callback_rx.try_recv().is_err()
     }
 
     /// A cancel sends to the route it checked, as a reconcile does.
@@ -4186,17 +4202,17 @@ mod tests {
         );
         let cancelled = job.clone();
         let cancel = tokio::spawn(async move { dispatcher.cancel_detached_job(&cancelled).await });
-        assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
-            "the cancel goes to a route that was never checked"
-        );
+        let cancel_answer = joined_within_deadline(cancel).await;
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            cancel.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the cancel goes to a route that was never checked"
+        );
+        assert!(
+            cancel_answer.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(

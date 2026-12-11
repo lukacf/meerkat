@@ -72111,7 +72111,7 @@ mod autonomous_stop_planning_tests {
         AutonomousStopPhase, MAX_CONCURRENT_AUTONOMOUS_STOP_INTERRUPTS, advance_rotating_cursor,
         autonomous_stop_phase, converge_autonomous_stop_drain_abort_result,
         converge_autonomous_stop_interrupt_result, disposal_uses_host_release_authority,
-        lifecycle_origin_fenced, mob_dsl,
+        lifecycle_origin_fenced, mob_dsl, owner_binding_refusal,
     };
     use crate::MobError;
     use meerkat_core::service::SessionError;

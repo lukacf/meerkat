@@ -1238,6 +1238,12 @@ them.
 
 ### Fixed
 
+- **RPC session lists during a first turn:** a session whose first turn still
+  holds its staged slot is listed once. Its service summary wins as soon as
+  it exists, including for label filtering. Both compact and wire lists apply
+  offset and limit to the deduplicated staged/service union, so an overlapping
+  session does not occupy two places or shorten a page.
+
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
   checked a notice's kind and its blocks' types against lists written by hand

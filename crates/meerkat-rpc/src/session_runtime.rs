@@ -15038,43 +15038,22 @@ impl SessionRuntime {
     /// collapsed into a partial list (pending sessions only): a partial list
     /// would silently misreport a control-plane fault as an authoritative empty
     /// or short result.
+    /// Pagination applies to the same staged/service union as the wire list.
     pub async fn list_sessions(&self, query: SessionQuery) -> Result<Vec<SessionInfo>, RpcError> {
-        let mut result = Vec::new();
-
-        // Include pending sessions as Idle, filtered by labels if requested.
-        for (session_id, info) in self.staged_sessions.list(query.labels.as_ref()).await {
-            result.push(SessionInfo {
-                session_id,
-                state: if info.is_promoting {
+        Ok(self
+            .list_sessions_rich(query)
+            .await?
+            .into_iter()
+            .map(|summary| SessionInfo {
+                session_id: summary.session_id,
+                state: if summary.is_active {
                     SessionState::Running
                 } else {
                     SessionState::Idle
                 },
-                labels: info.labels,
-            });
-        }
-
-        // Include active sessions from the service. The service's `list()`
-        // already handles label filtering on materialized sessions.
-        let summaries = self
-            .service
-            .list(query)
-            .await
-            .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            let state = if summary.is_active {
-                SessionState::Running
-            } else {
-                SessionState::Idle
-            };
-            result.push(SessionInfo {
-                session_id: summary.session_id,
-                state,
                 labels: summary.labels,
-            });
-        }
-
-        Ok(result)
+            })
+            .collect())
     }
 
     /// List all active sessions as canonical wire summaries, including pending sessions.
@@ -15087,49 +15066,77 @@ impl SessionRuntime {
         &self,
         query: SessionQuery,
     ) -> Result<Vec<meerkat_contracts::WireSessionSummary>, RpcError> {
-        let mut result = Vec::new();
-        let pending = self.staged_sessions.list(query.labels.as_ref()).await;
-        let pending_count = pending.len();
+        let mut pending = self.staged_sessions.list(query.labels.as_ref()).await;
         let requested_offset = query.offset.unwrap_or(0);
         let requested_limit = query.limit;
 
-        // Include pending sessions as synthetic entries.
-        let pending_iter = pending
-            .into_iter()
-            .skip(requested_offset)
-            .take(requested_limit.unwrap_or(usize::MAX));
-        for (session_id, info) in pending_iter {
-            result.push(meerkat_contracts::WireSessionSummary {
-                session_id,
-                session_ref: None,
-                created_at: info.created_at_secs,
-                updated_at: info.updated_at_secs,
-                message_count: 0,
-                total_tokens: 0,
-                is_active: info.is_promoting,
-                labels: info.labels,
-            });
-        }
+        loop {
+            let pending_page_len = pending
+                .len()
+                .saturating_sub(requested_offset)
+                .min(requested_limit.unwrap_or(usize::MAX));
+            // Fetch the finite service page before probing pending identities.
+            // A publication after an absent probe cannot then add a duplicate
+            // to this already-fetched page. Keep service errors observable even
+            // when the pending prefix currently fills the requested limit.
+            let summaries = self
+                .service
+                .list(SessionQuery {
+                    labels: query.labels.clone(),
+                    offset: Some(requested_offset.saturating_sub(pending.len())),
+                    limit: requested_limit.map(|limit| limit.saturating_sub(pending_page_len)),
+                })
+                .await
+                .map_err(session_error_to_rpc)?;
+            let page_ids: HashSet<_> = summaries.iter().map(|row| &row.session_id).collect();
 
-        // Continue pagination in the materialized store after the synthetic
-        // pending prefix. Passing the remaining limit/offset into the service
-        // prevents the RPC handler from loading the entire session catalog and
-        // truncating only after allocation.
-        let service_query = SessionQuery {
-            labels: query.labels,
-            offset: Some(requested_offset.saturating_sub(pending_count)),
-            limit: requested_limit.map(|limit| limit.saturating_sub(result.len())),
-        };
-        let summaries = self
-            .service
-            .list(service_query)
-            .await
-            .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            result.push(summary.into());
-        }
+            let pending_count = pending.len();
+            let mut retained = Vec::with_capacity(pending_count);
+            for (session_id, info) in pending {
+                // The service owns the row as soon as its summary exists,
+                // even if its labels exclude it from the requested page. Page
+                // membership also wins if a subsequent archive removes it.
+                if page_ids.contains(&session_id)
+                    || self
+                        .service
+                        .session_summary(&session_id)
+                        .await
+                        .map_err(session_error_to_rpc)?
+                        .is_some()
+                {
+                    continue;
+                }
+                retained.push((session_id, info));
+            }
+            pending = retained;
+            if pending.len() != pending_count {
+                // Recompute the page after resolving overlap, not after
+                // slicing it. Each retry removes an initially captured staged
+                // ID, so N staged IDs permit at most N retries.
+                continue;
+            }
 
-        Ok(result)
+            // This is not an atomic snapshot of both owners: a publication
+            // after the last probe may still leave this call's staged row.
+            // The retained prefix and fetched page nevertheless share no ID.
+            let mut result: Vec<_> = pending
+                .into_iter()
+                .skip(requested_offset)
+                .take(requested_limit.unwrap_or(usize::MAX))
+                .map(|(session_id, info)| meerkat_contracts::WireSessionSummary {
+                    session_id,
+                    session_ref: None,
+                    created_at: info.created_at_secs,
+                    updated_at: info.updated_at_secs,
+                    message_count: 0,
+                    total_tokens: 0,
+                    is_active: info.is_promoting,
+                    labels: info.labels,
+                })
+                .collect();
+            result.extend(summaries.into_iter().map(Into::into));
+            return Ok(result);
+        }
     }
 
     /// Read a session as a canonical wire info object, checking pending and materialized.
@@ -18624,6 +18631,8 @@ fn system_context_error_to_rpc(err: SessionControlError) -> RpcError {
 )]
 mod tests {
     use super::*;
+
+    mod session_listing_tests;
 
     use async_trait::async_trait;
     // The module-level import is `mcp`-gated; tests use Duration in every

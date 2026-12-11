@@ -221,9 +221,9 @@ pub(crate) struct MemberResidencyConfig {
     /// The profiles the host's builder names for the work order tools of
     /// members placed on another host
     /// (`MobBuilder::with_placed_member_work_order_tools`). Empty unless the
-    /// host declared some. A profile's own `placed_work_orders` key gives
-    /// its placed members the tools as well; with neither, no placed
-    /// member's spec carries them.
+    /// host declared some. A role's profile gives its placed members the
+    /// tools as well, with its `placed_work_orders` key; with neither, no
+    /// placed member's spec carries them.
     pub(crate) placed_member_work_order_profiles:
         std::sync::Arc<std::collections::BTreeSet<crate::ids::ProfileName>>,
     /// Whether this load of the mob holds a WorkGraph service, scoped to

@@ -4698,6 +4698,34 @@ CREATE TABLE runtime_tool_grant_audit (
         }
     }
 
+    /// Test-only busy wait at the store's open door: a test sets it for one
+    /// database path, and every connection that [`open_runtime_connection`]
+    /// opens for that database afterwards waits that long for a held lock
+    /// where the profile's wait is a minute.
+    #[cfg(test)]
+    mod busy_wait {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        static SET: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+        pub(super) fn set(path: &Path, wait: Duration) {
+            SET.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((path.to_path_buf(), wait));
+        }
+
+        pub(super) fn of(path: &Path) -> Option<Duration> {
+            SET.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|(set_path, _)| set_path == path)
+                .map(|(_, wait)| *wait)
+        }
+    }
+
     #[track_caller]
     fn open_runtime_connection(path: &Path) -> Result<RuntimeConn, RuntimeStoreError> {
         #[cfg(test)]
@@ -4722,6 +4750,13 @@ CREATE TABLE runtime_tool_grant_audit (
         meerkat_sqlite::apply_domain_migrations(&mut conn, &RUNTIME_STORE_DOMAIN).map_err(
             |error| map_runtime_connection_error(path, "runtime schema migration", caller, error),
         )?;
+        #[cfg(test)]
+        {
+            if let Some(wait) = busy_wait::of(path) {
+                conn.busy_timeout(wait)
+                    .map_err(|error| RuntimeStoreError::Internal(error.to_string()))?;
+            }
+        }
         Ok(RuntimeConn {
             conn,
             _guard: guard,
@@ -21372,6 +21407,30 @@ ORDER BY runtime_id";
             );
             drop(held);
 
+            let locked = RuntimeStoreError::SqliteOperationFailed {
+                primary_code: rusqlite::ffi::SQLITE_LOCKED,
+                extended_code: rusqlite::ffi::SQLITE_LOCKED,
+                path: store.path().display().to_string(),
+                operation: "BEGIN IMMEDIATE",
+                caller: std::panic::Location::caller(),
+                message: "database table is locked".to_string(),
+            };
+            let refused = write_not_begun_where_busy(locked);
+            assert!(
+                matches!(
+                    &refused,
+                    RuntimeStoreError::WriteNotBegun { refusal }
+                        if matches!(
+                            **refusal,
+                            RuntimeStoreError::SqliteOperationFailed {
+                                primary_code: rusqlite::ffi::SQLITE_LOCKED,
+                                ..
+                            }
+                        )
+                ),
+                "a locked begin is the typed fact too: {refused}"
+            );
+
             let io_error = RuntimeStoreError::SqliteOperationFailed {
                 primary_code: rusqlite::ffi::SQLITE_IOERR,
                 extended_code: rusqlite::ffi::SQLITE_IOERR,
@@ -21392,6 +21451,76 @@ ORDER BY runtime_id";
                     "a failure that is not a busy begin passes as it is"
                 );
             }
+        }
+
+        /// The store's own admission write against a database whose writer is
+        /// held for the whole busy wait: the call answers the typed fact
+        /// around the busy answer of its `BEGIN IMMEDIATE` and has written
+        /// nothing; once the writer is free the same call writes the rows.
+        #[tokio::test]
+        async fn the_admission_write_answers_a_held_writer_as_a_write_that_did_not_begin() {
+            let (_dir, store) = temp_store();
+            let rid = runtime_id();
+            let record = input_state();
+            let input_id = record.as_stored().state.input_id.clone();
+            let mut holder = open_runtime_connection(store.path()).unwrap();
+            let held = begin_runtime_transaction(&mut holder).unwrap();
+            // The store's connections wait a minute for a held writer; this
+            // row's wait is milliseconds.
+            busy_wait::set(store.path(), Duration::from_millis(20));
+
+            let refused = tokio::time::timeout(
+                Duration::from_secs(30),
+                RuntimeStore::persist_input_states_atomically(
+                    &store,
+                    &rid,
+                    std::slice::from_ref(&record),
+                ),
+            )
+            .await
+            .expect("the write answers when its busy wait is over")
+            .expect_err("the writer is held");
+            assert!(
+                matches!(
+                    &refused,
+                    RuntimeStoreError::WriteNotBegun { refusal }
+                        if matches!(
+                            **refusal,
+                            RuntimeStoreError::SqliteOperationFailed {
+                                primary_code: rusqlite::ffi::SQLITE_BUSY,
+                                operation: "BEGIN IMMEDIATE",
+                                ..
+                            }
+                        )
+                ),
+                "the store's write answers the typed fact around its own busy begin: {refused}"
+            );
+            drop(held);
+            drop(holder);
+            assert!(
+                store
+                    .load_input_state(&rid, &input_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "nothing of the batch was written"
+            );
+
+            RuntimeStore::persist_input_states_atomically(
+                &store,
+                &rid,
+                std::slice::from_ref(&record),
+            )
+            .await
+            .expect("the same call writes once the writer is free");
+            assert!(
+                store
+                    .load_input_state(&rid, &input_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the rows are written"
+            );
         }
 
         #[test]

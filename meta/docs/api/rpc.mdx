@@ -10186,13 +10186,18 @@ nothing does not.
   maintenance removal ends no run and no wait that nobody chose to end. The
   runtime records a run's end shortly after the run's reply, so a delivery
   sent the moment a reply arrives can still find the member at work.
-- A delivery that the gateway refuses makes no removal. The try first makes
-  the two checks every delivery is held to: the member alias the delivery
-  expects is the member's current one, and the registered row carries the
-  spec digest the delivery expects. What can still refuse or stop a
-  delivery after the try needs the member the try may have replaced: the
-  member's wake, a governed delivery's bind, and Meerkat's own admission.
-  A delivery refused or stopped at one of those three has made the
+- A delivery that fails one of the two checks every delivery is held to
+  makes no removal: the try makes them first. They are that the member
+  alias the delivery expects is the member's current one, and that the
+  registered row carries the spec digest the delivery expects. Everything
+  else that can refuse or stop a delivery comes after the try, because it
+  needs the member the try may have replaced: the member's wake, a
+  governed delivery's bind, Meerkat's own admission, and the checks a
+  delivery makes with the member's binding in hand (a schedule's fire that
+  its reader stops, a sender from another mob that was retired meanwhile,
+  an operator notice the lane cannot carry, selected skills for an
+  externally bound identity, a Console message that expects another
+  session). A delivery refused or stopped at one of those has made the
   removal, and the member is left seated and not awake. The two checks are
   made again when the delivery itself takes the identity's lock: a change
   between the try and that moment (an alias that moved) can refuse a

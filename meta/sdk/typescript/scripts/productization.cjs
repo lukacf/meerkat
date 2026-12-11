@@ -113,6 +113,8 @@ function runGatewayCases() {
     "an offer to a name no member holds is refused and writes nothing",
     "a declaration by a member's name holds the member until an apply reaches its seat",
     "a declaration by the member id holds the member until an apply reaches its seat",
+    "a declaration by a member's name holds a member of a hosted mob",
+    "a declaration by the member id holds a member of a hosted mob",
     "a presentation given as a record is recorded by the gateway",
     "a typed presentation built from the rendering is recorded by the gateway",
     "a typed presentation that shows nothing is refused incomplete by the gateway",

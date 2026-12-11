@@ -778,6 +778,18 @@ impl BoundaryMeasures {
             pressure: estimate_transcript_pressure(projection).map_err(|error| error.to_string()),
         }
     }
+
+    /// [`Self::of`] for the model boundary projection of `session` as it
+    /// stands: the same measures, with the sums the session's buffer keeps
+    /// of its assistant rows taken instead of serializing them again
+    /// ([`estimate_session_rows_pressure`]).
+    pub(crate) fn of_session(session: &Session, projection: &[Message]) -> Self {
+        Self {
+            rows: projection.len(),
+            pressure: estimate_session_rows_pressure(session, projection)
+                .map_err(|error| error.to_string()),
+        }
+    }
 }
 
 /// The [`BoundaryMeasures`] of the model boundary projection a request was
@@ -802,7 +814,7 @@ impl ComposedBoundaryMeasures {
     pub(crate) fn of(session: &Session, projection: &[Message]) -> Self {
         Self {
             inputs: session.model_boundary_inputs(),
-            measures: BoundaryMeasures::of(projection),
+            measures: BoundaryMeasures::of_session(session, projection),
         }
     }
 
@@ -877,6 +889,36 @@ fn estimate_content_blocks(blocks: &[crate::types::ContentBlock]) -> (u64, u64) 
     (tokens, content_bytes)
 }
 
+/// What one walk of a transcript's rows measured.
+struct WalkedRows {
+    tokens: u64,
+    content_bytes: u64,
+    /// How many assistant rows the walk serialized.
+    serialized_assistant_rows: usize,
+    /// The shape of the assistant rows the walk did not serialize.
+    unserialized_assistant_rows: AssistantRowsShape,
+}
+
+impl WalkedRows {
+    fn pressure(&self) -> TranscriptPressure {
+        TranscriptPressure {
+            tokens: self.tokens,
+            request_bytes: self
+                .content_bytes
+                .saturating_mul(REQUEST_BYTE_SAFETY_NUMERATOR)
+                / REQUEST_BYTE_SAFETY_DENOMINATOR,
+        }
+    }
+}
+
+/// What a row that is measured by its serialized length adds to an
+/// estimate: `(tokens, content_bytes)`. An assistant row and a System row
+/// are measured so.
+fn serialized_row_pressure(row: &Message) -> Result<(u64, u64), serde_json::Error> {
+    let json = serde_json::to_string(row)?;
+    Ok((json.len() as u64 / 4, json.len() as u64))
+}
+
 /// Estimate transcript pressure in both trigger units with one walk.
 ///
 /// Token and request-byte estimates share the same traversal (and the same
@@ -890,8 +932,26 @@ fn estimate_transcript_pressure(
         crate::digest_observability::TranscriptPass::PressureEstimate,
         messages.len(),
     );
+    let walked = walk_rows(messages, true)?;
+    crate::digest_observability::record_transcript_pass(
+        crate::digest_observability::TranscriptPass::AssistantRowSerialization,
+        walked.serialized_assistant_rows,
+    );
+    Ok(walked.pressure())
+}
+
+/// One walk of `messages` for a pressure estimate. An assistant row is
+/// serialized to take its length when `serialize_assistant_rows`; otherwise
+/// the walk measures every other row and takes the shape of the assistant
+/// rows, which serializes nothing and reads none of their bytes.
+fn walk_rows(
+    messages: &[Message],
+    serialize_assistant_rows: bool,
+) -> Result<WalkedRows, CompactionError> {
     let mut tokens: u64 = 0;
     let mut content_bytes: u64 = 0;
+    let mut serialized_assistant_rows: usize = 0;
+    let mut unserialized_assistant_rows = AssistantRowsShape::default();
     for msg in messages {
         match msg {
             Message::User(u) => {
@@ -958,18 +1018,172 @@ fn estimate_transcript_pressure(
             }
             // For assistant/system messages, serialize to JSON (no image blocks).
             other => {
-                let json = serde_json::to_string(other)
+                let assistant_row = matches!(other, Message::BlockAssistant(_));
+                if assistant_row && !serialize_assistant_rows {
+                    unserialized_assistant_rows.absorb(other);
+                    continue;
+                }
+                let (row_tokens, row_bytes) = serialized_row_pressure(other)
                     .map_err(|e| CompactionError::EstimationFailed(e.to_string()))?;
-                tokens += json.len() as u64 / 4;
-                content_bytes += json.len() as u64;
+                tokens += row_tokens;
+                content_bytes += row_bytes;
+                if assistant_row {
+                    serialized_assistant_rows += 1;
+                }
             }
         }
     }
-    Ok(TranscriptPressure {
+    Ok(WalkedRows {
         tokens,
-        request_bytes: content_bytes.saturating_mul(REQUEST_BYTE_SAFETY_NUMERATOR)
-            / REQUEST_BYTE_SAFETY_DENOMINATOR,
+        content_bytes,
+        serialized_assistant_rows,
+        unserialized_assistant_rows,
     })
+}
+
+/// What tells an estimate that the assistant rows it was handed are the
+/// rows a kept sum is of, without serializing them and without reading
+/// their bytes: how many they are, how many blocks they hold, and what the
+/// lengths the blocks state of themselves add up to.
+///
+/// It is a guard, not a proof. Rows handed to an estimate that differ from
+/// the kept rows in their number, in a block more or less, or in one of
+/// those lengths have another shape. An assistant row rewritten into
+/// another of the same lengths has the same one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AssistantRowsShape {
+    rows: u64,
+    blocks: u64,
+    block_bytes: u64,
+}
+
+impl AssistantRowsShape {
+    /// Add `row` when it is an assistant row.
+    fn absorb(&mut self, row: &Message) {
+        let Message::BlockAssistant(assistant) = row else {
+            return;
+        };
+        self.rows += 1;
+        self.blocks += assistant.blocks.len() as u64;
+        for block in &assistant.blocks {
+            self.block_bytes += match block {
+                AssistantBlock::Text { text, .. }
+                | AssistantBlock::Transcript { text, .. }
+                | AssistantBlock::Reasoning { text, .. } => text.len(),
+                AssistantBlock::ToolUse { id, name, args, .. } => {
+                    id.len() + name.len() + args.get().len()
+                }
+                AssistantBlock::ServerToolContent { id, .. } => id.as_ref().map_or(0, String::len),
+                AssistantBlock::Image { .. } => 0,
+            } as u64;
+        }
+    }
+}
+
+/// The sums a pressure estimate takes of assistant rows, with the shape of
+/// those rows.
+///
+/// An estimate serializes an assistant row to take its length and for
+/// nothing else, and that is the part of an estimate whose cost follows the
+/// transcript's bytes. A transcript buffer keeps the sums of the assistant
+/// rows it holds ([`Session::assistant_rows_pressure`]), so that each is
+/// serialized once in the life of the buffer, and an estimate of rows that
+/// carry the buffer's assistant rows takes the sums
+/// ([`estimate_session_rows_pressure`]).
+///
+/// It is a fact about one buffer in the memory of one process: never
+/// stored, never sent, and part of no digest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AssistantRowsPressure {
+    tokens: u64,
+    content_bytes: u64,
+    shape: AssistantRowsShape,
+}
+
+impl AssistantRowsPressure {
+    /// Add `row` when it is an assistant row, measured as an estimate
+    /// measures it. A row that cannot be serialized adds nothing and is the
+    /// error.
+    pub(crate) fn absorb(&mut self, row: &Message) -> Result<(), serde_json::Error> {
+        if !matches!(row, Message::BlockAssistant(_)) {
+            return Ok(());
+        }
+        let (tokens, content_bytes) = serialized_row_pressure(row)?;
+        self.tokens += tokens;
+        self.content_bytes += content_bytes;
+        self.shape.absorb(row);
+        Ok(())
+    }
+}
+
+/// [`estimate_transcript_pressure`] of `rows`, which are the model's view of
+/// `session`'s transcript or a request composed from that view.
+///
+/// Such rows carry the assistant rows of the transcript, each as it is
+/// stored: the model's view rewrites System rows, tool results and fork
+/// notices, and a request is that view with rows left out, placed, appended
+/// or cut for it. So the estimate takes the sums the session's buffer keeps
+/// of its assistant rows and serializes none of them again. Every other row
+/// is measured here as the full walk measures it.
+///
+/// The kept sums are taken only when the buffer vouches for them and the
+/// assistant rows of `rows` have the shape of the buffer's
+/// ([`AssistantRowsShape`]). In every other case, and when a row cannot be
+/// measured, the estimate is the full walk's, with its error.
+fn estimate_session_rows_pressure(
+    session: &Session,
+    rows: &[Message],
+) -> Result<TranscriptPressure, CompactionError> {
+    if let Some(kept) = session.assistant_rows_pressure()
+        && let Ok(mut walked) = walk_rows(rows, false)
+        && walked.unserialized_assistant_rows == kept.shape
+    {
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::PressureEstimate,
+            rows.len(),
+        );
+        walked.tokens += kept.tokens;
+        walked.content_bytes += kept.content_bytes;
+        let pressure = walked.pressure();
+        #[cfg(test)]
+        cross_check_kept_assistant_rows(session, rows, pressure);
+        return Ok(pressure);
+    }
+    estimate_transcript_pressure(rows)
+}
+
+/// Test builds check every estimate that took the kept sums against the
+/// full walk of the same rows, as they check every witness-served transcript
+/// digest: a seam that changes an assistant row and leaves the sums fails
+/// here, in whichever test meets it. They also check what the shape cannot
+/// tell: that the assistant rows the estimate was handed are the buffer's.
+/// The repeated walk is not counted.
+#[cfg(test)]
+fn cross_check_kept_assistant_rows(session: &Session, rows: &[Message], taken: TranscriptPressure) {
+    let _uncounted = crate::digest_observability::pause_transcript_pass_counting();
+    let assistant = |row: &&Message| matches!(row, Message::BlockAssistant(_));
+    assert!(
+        rows.iter()
+            .filter(assistant)
+            .eq(session.messages().iter().filter(assistant)),
+        "an estimate took the kept sums of assistant rows that are not the rows it was handed"
+    );
+    assert_eq!(
+        walk_rows(rows, true)
+            .map(|walked| walked.pressure())
+            .map_err(|error| error.to_string()),
+        Ok(taken),
+        "an estimate that took the kept sums of the assistant rows is not the full walk's"
+    );
+}
+
+/// [`estimate_tokens`] of `rows`, the model's view of `session`'s transcript
+/// or a request composed from it ([`estimate_session_rows_pressure`]).
+pub(crate) fn estimate_session_rows_tokens(
+    session: &Session,
+    rows: &[Message],
+) -> Result<u64, CompactionError> {
+    Ok(estimate_session_rows_pressure(session, rows)?.tokens)
 }
 
 /// Estimate token count from message history.

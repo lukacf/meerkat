@@ -1180,12 +1180,18 @@ The gateway fills in `SessionBuildOptions` before it calls you:
 
 | Field | Filled in with |
 |-------|----------------|
-| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
-| `labels` | The member's peer labels merged with the request labels |
+| `profileName` | The member's role, from the typed member binding a mob gives its member's build; `null` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `appContext` | The host context attached to the spawn, if any |
-| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `sessionId` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `null` where the build carries no session |
 | `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
 | `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+`profileName`, `sessionId`, `resumeSessionId` and those five labels are the
+gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 From what you return the gateway applies `additionalInstructions` (mint
 builds only; on a resume they are ignored, with a warning in the gateway's

@@ -85,6 +85,23 @@ def test_a_runtime_of_the_guides_release_is_not_named_as_trailing(product, bundl
     assert record["trailing"] == ["application"]
 
 
+def test_the_agent_team_release_is_the_address_of_the_agent_teams_own_release(
+        product, bundle_source, tmp_path, monkeypatch):
+    # Agent teams compiled onto another release than the guide's. While both
+    # are one release their two addresses are the same text; here they are
+    # not, and the record names the agent teams' own.
+    guide = guide_sdk.SELECTED_VERSION
+    team = neighbours(guide)[-1]
+    address = public_meta_runtime.release_url(team)
+    assert address != public_meta_runtime.release_url(guide)
+    monkeypatch.setattr(public_meta_runtime, "VERSION", team)
+    monkeypatch.setattr(public_meta_runtime, "RELEASE_URL", address)
+    extracted, _, _ = packaged(product, bundle_source, monkeypatch, tmp_path)
+    record = product_distribution.verify(extracted)["pairing"]
+    assert record["agent_team"] == {"sdk": "meerkat-meta", "version": team, "release": address}
+    assert "agent_team" in record["trailing"]
+
+
 def test_the_record_names_each_native_program_with_its_digest(request, tmp_path, monkeypatch):
     # The product is made after the platform is set, as a Linux package's is.
     linux_product(monkeypatch)
@@ -165,6 +182,60 @@ def test_a_package_built_before_the_record_is_told_its_release_as_well(
     monkeypatch.setattr(guide_sdk, "SELECTED_VERSION", other)
     assert refusal(extracted, monkeypatch, capsys) == (
         f"This Forge {FORGE} runs its guide on Meta {other}; this package carries the guide of Meta {carried}." + FRESH)
+
+
+def a_list(data):
+    return ["a manifest"]
+
+
+def without_a_guide(data):
+    data.pop("guide")
+    return data
+
+
+def guide_a_text(data):
+    data["guide"] = "a guide"
+    return data
+
+
+def guide_none(data):
+    data["guide"] = None
+    return data
+
+
+def guide_a_list(data):
+    data["guide"] = ["a guide"]
+    return data
+
+
+def guide_version_a_number(data):
+    data["guide"]["version"] = 7
+    return data
+
+
+@pytest.mark.parametrize("change", [a_list, without_a_guide, guide_a_text, guide_none, guide_a_list,
+    guide_version_a_number], ids=lambda change: change.__name__)
+def test_a_manifest_the_release_check_cannot_read_is_left_to_the_manifests_own_checks(
+        product, bundle_source, tmp_path, monkeypatch, capsys, change):
+    extracted, _, _ = packaged(product, bundle_source, monkeypatch, tmp_path)
+    manifest = extracted / distribution.MANIFEST
+    manifest.write_bytes(json_bytes(change(json.loads(manifest.read_bytes()))))
+    # The release check is the first judgement of any manifest. A manifest
+    # that is no object, and a guide entry that is absent, is no object or
+    # carries no text as its version, are not its to answer: it says nothing,
+    # and the manifest's own checks refuse the package in their words.
+    invalid = "The extracted product distribution manifest is invalid."
+    differs = "The product guide differs from its selected native bytes."
+    with pytest.raises(distribution.DistributionError) as refused:
+        product_distribution.verify(extracted)
+    assert type(refused.value) is distribution.DistributionError
+    assert str(refused.value) == {a_list: invalid, without_a_guide: invalid}.get(change, differs)
+    monkeypatch.setattr("sys.argv", ["distribution", "--bootstrap-inputs", str(extracted)])
+    with pytest.raises(SystemExit) as stopped:
+        distribution.main()
+    printed = capsys.readouterr()
+    assert stopped.value.code == 1 and printed.out == ""
+    assert "could not verify its public package inputs" in printed.err
 
 
 def test_a_forge_version_that_has_not_the_form_of_one_is_never_printed(

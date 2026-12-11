@@ -372,6 +372,44 @@ fn push_session_event_sink(
     }
 }
 
+/// What a runtime-backed turn answers the request that waited on it: the
+/// run result, and the skills the session's build left out when the turn
+/// that applied the request's input was the first one after that build.
+///
+/// The list is not part of the run result and is stored nowhere. The build
+/// reports each skill with a `skill_resolution_failed` event; a request
+/// that took its turn's events has them there, and the handler writes the
+/// list only for a request that did not.
+pub(crate) struct RuntimeTurnAnswer {
+    pub(crate) result: RunResult,
+    pub(crate) skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+impl RuntimeTurnAnswer {
+    /// The answer on the wire: the run result with its session ref, and the
+    /// list beside it when `session_events` is false. With nothing left
+    /// out, or for a request that took its events, it is the run result's
+    /// own JSON.
+    pub(crate) fn into_wire(
+        self,
+        realm_id: Option<meerkat_core::connection::RealmId>,
+        session_events: bool,
+    ) -> meerkat_contracts::WireRunAnswer {
+        let mut result: meerkat_contracts::WireRunResult = self.result.into();
+        result.session_ref =
+            realm_id.map(|realm| meerkat_contracts::format_session_ref(&realm, &result.session_id));
+        let skill_resolution_failures = if session_events {
+            Vec::new()
+        } else {
+            self.skill_resolution_failures
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+        meerkat_contracts::WireRunAnswer::new(result, skill_resolution_failures)
+    }
+}
+
 /// Per session, the signal to the `keep_alive` create waiting for that
 /// session's first build (see [`SessionRuntime::first_build_wait`]).
 type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>;
@@ -5677,6 +5715,20 @@ impl SessionRuntime {
         StagedTakeoverHold::new(&self.staged_takeover_holds, session_id)
     }
 
+    /// The skills the build of `session_id` left out, for an answer written
+    /// when the build is done and not for a turn: the `keep_alive` create's.
+    /// An answer that names a skill settles what the build owes, so no
+    /// turn's answer names it again. Call it only for an answer that writes
+    /// the list.
+    pub(crate) async fn settle_build_skill_resolution_failures(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.service
+            .settle_build_skill_resolution_failures(session_id)
+            .await
+    }
+
     /// The connections the turn applying `input_ids` writes its
     /// `session/event` copies to. An input whose admitting request is still
     /// waiting adds that request's connection, or nothing when the request
@@ -10831,6 +10883,7 @@ impl SessionRuntime {
             session_events,
         )
         .await
+        .map(|answer| answer.result)
     }
 
     /// [`Self::start_turn_via_runtime_with_request_context`] for a request
@@ -10839,6 +10892,10 @@ impl SessionRuntime {
     /// `session_events` is false), and once the input is admitted the
     /// connection takes the session's route when no open connection holds it
     /// (see `Self::turn_session_event_sinks`).
+    ///
+    /// The answer also carries the skills the session's build left out, when
+    /// the turn that applied this request's input was the first one after
+    /// that build.
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub(crate) async fn start_turn_via_runtime_on_connection(
         self: &Arc<Self>,
@@ -10853,7 +10910,7 @@ impl SessionRuntime {
         request_context: Option<RequestContext>,
         connection: Option<crate::router::NotificationSink>,
         session_events: bool,
-    ) -> Result<RunResult, RpcError> {
+    ) -> Result<RuntimeTurnAnswer, RpcError> {
         use meerkat_runtime::accept::AcceptOutcome;
         use meerkat_runtime::input::{Input, PromptInput};
         #[allow(unused_mut)]
@@ -11436,7 +11493,20 @@ impl SessionRuntime {
                     .await);
             }
         };
-        self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())
+        let result =
+            self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())?;
+        // Read by the input this request waited on, so that every request
+        // the first turn after the build applied reads the build's report
+        // and a request a later turn applied reads none, whichever answer
+        // is written first.
+        let skill_resolution_failures = self
+            .service
+            .build_skill_resolution_failures_for_input(session_id, &waited_input_id)
+            .await;
+        Ok(RuntimeTurnAnswer {
+            result,
+            skill_resolution_failures,
+        })
     }
 
     /// Admit a canonical external event through the runtime-backed path.

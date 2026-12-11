@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -881,6 +882,35 @@ class WriteTests(GuardTest):
         self.assertNotIn("package.json", err)
         self.assertNotIn("pyproject.toml", err)
 
+    def test_a_write_that_fails_has_named_the_manifests_it_moved_before(self):
+        # A caller stages the manifests --write names, and a second run finds their pins moved
+        # and names none. So each manifest is named as soon as it is written: a write that
+        # fails at a later file ends with an error and has named what it moved before it.
+        first = self.repo.write("connect/py/pyproject.toml", '[project]\nname = "demo-py"\nversion = "1.4.2"\n'
+                                '[project.optional-dependencies]\nhost = ["demo-meta==1.4.1"]\n')
+        second = self.repo.write("connect/sdk/package.json", json.dumps({
+            "name": "@rkat/demo-connect", "version": "1.4.2",
+            "peerDependencies": {"@rkat/demo": ">=1.4.1 <2.0.0"}}, indent=2) + "\n")
+        written = Path.write_text
+
+        def refused_at_the_second(path, *args, **kwargs):
+            if path == second:
+                raise PermissionError(13, "Permission denied", str(path))
+            return written(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", refused_at_the_second):
+            code, out, err = self.repo.run(write=True)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "moved in-repo pins in connect/py/pyproject.toml\n")
+        self.assertIn("Permission denied", err)
+        self.assertIn('host = ["demo-meta==1.4.2"]', first.read_text())
+        self.assertIn('"@rkat/demo": ">=1.4.1 <2.0.0"', second.read_text())
+        # The run after the repair moves what is left, and names only that.
+        code, out, err = self.repo.run(write=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("moved in-repo pins in connect/sdk/package.json", out)
+        self.assertNotIn("connect/py/pyproject.toml", out)
+
     def test_write_leaves_allowed_pins_in_place(self):
         # An allowed pin (an upgrade fixture, or a pin another change removes) is not
         # this check's to move: --write moves only the pins it would report.
@@ -1417,6 +1447,17 @@ class BumpTests(unittest.TestCase):
     def test_the_meta_sdk_bump_moves_the_pins_on_meta_packages(self):
         bump = (SCRIPTS.parent / "meta/scripts/bump-sdk-versions.sh").read_text()
         self.assertEqual(bump.count('"$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL" --write'), 1)
+
+    def test_the_meta_release_hook_runs_this_check_on_the_bumped_tree_before_it_stages(self):
+        # The bump goes on past a pin its --write cannot move; Meta's release hook then reads the
+        # tree as bumped, without --write, and its failure ends the hook before the first `git add`.
+        hook = (SCRIPTS.parent / "meta/scripts/release-hook.sh").read_text()
+        check = 'python3 "$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL"'
+        self.assertEqual(hook.count(check), 1)
+        self.assertNotIn(check + " --write", hook)
+        self.assertLess(hook.index('"$ROOT/scripts/bump-sdk-versions.sh" "$VERSION"'), hook.index(check))
+        self.assertLess(hook.index(check), hook.index("git add"))
+        self.assertLess(hook.index(check), hook.index('echo "$VERSION" > "$SENTINEL"'))
 
     def test_the_docs_stamper_leaves_the_attestation_example_a_release_archive_name(self):
         # The deploying guide verifies an rkat release archive, named

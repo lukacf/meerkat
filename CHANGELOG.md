@@ -2286,9 +2286,15 @@ them.
   turns them on (`rkat mob host --member-work-orders`). A host that is not
   given the option declares nothing, and its answers and its stored records
   are what 0.9.22 wrote. Give a member host the option only when its
-  controlling host runs this release or a later one: a 0.9.22 controller
-  refuses the bind and status answers of a host that declares member work
-  orders. Before a controller or a member host that used the
+  controlling host runs this release or a later one. A 0.9.22 controller
+  cannot read the bind and status answers of a host that declares member
+  work orders, and its bind of such a host is not refused but uncertain:
+  the controller has sent the bind and cannot decode the answer, so its
+  mob's actor stops and its commands are refused until the controlling
+  host is restarted, which sends the same bind again, to the same end
+  while the host still declares. To get out, start the member host
+  without the option, restart the controlling host and bind again.
+  Before a controller or a member host that used the
   option goes back to 0.9.22: retire the members that were admitted with
   member work orders, start the member host without the option, and bind
   the host again from the controller (a bind of a bound host takes its

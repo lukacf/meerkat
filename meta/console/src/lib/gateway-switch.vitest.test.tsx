@@ -551,6 +551,50 @@ describe("the page's own gateway", () => {
   });
 });
 
+describe("what this browser keeps for a gateway", () => {
+  it("is kept under that gateway: a message that waits at the page's own gateway is neither shown nor sent at a listed gateway that names the same storage scope and an agent of the same name", async () => {
+    const home = homeGateway();
+    const east = eastGateway();
+    twoGateways(home, east);
+    // The two gateways share nothing, and yet name one storage scope and one
+    // agent name: nothing but the gateway's address tells their rows apart.
+    const scopeOf = async (gateway: TwoRootGateway) => (await gateway.fetch("/console/experience").then((response) => response.json())).storage_scope;
+    expect(await scopeOf(home)).toBe(await scopeOf(east));
+    expect(typeof await scopeOf(home)).toBe("string");
+    const NOTE = "A note that waits at the page's own gateway";
+    // The page's own gateway takes the message and does not answer.
+    vi.stubGlobal("fetch", ((routed) => (input: RequestInfo | URL, init: RequestInit = {}) => (
+      !String(input).startsWith(EAST) && (init.method ?? "GET") === "POST" && String(init.body ?? "").includes(NOTE)
+        ? new Promise<Response>(() => {})
+        : routed(input, init)
+    ))(globalThis.fetch));
+    render(<ConsoleApp baseUrl="" />);
+    const composer = await homeIsShown() as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(composer, { target: { value: NOTE } });
+      fireEvent.keyDown(composer, { key: "Enter" });
+      await Promise.resolve();
+    });
+    await screen.findByText("Saved in this browser until sent");
+
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await screen.findByTestId("chat-composer:planner");
+    await settle(1_500);
+    // The listed gateway's agent of the same name has no waiting message,
+    // and that gateway was asked nothing that carries the note.
+    expect(screen.queryByText("Saved in this browser until sent")).toBeNull();
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(east.requests.filter((request) => JSON.stringify(request).includes(NOTE))).toEqual([]);
+
+    // Back at the page's own gateway the message still waits there.
+    await show("home");
+    await homeIsShown();
+    await screen.findByText("Saved in this browser until sent");
+    expect(east.requests.filter((request) => JSON.stringify(request).includes(NOTE))).toEqual([]);
+  });
+});
+
 describe("a listed gateway the page cannot read", () => {
   /** EAST gives the page no answer it may read until `answers` is set. The
    * browser reports a failed request, the same for a gateway that is down

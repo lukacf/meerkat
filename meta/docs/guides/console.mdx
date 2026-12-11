@@ -372,9 +372,9 @@ The sidebar, the roster panel and the topology use one rule, so an agent is list
    - in the configuration's `fallback_group` (default `Agents`) when the console names selectors;
    - otherwise in the section the role's words suggest, `Domains` when they suggest none.
 
-A helper is listed in the section of the agent that started it; its own group is not read. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name. Where an agent also carries `console_group`, that label is read before the Group field's value; the Edit form's hint then names the host's group and says so.
+A helper is listed in the section of the agent that started it; its own group is not read. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name. When no configured selector matches, a nonempty `console_group` takes precedence over the Group field's value.
 
-The group is for display only in the Console: nothing but these three views reads it there. The New agent form now writes the label `group`, and a host whose access rules select agents by that label reads it as an access attribute too.
+A section is a display choice, not a permission. The Group field writes an agent label, not a caller's group membership. If a host access rule uses `match_labels` on `group`, changing that label can change which rule matches, even if the displayed section stays the same.
 
 A sidebar button can open a stock `control`, link to an `href`, or dock an operator `panel`. A `panel` is a same-origin path (one leading `/`, at most 2048 UTF-8 bytes, no whitespace, control characters or backslashes, and no `.` or `..` segment in any spelling, `%2e` included) that the console shows in a docked frame. The path is used exactly as written; surrounding whitespace is refused, not trimmed. It cannot be combined with `control` or `href`; an invalid button is dropped.
 
@@ -840,6 +840,12 @@ The center area is a multi-panel tabbed workspace. Each panel contains a `Conver
 
 **Composer** at the bottom of each panel:
 - Textarea with `Message {agent}...` placeholder
+- The textarea is two lines tall, and one line taller for each further line
+  of the draft, up to ten lines; a longer draft scrolls inside it. A line that
+  wraps at the textarea's width counts as one that a line break starts. The
+  height follows the draft as it is typed, pasted and deleted, and is two
+  lines again once a send has emptied it. Every chat panel has this composer:
+  a docked chat, each panel of a split and a side chat.
 - Send button (↑) — also supports Enter to send, Shift+Enter for newline
 - Footer shows: target agent, member ID, profile, and status
 
@@ -1678,8 +1684,8 @@ A reader that has a stored place in its mob's journal reads on from it: a
 kickoff the mob recorded while no reader ran, and one the reader had not
 reached, have their frames after the restart. Two kinds of record have
 none. One is a record the reader had passed whose frame the Console log had
-not stored when the process ended: the reader hands a record on and then
-stores its place, and the log stores the frame after that. The other is a
+not stored when the process ended: the reader hands a record on and stores
+its place without waiting for the log to store the frame. The other is a
 kickoff the mob recorded before a stored place: a gateway that ran an
 earlier release writes frames for the kickoffs recorded from its first start
 on this one. A reader with no place
@@ -1863,8 +1869,8 @@ SpawnMemberSpec::new(
 | Label | Purpose |
 |-------|---------|
 | `display_name` | Human-readable name shown on every console surface; without it the console names the agent by its identity in words |
-| `console_group` | A host's declared display group; wins over `group` when both are present (see [which section an agent is listed in](#which-section-an-agent-is-listed-in)) |
-| `group` | The agent's display group, as the New agent and Edit forms set it; display only |
+| `console_group` | Host-declared display group. Configured grouping selectors are checked first; if none matches, a nonempty `console_group` wins over `group` (see [which section an agent is listed in](#which-section-an-agent-is-listed-in)) |
+| `group` | Agent label written by the **Group** field in the New agent and Edit forms. It can determine the displayed section and can also match a host [access rule](/concepts/access-control) that selects agents by this label. |
 | `org` / `realm` | Common subgroup selectors |
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |
@@ -2147,7 +2153,11 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
     persisted interaction id of the turn they replay and are never fresh
     completions, so clients MUST exclude them from live turn handling (the
     rule is stated with the frame shape under `meta/console/query_timeline`
-    in the [JSON-RPC reference](/api/rpc)).
+    in the [JSON-RPC reference](/api/rpc)). A read of an identity (the list
+    of identities, an inspection, a status read) asks for no backfill of a
+    member that is not materialized in the gateway's process: its past
+    turns are re-emitted when its timeline is asked for, and after its next
+    run.
 
     If a requested cursor is no longer replayable, the stream returns `409 replay_unavailable`; refetch a recent page and resume from its `latest_cursor`.
 

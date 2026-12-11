@@ -64,6 +64,9 @@ root files the jobs that build Rust run (MONOREPO_JOB_FILES) and the release
 candidate declaration (MONOREPO_CANDIDATE_FILE) reach every
 lane. No other path is Meta's: a pull request or push none of whose paths is
 Meta's needs no lane and prints `meta=false`, and the workflow exits early.
+So does a pull request whose only changed path is the candidate declaration:
+the push of its merge runs every lane on the merged tree, and the pull
+request's copy of them would hold runners and decide nothing.
 Every other run prints `meta=true` and its lanes as above, a push every lane.
 Core's crates are not Meta's paths here: the root CI's downstream rows
 type-check Meta against a Core change, and Meta's suites run on the next
@@ -352,6 +355,8 @@ MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.b
 # (one of the two paths in meta-ci.yml's and ci.yml's trigger filters). A
 # Meta release requires a green Meta CI run with meta-checks at its commit,
 # so the declaration reaches Meta with every lane, marked like the job files.
+# The one exception is a pull request that changes nothing else
+# (declares_only_a_candidate): that commit's run is the push of its merge.
 MONOREPO_CANDIDATE_FILE = "ci/release-candidate"
 
 
@@ -476,16 +481,27 @@ def needs_full_run(event: str, paths: list[str],
     return needed_lanes(event, paths, read) == EVERY_LANE
 
 
+def declares_only_a_candidate(event: str, paths: list[str]) -> bool:
+    """A pull request whose one changed path is the release candidate
+    declaration. The push of its merge runs every lane on the merged tree,
+    which is the run a release reads; the pull request's copy of those lanes
+    would hold runners for its whole length and decide nothing."""
+    return event == "pull_request" and set(paths) == {MONOREPO_CANDIDATE_FILE}
+
+
 def monorepo_classify(event: str, paths: list[str],
                       read: Callable[[str], str | None] = read_changed_file
                       ) -> tuple[bool, frozenset, frozenset]:
     """(whether the run reaches Meta, the lanes it needs, the lanes a pull
     request leaves to the push) for monorepo paths. A pull request or push
-    none of whose paths is Meta's needs nothing; any other is classified on
+    none of whose paths is Meta's needs nothing, and neither does a pull
+    request that only declares a candidate; any other is classified on
     its paths' Meta names, a push with every lane. Other events and an empty
     or unreadable diff run every lane."""
     if event not in ("pull_request", "push") or not paths:
         return True, EVERY_LANE, frozenset()
+    if declares_only_a_candidate(event, paths):
+        return False, frozenset(), frozenset()
     names = [name for name in map(meta_path, paths) if name is not None]
     if not names:
         return False, frozenset(), frozenset()
@@ -533,6 +549,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         meta, (lanes, deferred) = True, classify(args.event, paths)
         names = list(paths)
+    if args.monorepo and declares_only_a_candidate(args.event, paths):
+        print(f"no lane: a pull request that changes {MONOREPO_CANDIDATE_FILE} alone; "
+              "the push of its merge runs every lane")
+        names = []
     for path, name in zip(paths, names):
         if name is not None:
             reached = path_lanes(name)

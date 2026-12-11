@@ -53,8 +53,9 @@ use meerkat_mob::{MobBackendKind, MobHandle, MobRuntimeMode, ProfileName, SpawnM
 use crate::mob_handle_runtime::{
     is_recoverable_lifecycle_cleanup_error, member_entry_to_json, member_model_registry,
     model_capabilities_for_member_entry, model_capabilities_for_role_with_registry,
-    model_routing_status_for_member, model_routing_status_for_session, resolved_tools_for_member,
-    topology_restore_failed_peer_ids, topology_restore_warning_json,
+    model_routing_status_for_member, model_routing_status_for_session,
+    resolved_tools_answer_for_member, topology_restore_failed_peer_ids,
+    topology_restore_warning_json,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24642,20 +24643,18 @@ async fn handle_console_runtime_rpc_with_visibility(
             // A registered identity answers from its live session, or, when
             // Core holds it Dormant, from its tool record: the read never
             // wakes it (`tools_source` says which). A status read Core could
-            // not serve refuses typed, never answering from the member plane.
+            // not serve refuses typed, never answering from the member plane
+            // (`registered_identity_status`, which the stdio gateway's read
+            // asks too).
             if let Some(identity_runtime) = identity_runtime.as_ref()
                 && let Ok(parsed) = crate::identity_first::AgentIdentity::parse(&identity)
-                && let Some(status) = match identity_runtime.status(&parsed).await {
-                    Ok(status) => Some(status),
-                    Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => None,
-                    Err(err) => {
-                        return response_value(
-                            response_id,
-                            None,
-                            Some(crate::rpc::identity_json_rpc_error(&err)),
-                        );
+                && let Some(status) =
+                    match crate::rpc::registered_identity_status(identity_runtime, &parsed).await {
+                        Ok(status) => status,
+                        Err(error) => {
+                            return response_value(response_id, None, Some(error));
+                        }
                     }
-                }
                 && let Some(session_id) = status.session_id
             {
                 match identity_runtime
@@ -24678,17 +24677,19 @@ async fn handle_console_runtime_rpc_with_visibility(
                     }
                 }
             }
-            match resolved_tools_for_member(&runtime.handle(), runtime.session_service(), &identity)
-                .await
+            // A member that is no registered identity (one spawned at
+            // runtime) answers from its live session, or, when it is not
+            // live, the typed `no_build_recorded`: it keeps no tool record.
+            // While it is not materialized its session is read from the
+            // mob's published state, with no member status read.
+            match resolved_tools_answer_for_member(
+                &runtime.handle(),
+                runtime.session_service(),
+                &identity,
+            )
+            .await
             {
-                Ok(snapshot) => response_value(
-                    response_id,
-                    Some(crate::mob_handle_runtime::resolved_tools_answer(
-                        &snapshot,
-                        crate::mob_handle_runtime::ResolvedToolsSource::Live,
-                    )),
-                    None,
-                ),
+                Ok(answer) => response_value(response_id, Some(answer), None),
                 Err(err) => internal_error(response_id, format!("resolved_tools failed: {err}")),
             }
         })
@@ -29395,7 +29396,9 @@ async fn console_member_run_state(
 /// Status reads run [`CONSOLE_PROGRESS_READ_CONCURRENCY`] at a time, each
 /// bounded by [`CONSOLE_MEMBER_STATUS_TIMEOUT`]. A member whose read errors,
 /// times out, or carries no progress gets [`ConsoleMemberProgress`] from the
-/// runtime machine instead: it is never left out.
+/// runtime machine instead: it is never left out. A member Core holds seated
+/// and not materialized in this process is asked for no status
+/// ([`member_progress_or_fallback`]).
 async fn attach_member_progress(
     handle: &MobHandle,
     runtime_machine: Option<&meerkat_runtime::MeerkatMachine>,
@@ -29528,6 +29531,16 @@ async fn attach_member_progress_with<'a>(
 
 /// One member's progress: its status read's, or the runtime-machine
 /// fallback when the read errors, times out, or carries no progress.
+///
+/// A member Core holds seated and not materialized in this process (Dormant,
+/// or being woken) is not asked for its status: `read` is dropped unpolled.
+/// A status read of such a member reads its committed session from the
+/// store, for a preview this projection does not show. Its progress is
+/// Core's own record of it ([`MobHandle::member_recorded_progress`], read
+/// from the machine state the mob's actor published): for a Dormant member
+/// what a status read answers, idle and healthy with the last progress the
+/// machine recorded. Where Core records none, the runtime-machine fallback
+/// answers, as for a status read that carries no progress.
 async fn member_progress_or_fallback(
     index: usize,
     handle: &MobHandle,
@@ -29536,25 +29549,40 @@ async fn member_progress_or_fallback(
     read_timeout: Duration,
     read: MemberProgressRead<'_>,
 ) -> (usize, Option<Value>) {
-    let (unreadable, preview_unavailable) = match tokio::time::timeout(read_timeout, read).await {
-        Ok(Ok(MemberProgressObservation {
-            progress: Some(progress),
-            preview_unavailable,
-        })) => {
-            return (
-                index,
-                progress_with_preview_marker(Some(progress), preview_unavailable),
-            );
+    let (unreadable, preview_unavailable) = if handle.member_unmaterialized(&entry.agent_identity) {
+        drop(read);
+        let recorded = handle
+            .member_recorded_progress(&entry.agent_identity)
+            .await
+            .and_then(|progress| serde_json::to_value(progress).ok());
+        if let Some(progress) = recorded {
+            return (index, Some(progress));
         }
-        Ok(Ok(MemberProgressObservation {
-            progress: None,
-            preview_unavailable,
-        })) => (
-            "the status carries no progress".to_string(),
-            preview_unavailable,
-        ),
-        Ok(Err(error)) => (error, None),
-        Err(_) => (format!("no status within {read_timeout:?}"), None),
+        (
+            "the member is not materialized and Core records no progress of it".to_string(),
+            None,
+        )
+    } else {
+        match tokio::time::timeout(read_timeout, read).await {
+            Ok(Ok(MemberProgressObservation {
+                progress: Some(progress),
+                preview_unavailable,
+            })) => {
+                return (
+                    index,
+                    progress_with_preview_marker(Some(progress), preview_unavailable),
+                );
+            }
+            Ok(Ok(MemberProgressObservation {
+                progress: None,
+                preview_unavailable,
+            })) => (
+                "the status carries no progress".to_string(),
+                preview_unavailable,
+            ),
+            Ok(Err(error)) => (error, None),
+            Err(_) => (format!("no status within {read_timeout:?}"), None),
+        }
     };
     tracing::debug!(
         agent_identity = %entry.agent_identity,
@@ -30823,6 +30851,70 @@ comms = true
                 .as_str()
                 .is_some_and(|message| message.contains("reserved")),
             "another member reaches the announcement owner: {other:#?}"
+        );
+        Ok(())
+    }
+
+    /// The warning of a shutdown that skips the mob's terminal teardown says
+    /// whether the mob's actor had stopped with a failure on record when the
+    /// line was written: true for an actor that fail-stopped, as a fact,
+    /// with nothing of the failure's own text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_skipped_teardown_warning_says_that_the_actor_recorded_a_failure()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::unified_runtime::lifecycle::stop_degrade_tests::{
+            CapturedLog, TEARDOWN_SKIPPED, field,
+        };
+
+        let mob_id = "teardown-warning-fail-stopped";
+        meerkat_mob::fail_stop_next_actor_start_for_test(&meerkat_mob::MobId::from(mob_id));
+        let (_temp_dir, runtime) = build_empty_console_test_runtime(mob_id).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.handle().actor_task_watch().wait(),
+        )
+        .await?;
+        let failure = runtime
+            .handle()
+            .lifecycle_observation()
+            .failure
+            .ok_or("the actor fail-stopped")?;
+
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        crate::UnifiedRuntime::warn_mob_teardown_skipped(
+            &runtime,
+            &crate::mob_handle_runtime::MobRuntimeError::Mob(
+                meerkat_mob::MobError::ActorCommandChannelClosed,
+            ),
+            None,
+            std::time::Duration::from_millis(3),
+            &crate::MobTerminalShutdownOutcome::SkippedMobStopFailed,
+            &crate::ChildMobStandDownOutcome::NotConfigured,
+        );
+        drop(logged);
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("true"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("actor_channel_closed"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("not_cut_by_the_bound"),
+            "{line}"
+        );
+        assert!(
+            !line.contains(&failure.to_string()),
+            "the failure's own text: {line}"
         );
         Ok(())
     }

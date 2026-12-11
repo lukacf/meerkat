@@ -69266,6 +69266,22 @@ function snippetOf(value) {
   if (!text18 || /^You have been spawned as\b/i.test(text18)) return void 0;
   return text18.length > SNIPPET_MAX ? "".concat(text18.slice(0, SNIPPET_MAX - 3).trimEnd(), "...") : text18;
 }
+function fallbackModelName(value) {
+  const identity = recordOf5(value);
+  const provider = textValue(identity.provider);
+  const model = textValue(identity.model);
+  return provider && model ? "".concat(provider, ":").concat(model) : model || provider;
+}
+function modelFallbackWords(event, data) {
+  if (event === "model_fallback_skipped") {
+    const target2 = recordOf5(data.target);
+    const reason = textValue(target2.reason);
+    return [fallbackModelName(target2.identity), reason ? humanizeEnum(reason).toLowerCase() : ""].filter(Boolean).join(": ");
+  }
+  const previous3 = fallbackModelName(data.previous);
+  const target = fallbackModelName(data.target);
+  return previous3 && target ? "".concat(previous3, " to ").concat(target) : target || previous3;
+}
 var PROVIDER_WORDS = {
   anthropic: "Anthropic",
   openai: "OpenAI",
@@ -70019,17 +70035,28 @@ function classifySystem(frame2, data, who) {
     };
   }
   if (event === "model_fallback_target_failed" || event === "operation_observation_failed") {
+    const targetFailed = event === "model_fallback_target_failed";
+    const report = targetFailed && data.error && typeof data.error === "object" ? { error_report: data.error } : data;
+    const failure2 = describeFailure(report, "") || textOf2(data.reason);
+    const model = targetFailed ? fallbackModelName(data.target) : "";
     return {
       family: "system",
       tone: "warn",
       title: humanizeEnum(event),
       verb: humanizeEnum(event).toLowerCase(),
       segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())],
-      snippet: snippetOf(describeFailure(data, "") || textOf2(data.reason))
+      snippet: snippetOf([model, failure2].filter(Boolean).join(": "))
     };
   }
   if (event.startsWith("model_fallback_")) {
-    return { family: "system", tone: "info", title: humanizeEnum(event), verb: humanizeEnum(event).toLowerCase(), segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())] };
+    return {
+      family: "system",
+      tone: "info",
+      title: humanizeEnum(event),
+      verb: humanizeEnum(event).toLowerCase(),
+      segments: [who, ": ".concat(humanizeEnum(event).toLowerCase())],
+      snippet: snippetOf(modelFallbackWords(event, data))
+    };
   }
   if (event === "flow_started" || event === "flow_completed" || event === "flow_failed" || event === "flow_canceled" || event === "step_target_failed") {
     const failed2 = event === "flow_failed" || event === "step_target_failed";
@@ -98771,6 +98798,25 @@ function stripConsoleBlobReferencesFromText(value, references = consoleBlobRefer
   return next.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ").trim();
 }
 
+// src/lib/composer-rows.ts
+var COMPOSER_MIN_ROWS = 2;
+var COMPOSER_MAX_ROWS = 10;
+function measuredLines(contentHeight, lineHeight) {
+  if (!Number.isFinite(contentHeight) || !Number.isFinite(lineHeight) || lineHeight <= 0 || contentHeight <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.round(contentHeight / lineHeight));
+}
+function composerRows(contentHeight, lineHeight) {
+  const lines = measuredLines(contentHeight, lineHeight);
+  if (lines === null) return COMPOSER_MIN_ROWS;
+  return Math.min(COMPOSER_MAX_ROWS, Math.max(COMPOSER_MIN_ROWS, lines));
+}
+function composerFits(contentHeight, lineHeight) {
+  const lines = measuredLines(contentHeight, lineHeight);
+  return lines !== null && lines <= COMPOSER_MAX_ROWS;
+}
+
 // src/panels/transcript-window.ts
 var React63 = __toESM(require("react"));
 var TURN_WINDOW_OVERSCAN = 1.5;
@@ -100505,29 +100551,69 @@ var ComposerTextarea = import_react104.default.memo(function ComposerTextarea2({
     setAppliedExternal(externalValue.at);
     setValue(externalValue.value);
   }
+  const inputRef = import_react104.default.useRef(null);
+  const measureRef = import_react104.default.useRef(null);
+  import_react104.default.useLayoutEffect(() => {
+    const input = inputRef.current;
+    const measure = measureRef.current;
+    if (!input || !measure || typeof ResizeObserver === "undefined") return void 0;
+    const composer = input.closest(".composer");
+    let rows2 = Number(input.style.getPropertyValue("--composer-rows")) || COMPOSER_MIN_ROWS;
+    let owed = 0;
+    let settle = 0;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
+      input.toggleAttribute("data-fits", composerFits(entry.contentRect.height, lineHeight));
+      const next = composerRows(entry.contentRect.height, lineHeight);
+      if (next === rows2) return;
+      owed += next - rows2;
+      rows2 = next;
+      input.style.setProperty("--composer-rows", String(rows2));
+      if (!composer || typeof requestAnimationFrame !== "function") return;
+      composer.style.setProperty("--composer-rows-owed", String(owed));
+      if (settle) return;
+      settle = requestAnimationFrame(() => {
+        settle = 0;
+        owed = 0;
+        composer.style.removeProperty("--composer-rows-owed");
+      });
+    });
+    observer.observe(measure);
+    return () => {
+      observer.disconnect();
+      if (settle) cancelAnimationFrame(settle);
+      composer?.style.removeProperty("--composer-rows-owed");
+      input.removeAttribute("data-fits");
+    };
+  }, []);
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "composer__input", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
-      "textarea",
-      {
-        placeholder: readOnly ? "View-only console" : sendWithheld ? "You can view ".concat(agentLabel, " but not message it") : voiceActive ? "Message ".concat(agentLabel, " (background agent)\u2026") : "Message ".concat(agentLabel, "\u2026"),
-        value,
-        disabled: readOnly || sendWithheld,
-        onChange: (e) => {
-          if (readOnly || sendWithheld) return;
-          setValue(e.target.value);
-          onLiveChange(e.target.value);
-        },
-        onBlur,
-        onKeyDown: (e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            onSubmit();
-          }
-        },
-        rows: 2,
-        "data-testid": "chat-composer:".concat(identity)
-      }
-    ) }),
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "composer__input", ref: inputRef, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "composer__measure", ref: measureRef, "data-value": value, "aria-hidden": "true" }),
+      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        "textarea",
+        {
+          placeholder: readOnly ? "View-only console" : sendWithheld ? "You can view ".concat(agentLabel, " but not message it") : voiceActive ? "Message ".concat(agentLabel, " (background agent)\u2026") : "Message ".concat(agentLabel, "\u2026"),
+          value,
+          disabled: readOnly || sendWithheld,
+          onChange: (e) => {
+            if (readOnly || sendWithheld) return;
+            setValue(e.target.value);
+            onLiveChange(e.target.value);
+          },
+          onBlur,
+          onKeyDown: (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              onSubmit();
+            }
+          },
+          rows: COMPOSER_MIN_ROWS,
+          "data-testid": "chat-composer:".concat(identity)
+        }
+      )
+    ] }),
     /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "composer__row", children: [
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "composer__chip", title: agentRole || void 0, children: humanizeEnum(agentRole || "agent") }),
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "composer__spacer" }),
@@ -100975,18 +101061,17 @@ function ChatPane({
     const measureBand = () => {
       const paneBounds = pane.getBoundingClientRect();
       const bodyBounds = body.getBoundingClientRect();
-      nav.style.top = "".concat(Math.max(0, bodyBounds.top - paneBounds.top) + 16, "px");
-      nav.style.bottom = "".concat(Math.max(0, paneBounds.bottom - bodyBounds.bottom) + 64, "px");
+      const top = Math.max(0, bodyBounds.top - paneBounds.top) + 16;
+      const bottom = Math.max(0, paneBounds.bottom - bodyBounds.bottom) + 64;
+      nav.style.top = "".concat(top, "px");
+      nav.style.bottom = "".concat(bottom, "px");
       nav.style.setProperty("--conv-pane-inline-size", "".concat(paneBounds.width, "px"));
+      if (paneBounds.height <= 0) return;
+      const height = Math.max(0, paneBounds.height - top - bottom);
+      setRailHeight((current) => current === height ? current : height);
     };
-    const observer = new ResizeObserver((entries2) => {
-      measureBand();
-      for (const entry of entries2) {
-        if (entry.target === nav) setRailHeight(entry.contentRect.height);
-      }
-    });
+    const observer = new ResizeObserver(() => measureBand());
     measureBand();
-    observer.observe(nav);
     observer.observe(body);
     observer.observe(pane);
     return () => observer.disconnect();
@@ -102673,7 +102758,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f7051d79d4e9".trim() : "";
+  const named = true ? "34397e1413e1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

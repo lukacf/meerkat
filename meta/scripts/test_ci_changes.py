@@ -1244,15 +1244,25 @@ class MonorepoTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.classify("pull_request", path), every)
         # A change that declares its head a release candidate reaches Meta
-        # with every lane, on the pull request and on the push, whatever else
-        # it changes: the Meta release requires meta-checks at that commit.
+        # with every lane on the push, whatever else it changes: the Meta
+        # release requires meta-checks at that commit. A pull request that
+        # changes the declaration and anything else does the same. A pull
+        # request that changes the declaration alone needs no lane: the push
+        # of its merge runs them all on the merged tree.
         candidate = ci_changes.MONOREPO_CANDIDATE_FILE
         self.assertTrue((MONOREPO / candidate).is_file(), f"{candidate} names nothing at the monorepo's root")
         self.assertFalse((ROOT / candidate).exists(), f"meta/{candidate} would share the root's name")
+        self.assertEqual(self.classify("pull_request", candidate), nothing)
+        self.assertEqual(self.classify("push", candidate), every)
         for event in ("pull_request", "push"):
-            with self.subTest(event=event, path=candidate):
-                self.assertEqual(self.classify(event, candidate), every)
-                self.assertEqual(self.classify(event, candidate, ".github/workflows/ci.yml"), every)
+            for other in (".github/workflows/ci.yml", "meta/docs/guide.mdx", "artifacts/schemas/version.json"):
+                with self.subTest(event=event, path=candidate, other=other):
+                    self.assertEqual(self.classify(event, candidate, other), every)
+                    self.assertEqual(self.classify(event, other, candidate), every)
+        # The version stamp is no path of Meta's: alone it reaches nothing.
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event, path="artifacts/schemas/version.json"):
+                self.assertEqual(self.classify(event, "artifacts/schemas/version.json"), nothing)
         # A push that reaches Meta, a dispatch and an empty diff run every lane.
         self.assertEqual(self.classify("push", "meta/docs/guide.mdx"), every)
         self.assertEqual(self.classify("workflow_dispatch", "crates/meerkat-core/src/lib.rs"), every)
@@ -1273,6 +1283,18 @@ class MonorepoTests(unittest.TestCase):
         self.assertIn("console console_perf flow_editor: meta/console/x.tsx\n", printed.getvalue())
         self.assertIn("outside Meta, no lane: 2 path(s)\n", printed.getvalue())
         self.assertIn("meta=true\n", printed.getvalue())
+        # A pull request that only declares a candidate: every line false,
+        # and one line that says why instead of the lanes the path reaches.
+        candidate = ci_changes.MONOREPO_CANDIDATE_FILE
+        for event, meta in (("pull_request", False), ("push", True)):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                ci_changes.main(["--monorepo", "--event", event, candidate])
+            said = f"no lane: a pull request that changes {candidate} alone" in printed.getvalue()
+            with self.subTest(event=event):
+                self.assertEqual(said, not meta, printed.getvalue())
+                self.assertIn(f"meta={'true' if meta else 'false'}\n", printed.getvalue())
+                self.assertEqual(f": {candidate}\n" in printed.getvalue(), meta, printed.getvalue())
 
     def test_a_monorepo_commit_is_classified_from_meta(self):
         """From git to verdict as meta-ci.yml runs it: the monorepo's diff,

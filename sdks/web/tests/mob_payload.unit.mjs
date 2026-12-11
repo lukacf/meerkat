@@ -282,6 +282,46 @@ test('Mob.spawn strips legacy generation and projects typed wasm spawn rows', as
   });
 });
 
+test('Mob.spawn sends kickoff_notices only for a spec that states it', async () => {
+  let captured;
+  const mob = new Mob('mob-web-unit', {
+    async mob_spawn(_mobId, specsJson) {
+      captured = JSON.parse(specsJson);
+      return JSON.stringify(
+        captured.map(spec => ({
+          status: 'spawned',
+          result: {
+            agent_identity: spec.agent_identity,
+            member_ref: `ref-${spec.agent_identity}`,
+          },
+        })),
+      );
+    },
+  });
+
+  await mob.spawn([
+    {
+      profile: 'worker',
+      agent_identity: 'quiet',
+      initial_message: 'start',
+      kickoff_notices: 'off',
+    },
+    { profile: 'worker', agent_identity: 'stated', kickoff_notices: 'wired_peers' },
+    { profile: 'worker', agent_identity: 'plain' },
+  ]);
+
+  assert.deepEqual(captured, [
+    {
+      profile: 'worker',
+      agent_identity: 'quiet',
+      initial_message: 'start',
+      kickoff_notices: 'off',
+    },
+    { profile: 'worker', agent_identity: 'stated', kickoff_notices: 'wired_peers' },
+    { profile: 'worker', agent_identity: 'plain' },
+  ]);
+});
+
 test('Mob.spawn rejects malformed typed wasm result envelopes', async () => {
   const malformedPayloads = [
     [

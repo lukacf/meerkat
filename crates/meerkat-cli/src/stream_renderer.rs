@@ -631,6 +631,21 @@ fn render_event(
             );
         }
 
+        // A model fallback: which target was selected, which one was not
+        // used and why, and which one the run goes on with.
+        AgentEvent::ModelFallbackStaged { .. }
+        | AgentEvent::ModelFallbackSkipped { .. }
+        | AgentEvent::ModelFallbackCommitted { .. }
+        | AgentEvent::ModelFallbackTargetFailed { .. } => {
+            if let Some(line) = model_fallback_line(event) {
+                chrome_line(
+                    mux,
+                    scope_id,
+                    &format!("{}{}{}", style(ansi, YELLOW), line, reset(ansi)),
+                );
+            }
+        }
+
         // ── Session lifecycle ──────────────────────────────────────
         AgentEvent::RunStarted { .. } => {}
 
@@ -850,6 +865,21 @@ fn render_token_lines(ansi: bool, mux: bool, scope_id: &str, lines: Vec<TokenLin
     }
 }
 
+/// The stream's line for a model-fallback event: the verbose formatter's
+/// line without its indent, so `--stream` and `--verbose` say the same.
+fn model_fallback_line(event: &AgentEvent) -> Option<String> {
+    matches!(
+        event,
+        AgentEvent::ModelFallbackStaged { .. }
+            | AgentEvent::ModelFallbackSkipped { .. }
+            | AgentEvent::ModelFallbackCommitted { .. }
+            | AgentEvent::ModelFallbackTargetFailed { .. }
+    )
+    .then(|| meerkat_core::format_verbose_event(event))
+    .flatten()
+    .map(|line| line.trim_start().to_string())
+}
+
 fn chrome_line(mux: bool, scope_id: &str, msg: &str) {
     let mut stderr = io::stderr().lock();
     if mux {
@@ -1015,6 +1045,79 @@ fn is_scope_atom(input: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The stream prints one line for each model-fallback event, with the
+    /// models and, for a skip, the reason; another event has no such line.
+    #[test]
+    fn the_stream_has_a_line_for_each_model_fallback_event() {
+        use meerkat_core::model_fallback::{ModelFallbackSkipReason, ModelFallbackSkippedTarget};
+
+        let identity =
+            |provider: meerkat_core::Provider, model: &str| meerkat_core::SessionLlmIdentity {
+                model: model.to_string(),
+                provider,
+                self_hosted_server_id: None,
+                provider_params: None,
+                auth_binding: None,
+            };
+        let previous = identity(meerkat_core::Provider::Anthropic, "claude-sonnet-4-5");
+        let target = identity(meerkat_core::Provider::OpenAI, "gpt-5.5");
+        let retry: meerkat_core::retry::LlmRetrySchedule =
+            serde_json::from_value(serde_json::json!({
+                "failure": {
+                    "provider": "anthropic",
+                    "kind": "network_timeout",
+                    "message": "retry",
+                },
+                "plan": {
+                    "attempt": 1,
+                    "max_retries": 2,
+                    "computed_delay_ms": 100,
+                    "selected_delay_ms": 100,
+                    "rate_limit_floor_applied": false,
+                    "budget_capped": false,
+                },
+            }))
+            .unwrap();
+
+        assert_eq!(
+            model_fallback_line(&AgentEvent::ModelFallbackStaged {
+                retry: retry.clone(),
+                previous: previous.clone(),
+                target: target.clone(),
+            })
+            .as_deref(),
+            Some("↪ Model fallback staged: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+        );
+        assert_eq!(
+            model_fallback_line(&AgentEvent::ModelFallbackSkipped {
+                retry: retry.clone(),
+                target: ModelFallbackSkippedTarget::new(
+                    target.clone(),
+                    ModelFallbackSkipReason::RequestUnsupported,
+                ),
+            })
+            .as_deref(),
+            Some("↪ Model fallback skipped: openai:gpt-5.5 (request_unsupported)")
+        );
+        assert_eq!(
+            model_fallback_line(&AgentEvent::ModelFallbackCommitted {
+                retry: retry.clone(),
+                previous,
+                target,
+            })
+            .as_deref(),
+            Some("↪ Model fallback committed: anthropic:claude-sonnet-4-5 → openai:gpt-5.5")
+        );
+        assert_eq!(
+            model_fallback_line(&AgentEvent::Retrying {
+                retry,
+                assistant_message_id: None,
+            }),
+            None,
+            "a retry keeps its own line"
+        );
+    }
 
     #[test]
     fn test_truncate_str_within_limit() {

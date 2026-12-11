@@ -158,16 +158,14 @@ fn apply(
     // in the tag's request-local level: only a client that knows that field
     // sends it, and the provider documents the level for some backends
     // only. It is applied on a route the serving client itself observes,
-    // never on the direct route assumed for a client that reports none: a
-    // custom client, and a model-fallback attempt, which is lowered before
-    // the target's client is active. A client that does not read the field
-    // would send no level, and a preference never reports a level that is
-    // not sent. There the level is judged on a scratch copy and is not
-    // applied, with the reason it had before it could be sent: the route
-    // cannot express it. A turn that falls back to such a model therefore
-    // sends the retry itself without the level; the requests that follow on
-    // the target, in the same turn and in later ones, are judged on the
-    // route the target's client observes.
+    // never on the direct route assumed for a client that reports none (a
+    // custom client). A client that does not read the field would send no
+    // level, and a preference never reports a level that is not sent. There
+    // the level is judged on a scratch copy and is not applied, with the
+    // reason it had before it could be sent: the route cannot express it. A
+    // model-fallback attempt is lowered once its switch is applied, on the
+    // route the target's client observes, like the requests that follow on
+    // the target.
     if route.is_none() && needs_observed_route(provider, level) {
         use ReasoningEffortRefusalReason as Refusal;
         let mut scratch = params.clone();
@@ -871,17 +869,16 @@ mod tests {
     }
 
     /// On the direct route that is only assumed, for a client that reports
-    /// no route and for a model-fallback attempt (which is lowered before
-    /// the target's client is active), a Gemini level the thinking level
-    /// cannot name is never written, whatever the copy carries so far: the
-    /// row states it and the direct route would take it, and still the
-    /// preference is reported as not applied and the copy is as it was. A
-    /// level the thinking level names is applied there as before. Where the
-    /// direct route refuses the level, the reason is the one it reported
-    /// before the level could be sent: a row that does not state it, a model
-    /// without a row, a baseline that turns reasoning off or carries a
-    /// thinking budget. Another family's `xhigh` is its own typed field and
-    /// is applied on the assumed route as before.
+    /// no route, a Gemini level the thinking level cannot name is never
+    /// written, whatever the copy carries so far: the row states it and the
+    /// direct route would take it, and still the preference is reported as
+    /// not applied and the copy is as it was. A level the thinking level
+    /// names is applied there as before. Where the direct route refuses the
+    /// level, the reason is the one it reported before the level could be
+    /// sent: a row that does not state it, a model without a row, a baseline
+    /// that turns reasoning off or carries a thinking budget. Another
+    /// family's `xhigh` is its own typed field and is applied on the assumed
+    /// route as before.
     #[test]
     fn a_level_only_an_observed_route_can_carry_is_never_written_on_an_assumed_route() {
         const LOW_TO_XHIGH: &[EffortLevel] = &[

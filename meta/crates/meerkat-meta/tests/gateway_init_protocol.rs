@@ -1248,13 +1248,15 @@ fn ticket_of(delivery: &Value) -> Option<String> {
 /// member more than the limit has places, is sent to at once while `model`
 /// holds every answer. One delivery is answered with the retryable wake
 /// refusal (`-32052`, `identity_wake_retryable`): nothing of it is accepted,
-/// the member stays seated, and `meta/status` names no broken member. The
+/// the member stays seated, and `meta/status` names no broken member and
+/// names that member alone as one whose wake ended retryable
+/// (`retrying_members`, with the kind `resume_gate_unavailable`). The
 /// gateway's log names the limit (`limit_reason`) in a warning, and that
 /// warning says where the wake met it (`met_at`: the words Core's restore
 /// gives the step that was refused, which tell a first create from the
 /// resume of a session). Once the held turns have ended, the same delivery,
-/// sent again, is accepted, its turn completes, and the identity's
-/// completion cursor counts it.
+/// sent again, is accepted, its turn completes, the identity's completion
+/// cursor counts it, and the status names no member as retrying.
 fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
     home: &mut ReadyReportHome,
     lazy: &mut ReadyReportBoot,
@@ -1325,6 +1327,30 @@ fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
         listed_broken.is_empty(),
         "no member is listed broken: {listed_broken:?}"
     );
+    // The status names the member whose wake found no place as one whose
+    // wake ended retryable, with the kind of that end, and names no other
+    // member so. The status reads the state the mob's actor last published,
+    // so the row looks until it names one.
+    let looking = Instant::now();
+    let retrying = loop {
+        let status = lazy.call("status-retrying", "meta/status", json!({}));
+        if let Some(retrying) = status["result"].get("retrying_members") {
+            break retrying.clone();
+        }
+        assert!(
+            looking.elapsed() < BACKSTOP,
+            "the status names the member whose wake ended retryable: {status}\n{}",
+            kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("SESSION-LIMIT the status named as retrying: {retrying}");
+    assert_eq!(
+        retrying,
+        json!([{ "member_id": late, "kind": "resume_gate_unavailable" }]),
+        "exactly the member past the limit, with the kind of its wake's end\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
+    );
     let limit_lines = lazy.stderr_lines_with(limit_reason);
     assert!(
         limit_lines
@@ -1386,6 +1412,10 @@ fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
     );
     let after = lazy.call("status-after", "meta/status", json!({}));
     assert!(after["result"].get("broken_members").is_none(), "{after}");
+    assert!(
+        after["result"].get("retrying_members").is_none(),
+        "a member that came up is no longer named as retrying: {after}"
+    );
 }
 
 /// A member whose first wake finds every place under the session limit taken

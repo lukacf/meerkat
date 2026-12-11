@@ -41,6 +41,7 @@ from .generated.types import (
     WireMemberLaunchMode,
     WireMemberToolDeclaration,
     WireMobBackendKind,
+    WireMobKickoffNotices,
     WireMobProfile,
     WireMobRuntimeMode,
     WireNonPortableResourceKind,
@@ -367,6 +368,7 @@ MobSpawnSpec = TypedDict(
         "placement": NotRequired[WireHostRef | None],
         "auth_binding": NotRequired[WireAuthBindingRef | dict[str, str] | None],
         "model_override": NotRequired[str | None],
+        "kickoff_notices": NotRequired[WireMobKickoffNotices | None],
     },
 )
 
@@ -451,7 +453,13 @@ class Mob:
         override_profile: WireMobProfile | dict[str, Any] | None = None,
         model_override: str | None = None,
         auth_binding: WireAuthBindingRef | dict[str, str] | None = None,
+        kickoff_notices: WireMobKickoffNotices | None = None,
     ) -> MobSpawnResult:
+        """Spawn a member of this mob.
+
+        See :meth:`MeerkatClient.spawn_mob_member` for ``kickoff_notices``
+        (``"off"`` tells no peer of the member's kickoff).
+        """
         return await self._client.spawn_mob_member(
             self.id,
             profile=profile,
@@ -472,6 +480,7 @@ class Mob:
             override_profile=override_profile,
             model_override=model_override,
             auth_binding=auth_binding,
+            kickoff_notices=kickoff_notices,
         )
 
     async def spawn_many(

@@ -46,10 +46,15 @@ import {
 } from "./reasoning-effort.js";
 import type { ConfinementRefusal } from "./generated/types.js";
 import type {
+  AgentErrorReport as WireAgentErrorReport,
+  ContextBudgetFact,
   HookFailureReason as NativeHookFailureReason,
   LlmProviderErrorKind,
   LlmProviderErrorRetryability,
+  LlmRetrySchedule,
+  ModelFallbackSkipReason,
   RunInput,
+  SessionLlmIdentity,
   TranscriptMessageIdentity,
 } from "./generated/event_types.js";
 
@@ -844,6 +849,96 @@ export interface UnknownEvent {
   readonly [key: string]: unknown;
 }
 
+// ---------------------------------------------------------------------------
+// Model fallback
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a model-fallback target can be skipped. A server newer than this SDK
+ * may send a reason that is not listed here; it is delivered as its wire
+ * string.
+ */
+export const MODEL_FALLBACK_SKIP_REASONS = [
+  "provider_boundary",
+  "auth_unavailable",
+  "context_fit",
+  "context_unknown",
+  "output_budget",
+  "tool_parity",
+  "modality_parity",
+  "request_unsupported",
+  "admission_unavailable",
+  "tool_choice_unsupported",
+  "reasoning_effort_unsupported",
+] as const satisfies readonly ModelFallbackSkipReason[];
+
+export type { ModelFallbackSkipReason };
+
+/**
+ * A fallback target was selected for the retry of a failed request. The run
+ * then either goes on with `target` (`model_fallback_committed`) or does not
+ * use it (`model_fallback_skipped`).
+ *
+ * The four model-fallback events are typed over the object the stream
+ * delivers for them: the event as the wire carries it, with its wire field
+ * names. It is the object an {@link UnknownEvent} held before these types
+ * existed, so code written against `UnknownEvent` reads it unchanged. Use
+ * the `isModelFallback*` guards for typed access.
+ */
+export interface ModelFallbackStagedEvent {
+  readonly type: "model_fallback_staged";
+  /** The failed attempt the fallback belongs to (`retry.plan.attempt`). */
+  readonly retry: LlmRetrySchedule;
+  readonly previous: SessionLlmIdentity;
+  readonly target: SessionLlmIdentity;
+  readonly [key: string]: unknown;
+}
+
+/** A fallback target was not used: `target.identity` and why (`target.reason`). */
+export interface ModelFallbackSkippedEvent {
+  readonly type: "model_fallback_skipped";
+  /** The failed attempt the fallback belongs to (`retry.plan.attempt`). */
+  readonly retry: LlmRetrySchedule;
+  readonly target: {
+    readonly identity: SessionLlmIdentity;
+    /**
+     * One of {@link MODEL_FALLBACK_SKIP_REASONS}, or the wire string of a
+     * reason this SDK version does not list.
+     */
+    readonly reason: ModelFallbackSkipReason | (string & {});
+    /** The context budget fact of a skip that is about the context window. */
+    readonly context?: ContextBudgetFact | null;
+  };
+  readonly [key: string]: unknown;
+}
+
+/** The run goes on with `target` in place of `previous`. */
+export interface ModelFallbackCommittedEvent {
+  readonly type: "model_fallback_committed";
+  /** The failed attempt the fallback belongs to (`retry.plan.attempt`). */
+  readonly retry: LlmRetrySchedule;
+  readonly previous: SessionLlmIdentity;
+  readonly target: SessionLlmIdentity;
+  readonly [key: string]: unknown;
+}
+
+/** A request failed on a fallback target the session had moved to. */
+export interface ModelFallbackTargetFailedEvent {
+  readonly type: "model_fallback_target_failed";
+  readonly previous: SessionLlmIdentity;
+  readonly target: SessionLlmIdentity;
+  /** The failure's report, as the wire carries it. */
+  readonly error: WireAgentErrorReport;
+  readonly [key: string]: unknown;
+}
+
+/** Any of the four model-fallback events. */
+export type ModelFallbackEvent =
+  | ModelFallbackStagedEvent
+  | ModelFallbackSkippedEvent
+  | ModelFallbackCommittedEvent
+  | ModelFallbackTargetFailedEvent;
+
 export interface MalformedEvent {
   readonly type: "malformed_event";
   readonly rawType: string;
@@ -890,6 +985,7 @@ export type AgentEvent =
   | BackgroundJobCompletedEvent
   | LiveChannelClosedEvent
   | TranscriptRewriteCommittedEvent
+  | ModelFallbackEvent
   | MalformedEvent
   | UnknownEvent;
 
@@ -939,6 +1035,106 @@ export function isSkillResolutionFailed(
   event: StreamEvent,
 ): event is SkillResolutionFailedEvent {
   return event.type === "skill_resolution_failed";
+}
+
+/** A wire model identity: an object that names a provider and a model. */
+function isWireModelIdentity(raw: unknown): raw is SessionLlmIdentity {
+  return (
+    typeof raw === "object" &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    typeof (raw as Record<string, unknown>).provider === "string" &&
+    typeof (raw as Record<string, unknown>).model === "string"
+  );
+}
+
+/** A wire retry schedule: an object whose plan names the failed attempt. */
+function isWireRetrySchedule(raw: unknown): raw is LlmRetrySchedule {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const plan = (raw as Record<string, unknown>).plan;
+  return (
+    typeof plan === "object" &&
+    plan !== null &&
+    !Array.isArray(plan) &&
+    typeof (plan as Record<string, unknown>).attempt === "number"
+  );
+}
+
+/** The value of `key` on an event of the wire type `type`, else nothing. */
+function modelFallbackField(event: StreamEvent, type: string, key: string): unknown {
+  return event.type === type ? (event as UnknownEvent)[key] : undefined;
+}
+
+/**
+ * `event` is a `model_fallback_staged` event that names both models. An
+ * event of that type with another shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackStaged(event: StreamEvent): event is ModelFallbackStagedEvent {
+  return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_staged", "retry")) &&
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_staged", "previous")) &&
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_staged", "target"))
+  );
+}
+
+/**
+ * `event` is a `model_fallback_skipped` event that names the model and the
+ * reason. An event of that type with another shape stays an
+ * {@link UnknownEvent}.
+ */
+export function isModelFallbackSkipped(event: StreamEvent): event is ModelFallbackSkippedEvent {
+  const target = modelFallbackField(event, "model_fallback_skipped", "target");
+  return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_skipped", "retry")) &&
+    typeof target === "object" &&
+    target !== null &&
+    !Array.isArray(target) &&
+    isWireModelIdentity((target as Record<string, unknown>).identity) &&
+    typeof (target as Record<string, unknown>).reason === "string"
+  );
+}
+
+/**
+ * `event` is a `model_fallback_committed` event that names both models. An
+ * event of that type with another shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackCommitted(
+  event: StreamEvent,
+): event is ModelFallbackCommittedEvent {
+  return (
+    isWireRetrySchedule(modelFallbackField(event, "model_fallback_committed", "retry")) &&
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_committed", "previous")) &&
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_committed", "target"))
+  );
+}
+
+/**
+ * `event` is a `model_fallback_target_failed` event that names both models
+ * and carries the failure's report. An event of that type with another
+ * shape stays an {@link UnknownEvent}.
+ */
+export function isModelFallbackTargetFailed(
+  event: StreamEvent,
+): event is ModelFallbackTargetFailedEvent {
+  const error = modelFallbackField(event, "model_fallback_target_failed", "error");
+  return (
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_target_failed", "previous")) &&
+    isWireModelIdentity(modelFallbackField(event, "model_fallback_target_failed", "target")) &&
+    typeof error === "object" &&
+    error !== null &&
+    !Array.isArray(error) &&
+    typeof (error as Record<string, unknown>).message === "string"
+  );
+}
+
+/** `event` is one of the four model-fallback events, in the shape this SDK types. */
+export function isModelFallbackEvent(event: StreamEvent): event is ModelFallbackEvent {
+  return (
+    isModelFallbackStaged(event) ||
+    isModelFallbackSkipped(event) ||
+    isModelFallbackCommitted(event) ||
+    isModelFallbackTargetFailed(event)
+  );
 }
 
 // ---------------------------------------------------------------------------

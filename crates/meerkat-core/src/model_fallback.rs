@@ -51,6 +51,25 @@ pub enum ModelFallbackSkipReason {
     ReasoningEffortUnsupported,
 }
 
+impl ModelFallbackSkipReason {
+    /// The reason's wire name, as the event stream carries it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderBoundary => "provider_boundary",
+            Self::AuthUnavailable => "auth_unavailable",
+            Self::ContextFit => "context_fit",
+            Self::ContextUnknown => "context_unknown",
+            Self::OutputBudget => "output_budget",
+            Self::ToolParity => "tool_parity",
+            Self::ModalityParity => "modality_parity",
+            Self::RequestUnsupported => "request_unsupported",
+            Self::AdmissionUnavailable => "admission_unavailable",
+            Self::ToolChoiceUnsupported => "tool_choice_unsupported",
+            Self::ReasoningEffortUnsupported => "reasoning_effort_unsupported",
+        }
+    }
+}
+
 /// Evidence attached even when every configured candidate is rejected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

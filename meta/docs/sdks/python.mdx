@@ -785,8 +785,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override)` | outcome |
-| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
 | `withdraw(*, request_id=None, operation_id=None)` | exactly one of the two | `IdentityWithdrawn` |
@@ -856,6 +856,31 @@ would answer.
 `internal_only`) and `runtime_mode_override` (`autonomous_host`,
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `None` when it is the default.
+
+`AgentSpec(display_group=...)` names the agent's display group, the section
+the Console lists it in, and `AgentRecord.display_group` reads it back
+(`None` where the agent has none). On an update,
+`AgentSet(display_group=...)` sets it and
+`AgentSet(clear_display_group=True)` takes it off. `display_group` writes
+the label `group`: a host whose access rules select agents by that label
+reads a display group as an access attribute too. Apart from that it is
+display only. It is a label change: the change class `descriptive` of your
+policy, unless the policy reserves `group`. A policy that only reserves the
+key refuses the write `reserved_key`; one that names `group` an authority
+field takes the write as an `authority` change, which sets a value the
+policy lists and only under a human decision. A `console_group` that the
+host's declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and raises `ValueError`, before anything is
+sent, for a value that is not a text, that is empty then, or that holds a
+control character. It raises the same for the member beside a
+`labels["group"]` that names another group (the same group twice is fine),
+for a set together with a clear, and for a set or a clear that `labels` or
+`labels_remove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.display_group` does.
 
 A create of an agent of a profile whose preparation the policy names
 `required` returns `IdentityPendingPreparation`: prepare what the agent
@@ -1218,6 +1243,43 @@ async for event in handle.subscribe_agent("agent-1"):
 The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
+
+### Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member arrive as typed
+classes that are subclasses of `UnknownEvent`, with the common base
+`ModelFallbackEvent`:
+
+| Class | Fields |
+|-------|--------|
+| `ModelFallbackSkipped` | `target`, `reason`, `context`, `attempt` |
+| `ModelFallbackStaged` | `previous`, `target`, `attempt` |
+| `ModelFallbackCommitted` | `previous`, `target`, `attempt` |
+| `ModelFallbackTargetFailed` | `previous`, `target`, `error` (the failure's message), `error_class` |
+
+`previous` and `target` are `ModelFallbackModel` values (`provider`,
+`model`). `attempt` is the number of the failed attempt the step belongs to;
+it is `None` on `ModelFallbackTargetFailed`, which carries no retry.
+`reason` is one of `MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a
+reason this SDK version does not list; `context` is the context estimate of
+a `context_fit` skip. What the events and the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
+Code written against `UnknownEvent` reads these events unchanged:
+`isinstance(event, UnknownEvent)` holds, `type` and `data` are what they
+were, and a payload the SDK cannot type arrives as the plain `UnknownEvent`,
+as before.
+
+```python
+from meerkat_meta import ModelFallbackCommitted, ModelFallbackSkipped
+
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case ModelFallbackSkipped(target=target, reason=reason):
+            print(f"skipped {target.provider}:{target.model}: {reason}")
+        case ModelFallbackCommitted(previous=previous, target=target):
+            print(f"now on {target.model} (was {previous.model})")
+```
 
 ### Structural mob events — durable observability
 
@@ -2094,6 +2156,14 @@ Earlier SDKs had no setter and hosts overrode
 `console_config_path`; both now have builder methods and the override is no
 longer needed.
 
+`runtime.list_identities()` reads the roster over the console's HTTP route
+and carries no token, so only a console opened this way answers it. A
+console that requires a signed-in caller refuses the call, and the SDK
+raises `TransportError`: its text names the status 401 and holds the
+gateway's answer, whose `kind` is `unauthenticated`. The TypeScript SDK's
+`listIdentities()` reports the same refusal another way: it throws the
+gateway's error itself, an `RpcError` with that `kind`.
+
 The gateway binds `127.0.0.1` on an ephemeral port by default. To publish it
 from another container, `.http_listen("0.0.0.0:8080")` together with either
 `.auth(...)` or the explicit `.allow_remote()` acknowledgement, and
@@ -2400,13 +2470,19 @@ The gateway pre-fills `SessionBuildOptions` before it calls you:
 
 | Field | Pre-filled with |
 |-------|-----------------|
-| `profile_name` | The spawn's role, taken from the member's `profile_name` (else `role`) label that meerkat stamps from the mob-member binding |
-| `labels` | The member's peer labels merged with the request labels |
+| `profile_name` | The member's role, from the typed member binding a mob gives its member's build; `None` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `app_context` | The host context attached to the spawn, if any |
-| `session_id` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `session_id` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `None` where the build carries no session |
 | `resume_session_id` | The resumed session's id on a resume; `None` on a mint |
 | `fork_source` | On a fork child's builds (meerkat 0.8.45+), a `ForkBuildSource`: the source member (`source_member.mob_id`, `.role`, and `.member`, Meta's encoded roster id) and the source session it was forked from (`source_session_id`); `None` otherwise |
 | `fork_source_identity` | On a fork child's builds, the source's durable identity (for example `domain:calendar`), the key to resolve the source's grants by; `None` otherwise |
+
+`profile_name`, `session_id`, `resume_session_id` and those five labels are
+the gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 To tell a resume from a new session, read `resume_session_id`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a
@@ -3169,6 +3245,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 |--------|-------------|-------------|
 | `spawn(spec: DiscoverySpec)` | `SpawnResult` | Spawn a member from a discovery spec |
 | `spawn_member(module_id)` | `SpawnResult` | Spawn a member by module ID |
+| `spawn_profile_member(profile, meerkat_id, *, initial_message=None, kickoff_notices=None)` | `ProfileMemberSpawnResult` | Spawn a member from a profile of the mob's definition: the member form of [`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). `kickoff_notices="off"` tells the member's wired peers nothing of its kickoff, and its own status (`member_status(...).kickoff`) still holds the phase; see below |
 | `capabilities()` | `CapabilitiesResult` | List available RPC methods |
 | `schedule_tools()` | `ScheduleToolsResult` | Meerkat's durable schedule tool definitions ([`meta/schedule/tools`](/api/rpc#meta%2Fschedule%2Ftools)) |
 | `subscribe_events(scope, ...)` | `SubscribeResult` | Low-level event subscription |
@@ -3201,6 +3278,32 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | In 0.9.22. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
+
+`spawn_profile_member()` spawns a member that no roster row declares, with
+its first message when one is given:
+
+```python
+spawned = await handle.spawn_profile_member(
+    "worker",
+    "worker-7",
+    initial_message="Index the changed files and report.",
+    kickoff_notices="off",
+)
+status = await handle.member_status(spawned.meerkat_id)
+phase = (status.kickoff or {}).get("phase")
+```
+
+`kickoff_notices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`member_status(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two raises `ValueError` before anything is sent.
+The option is per spawn and exists on this method only: a long-term agent's
+kickoff notices are sent as before, and so are those of a member
+`ensure_member()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
 
 `gating_decide()` preserves the owner's recorded `approver_id`, `outcome`,
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
@@ -3524,6 +3627,7 @@ from meerkat_meta import (
     StatusResult, CapabilitiesResult, ReconcileResult,
     StorageSummary, StorageSlotSummary,
     SpawnResult, SpawnMemberResult,
+    ProfileMemberSpawnResult, KickoffNotices, KICKOFF_NOTICES,
     SendMessageResult, SubscribeResult,
     KeepAliveConfig, EventEnvelope,
     RoutingResolution, DeliveryResult,

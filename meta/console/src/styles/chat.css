@@ -962,6 +962,12 @@
   line-height: 1.5;
 }
 .composer textarea::placeholder { color: var(--ink-faint); }
+/* A draft that fits is all in view, so its textarea has no scrollbar. One
+   would take width from the text, wrap it into more lines than the measure
+   found, and stay, with lines out of view, until the draft fits beside it.
+   The mark is the measuring observer's: where nothing measures the draft the
+   textarea scrolls as it always did. */
+.composer__input[data-fits] textarea { overflow-y: hidden; }
 .composer__row { display: flex; align-items: center; gap: 6px; }
 .composer__chip {
   padding: 3px 8px;

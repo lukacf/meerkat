@@ -1250,8 +1250,10 @@ async function pinning(page, turns) {
 /// What a composer shows for its draft. Read two frames after the last
 /// input, so that a height the composer owed the transcript for one frame
 /// has been settled. `lines` is the draft's own line count, by a measure
-/// that is not the composer's: the textarea's content height when it is
-/// given no height and no scrollbar, at its own width.
+/// that is not the composer's and that leaves the textarea as it is: a copy
+/// of the textarea outside the composer, as wide as the textarea's box, with
+/// no height and no scrollbar. (Giving the textarea itself no height would
+/// lay it out afresh, and take away a scrollbar that a person still sees.)
 async function composerState(page, selector) {
   return page.evaluate((sel) => new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
@@ -1264,31 +1266,34 @@ async function composerState(page, selector) {
       const line = Number.parseFloat(style.lineHeight);
       const pad = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
       const scrollTop = textarea.scrollTop;
-      const shown = {
-        height: input.getBoundingClientRect().height,
+      const copy = document.createElement("textarea");
+      copy.value = textarea.value;
+      copy.tabIndex = -1;
+      copy.setAttribute("aria-hidden", "true");
+      for (const name of [
+        "boxSizing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+        "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "fontKerning", "fontFeatureSettings",
+        "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textIndent", "textRendering", "tabSize",
+        "whiteSpace", "overflowWrap", "wordBreak", "lineBreak", "hyphens", "direction",
+      ]) copy.style[name] = style[name];
+      Object.assign(copy.style, {
+        position: "fixed", left: "-20000px", top: "0px", width: `${textarea.offsetWidth}px`, height: "0px",
+        margin: "0px", border: "0px", overflow: "hidden", resize: "none", visibility: "hidden",
+      });
+      document.body.append(copy);
+      const lines = Math.round((copy.scrollHeight - pad) / line);
+      copy.remove();
+      resolve({
+        lines,
+        rows: (input.getBoundingClientRect().height - pad) / line,
         overflow: textarea.scrollHeight - textarea.clientHeight,
         scrollbar: textarea.offsetWidth - textarea.clientWidth,
         // Whether a person can scroll the draft: by the wheel or a scrollbar.
         byHand: style.overflowY !== "hidden",
+        scrollTop,
         // In view: within half a line of the draft's end (a caret is shown
         // by its own height, which is less than its line's).
         atEnd: scrollTop + textarea.clientHeight >= textarea.scrollHeight - line / 2,
-      };
-      const kept = { height: textarea.style.height, overflowY: textarea.style.overflowY };
-      textarea.style.height = "0px";
-      textarea.style.overflowY = "hidden";
-      const lines = Math.round((textarea.scrollHeight - pad) / line);
-      textarea.style.height = kept.height;
-      textarea.style.overflowY = kept.overflowY;
-      textarea.scrollTop = scrollTop;
-      resolve({
-        lines,
-        rows: (shown.height - pad) / line,
-        overflow: shown.overflow,
-        scrollbar: shown.scrollbar,
-        byHand: shown.byHand,
-        scrollTop,
-        atEnd: shown.atEnd,
         offEdge: Math.round(body.scrollHeight - body.scrollTop - body.clientHeight),
         covered: Math.round(body.getBoundingClientRect().bottom - composer.getBoundingClientRect().top),
         breaks: textarea.value.split("\n").length,
@@ -1300,10 +1305,10 @@ async function composerState(page, selector) {
   }), selector);
 }
 
-/// The composer's height for one draft: two lines tall up to two lines, as
-/// tall as the draft up to ten, ten and scrolling inside beyond. Prints the
-/// state and returns what is wrong with it.
-function judgeComposer(label, state, edge) {
+/// What is wrong with a composer's state for its draft: two lines tall up to
+/// two lines, as tall as the draft up to ten, ten and scrolling inside
+/// beyond; nothing of a draft that fits out of view, and no scrollbar for it.
+function composerProblems(state, edge) {
   const problems = [];
   const want = Math.min(10, Math.max(2, state.lines));
   if (Math.abs(state.rows - want) > 0.05) problems.push(`the input is ${fmt2(state.rows)} lines tall for a draft of ${state.lines}, not ${want}`);
@@ -1318,12 +1323,42 @@ function judgeComposer(label, state, edge) {
   }
   if (state.offEdge - edge > 1) problems.push(`the transcript is ${state.offEdge - edge}px off its live edge`);
   if (state.covered > 0) problems.push(`the composer covers ${state.covered}px of the transcript`);
+  return problems;
+}
+
+/// Prints one composer state and returns what is wrong with it.
+function judgeComposer(label, state, edge) {
+  const problems = composerProblems(state, edge);
   process.stdout.write(
     `[typing-lag-browser] composer ${label}: draft of ${state.lines} line(s) (${state.breaks} by line breaks), ` +
       `input ${fmt2(state.rows)} line(s) tall${state.overflow > 1 ? `, ${state.overflow}px scroll inside, its scrollbar ${state.scrollbar}px wide` : ""}` +
       `${problems.length ? ` FAIL ${problems.join("; ")}` : ""}\n`,
   );
   return problems.map((problem) => `composer ${label}: ${problem}`);
+}
+
+/// One action at a time until `done` says so, every state judged without a
+/// line of its own: how many keys, how many with something wrong, and what,
+/// with the numbers taken out of the words so that like failures count as one.
+async function everyKey(page, selector, edge, action, done) {
+  const kinds = new Map();
+  let keys = 0;
+  let failed = 0;
+  let last = null;
+  while (keys < 4000) {
+    await action();
+    last = await composerState(page, selector);
+    keys += 1;
+    const problems = composerProblems(last, edge);
+    if (problems.length) failed += 1;
+    for (const problem of problems) {
+      const kind = problem.replace(/\d+(\.\d+)?/g, "N");
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    }
+    if (done(last)) break;
+  }
+  const words = kinds.size ? `: ${[...kinds].map(([kind, count]) => `${kind} x${count}`).join("; ")}` : "";
+  return { keys, failed, kinds, words, last };
 }
 
 async function composerRowsCheck(browser, baseUrl, panes) {
@@ -1454,8 +1489,37 @@ async function composerRowsCheck(browser, baseUrl, panes) {
     wrapped = await check(first, `one long line wrapped to ${upTo} or more`, edge);
     if (wrapped.breaks !== 1) failures.push(`composer ${where}wrapping: the draft holds ${wrapped.breaks} line breaks`);
   }
-  // Deleted back across the cap: ten wrapped lines fit again, with no scrollbar left.
-  for (const downTo of [10, 4, 2]) {
+  // Deleted back across the cap a key at a time, every key judged: a draft
+  // that fits again shows no scrollbar from the first key at which it fits.
+  // (A scrollbar takes width from the text and wraps it into more lines, so
+  // one that stayed would hold lines out of view until more is deleted.)
+  const perKey = await everyKey(page, first, edge, async () => {
+    await page.keyboard.press("Backspace");
+  }, (state) => state.lines <= 9);
+  wrapped = perKey.last ?? wrapped;
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the long line deleted a key at a time down to 9 wrapped lines: ` +
+      `${perKey.keys} keys judged, ${perKey.failed} with the input not as its draft${perKey.words}\n`,
+  );
+  for (const [kind, count] of perKey.kinds) failures.push(`composer ${where}the long line deleted a key at a time: ${kind} (${count} keys)`);
+  if (perKey.keys < 50) failures.push(`composer ${where}the long line deleted a key at a time: only ${perKey.keys} keys were judged`);
+  // And typed up again across the cap a key at a time: the input has its
+  // line at the key that wraps one, and scrolls from the key that makes the
+  // eleventh.
+  let typed = 0;
+  const perKeyUp = await everyKey(page, first, edge, async () => {
+    await page.keyboard.type(words[typed % words.length]);
+    typed += 1;
+  }, (state) => state.lines >= 12);
+  wrapped = perKeyUp.last ?? wrapped;
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the long line typed a key at a time up to 12 wrapped lines: ` +
+      `${perKeyUp.keys} keys judged, ${perKeyUp.failed} with the input not as its draft${perKeyUp.words}\n`,
+  );
+  for (const [kind, count] of perKeyUp.kinds) failures.push(`composer ${where}the long line typed a key at a time: ${kind} (${count} keys)`);
+  if (perKeyUp.keys < 50) failures.push(`composer ${where}the long line typed a key at a time: only ${perKeyUp.keys} keys were judged`);
+  // And on down, judged where it rests.
+  for (const downTo of [4, 2]) {
     for (let presses = 0; presses < 4000 && wrapped.lines > downTo; presses += 1) {
       await page.keyboard.press("Backspace");
       if (presses % 8 === 7) wrapped = await composerState(page, first);
@@ -1465,6 +1529,27 @@ async function composerRowsCheck(browser, baseUrl, panes) {
       wrapped = await composerState(page, first);
     }
     wrapped = await check(first, `the long line deleted back to ${downTo} wrapped line(s)`, edge);
+  }
+  await clear();
+  // A wrapped draft of ten lines, the window made narrower and wide again:
+  // the draft has more lines in a narrower input and ten again in the wide
+  // one, where it fits and shows no scrollbar.
+  wrapped = await composerState(page, first);
+  for (let chunks = 0; chunks < 400 && wrapped.lines < 10; chunks += 1) {
+    await page.keyboard.type(words);
+    wrapped = await composerState(page, first);
+  }
+  while (wrapped.lines > 10) {
+    await page.keyboard.press("Backspace");
+    wrapped = await composerState(page, first);
+  }
+  await check(first, "a wrapped draft of ten lines", edge);
+  for (const [width, label] of [[1000, "the window made 1000px wide"], [760, "the window made 760px wide"], [1440, "the window made 1440px wide again"]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(300);
+    const resized = await composerState(page, first);
+    failures.push(...judgeComposer(`${where}${label}`, resized, resized.offEdge));
+    if (width === 1440 && resized.lines !== 10) failures.push(`composer ${where}${label}: the draft has ${resized.lines} lines, not the ten it had`);
   }
   await clear();
   if (panes === 1) {

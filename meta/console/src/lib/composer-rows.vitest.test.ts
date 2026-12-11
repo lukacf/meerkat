@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { COMPOSER_MAX_ROWS, COMPOSER_MIN_ROWS, composerRows } from "./composer-rows";
+import { COMPOSER_MAX_ROWS, COMPOSER_MIN_ROWS, composerFits, composerRows } from "./composer-rows";
 
 // The composer's height rule, as a function of what the browser measured:
 // the height of the draft's laid-out text and the height of one line.
@@ -58,6 +58,44 @@ describe("the composer's rows", () => {
       [-5, LINE],
     ]) {
       expect(composerRows(contentHeight, lineHeight), `${contentHeight} at ${lineHeight}`).toBe(2);
+    }
+  });
+});
+
+describe("whether the draft fits the composer", () => {
+  const fitsAt = (lines: number, lineHeight = LINE) => composerFits(lines * lineHeight, lineHeight);
+
+  it("does, up to ten lines", () => {
+    for (let lines = 1; lines <= 10; lines += 1) {
+      expect(fitsAt(lines), `${lines} lines`).toBe(true);
+    }
+  });
+
+  it("does not, beyond ten lines", () => {
+    for (const lines of [11, 12, 40, 400]) {
+      expect(fitsAt(lines), `${lines} lines`).toBe(false);
+    }
+  });
+
+  it("turns at the eleventh line whatever the line height, and counts whole lines", () => {
+    for (const lineHeight of [19.5, 21, 22.5]) {
+      expect(fitsAt(10, lineHeight), `ten lines of ${lineHeight} px`).toBe(true);
+      expect(fitsAt(11, lineHeight), `eleven lines of ${lineHeight} px`).toBe(false);
+      // A fraction of a pixel on either side of a whole number of lines.
+      expect(composerFits(10 * lineHeight + 0.4, lineHeight)).toBe(true);
+      expect(composerFits(11 * lineHeight - 0.4, lineHeight)).toBe(false);
+    }
+  });
+
+  it("is not said of a measure that says nothing: the input then scrolls as a textarea does", () => {
+    for (const [contentHeight, lineHeight] of [
+      [0, LINE],
+      [136.5, 0],
+      [136.5, Number.NaN],
+      [Number.NaN, LINE],
+      [-5, LINE],
+    ]) {
+      expect(composerFits(contentHeight, lineHeight), `${contentHeight} at ${lineHeight}`).toBe(false);
     }
   });
 });

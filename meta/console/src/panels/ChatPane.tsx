@@ -62,7 +62,7 @@ import {
   selectImageTransferFiles,
   stripConsoleBlobReferencesFromText,
 } from "../lib/composer-attachment-text";
-import { COMPOSER_MIN_ROWS, composerRows } from "../lib/composer-rows";
+import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-rows";
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { ChatHeader, runningToolOf } from "./chat-header";
@@ -1884,6 +1884,12 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       const entry = entries[entries.length - 1];
       if (!entry) return;
       const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
+      // A draft that fits is all in view, and is marked so that its textarea
+      // shows no scrollbar. One would take width from the text and wrap it
+      // into more lines than the measure found, and it would stay, with
+      // lines out of view, until the draft fits beside it. The mark follows
+      // the measure, which has no scrollbar at any length.
+      input.toggleAttribute("data-fits", composerFits(entry.contentRect.height, lineHeight));
       const next = composerRows(entry.contentRect.height, lineHeight);
       if (next === rows) return;
       // The input takes its height in this frame, written to the element and
@@ -1910,6 +1916,8 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       observer.disconnect();
       if (settle) cancelAnimationFrame(settle);
       composer?.style.removeProperty("--composer-rows-owed");
+      // Nothing measures the draft from here on: it scrolls as a textarea does.
+      input.removeAttribute("data-fits");
     };
   }, []);
   return (

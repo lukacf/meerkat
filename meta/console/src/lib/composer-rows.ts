@@ -11,18 +11,37 @@ export const COMPOSER_MIN_ROWS = 2;
 export const COMPOSER_MAX_ROWS = 10;
 
 /**
- * The lines the input is tall for a draft whose laid-out text is
- * `contentHeight` px tall at `lineHeight` px a line, both as the browser
- * reports them (fractions of a pixel included). A measure that says nothing
- * (no layout, or a line height that is not a positive number) gives the two
- * lines of an empty draft.
+ * The lines of a draft whose laid-out text is `contentHeight` px tall at
+ * `lineHeight` px a line, both as the browser reports them (fractions of a
+ * pixel included); `null` for a measure that says nothing (no layout, or a
+ * line height that is not a positive number).
  */
-export function composerRows(contentHeight: number, lineHeight: number): number {
+function measuredLines(contentHeight: number, lineHeight: number): number | null {
   if (!Number.isFinite(contentHeight) || !Number.isFinite(lineHeight) || lineHeight <= 0 || contentHeight <= 0) {
-    return COMPOSER_MIN_ROWS;
+    return null;
   }
   // The text is a whole number of lines tall. Its measure can be off by a
   // fraction of a pixel on either side, so the nearest count is the count.
-  const lines = Math.max(1, Math.round(contentHeight / lineHeight));
+  return Math.max(1, Math.round(contentHeight / lineHeight));
+}
+
+/**
+ * The lines the input is tall for a measured draft. A measure that says
+ * nothing gives the two lines of an empty draft.
+ */
+export function composerRows(contentHeight: number, lineHeight: number): number {
+  const lines = measuredLines(contentHeight, lineHeight);
+  if (lines === null) return COMPOSER_MIN_ROWS;
   return Math.min(COMPOSER_MAX_ROWS, Math.max(COMPOSER_MIN_ROWS, lines));
+}
+
+/**
+ * Whether the whole of a measured draft is in view at the input's height: it
+ * has ten lines or fewer. Such a draft has nothing to scroll and shows no
+ * scrollbar. A measure that says nothing says nothing of this either: the
+ * answer is `false`, and the input scrolls as a textarea does.
+ */
+export function composerFits(contentHeight: number, lineHeight: number): boolean {
+  const lines = measuredLines(contentHeight, lineHeight);
+  return lines !== null && lines <= COMPOSER_MAX_ROWS;
 }

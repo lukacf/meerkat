@@ -157,13 +157,38 @@ describe("the chat composer's height", () => {
     expect([rows(), owed(), frames.length]).toEqual(["9", "", 0]);
   });
 
-  it("stops observing, and owes nothing, when the composer goes away", () => {
-    const { view, measured, observer, composer, owed } = chat();
+  it("marks a draft that fits, and not one of more than ten lines", () => {
+    const { measured, nextFrame, input, rows } = chat();
+    // Unmeasured, nothing is marked: the textarea scrolls as a textarea does.
+    expect(input.hasAttribute("data-fits")).toBe(false);
+    const seen: string[] = [];
+    for (const lines of [1, 7, 10, 11, 40, 11, 10, 3]) {
+      measured(lines);
+      seen.push(`${lines}:${input.hasAttribute("data-fits") ? "fits" : "scrolls"}`);
+    }
+    expect(seen).toEqual(["1:fits", "7:fits", "10:fits", "11:scrolls", "40:scrolls", "11:scrolls", "10:fits", "3:fits"]);
+    // Between ten lines and eleven the input stays ten lines tall: the mark
+    // changes where no row does, and it asks for no frame.
+    measured(10);
+    nextFrame();
+    measured(11);
+    expect([rows(), input.hasAttribute("data-fits"), frames.length]).toEqual(["10", false, 0]);
+    measured(10);
+    expect([rows(), input.hasAttribute("data-fits"), frames.length]).toEqual(["10", true, 0]);
+    // A measure that says nothing marks nothing.
+    measured(0);
+    expect(input.hasAttribute("data-fits")).toBe(false);
+  });
+
+  it("stops observing, and owes and marks nothing, when the composer goes away", () => {
+    const { view, measured, observer, composer, input, owed } = chat();
     measured(5);
     expect(owed()).toBe("3");
+    expect(input.hasAttribute("data-fits")).toBe(true);
     view.unmount();
     expect(observer.disconnected).toBe(true);
     expect(composer.style.getPropertyValue("--composer-rows-owed")).toBe("");
+    expect(input.hasAttribute("data-fits")).toBe(false);
     // The frame that was asked for does nothing now.
     frames.forEach((callback) => callback());
     expect(composer.style.getPropertyValue("--composer-rows-owed")).toBe("");

@@ -1851,7 +1851,7 @@ one:
 
 | `kind` | When | `retryable` | `reason` |
 |--------|------|-------------|----------|
-| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `llm_invalid_model` or `llm_context_exceeded` |
+| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `auth_reauth_required` (with `binding_key` and `message`: the session's sign-in must be made again), `llm_invalid_model` or `llm_context_exceeded` |
 | `retry_exhausted` | A provider failure of a class Meerkat retries, after the retries its [retry policy](/concepts/configuration#retry-and-stream-watchdog-settings) allowed | `true` | The typed reason of the last failed attempt: `llm_rate_limited` (with `retry_after_ms` when the provider sent a hint), `llm_network_timeout`, `llm_call_timeout` (a call timeout or a stalled stream), or `llm_provider_error` with `provider_error_kind` such as `server_overloaded`, `server_error` or `connection_reset` |
 
 `provider` and `reason` describe the attempt that ended the retries: after a
@@ -6013,8 +6013,8 @@ that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
 
-An account that needs a new sign-in is answered in one of two typed forms,
-and both tell the caller to sign in again. A turn at a level the live
+An account that needs a new sign-in is answered in one of three typed forms,
+and all three tell the caller to sign in again. A turn at a level the live
 session already holds is refused with this error and
 `cause: "new_sign_in_required"`: the session's client exists, and its
 account has no model list to read. A request that makes Meerkat build a
@@ -6039,6 +6039,20 @@ terminal receipt (after a restart, for example) shows the sentence and not
 the typed failure. Every
 other provider-auth kind (for example `interactive_login_required`) is
 answered in the same form.
+
+The third form is a failed turn. A turn of a live session that reaches its
+provider request on such an account (the session holds no level, or its
+level was not refused) fails with the provider failure code `-32010`, and
+`data.error` is the turn error: `kind` `llm_failure`, `retryable` `false`,
+and `reason` with `reason_type` `auth_reauth_required`, `binding_key` (the
+session's binding, as `<realm>/<binding>`) and `message`, the sentence the
+provider-auth failure has for that binding. Earlier releases answered
+`reason_type` `llm_auth_error` there; the code and the kind are unchanged.
+The reason is given when Meerkat's own record of the sign-in says that a new
+one is required, for every sign-in kept in the managed store. A credential
+the provider refuses while that record still holds it as usable (a rejected
+API key, for one) keeps `llm_auth_error`. The SDKs read the reason with
+`sign_in_required(error)` (Python) and `signInRequired(error)` (TypeScript).
 
 A `source_unavailable` failure can carry one more member, `detail`. The
 built-in Copilot backend sets `detail: "token_exchange_refused"` when the

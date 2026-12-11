@@ -1117,12 +1117,40 @@ changes the team's long-term agents. A long-term agent is listed, opened
 and messaged like every other agent of the team: the roster marks no agent
 by how it came to exist.
 
+The policy judges a change made here with the Console's caller as its
+requester: a person the sign-in names is `{"kind": "human"}`, and every
+other caller (a Console that signs nobody in, a sign-in under a shared
+account) is the host on the `console` surface. A rule covers the change
+only where its requester matches that caller or it names no requester; a
+rule for the SDK host or for an agent does not. A create of an agent of the
+profile `assistant`, for both:
+
+```json
+{ "approval": { "rules": [
+    { "change": ["create"],
+      "requester": { "kind": "human" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } },
+    { "change": ["create"],
+      "requester": { "kind": "host", "surface": "console" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } }
+] } }
+```
+
+New agent is offered without regard to these rules. A profile whose create
+by the caller no rule covers gets the policy's default, `deny` unless the
+policy sets another, and then reads **Not allowed** in the form, without a
+reason. Where no rule covers a create by the caller at all, that is every
+profile (see [On the Console](/reference/identity-policy#on-the-console)).
+
 - **New agent**, in the roster's header, asks for a profile of the team and
   a name, and takes a display name, instructions, the agents it can message
   (its peers) and a first message. Each profile and each peer is shown with
-  what the host's rules give a new agent of it: allowed, needs a decision
-  (with the decision's lines), or not allowed (with the rule's reason; such
-  an entry cannot be picked). A name cannot be changed later. A first
+  what the host's rules give a new agent of it: allowed, needs a decision,
+  or not allowed (such an entry cannot be picked). A peer's entry carries
+  the reason its peer rule states, where the rule states one; a profile's
+  entry carries no reason. A name cannot be changed later. A first
   message is given to the agent once, when it starts; what an agent does at
   its start, with or without one, follows from how it runs, which its
   profile decides unless you choose.

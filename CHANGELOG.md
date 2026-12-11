@@ -255,6 +255,45 @@ them.
   Until now the record grew without bound for the life of a session, by
   about 3 KiB a turn, and nothing in a stock host reads it.
 
+- **A reconcile of a stopped or completed mob is refused (behavior change):**
+  `MobHandle::reconcile`
+  and `mob/reconcile` on a stopped or completed mob answered Ok; they now
+  answer `MobError::InvalidTransition` (to `Running`), as a spawn on such a
+  mob is answered: on JSON-RPC an error with code -32602 and the message
+  `invalid state transition: Stopped -> Running` (or `Completed`), raised as
+  `MeerkatError` by the Python and TypeScript clients, and nothing is
+  spawned or retired. A destroyed mob answers an error, as before. The Ok
+  was not a reconcile of the list it was given: the mob machine took the
+  input in those phases without computing which members to spawn and
+  retire, so the answer reported the lists of the last reconcile made while
+  the mob ran. A member named again by the new list could be retired by it,
+  when its retire in that earlier reconcile had failed, with no failure
+  reported. A caller that reconciles a stopped mob resumes it first
+  (`mob/lifecycle` with `resume`) and then reconciles; a completed mob is
+  not reconciled. In Meta, `UnifiedRuntime::reconcile` records the desired
+  members as its baseline only once the mob has taken the reconcile, so a
+  refused reconcile leaves the last baseline as it was.
+
+- **Rust hosts that release a run a restart marked resumable (behavior
+  change):** `MeerkatMachine::release_resumable_run` keeps its signature and
+  now refuses a run whose provisional tail holds committed work of the run:
+  a tool round, whose call may have run, besides the run's re-base, which it
+  refused already. A release discards the run's tail and returns its inputs
+  to their lanes, to start a run of their own. Up to 0.9.22, on a store that
+  keeps a session as one document (a JSONL or a memory realm, a host store),
+  the release of a run after a tool round answered `Ok`: the prompt began
+  again from a transcript without the call, the model asked for the call
+  again, and a shell command that had run was run a second time. Now such a
+  release answers `RuntimeDriverError::Internal`, with a text that says the
+  run is not released, and releases nothing: the run stays marked, with its
+  tail and its inputs as they were. Resume the run, or settle it
+  (`MeerkatMachine::settle_retained_run`). A run whose tail holds no
+  committed work is released as before. The answer is the same on a SQLite
+  realm, where such a release failed before as well: the store refused to
+  discard a checkpoint it had applied, and the release answered the store's
+  text. The release is a call of a Rust embedder: no stock surface makes
+  it.
+
 ### Added
 
 - `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
@@ -301,6 +340,20 @@ them.
   loads a mob it still runs the attention ledger's host start step, once in
   the process, and it binds the pursuit of every mob that becomes managed,
   which makes that mob's start-time pass.
+
+- `generate_image` can use Gemini Nano Banana 3. A request that names
+  `model: "gemini-nano-banana-3"` (with `provider: "gemini"`, with its alias
+  `google`, or with no provider where Gemini is a configured image provider)
+  is sent to that model on the Gemini API's `generateContent` image route,
+  with the `aspect_ratio` and `image_size` values (`1K`, `2K`, `4K`) the
+  other Gemini image models take. The model is used only when a request
+  names it: the Gemini image default stays `gemini-nano-banana-2.1`, a
+  request that names no model is sent as before, and no configuration value
+  selects the new model. Google offers it on the paid tier of the Gemini API
+  only. Not offered through `generate_image`: the model's 8K output, its
+  editing additions (transparent backgrounds, layers, masks, upscaling) and
+  the Interactions API. No wire type, schema or SDK changes; the image
+  generation guide lists the model.
 
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
@@ -419,6 +472,27 @@ them.
   not wait for a save of the session. It is a method of the persistent
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
+
+- `MobHandle::ensure_owner_bridge_session(offered)`: the host of a mob gives
+  it the owner of its placed members' operations when the mob has none. A
+  member placed on another host keeps its operations with one session of the
+  controlling host, the mob's owner bridge session, and a placement is
+  admitted only while one is bound. A mob created for a session has that
+  session; a mob its host created had none and no way to get one. The call
+  answers the mob's owner bridge session after it: the one the mob had
+  (nothing is written), or the offered one, which MobMachine binds, the mob's
+  journal records and a later start replays. Only a running mob takes it
+  (`MobError::InvalidTransition` otherwise), and none that a lifecycle
+  operation is closing (`MobError::LifecycleOperationPending`). It is a host
+  verb: it needs `ControlScope::AdminHost`, a closed mob refuses it, and no
+  agent tool reaches it. The binding gives no caller anything: a session no
+  surface is bound to makes nobody the mob's owner. The shared host bind
+  (`mob/bind_host`, `rkat mob bind-host`) calls it before the bind, with a
+  session it mints. So the first bind call for a running mob its host
+  created writes one event, `MobOwnerBridgeSessionBound`, into that mob's
+  journal, before the bind itself and whatever the bind then answers. By
+  source 0.9.22 replays that event wherever it stands among a mob's events
+  (read at the tag, not run).
 
 - `meerkat-mob`: a host's declared roster can state the labels it names
   for an identity (`DeclaredEntry::with_declared_labels`), and for those
@@ -550,6 +624,8 @@ them.
   `HostStackError` gains the variant `InvalidIdleMemoryReturn`. The
   figures and what was not measured are in
   [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
+
+- `meerkat-auth-core`, `meerkat`: public pre-registered MCP OAuth clients. A host could install a pre-registered client (`McpOAuthClientProfile`) for an authorization server without dynamic client registration only as a confidential client with a secret (`client_secret_basic` or `client_secret_post`), so a native host whose client is registered as public (a client id, a loopback redirect, PKCE only) could not log in to such a server: `mcp_login_start` failed with `authorization server metadata has no registration_endpoint`. Now `McpOAuthClientProfile::public(issuer, client_id, redirect_uri)` builds a public profile, with the new method `McpOAuthClientAuthMethod::None` (wire name `none`; the enum is `#[non_exhaustive]`). It is installed, replaced, removed and read back as before (`HostAuthService::mcp_install_client_profile` and the rest). Its redirect must be an `http` loopback redirect on `127.0.0.1` or `localhost` with an explicit port, the loopback rule confidential profiles already follow (IPv4 loopback names only: `[::1]` is not accepted, for public or confidential profiles); a registered `https` redirect, the central callback included, is refused for it (`McpOAuthClientProfileRefusal::Invalid("redirect URI")`). A profile with method `none` and a secret, or a confidential method without one, is refused (`Invalid("client secret")`). The login is the same one, with PKCE S256 and the profile's scopes and resource; the code exchange and every refresh send `client_id` in the body with no client authentication, as for a dynamically registered client. The custody row of a public profile holds no secret. The method is one of the profile's facts: replacing a public profile with a confidential one of the same client id and redirect, or the other way round, ends the credential minted under the old one at its next refresh (`reauth_required`), and it is never refreshed as the other kind. Downgrade: a build without this change does not know the method `none`, so it cannot parse a public profile's stored row. Its `bound_profile_from_row` then refuses the slot as `McpOAuthClientProfileRefusal::BindingMismatch` (`configuration_invalid`): its login starts (registered and loopback), `client_profile` and `registered_login_redirect_uri` are refused, a replace is refused (`BindingMismatch`) and an install too (`AlreadyInstalled`), and nothing falls back to dynamic registration; `remove_client_profile_entered` still clears the row, after which that build registers dynamically again. A credential minted under the public profile keeps its access token until it expires; its next refresh in that build reads the profile, is refused, and closes the credential for a new login (`reauth_required`), sending nothing. Unchanged: confidential profiles, their stored rows (they load as before) and their meaning; the server's `token_endpoint_auth_methods_supported` is still not read; the `https` token endpoint rule under an `https` issuer applies to public profiles too. See [Pre-registered clients](docs/api/mcp.mdx). No wire format, schema or SDK changes.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -1186,6 +1262,16 @@ them.
   the surface method that asked for it, and the wait for the end of a
   controller custody of the in-memory image is reported as before.
 
+- Gemini image requests no longer carry an output token limit. The request
+  that `generate_image` sends to a Gemini image model was built on a text
+  request and so carried `generationConfig.maxOutputTokens: 4096`, a value
+  no image request chose. Its generation config is now the image modality
+  and the image config alone. This changes the request for every Gemini
+  image model, the default `gemini-nano-banana-2.1` included: the
+  provider's own limit applies to them now. Gemini Nano Banana 3 refuses a
+  request that carries the limit (HTTP 400, `INVALID_ARGUMENT`), so the
+  model could not be used while it was sent.
+
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
   on the network before any answer, or GitHub's token endpoint answered
@@ -1237,6 +1323,12 @@ them.
   for a host lease to expire, preserving the existing recovery checks.
 
 ### Fixed
+
+- Reject a queued live delegation worker start after its interaction was
+  abandoned. The public generated authority returns a typed refusal without
+  changing state, including after recovery from the generated state. Valid
+  non-abandoned starts after channel close remain accepted.
+
 
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
@@ -1942,6 +2034,24 @@ them.
   path is in 0.9.0 through 0.9.22; it was run on the development tree
   only. No error code, wire shape or public type changes.
 
+- A placement in a mob its host created is no longer refused for a missing
+  owner. A `mob/spawn` with a `placement` in such a mob answered `internal
+  error: placed member '<id>' requires a generated owner-bridge ops binding
+  (§19.L5)`, after a host bind that had gone through; only a mob an agent
+  created for its own session could place a member. A host that embeds the
+  Rust library and gives its mobs no tools of its own now places members
+  after a bind through the shared host bind, or after
+  `MobHandle::ensure_owner_bridge_session` (see Added). The stock JSON-RPC
+  server and the CLI still place no member. They give every mob they build a
+  tools provider of their own, which a member built on another host cannot
+  carry, and MobMachine refuses a placement in such a mob: `mob/spawn`
+  answers `-32602` with `spawn admission denied:
+  NonPortableMobDefaultExternalTools`. Before this release the missing owner
+  was refused first and hid that cause. The mobs guide said these surfaces
+  place members; it now says they do not, and which hosts do. The refusal
+  has no data member on the wire: its message is its only carrier. By source
+  the earlier refusal is in 0.8.0 through 0.9.22.
+
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at
   the end of its task, after the step that made the mob managed, and the
@@ -2265,6 +2375,14 @@ them.
 
 ### Upgrade notes
 
+- Rust hosts that apply `AuthorizeLiveDelegationWorkerStart` directly to the
+  generated MeerkatMachine authority must handle
+  `MeerkatMachineTransitionError::GuardRejected` after
+  `AbandonLiveInteraction`. The same queued start could previously be
+  accepted and violate worker custody. Do not retry the abandoned
+  interaction as a valid worker start. This change adds no public fields
+  or variants and requires no stored-state conversion.
+
 - Hosts that state `[compaction] near_notice` and later go back to 0.9.22.
   A 0.9.22 process ignores the key: its sessions are told again when a
   compaction is near. A configuration patch it makes (`rkat config patch`,
@@ -2300,6 +2418,14 @@ them.
   when such a member is built. Nothing stored changes shape, and nothing
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
+
+- Callers that reconcile a stopped or completed mob. `MobHandle::reconcile`
+  and `mob/reconcile` answered Ok there and now answer
+  `MobError::InvalidTransition` (to `Running`); on JSON-RPC code -32602,
+  raised as `MeerkatError` by the Python and TypeScript clients. Resume a
+  stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
+  completed mob is not reconciled. Nothing stored changes, and a store
+  written by this release is read by 0.9.22 as before.
 
 ### Known issues
 

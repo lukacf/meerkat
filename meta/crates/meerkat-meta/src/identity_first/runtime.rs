@@ -137,12 +137,14 @@ pub(crate) struct ForgottenAgentMemory {
 }
 
 mod build_preparation;
+mod compaction_floor_record;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod core_views_tests;
 mod created;
 mod declare;
 mod identity_family;
+pub(crate) use compaction_floor_record::FloorRecordKeeping;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
 mod launch_preview;
@@ -3955,6 +3957,17 @@ pub struct IdentityRuntime {
     /// composition shares it with this runtime
     /// ([`Self::with_compaction_floors`]).
     compaction_floors: Option<Arc<super::bridge::CompactionFloorRegistry>>,
+    /// Whether this process read the compaction floor records a stopped
+    /// process left ([`Self::owe_recorded_compaction_floors`]): true once
+    /// the removals they owe stand in the verb's registry.
+    compaction_floor_records_read: AtomicBool,
+    /// Held across that read, so that the doors that arrive meanwhile wait
+    /// for it and find the removals owed.
+    compaction_floor_records_reading: tokio::sync::Mutex<()>,
+    /// What the identity records' store answered when this process last
+    /// wrote a compaction floor record: how long it keeps one, or that it
+    /// keeps none.
+    compaction_floor_retention: StdMutex<compaction_floor_record::FloorRecordKeeping>,
     reset_roster_source: StdRwLock<Option<ResetRosterSource>>,
     /// The mob's instruction records as this process first read them
     /// ([`instruction_append::InstructionRecordsAtStart`]).
@@ -5081,6 +5094,11 @@ impl IdentityRuntime {
             has_runtime_store: config.has_runtime_store,
             bridge: config.bridge,
             compaction_floors: None,
+            compaction_floor_records_read: AtomicBool::new(false),
+            compaction_floor_records_reading: tokio::sync::Mutex::new(()),
+            compaction_floor_retention: StdMutex::new(
+                compaction_floor_record::FloorRecordKeeping::NotAsked,
+            ),
             reset_roster_source: StdRwLock::new(None),
             instruction_records_at_start: Default::default(),
             runtime_services: AgentRuntimeServices::empty(),
@@ -9392,6 +9410,16 @@ impl IdentityRuntime {
         bind: DeliveryBind,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
+        // What a stopped process left: the compaction floor records are
+        // read once per process, before the first delivery reads the verb's
+        // registry, and the removal of each floor that may still be on a
+        // seat is owed there.
+        if bind == DeliveryBind::First
+            && !self.compaction_floor_records_were_read()
+            && let Some(floors) = self.compaction_floors.as_ref()
+        {
+            Box::pin(self.owe_recorded_compaction_floors(floors)).await;
+        }
         // A compaction floor that a maintenance call left on the member's
         // seat, and whose removal the verb's registry still owes, is taken
         // off first when the member holds no work. The delivery goes on
@@ -15933,6 +15961,22 @@ impl IdentityRuntime {
         let (before, _) = self
             .live_delivery_target(identity, "compact_member")
             .await?;
+        // A floor is recorded before the step that seats the member with
+        // it asks Core for anything, so that a process that stops before
+        // the floor is off again leaves its removal owed to the next one.
+        // A record that cannot be written refuses the step here, and so do
+        // the records of a stopped process while they cannot be read.
+        if let Some(floor) = change.floor {
+            self.record_compaction_floor_locked(
+                identity,
+                expected,
+                before.session_id.as_ref(),
+                change.registry,
+                change.operation_id,
+                floor,
+            )
+            .await?;
+        }
         // The floor reaches the member through its next seat: Core's
         // same-session successor is seated with it. Where no such successor
         // serves a roster identity's member, the roster's declaration lowers
@@ -15949,9 +15993,12 @@ impl IdentityRuntime {
         {
             Ok(ended) => ended,
             Err(error) => {
-                return Err(self
+                let failure = self
                     .settle_failed_floor_step_locked(identity, expected, &change, error)
-                    .await);
+                    .await;
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
+                return Err(failure);
             }
         };
         let successor_seated = ended.successor_seated;
@@ -15963,6 +16010,8 @@ impl IdentityRuntime {
             }
             None => {
                 change.registry.clear_owned(identity, change.operation_id);
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
             }
         }
         let mut trace = EmbodimentTrace::default();
@@ -16208,6 +16257,8 @@ impl IdentityRuntime {
         match removal {
             Ok(()) => {
                 change.registry.clear_owned(identity, change.operation_id);
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
                 tracing::info!(
                     %identity,
                     rebuild_error = %error,
@@ -16406,6 +16457,7 @@ impl IdentityRuntime {
         match self.take_floor_off_at_delivery_locked(identity).await {
             Ok(None) => {
                 floors.settle_owed_removal(identity);
+                self.settle_compaction_floor_record(floors, identity).await;
                 tracing::info!(
                     %identity,
                     "the removal of the compaction floor an earlier maintenance call left on the \

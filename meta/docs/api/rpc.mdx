@@ -4559,6 +4559,19 @@ as ordinary work. The `user_input` frame of an accepted urgent send records
 it there; a dispatch made again from the stored frame carries the notice.
 `meta/console/recover_send` takes no `notice`.
 
+A person's message to an agent whose record places it on another host is
+refused with invalid params (`POST /console/send` answers 400
+`invalid_request`) before anything is recorded: "invalid request: this agent
+runs on another host; a person's message is not delivered to an agent on
+another host". The
+gateway's runtime does not serve such an agent's member, so the message
+would reach nobody. The refusal comes before the idempotency key is looked
+up: a replay of a key whose send an earlier release accepted for such an
+agent is refused too, and the frames that send left are not touched. Not
+refused here: a governed send, a send to an externally bound agent, and a
+send to a member that is no registered long-term agent, which is accepted
+and settled by its dispatch.
+
 `origin` and `idempotency_key` are required, non-empty strings after trimming.
 Deduplication is scoped by `(caller, runtime, identity, origin,
 idempotency_key)`. The caller is the authenticated console principal, taken
@@ -7707,7 +7720,7 @@ A mob can place members on other machines: each runs a member host
 [Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
 The stdio gateway serves its SDK host three methods for the member hosts of
 the mob a request names (see [Addressing a mob](#addressing-a-mob)). Each is
-one call of that mob's own handle, on the running mob: the mob is not stopped,
+the verb of that mob's own handle, on the running mob: the mob is not stopped,
 recreated or built again, and its members are left as they are. The Console
 never serves these methods (`-32601`), and no agent tool, mob tool or callback
 reaches them.
@@ -7737,6 +7750,19 @@ The answers are Meerkat's own wire types for the same verbs (`mob/hosts`,
   `placement` of an agent to be placed on the host, and what `revoke` takes.
   The host writes a new descriptor once a bind has used its token. A bind of
   a host that is already bound to this mob answers the same binding.
+- A member placed on a host keeps its operations (its provisioning and the
+  outcome of each of its turns) with one session of the gateway, the mob's
+  owner bridge session, and the mob places a member only while it has one. A
+  mob created for a session has that session. A mob the gateway created for
+  itself has none, so `bind` gives it one before the bind, as Meerkat's
+  `mob/bind_host` does: a session the gateway mints, which no agent holds and
+  which makes nobody the mob's owner. The mob's journal records it once, as
+  `mob_owner_bridge_session_bound` (see [Mob events](#mob-events)), whatever
+  the bind then answers, and a gateway started again on the same state has it
+  again. A mob that has an owner keeps it, and a `bind` writes nothing for
+  it. A `bind` that is refused before the mob is asked (params that do not
+  read, a descriptor whose identity is no key, a candidate launch) gives the
+  mob nothing.
 - `revoke` takes a host's `host_id`. A bound host is told first and ends the
   members the mob placed on it; `released_members` names them. Their
   placement stays recorded: the mob does not move them to another host. A
@@ -7763,6 +7789,56 @@ No access is added by these methods. They reach what the gateway's own
 connection may already do with the mob it serves, the same handle its other
 methods use, and what the mob answers is passed on as Meerkat's own RPC
 answers it for the same verb, with the same code, data and message.
+
+### An agent placed on a member host
+
+An agent whose roster entry names a bound host's `host_id` as its
+`placement` is built on that host at the next reconcile, from its profile
+and with that host's own Meerkat configuration: the member host resolves the
+agent's model route, not the gateway. The mob lists the agent beside its
+other members, `list` counts it in the host's `materialized_member_count`,
+`meta/send` to it runs its turn on the member host and
+`meta/status_identity` answers for it.
+
+What a placed agent is built with, and what it does not get yet. An agent
+placed on a member host is meant to differ from a local one as little as it
+can: the four "not yet" entries are limits of this release, not the design.
+
+- **The gateway's base prompt.** A placed agent whose profile has no skill of
+  its own is built with the base system prompt of the gateway's Meerkat
+  configuration.
+- **Not yet: the tools a build callback registers.** The tools a build
+  callback registers (`callback/build_agent`, the SDKs' agent customizer)
+  are served by the gateway's host process, and no tool of that process
+  reaches a member host yet, so they are offered to local agents only. The
+  callback is still asked for a placed agent and is told its `placement`, so
+  a host can tell which agent it is building. The placed agent is offered
+  its profile's own tools.
+- **Not yet: `ask_user` and `alert_user`.** The two stock tools with which an
+  agent reaches a person ([question sets](/concepts/gating#question-sets)
+  and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
+  too. A placed agent is offered neither, where a local agent of the same
+  profile is offered both.
+- **Not yet: agent memory.** Agent memory is kept by the gateway's process
+  and does not follow an agent to a member host yet. A placed agent is given
+  no `memory` tool, none of its protocol text and no memory section in its
+  prompt, whatever its profile's memory switch says.
+- **Not yet: a profile with the mob tools.** An agent whose profile sets
+  `tools.mob` is not placed: built on a member host, it would hold the mob's
+  operator tools with nothing of the gateway bounding what it spawns or
+  manages. The reconcile's outcome for such an agent is `refused` (`-32603`),
+  and its message holds the kind `placed_member_mob_tools_unsupported` and
+  the profile's name. Nothing is sent to the member host, and an agent of
+  the same profile that is not placed is built as before. Place the agent
+  under a profile without `tools.mob`, or leave it on the gateway's host.
+
+Also not served for a placed agent: `meta/identity/warm` (`-32603`); a
+profile with WorkGraph tools, which Meerkat refuses to place (the reconcile's
+outcome for the agent is `refused`, `-32603`, naming
+`NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
+agent customizer sets on the agent's build, which is passed on with the
+spawn and which Meerkat refuses on a placed spawn ("compaction curator
+overrides are in-process host behavior").
 
 ### When a bind or a revoke is refused
 
@@ -8169,7 +8245,7 @@ Offers a work order as the caller, exactly once under `operation_key`.
 |-------|---------|
 | `operation_key` | Required, a non-empty string the caller chooses. It makes the offer happen once (see [Sending a write twice](#sending-a-write-twice)) |
 | `kind` | Required. `transfer`: the subject is an existing item the caller holds the claim of, and accepting moves the whole item to the acceptor. `assign`: the subject is an item the offer proposes, and accepting creates it, claimed by the acceptor |
-| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name, and takes no other key. Core's own local designation is accepted as it is: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`). An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
+| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
 | `subject` | Required. For a transfer `{item: {item_id, item_revision}}`: the item and the revision the offer pins. For an assign `{proposed: {title, description?}}` |
 | `terms` | Optional `{offer_expires_at?, holder_lease_seconds?, note?}`. `offer_expires_at` (RFC 3339, whole milliseconds) is when the offer runs out; `holder_lease_seconds` is the lease the acceptor's claim gets at acceptance; `note` is free text for the acceptor |
 | `parent` | Optional, on an assign only: `{item_id, order_id?}`, the parent item the caller holds, under which the accepted item is linked |
@@ -8633,7 +8709,7 @@ an operator's list of every order of the mob (`all`, below).
 | `all` | `true`: every order of the mob, for an operator of the host (below). `false`, `null` or absent: the caller's own orders. Any other value is refused (`-32602`) |
 | `states` | Orders in one of these states; every state when absent |
 | `item_id`, `parent_item_id` | Orders about this item; orders delegated under this parent item |
-| `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only |
+| `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only. The key is compared as an order stores it: a mob member's key holds its member id, as the order answers show it (`mk--team_calice` for a member named `team:alice`). A name is not read in a filter in this release: a key that holds one selects no order, and no error is answered |
 | `exchange`, `counterpart_order` | Orders that are a half of this exchange; the order that is the receiving half of this order of the other side |
 | `limit`, `cursor`, `namespace` | Paging and the WorkGraph namespace |
 
@@ -10040,6 +10116,10 @@ with these words. The answers that end with them:
   answer for an operation still in flight ("compaction already owns this
   member") does not carry them: that operation answers for itself.
 
+An answer that leaves the removal of the threshold owed can carry one
+clause before the words, "a gateway restart forgets that its removal is
+owed": see "The threshold across a gateway restart" below.
+
 Through 0.9.22 no answer said so, and the threshold stayed after: a failed
 terminal on 0.9.9 through 0.9.14 (the upgrade repairs nothing stored); a
 terminal that is not definite; a maintenance turn whose end could not be
@@ -10051,21 +10131,26 @@ session.
 One case no answer covers, on every release: a gateway that stops while the
 threshold is on the seat. That is between the call's two rebuilds, and,
 inside a first rebuild that fails, between its seat with the threshold and
-the step that takes it off again. The pending record is kept in the
-gateway's memory only, so after the restart the threshold is on the seat
-with no record of it, and nothing at a start takes it off.
+the step that takes it off again. Through 0.9.22 the pending record was
+kept in the gateway's memory only, so after the restart the threshold was
+on the seat with no record of it, and nothing at a start took it off. From
+0.9.23 the gateway also writes the record to the realm's metadata store,
+and what a restart keeps of it depends on that store (see "The threshold
+across a gateway restart" below).
 
 What a later `meta/compact_member` for the identity does depends on the
 pending record the earlier call left:
 
-- no record: the call is not refused busy. This is the state after a
-  gateway restart too, whatever the seat carries.
+- no record: the call is not refused busy. This is also the state after a
+  gateway restart whose metadata store kept no record of the threshold,
+  whatever the seat carries.
 - a record that owes the removal (from 0.9.23): the earlier call was
   entitled to take the threshold off and could not, or a successor on the
-  same session replaced its member. The later call first asks Meerkat for
-  the step that seats the member without the threshold, without waking it:
-  for an agent the host's configuration declares the host's
-  `customize_build` is asked for that seat first, then the member's
+  same session replaced its member, or the gateway restarted over a
+  metadata store that kept the record of a threshold. The later call first
+  asks Meerkat for the step that seats the member without the threshold,
+  without waking it: for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat first, then the member's
   generation advances once more, and a run it has in flight is ended as a
   respawn ends it. A member the same-session step does not serve is retired
   by that step and seated again at once without the threshold, with the
@@ -10083,16 +10168,81 @@ pending record the earlier call left:
   is not definite. Nothing proves that its maintenance turn ended for good,
   so no call may rebuild the member, and later calls answer
   `compact_member_busy` ("a prior compaction floor remains unsettled", from
-  0.9.23 with the words) until the gateway restarts. Through 0.9.22 a
-  record kept after a failed restoring rebuild was answered the same way.
+  0.9.23 with the words) until the gateway restarts. After the restart a
+  record the metadata store kept owes the removal. Through 0.9.22 a record
+  kept after a failed restoring rebuild was answered the same way.
 
 `meta/respawn` and `meta/reset` do not touch the record. A record that owes
 the removal is still settled by the next `meta/compact_member` for the
 identity, or by the member's next delivery that finds it without work (see
 "An owed removal at a delivery" below), by one more seat, also where the
-respawn or the reset already left the member without the threshold. A
+respawn or the reset already left the member without the threshold. Over a
+metadata store that keeps no record of the threshold across a restart, a
 restart drops the record and clears only the busy refusal, not the
 threshold, and nothing tries the removal after it.
+
+**The threshold across a gateway restart.** From 0.9.23 the first rebuild
+writes a record of the threshold to the realm's metadata store before it
+asks Meerkat for the seat that carries it, and the gateway removes the
+record once the threshold is off the seat and no removal is owed. A record
+that cannot be written refuses the rebuild with nothing asked of Meerkat
+(`compact_member_rebuild_failed` at `floor_install`, the plain failure),
+and so do the records a stopped gateway left while they cannot be read.
+What a restart keeps depends on the store:
+
+- a durable metadata store keeps the record across restarts: `rpc_gateway`
+  over a state directory or a host store realm, and `meta_gateway` with
+  persistent sessions;
+- a launch that keeps its metadata in memory keeps the record for the life
+  of the process, and a restart forgets it;
+- a metadata store an embedder supplies
+  (`UnifiedRuntimeBuilder::persistent_metadata`) keeps the record where it
+  implements `set_compaction_floor_record`, `clear_compaction_floor_record`
+  and `compaction_floor_records`. They are provided methods of
+  `PersistentMetadataStore`, and their provided forms keep nothing: a
+  store without them forgets the threshold at a restart.
+
+A gateway reads the records its store kept once, before its first delivery
+through the identity door or its first `meta/compact_member`, whichever
+comes first; a read that fails is logged and made again at the next of
+them, and no call writes a record of its own before that read was made. A
+record whose step never reached Meerkat is removed with nothing
+asked: after the point the record names, Meerkat's journal of the member's
+lifecycle holds neither a seat of the member nor the start of the
+retirement that seats its successor. Every other record owes the removal,
+as the record of a call that could not take its threshold off does: the
+member's next delivery that finds it without work tries the removal, and
+the next `meta/compact_member` for the identity takes the threshold off
+before anything else. That covers a gateway that stopped between a call's
+two rebuilds, one that stopped inside the step that seats the member with
+the threshold once Meerkat had started it, and a record that was not
+settled. A gateway that stopped after a removal was carried out and before
+its record was removed owes that removal once more, which costs the member
+one more seat without the threshold.
+
+Where the store keeps no record across a restart, a restart forgets the
+threshold as it did through 0.9.22, and an answer that leaves the removal
+owed says so: its message ends with "a gateway restart forgets that its
+removal is owed; the temporary threshold may still be on the member". Over
+a store that keeps the record across restarts the message ends with the
+words alone.
+
+Covered by tests: over a scripted stand-in for Meerkat, a record a stopped
+process left with the threshold on the seat, whose removal the next
+process's first delivery makes; a record whose step never reached Meerkat;
+a record whose step had started the retirement and seated nothing yet; a
+record whose removal had already been made, and one that names no point of
+the journal; a store without the three methods; a record that cannot be
+written; and kept records that cannot be read, or that owe a removal, when
+a call comes to its first rebuild. On the stock bridge, a threshold a
+stopped process left, with its records in a SQLite file that the next
+process opens again, and the answer's ending over each kind of store. On
+the shipped `rpc_gateway` over a state directory, a gateway process that is
+killed inside a call's maintenance turn, with the threshold on the seat:
+the metadata store lists the record, the gateway started next runs that
+maintenance turn with its compaction, the member's first delivery after it
+takes the threshold off with one more seat, the turns after that run
+without a compaction, and no record is left.
 
 On Meta 0.9.9 through 0.9.14, if the identity created mobs or delegates, use
 the creator-specific guidance below instead of the general remedies.
@@ -10252,11 +10402,13 @@ compacts every third model request, and a turn on a short conversation can
 fail with "compaction is irreducible at the configured retention" (see
 [A conversation the compaction cannot make smaller](#a-conversation-the-compaction-cannot-make-smaller)).
 The removal is tried again by the next `meta/compact_member` for the
-identity and, from 0.9.23, at the member's deliveries. A gateway restart
-forgets that it is owed while the threshold stays on the seat, and nothing
-tries it after that. A `meta/compact_member` that completes clears the
-threshold, and for an agent the host's configuration declares so does
-`meta/respawn`.
+identity and, from 0.9.23, at the member's deliveries. Over a metadata
+store that keeps no record of the threshold across a restart, a gateway
+restart forgets that the removal is owed while the threshold stays on the
+seat, and nothing tries it after that; the answer says so there (see "The
+threshold across a gateway restart" above). A `meta/compact_member` that
+completes clears the threshold, and for an agent the host's configuration
+declares so does `meta/respawn`.
 
 **An owed removal at a delivery.** A delivery to a member whose removal is
 owed tries the removal before the delivery is admitted, and the delivery
@@ -10292,10 +10444,11 @@ nothing does not.
   a Console message that expects another session). The wake, the bind, the
   admission, the schedule's reader and the Console message's session need
   the member the try may have replaced. A delivery refused or stopped at
-  one of those can have made the removal; the member is then left seated
-  and not awake. The two checks are made again when the delivery itself
-  takes the identity's lock: a change between the try and that moment (an
-  alias that moved) can refuse a delivery whose try was already made.
+  any of the eight, not only at those five, can have made the removal; the
+  member is then left seated and not awake. The two checks are made again
+  when the delivery itself takes the identity's lock: a change between the
+  try and that moment (an alias that moved) can refuse a delivery whose try
+  was already made.
 - One delivery tries once. A governed delivery whose bind is made again
   tries at its first bind alone.
 - The removal is the step every seat is asked through, with no threshold.
@@ -10368,7 +10521,8 @@ record with the removal owed. Meerkat finishes that retirement later: a
 later same-session step seats its own successor (the next call's removal
 seats it without the threshold), while a gateway restart seats the
 successor the unfinished step recorded, threshold included (read from the
-source; not run).
+source; not run). A record the metadata store kept owes the removal after
+that restart as it did before it.
 
 Covered by tests: on the stock bridge, the wake refused for the session
 limit, for an agent the host's configuration declares and for one created at
@@ -10381,7 +10535,8 @@ refuses the seat after the retire; seated again, or kept seated by a host
 that refuses, at a later call's removal), the wake that does not keep the
 session, and the three ways Meerkat can hold the member after a failed step.
 Not run on a gateway. A gateway that stops inside such a call still leaves
-the threshold, as said above.
+the threshold on the seat; what becomes of it after the restart is said
+under "The threshold across a gateway restart" above.
 
 Through 0.9.22 the threshold stayed on the member's seat and the answer did
 not say so. The member was not refused: it compacted at its next run, after

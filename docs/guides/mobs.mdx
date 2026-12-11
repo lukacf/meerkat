@@ -4346,6 +4346,27 @@ The bind report's host id is the `placement` value for `mob/spawn` and
 }
 ```
 
+A placed member keeps its operations (its provisioning and the outcome of each
+of its turns) with one session of the controlling host, the mob's owner bridge
+session, and a placement is admitted only while the mob has one. A mob created
+for a session has that session. A mob its host created has none until the host
+binds one. `mob/bind_host` and `rkat mob bind-host` do that before the bind,
+with a session the host mints: no agent holds it, so it makes nobody the mob's
+owner. A Rust host that binds through `MobHandle::bind_host` calls
+`MobHandle::ensure_owner_bridge_session` first. A mob that has an owner keeps
+it.
+
+Not every host places a member. A placement is admitted only in a mob whose
+members carry nothing a member host cannot build (see
+[Placed-member portability](#placed-member-portability)). The stock JSON-RPC
+server and the CLI give every mob they build a tools provider of their own,
+and a member built on another host cannot carry such tools. Through them the
+bind goes through and a `mob/spawn` with a `placement` is refused: error code
+`-32602`, with the cause, `NonPortableMobDefaultExternalTools`, in the
+message. Nothing is built on the member host and the mob seats nobody. A host
+that embeds the Rust library and gives its mobs no tools of its own places
+members.
+
 Placement does not transfer mob authority to the member host. The controlling
 host remains the sole owner of roster, topology, placement, route obligations,
 grants, merged observation, and teardown. The member host owns realm-local
@@ -4484,9 +4505,9 @@ Operator surface boundaries are intentional:
 | Surface | Multi-host contract |
 | --- | --- |
 | Trusted in-process Rust host | Full `MobHandle` authority when supplied the required principal, including `hard_cancel_member`; one-shot role migration remains a spawn-spec-only contract |
-| JSON-RPC and Python/TypeScript SDKs | Full placement, host, grant, observation, `mob/hard_cancel_member`, and live families |
+| JSON-RPC and Python/TypeScript SDKs | Host, grant, observation, `mob/hard_cancel_member`, and live families; a placement request is carried, and the stock server refuses it for its mobs' own tools (see "Not every host places a member" above) |
 | REST and public MCP | Remote-transparent ordinary operations plus read-only hosts, route installs, and member history; no host/grant/live/hard-cancel administration |
-| CLI | Host bind/revoke/list, grant management, observation, and live verbs; `force-cancel` is cooperative and distinct from RPC/SDK hard cancel |
+| CLI | Host bind/revoke/list, grant management, observation, and live verbs; `force-cancel` is cooperative and distinct from RPC/SDK hard cancel; places no member (see "Not every host places a member" above) |
 | Agent tools | May request a bound placement during delegate/spawn; cannot bind hosts, administer grants, inspect operator state, control live channels, or hard-cancel |
 | Web/WASM | Single-host only; non-local placement fails through the typed capability boundary |
 

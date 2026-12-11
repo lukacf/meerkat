@@ -5308,6 +5308,7 @@ pub async fn create_controlling_mob_with_local_llm_client(
         |builder| builder,
         local_llm_client,
         keep_storage,
+        true,
     )
     .await
 }
@@ -5340,6 +5341,7 @@ pub async fn create_controlling_mob_with_storage(
             meerkat_core::Provider::Anthropic,
         )),
         compose_storage,
+        true,
     )
     .await
 }
@@ -5370,6 +5372,7 @@ pub async fn create_controlling_mob_with_customizer_definition_and_storage(
             meerkat_core::Provider::Anthropic,
         )),
         compose_storage,
+        true,
     )
     .await
 }
@@ -5403,10 +5406,33 @@ async fn create_controlling_mob_composed(
             meerkat_core::Provider::Anthropic,
         )),
         keep_storage,
+        true,
     )
     .await
 }
 
+/// A controlling mob its host created: no owner bridge session is bound at
+/// the create (the fixture's other mobs bind a minted one there), so the mob
+/// has none until its host binds one
+/// (`MobHandle::ensure_owner_bridge_session`).
+pub async fn create_controlling_mob_without_owner(label: &str) -> ControllingMob {
+    create_controlling_mob_composed_with_client(
+        label,
+        None,
+        None,
+        |_| {},
+        |builder| builder,
+        Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::Anthropic,
+        )),
+        keep_storage,
+        false,
+    )
+    .await
+}
+
+// One parameter per thing a caller composes; the owner choice is the eighth.
+#[allow(clippy::too_many_arguments)]
 async fn create_controlling_mob_composed_with_client(
     label: &str,
     customizer: Option<Arc<dyn meerkat_mob::runtime::SpawnMemberCustomizer>>,
@@ -5422,6 +5448,7 @@ async fn create_controlling_mob_composed_with_client(
         meerkat_mob::MobStorage,
         Arc<dyn meerkat_mob::store::MobIdentityStore>,
     ),
+    owner_at_create: bool,
 ) -> ControllingMob {
     let temp = tempfile::tempdir().expect("controlling mob temp dir");
     let paths = ControllingMobPaths::new(temp.path());
@@ -5495,15 +5522,24 @@ async fn create_controlling_mob_composed_with_client(
         .with_session_service(mob_service)
         .with_runtime_adapter(runtime_adapter)
         .with_controlling_acceptor(controlling_acceptor)
-        // §19.L5 invariant: `member_placement ≠ ∅ ⇒ owner_bridge_session_id ≠
-        // None` — a mob without owner-bridge authority typed-rejects every
-        // placed spawn, so the fixture binds one at create.
-        .with_owner_bridge_session_create_authority(meerkat_core::SessionId::new(), false, false)
         // ADJ-2: remote spawns of skill-less profiles need the controlling
         // host's base prompt; absent a source they fail typed.
         .with_spawn_base_prompt_source(Arc::new(meerkat_mob::StaticSpawnBasePromptSource(
             CONTROLLING_BASE_PROMPT.to_string(),
         )));
+    // §19.L5 invariant: `member_placement ≠ ∅ ⇒ owner_bridge_session_id ≠
+    // None`: a mob without owner-bridge authority typed-rejects every
+    // placed spawn, so the fixture binds one at create, unless the row is
+    // about a mob its host created without one.
+    let builder = if owner_at_create {
+        builder.with_owner_bridge_session_create_authority(
+            meerkat_core::SessionId::new(),
+            false,
+            false,
+        )
+    } else {
+        builder
+    };
     let builder = match customizer {
         Some(customizer) => builder.with_spawn_member_customizer(customizer),
         None => builder,

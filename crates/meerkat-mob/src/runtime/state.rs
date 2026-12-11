@@ -1123,6 +1123,12 @@ pub(super) enum MobCommand {
     ClearOwnerArchiveCleanup {
         reply_tx: oneshot::Sender<Result<super::handle::OwnerArchiveCleanupClear, MobError>>,
     },
+    /// The host gives the mob the owner of its placed members' operations
+    /// ([`super::handle::MobHandle::ensure_owner_bridge_session`]).
+    EnsureOwnerBridgeSession {
+        offered: SessionId,
+        reply_tx: oneshot::Sender<Result<SessionId, MobError>>,
+    },
     /// Release a live member's materialization, keeping it seated
     /// ([`super::handle::MobHandle::release_member`]). With a scope
     /// ([`super::handle::MobHandle::release_member_at_scope`]) only the
@@ -2677,6 +2683,7 @@ impl MobCommand {
             Self::ReleaseMemberRunStarts { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ResolveMemberBuildPreparation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ClearOwnerArchiveCleanup { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::EnsureOwnerBridgeSession { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanDormantSeats { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::StartMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2820,6 +2827,7 @@ impl MobCommand {
             Self::MarkMemberRefusedByEndedOwner { .. } => "MarkMemberRefusedByEndedOwner",
             Self::ReleaseMember { .. } => "ReleaseMember",
             Self::ClearOwnerArchiveCleanup { .. } => "ClearOwnerArchiveCleanup",
+            Self::EnsureOwnerBridgeSession { .. } => "EnsureOwnerBridgeSession",
             Self::StartupMemberRecovered { .. } => "StartupMemberRecovered",
             Self::ReloadMemberRegistration { .. } => "ReloadMemberRegistration",
             Self::ResumeLifecycleReadinessResolved { .. } => "ResumeLifecycleReadinessResolved",

@@ -41165,10 +41165,11 @@ mod tests {
         /// A second fallback in one call is admitted on the request without
         /// the turn's reasoning preference too. The first target's attempt
         /// took the preference as the provider's effort field and failed.
-        /// The admission of the next target is handed the request as the
-        /// caller made it, not the request that attempt was sent with, at
-        /// selection and before the commit. The second target's own attempt
-        /// then takes the preference on its route and is sent at the level.
+        /// The admission of the next target is handed the first target's
+        /// request without the preference, not the request that attempt was
+        /// sent with, at selection and before the commit. The second
+        /// target's own attempt then takes the preference on its route and
+        /// is sent at the level.
         #[tokio::test]
         async fn a_second_fallback_is_admitted_without_the_first_attempts_preference() {
             use crate::lifecycle::run_primitive::{

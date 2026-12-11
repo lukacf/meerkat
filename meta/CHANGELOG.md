@@ -17,7 +17,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
   added later changes the list and not the constant's type.
 
+- **Schedules that create a session, on a gateway (behavior change):**
+  Meerkat's rule for a schedule's create spec applies on a gateway (see
+  Meerkat's changelog for this release: what is refused, and what answers
+  at each door), and a gateway adds two things. A host or an agent that
+  wrote such a spec notices.
+  - A create spec carries none of the labels only Meta writes on a session
+    (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+    `side_chat_creator`), as a label or a `peer_meta` label, in any letter
+    case. An agent's schedule tools refuse a create or an update that
+    carries one, and the resume of a schedule that holds one, as a policy
+    denial with the code `schedule_session_spec_not_allowed`; a write
+    through the gateway's schedule service is refused as an invalid
+    schedule; and a schedule stored earlier with one builds no session when
+    it fires.
+  - The gateway's schedule service states the gateway's own realm, the
+    meerkat-level realm of its installation (`meta`, or `mobkit` for an
+    adopted installation). A create spec that names another `realm_id` is
+    refused when it is written. A schedule stored earlier that names
+    another realm fired until now and built its session in the realm it
+    named; from this release each of its occurrences ends `delivery_failed`
+    with failure class `target_materialization_failed`. A spec that names
+    the gateway's own realm, or none, is taken and built as before. A
+    runtime built over a caller's schedule store
+    (`UnifiedRuntimeBuilder::schedule_store`) fires nothing itself and
+    states no realm: there a create spec that names a `realm_id` is refused
+    when it is written.
+  - A stored schedule is not changed, paused or deleted by this. To repair
+    one, read its occurrences for the member the detail names and write its
+    `target` again without it.
+
 ### Added
+
+- Console: the New agent and Edit forms have a Group field for an agent's
+  display group, the section the sidebar, the roster panel and the topology
+  list it in. It offers the sections (Personal, Coordinators, Domains,
+  Internal, Other) and takes any other name, trimmed; it is stored as the
+  label `group`, and an emptied field takes the label off. A host's
+  `console_group` label, where an agent carries one, is read first; the Edit
+  form's hint then names that group and says it is read before the field's
+  value. Display only in the Console: its views are the only
+  readers there. The New agent form now writes the label `group`, and a host
+  whose access rules select agents by that label reads it as an access
+  attribute too (see the console guide, "Which section an agent is listed
+  in").
 
 - The gateway writes a line for each member its start leaves broken, with
   the reason: `the mob's start left this member broken` at WARN, with
@@ -105,6 +148,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- The Console shows a member's kickoff from the member's own record. The
+  gateway writes one Console frame for each phase a mob records of a
+  member's kickoff (kind `member_kickoff_updated`, under the member's
+  identity, with the phase, the error of a failed kickoff and the member's
+  role), and the activity rail, Today and the logs read it: "Kickoff
+  started", and "Kickoff failed" as a warning with the reason. Until now the
+  Console learned of a kickoff only from the notice a wired peer received,
+  so a member wired to nobody showed no kickoff at all, a failed one
+  included. A kickoff needs no first message: a mob runs one for a fresh
+  `autonomous_host` member (the default runtime mode) at every spawn, so
+  nearly every spawn of such a member now writes three frames (pending,
+  starting, started), not only a spawn with a first message, and whatever
+  counts a member's Console events counts them. The spawns
+  that run no kickoff write none: a member its mob spawns again from an
+  adopted identity's declaration (an identity reconcile spawn), a resume of
+  a session whose first turn already started, and a `turn_driven` member
+  spawned with no first message. Where a peer's notice of the same phase is
+  held too, the two are one line. The frame is read by whoever may view the
+  member, where the gateway can tie the record to the member's seat. A
+  record it cannot tie to one is read by administrators only on a console
+  that identifies people; the Console guide lists the cases, a member with
+  no session in the gateway's process among them. A pending record is such a
+  record when the gateway reads it before its member is on the roster, which
+  is the usual order, because a mob writes it when it admits the spawn: on
+  such a console that "Kickoff pending" is read by administrators only, and
+  whoever may view the member reads the kickoff from "Kickoff starting" on.
+  In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
+  records from its first start on this release (a mob's first start, and a
+  mob created again under its id, also look back 1,024 journal events for
+  them); a member of a mob that a member's own tool created has none, and
+  its kickoff shows only through the notices its wired peers receive, as
+  before. The frame is removable by the console log's retention, and a
+  gateway of this release walks the old end of a log that declares one once
+  more at its first start (see "Console log retention" in the configuration
+  reference). A Console of an earlier release names the frame in one
+  neutral line.
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -124,6 +205,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when the package is built, selects nothing, and is worked out again from
   the package's pins and from Forge's code at every start. The release
   script prints it when it checks a package.
+- Python and TypeScript SDKs: the handler of a host tool reads the dedupe
+  key of its call. In Python a handler that declares a `call` parameter
+  reads `call.dedupe_key`, a `ToolCallDedupeKey` (`run_id`, `round`,
+  `call_id`, `call_digest`): two keys of one call are equal and hash alike.
+  In TypeScript the handler's third argument has `call.dedupeKey`, a
+  `ToolCallDedupeKey` (`runId`, `round`, `callId`, `callDigest`). The key is
+  absent (`None` in Python, no member in TypeScript) for a call made outside
+  a run's tool round, under a gateway that sends none, and where the key
+  that arrived is not complete; an absent key never fails a call. Both SDKs
+  export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
+  and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
+  object itself. A handler that does not take the call is served as before.
 - `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
   off unless it is set. A gateway with many members keeps its resident
   memory near the peak of its last burst of turns, because glibc keeps
@@ -161,12 +254,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Console: the sidebar, the roster panel and the topology list an agent in
+  the same section, by one rule: the console's `agent_list.group_by`
+  selectors where it names any, then the agent's explicit group
+  (`console_group`, else `group`), then the default as before. Four things
+  change:
+  - The roster panel now follows the configured selectors, fallback group
+    and section order, and lists a helper in the section of the agent that
+    started it, as the sidebar did. The topology already drew a helper in
+    its starter's lane and still does.
+  - A group whose name contains none of the section words (coordinator,
+    personal, internal, domain, specialist, responder, communication) is
+    listed as a section of its own name; `Other` as the whole name is
+    listed under Other. Before, such a group fell back to the section the
+    role's name suggested.
+  - With selectors, an agent they give no value has its explicit group
+    before the fallback group.
+  - A `group` label that is empty or only spaces is no group: the agent is
+    listed as if it had no such label (the gateway still accepts and keeps
+    the value). Before, the sidebar read its role's words only, so a role
+    such as `internal-audit` that names a section only by its group words
+    was listed under Domains.
+  An agent without a `group` or `console_group` label is listed as before
+  in the sidebar and the topology.
+
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)
   and ends after 240 seconds without a step or 1,200 seconds in all, where
-  every start had 240 seconds in all; an application that reports no step,
-  and a package started from a terminal by its own commands, keep that one
-  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  every start had 240 seconds in all; an application that reports no step
+  keeps that one limit.
+  From `Starting the agent runtime.` to `The agent runtime is ready.`
   only the 1,200 seconds apply, because a restart that restores agents
   which were in the middle of a run is silent for the length of the restore
   (in one measurement with a debug gateway on one computer about 25 seconds
@@ -174,6 +291,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one processor core), at the price that a gateway which hangs there
   without exiting is noticed only when the 1,200 seconds end; see "A start
   runs out of time" in Forge's troubleshooting page.
+  A background service is started by the support files saved when it was
+  installed, so one installed by an earlier Forge keeps the one limit, and
+  its application reports no step, until **Apply support update** under
+  **Installation support** replaces them.
+- Forge: a package installed as a background service by its own commands
+  follows the same steps under the same limits. Its service ends a start as
+  Forge does; its `start` and `restart` commands print the steps they find
+  (they look once a second) and wait 250 seconds after the last one, to at
+  most 1,210 seconds and for all of those while the agent runtime starts,
+  where they waited 250 seconds in all; until the application is ready
+  `status` shows the last step as `startup`. The update of an application
+  that runs as a background service no longer ends after 270 seconds while
+  the new version still reports its start: a start that reports steps
+  suspends that wait and the update's own 1,200 seconds, for at most 1,200
+  seconds. A service that still runs the support files of an earlier Forge
+  reports no step to the update and keeps the 270 seconds. When the new
+  version does not pass and the previous version is started again, the
+  steps of that start suspend both in the same way for up to 1,200 seconds
+  of their own, so an update can now take up to 3,600 seconds where it
+  took up to 2,400.
 - Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
   installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
   and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
@@ -253,6 +390,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that a type checker reports the read of a mapping member.
 
 ### Fixed
+
+- The Console shows a session's runtime notices after a restart interrupted
+  one of its tool processes. Core writes a notice of kind
+  `tool_process_recovery` for that (since Core 0.8.49), and the Console's
+  list of notice kinds lacked it, so a session notice snapshot holding one
+  was dropped whole: none of its notices were shown from it and its settled
+  attempts were lost, so a settled live notice could show again; nothing was
+  logged. The list now holds the kind, and it and the projection's other
+  wire vocabularies are held equal to Core's wire schema by a Console test,
+  so a kind Core adds fails the Console's tests until the list has it.
+  Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
+  and are shown, as dividers.
+- The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
+  the log still held at a clean stop was written only when the runtime was
+  dropped, after `shutdown()` had returned. A host that closed its store's
+  client between the two lost the batch, and the `event_log_flush_failure`
+  line it got promised a retry that nothing could make; a host whose
+  executor ended right after the drop lost the batch with no line at all.
+  Shutdown now closes the log's intake when it closes the event router, the
+  log sends the store what it holds in one last flush, and shutdown waits
+  for that flush until the end of its event drain window (`drain_timeout`,
+  30 seconds by default and on the stock gateways): a store that answers
+  within what is left of the window has the batch when the call returns,
+  and the published shutdown horizon is unchanged. The window is the one
+  the event drains already share, and it starts before the mob's own stop
+  and teardown: a shutdown whose teardown uses it up gives the last flush
+  no wait. A last flush still running when shutdown stops waiting is
+  reported with the number of events the store has not taken (`event log
+  flush did not end within the shutdown's event drain window; N events not
+  yet in the store, lost if the process exits before the store answers`)
+  and left running; a log that holds no event is not reported. A stop over
+  a store that never answers therefore takes the rest of the window where
+  it returned without waiting. A refused last flush is not retried, and its
+  line says so and how many events are lost: `event log flush failed:
+  <error>; N events lost: this was the log's last flush and there is no
+  retry`. The line of every other refused flush now says how many events
+  wait for the retry it promises (`N events kept for retry; will retry in
+  ...`). The log's first flush tick comes one flush interval after the log
+  starts, like every later one. It was due at the start, so events the log
+  was handed before its flush task first ran were written at once, whatever
+  the interval was; where the store refused that write at the start and the
+  runtime stopped next, the line of that flush promised a retry ahead of
+  the last flush's line. The shutdown report is as it was: the line carries
+  the outcome of the last flush. A runtime that is dropped without a
+  shutdown is as before: its last flush runs only if the executor lives
+  long enough.
 
 - A member whose own profile puts an identity tool behind a grant is no
   longer left broken by the start that follows a kill of the gateway
@@ -368,6 +551,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- `meta/compact_member` no longer leaves its temporary threshold on a
+  member without saying so. The call's first rebuild seats the member with
+  the temporary threshold. Through 0.9.22 a call that failed after that
+  seat could end with the threshold still on the member's seat and an
+  answer that named none, and the member then compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22 describes it for a first rebuild
+  whose wake fails). Now every failure the verb answers once that seat was
+  asked for either leaves no seat of the member with the threshold or ends
+  its message with "the temporary threshold may still be on the member".
+  Taken off: a first rebuild that fails after its seat
+  (`compact_member_rebuild_failed` at stage `floor_install`) has the member
+  seated once more on the same session without the threshold, or, where the
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
+  refused for certain at its admission is followed by the restoring
+  rebuild, so that the call answers `compact_member_admission_failed` at
+  stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
+  restored).
+  Said: a first rebuild whose removal was refused, or whose step that seats
+  the member with the threshold started and did not finish (both
+  `compact_member_rebuild_failed` at stage `floor_install`); a restoring
+  rebuild whose step did not answer that it was carried out
+  (`compact_member_rebuild_failed` at stage `profile_restore`, whose
+  message now tells that apart from a step that did take the threshold off
+  before the rebuild failed, and from a member that another incarnation
+  replaced); a call superseded by a successor on the same session
+  (`compact_member_superseded`); a terminal that is not definite
+  (`compact_member_completion_failed` at stage `terminal`); the three
+  answers given while the operation goes on (stage `terminal_pending`, and
+  `compact_member_admission_pending`); and the busy answer of a later call
+  that finds an earlier call's threshold.
+  Where a call was entitled to take the threshold off and could not, or was
+  superseded on the same session, the next `meta/compact_member` for the
+  identity takes it off before anything else. Through 0.9.22, after a
+  failed restoring rebuild the next call was refused `compact_member_busy`
+  until the gateway restarted, and in the other cases it was taken with the
+  threshold still on the seat and no record of it. After a terminal that is
+  not definite, later calls still answer `compact_member_busy` until the
+  gateway restarts.
+  Kinds and data are unchanged; messages grow, and the stage of a restored
+  admission failure is new. Taking the threshold off costs one more seat of
+  the member: its generation advances, a run it has in flight is ended as a
+  respawn ends it, and for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  Not changed: an owed removal is tried again only by the next
+  `meta/compact_member` for the identity, not at the member's next
+  delivery, and a gateway restart forgets that it is owed; a gateway that
+  stops while the threshold is on the seat leaves it there with no record,
+  and nothing at a start takes it off; no RPC method reads whether a seat
+  carries the threshold, or how an operation ended after an early answer
+  (the gateway's log has it); and a member that an earlier release left
+  with the threshold keeps it through the upgrade. The
+  `meta/compact_member` section of the RPC reference lists the answers and
+  what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -381,6 +638,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the record of the session cannot be read now, the gateway asks again after
   its pause, unless the session has ended, which ends the wake as before. A
   waiter is woken as before, whoever it is.
+
+- A host tool call carries its dedupe key. Meerkat makes a dedupe key for
+  every tool call of a run's tool round (the run, the round, the call's id,
+  and a digest of the tool's name and the call's arguments) and hands it to
+  every kind of tool, but the gateway's `callback/call_tool` request did not
+  carry it. A run that is resumed after a restart sends the calls of a round
+  whose results were not committed to the host again, and the host had
+  nothing to tell such a request from a new call, so a tool whose effect
+  must not happen twice could not skip it. The request now carries
+  `dedupe_key`, the same at the first sending of a call and at every later
+  one, for a tool of the session builder and of the agent customizer alike.
+  A call made outside a run's tool round has no key, and its request has no
+  `dedupe_key` member. A host tool that runs as a detached job gets none
+  either: the gateway deduplicates the job's submission in the job store.
+  A host that checks the request's params against a closed set of names
+  must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
+  deduplicate, and the call is still sent again.
+
+- Schedules that create a session: the labels only Meta writes on a
+  session (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+  `side_chat_creator`) are kept by the gateway's schedule service, and the
+  service states the gateway's own realm; both are stated once, where the
+  schedule tools are attached (`ScheduleService::reserve_session_label`,
+  `ScheduleService::stand_in_realm`), so a create spec no longer decides
+  them. What is refused is under Breaking.
 
 - Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
   `initDeadline(ms)`) no longer fails an init that the gateway settled while
@@ -420,6 +702,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compaction`) refuses to start, naming the unsupported field: remove the
   key from the policy before the rollback. A 0.9.22 gateway ignores the key
   in the Meerkat host config, and its members are told again.
+
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
 
 ## [0.9.22] - 2026-12-10
 

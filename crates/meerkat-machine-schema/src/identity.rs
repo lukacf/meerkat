@@ -218,6 +218,13 @@ define_identity!(
     /// Named type alias declared in the DSL.
     NamedTypeId
 );
+
+impl NamedTypeId {
+    /// Construct from a crate-owned catalog literal.
+    pub(crate) fn from_trusted_catalog_literal(value: &'static str) -> Self {
+        Self(value.to_owned())
+    }
+}
 define_identity!(
     /// Enum type declared in the DSL.
     EnumTypeId

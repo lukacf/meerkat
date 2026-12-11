@@ -140,7 +140,7 @@ of this full catalog.
 | `meta/jobs/complete` | Host jobs | `MetaJobCompleteParams` | `MetaJobMutationResult` | Commit successful terminality under exact attempt/fence authority |
 | `meta/jobs/fail` | Host jobs | `MetaJobFailParams` | `MetaJobMutationResult` | Commit failed terminality under exact attempt/fence authority |
 | `meta/jobs/cancel_ack` | Host jobs | `MetaJobCancelAckParams` | `MetaJobMutationResult` | Acknowledge cancellation under exact attempt/fence authority |
-| `session/create` | Session | `CreateSessionParams` | `WireRunResult \| DeferredCreateResult` | Create session and run first turn |
+| `session/create` | Session | `CreateSessionParams` | `WireRunAnswer \| DeferredCreateResult` | Create session and run first turn |
 | `session/list` | Session | `ListSessionsParams` | `ListSessionsResult` | List active sessions |
 | `session/read` | Session | `ReadSessionParams` | `WireSessionInfo` | Get session state |
 | `session/history` | Session | `ReadSessionHistoryParams` | `WireSessionHistory` | Get committed session transcript messages |
@@ -187,7 +187,7 @@ of this full catalog.
 | `session/input_status` | Session | `SessionInputStateParams` | `SessionInputStateResult` | Read an input's stored runtime state (terminal outcome, run association) by input id or idempotency key |
 | `session/recall_input` | Session | `RecallInputParams` | `RecallInputResult` | Withdraw one input only while it is still queued; a run that has taken it is never interrupted (from 0.9.15) |
 | `session/compact` | Session | `CompactSessionParams` | `CompactSessionResult` | Ask a live session's next compaction check to compact, without a rebuild |
-| `turn/start` | Turn | `StartTurnParams` | `WireRunResult` | Start a new turn on existing session |
+| `turn/start` | Turn | `StartTurnParams` | `WireRunAnswer` | Start a new turn on existing session |
 | `turn/interrupt` | Turn | `InterruptParams` | `InterruptResult` | Cancel in-flight turn |
 | `turn/stop_run` | Turn | `StopRunParams` | `StopRunResult` | Stop one exact run and terminalize every contributor bound to it |
 | `live/open` | Live | `LiveOpenParams` | `LiveOpenResult` | Open a live channel; optionally bound its serialized seed messages |
@@ -968,11 +968,26 @@ During execution, `session/event` notifications are emitted (see
   Schema compatibility warnings. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on. Written
+  only on the answers of the first turn after a build that ends with a run
+  result, only to a request that sent `"session_events": false`, and only
+  when the build left a skill out; a request that takes its events reads the
+  same from the `skill_resolution_failed` event. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful run result can retain committed `text` even when post-turn
 structured-output extraction fails. Inspect `structured_output` together with
 `extraction_error`; absence of structured output does not prove extraction was
 never requested. These optional fields in `WireRunResult` are omitted when
 absent, not filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### session/history
 
@@ -1782,6 +1797,19 @@ The cases are in the table under
 [Model settings on a busy session](#model-settings-on-a-busy-session). A
 later release is planned to queue it.
 
+From 0.9.23, a `turn/start` for a session created with
+`"initial_turn": "deferred"` that arrives while the session's first turn is
+still building the session waits for that build (up to 0.9.22 it was
+answered `-32001`). When the build succeeds, it is queued as above. When
+the build fails, it becomes the session's first turn and is answered by a
+build of its own. When the session is gone by then (archived, for
+example), it is answered `-32001`. A build that has not ended after 30
+seconds answers it `-32002` (`SESSION_BUSY`) without `data`, which is
+retryable. The same holds for a `turn/start` sent to the session of a
+`session/create` that runs its first turn, read off `session/list` while
+that turn builds it: a create refused before its build leaves no session,
+and the waiting request is then answered `-32001`.
+
 Since 0.9.5, `"session_events": false` asks that the turn's events not be
 written as `session/event` notifications. A caller that reads them from a
 `session/stream_open` subscription, or reads only the run result, sends it so
@@ -1792,6 +1820,21 @@ that request's connection (see [Notifications](#notifications)).
 field. A server before 0.9.5 refuses it on `turn/start` and `mob/turn_start`,
 so the Python and TypeScript SDKs send it, from calls that do not stream
 their turn, only to a server whose contract version is 0.9.5 or later.
+
+Since 0.9.23, a `turn/start` or `session/create` that sent
+`"session_events": false` reads one thing from its answer that the events
+would have told it: `skill_resolution_failures`, the preloaded skills the
+session's build left out. The answering turn is the first turn after the
+build that ends with a run result: every answer whose request that turn
+applied at its start carries the list, read by the request's runtime input
+id, and no later turn's answer does. A turn that ends in an error has no run
+result to carry the list and does not use it up. A `keep_alive` create,
+which answers when its session is built, reads the list for that answer
+without an id, and that answer stands in the answering turn's place: once it
+has named the skills no turn's answer names them again, also when the
+create's own first turn fails.
+`mob/turn_start` answers the run result only: a member's build reports on the
+member's event stream.
 
 A turn that fails returns the JSON-RPC code of its typed cause, as the
 [session error mapping](/reference/capability-matrix#error-codes) does for the
@@ -1807,7 +1850,7 @@ one:
 
 | `kind` | When | `retryable` | `reason` |
 |--------|------|-------------|----------|
-| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `llm_invalid_model` or `llm_context_exceeded` |
+| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `auth_reauth_required` (with `binding_key` and `message`: the session's sign-in must be made again), `llm_invalid_model` or `llm_context_exceeded` |
 | `retry_exhausted` | A provider failure of a class Meerkat retries, after the retries its [retry policy](/concepts/configuration#retry-and-stream-watchdog-settings) allowed | `true` | The typed reason of the last failed attempt: `llm_rate_limited` (with `retry_after_ms` when the provider sent a hint), `llm_network_timeout`, `llm_call_timeout` (a call timeout or a stalled stream), or `llm_provider_error` with `provider_error_kind` such as `server_overloaded`, `server_error` or `connection_reset` |
 
 `provider` and `reason` describe the attempt that ended the retries: after a
@@ -2785,17 +2828,36 @@ bundle with no store path falls back to process-local approval records. The
 `approvals` runtime host feature is true only when this approval service is
 persistent.
 
-The file store is a one-host sidecar. It serializes updates with a
-process-local mutex and atomic temp-file rename, but has no cross-process lock,
-revision, or CAS. Run only one approval-owning RPC host against a given
-`approvals.json`; shared-state multi-host approval writing is not supported.
+The store makes the path to `approvals.json` durable when it creates the file
+and whenever the file holds a record: every directory from the filesystem root
+down to the store is synced before the empty store is published, and again at
+every open of a store that holds a record. An open that finds the file without
+a record resolves and opens each of those directories and syncs none; the host
+syncs them once, before the first record it stores is acknowledged and before
+it serves a record another owner stored. A directory on the path that cannot be
+opened is therefore reported at every open (the approval methods report the
+service unavailable). A directory that opens and cannot be synced is reported
+at the open for a store that is created or holds a record, and for a store that
+exists without a record by the first `approval/request`, or the first read that
+would serve a record, which fails with `APPROVAL_STORE_UNAVAILABLE` and nothing
+stored.
+
+The file store is a one-host sidecar. Every write takes an exclusive OS lock on
+`approvals.json.lock` for its read, compare and replace, so every process on the
+host that opens the same file shares one conditional commit domain: a write
+names the row it expects to replace and answers a conflict when another owner
+changed it. A held lock is reported as contention, never waited for, and the
+file is replaced by an atomic rename, so a reader never sees a partial write.
+The lock is a local file lock: shared-state approval writing from several hosts
+is not supported.
 
 <Warning>
 Approval records are audit data, not a secret store. The proposed action body,
 request body, metadata, and provenance are persisted as supplied. Do not put
-credentials or tokens in those fields, and protect the resolved realm store
-directory with host filesystem permissions. `FileApprovalStore` does not
-currently force a private file mode independently of the process umask.
+credentials or tokens in those fields. On Unix `FileApprovalStore` creates
+`approvals.json`, its lock file and its commit files owner-only (mode 0600)
+whatever the process umask; protect the resolved realm store directory with
+host filesystem permissions as well.
 </Warning>
 
 These methods maintain approval audit lifecycle records only. Creating or
@@ -5800,7 +5862,7 @@ and `data`, never on the message text.
 | -32602 | Invalid params | Missing or invalid parameters. An input idempotency conflict has `data.code` `INPUT_IDEMPOTENCY_CONFLICT` and names the input the key is bound to in `data.existing_id`; a keyed `mob/member_send` conflict has `data.kind` `input_idempotency_conflict` and `data.delivery_id` |
 | -32603 | Internal error | Server error. Also a `schedule/update`, `schedule/pause`, `schedule/resume` or `schedule/delete` that another writer of the same store overtook at every one of the service's four attempts: the message is the store's text (`concurrency error: ...`), nothing was written, and the request can be made again. JSON-RPC has no conflict code for it; `schedule/call` answers that case with the schedule tools' internal error (`-32000`). A schedule write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
 | -32001 | Session not found | Session ID does not exist |
-| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
+| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. From 0.9.23, also a `turn/start` that has waited 30 seconds for the first turn's build of a session created with `"initial_turn": "deferred"` (see `turn/start`); it carries no `data`, nothing is stored, and the request can be sent again. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
 | -32003 | Session not running | Session not in running state |
 | -32004 | Duplicate input | The request or input was already admitted; a deduplicated runtime input carries `data.existing_id` |
 | -32005 | Request cancelled | Cancelled before the response was published (see above) |
@@ -5950,8 +6012,8 @@ that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
 
-An account that needs a new sign-in is answered in one of two typed forms,
-and both tell the caller to sign in again. A turn at a level the live
+An account that needs a new sign-in is answered in one of three typed forms,
+and all three tell the caller to sign in again. A turn at a level the live
 session already holds is refused with this error and
 `cause: "new_sign_in_required"`: the session's client exists, and its
 account has no model list to read. A request that makes Meerkat build a
@@ -5976,6 +6038,20 @@ terminal receipt (after a restart, for example) shows the sentence and not
 the typed failure. Every
 other provider-auth kind (for example `interactive_login_required`) is
 answered in the same form.
+
+The third form is a failed turn. A turn of a live session that reaches its
+provider request on such an account (the session holds no level, or its
+level was not refused) fails with the provider failure code `-32010`, and
+`data.error` is the turn error: `kind` `llm_failure`, `retryable` `false`,
+and `reason` with `reason_type` `auth_reauth_required`, `binding_key` (the
+session's binding, as `<realm>/<binding>`) and `message`, the sentence the
+provider-auth failure has for that binding. Earlier releases answered
+`reason_type` `llm_auth_error` there; the code and the kind are unchanged.
+The reason is given when Meerkat's own record of the sign-in says that a new
+one is required, for every sign-in kept in the managed store. A credential
+the provider refuses while that record still holds it as usable (a rejected
+API key, for one) keeps `llm_auth_error`. The SDKs read the reason with
+`sign_in_required(error)` (Python) and `signInRequired(error)` (TypeScript).
 
 A `source_unavailable` failure can carry one more member, `detail`. The
 built-in Copilot backend sets `detail: "token_exchange_refused"` when the

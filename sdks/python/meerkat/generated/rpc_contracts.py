@@ -331,6 +331,7 @@ from .types import (
     WireProvisionApiKeyResult,
     WireRealmConnectionSet,
     WireRealmList,
+    WireRunAnswer,
     WireRunResult,
     WireSessionHistory,
     WireSessionInfo,
@@ -514,7 +515,7 @@ class RpcRequest(Protocol):
         method: Literal["session/create"],
         params: dict[str, Any],
         /,
-    ) -> Awaitable[WireRunResult | DeferredCreateResult]: ...
+    ) -> Awaitable[WireRunAnswer | DeferredCreateResult]: ...
 
     @overload
     def __call__(
@@ -658,7 +659,7 @@ class RpcRequest(Protocol):
         method: Literal["turn/start"],
         params: dict[str, Any],
         /,
-    ) -> Awaitable[WireRunResult]: ...
+    ) -> Awaitable[WireRunAnswer]: ...
 
     @overload
     def __call__(

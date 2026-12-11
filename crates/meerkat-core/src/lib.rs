@@ -360,7 +360,7 @@ pub use event::{
     BudgetType, CompactionFailureReason, CompactionFitByteEvidence, CompactionFitTokenEvidence,
     CompactionPreservedHistoryFit, EventEnvelope, EventSourceIdentity, ExternalToolDelta,
     ExternalToolDeltaPhase, InteractionFailureReason, LiveChannelCloseReason,
-    RequestedCompactionSkipReason, RunResumePointKind, ScopedAgentEvent,
+    RequestedCompactionSkipReason, RunResumePointKind, ScopedAgentEvent, SkillResolutionFailure,
     SkillResolutionFailureReason, StreamScopeFrame, StreamTruncationReason, StructuredOutputOrigin,
     ToolCallArguments, ToolCallArgumentsError, ToolConfigChangeOperation, ToolConfigChangeStatus,
     ToolConfigChangedPayload, ToolConfigLifecycleBit, ToolResultBoundAxis, TurnErrorMetadata,
@@ -745,8 +745,9 @@ pub use streaming_tool::{
 };
 pub use surface_metadata::{
     MEERKAT_METADATA_PREFIX, RESERVED_MOB_LABEL_KEYS, ReservedMetadataKey, RuntimeMetadata,
-    SurfaceMetadata, SurfaceMetadataError, is_reserved_meerkat_label_key,
-    is_reserved_meerkat_metadata_key, validate_public_app_context, validate_public_labels,
+    STAMPED_MOB_MEMBER_LABEL_KEYS, SurfaceMetadata, SurfaceMetadataError,
+    is_reserved_meerkat_label_key, is_reserved_meerkat_metadata_key,
+    is_stamped_mob_member_label_key, validate_public_app_context, validate_public_labels,
 };
 pub use tool_application::{
     ToolApplicationControlRequest, ToolApplicationExecutionOutcome, ToolApplicationExecutor,

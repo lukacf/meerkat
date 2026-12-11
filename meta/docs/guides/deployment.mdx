@@ -597,7 +597,9 @@ member's interrupted command is run again.
 - **Tools that start no process** (an MCP tool, a host callback tool) are
   called again under the same call id and dedupe key: see
   [Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
-  in Meerkat's durable runs guide.
+  in Meerkat's durable runs guide. A host callback tool reads the key on
+  its call: see
+  [A tool call that is sent again](/sdks/python#a-tool-call-that-is-sent-again).
 
 ### What else changes for a command
 

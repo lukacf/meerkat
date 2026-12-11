@@ -105,11 +105,12 @@ the release before the version in the tree fails the check. The inputs are
 therefore refreshed from each release once it is published
 (`meta/installer/RELEASING.md` describes the refresh for a Meta release).
 After a version bump that leaves them a second release behind, the check
-fails where it runs. Core's release hook runs it and stops at once, before a
-release commit is made. Meta's bump script (`meta/scripts/bump-sdk-versions.sh`)
-runs it too but goes on past a finding, so a Meta bump is made, fails the
-format and governance job of its pull request, and no tag follows until the
-refresh has landed. The
+fails where it runs. Core's release hook and Meta's
+(`meta/scripts/release-hook.sh`) run it and stop at once, before a release
+commit is made. Meta's bump script (`meta/scripts/bump-sdk-versions.sh`), run
+by itself, goes on past a finding; such a bump then fails the format and
+governance job of its pull request, and no tag follows until the refresh has
+landed. The
 release before a version is the newest release below it that the product's own
 `CHANGELOG.md` stamps (`## [X.Y.Z] - YYYY-MM-DD`); neither the network nor a
 tag is read, and where the changelog stamps none an older input fails the
@@ -117,6 +118,20 @@ check. Forge has no changelog of its own, so its older inputs stay a warning.
 A release that is cut without the refresh says so in an allow entry held `at`
 its version, with its reason. A pin in a
 file beside them that the list does not name follows the ordinary rule.
+
+A run of Meta's release hook that stops on the check stages nothing and leaves
+the files its bump wrote modified. The bump has by then moved the pins that
+other products' manifests hold on Meta's packages, and the bump of a second
+run finds them moved and names none. The stopped run therefore keeps the
+names of those manifests, each with the version, in
+`meta/.release-hook-moved-pins`, a file Git ignores, beside the hook's
+sentinel. Put right what the check lists and run the hook again for the same
+version: that run stages the kept manifests with its own files and removes the
+file. The same holds when the bump itself ends with an error after it has
+moved some of them: the check names each manifest as it writes it, and the
+hook keeps those names before it ends with the bump's status. A name kept for
+another version is passed over, so the file of a release that was given up
+changes nothing in a later one and can be deleted.
 
 ## Release Checks
 
@@ -345,7 +360,8 @@ an SDK of its version. Four things keep that from happening, in this order:
   in the step that packs it, before the archive is stamped with its source
   commit, attested or uploaded. The script reads the archive with the SDKs'
   own reader and fails the job on anything but the one binary the asset is
-  named for. The Windows archives are read back inside the action.
+  named for, and on an `rkat-rpc` archive larger than the 256 MiB the SDKs
+  download at most. The Windows archives are read back inside the action.
 - Each publisher runs the same script on every archive in the step right
   before the one that uploads them: `publish_critical_release_assets` on the
   twelve critical archives, `publish_github_release` on the complete set. A
@@ -371,6 +387,71 @@ read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
 that carries an extended attribute there and reads it back, and reports what
 the plain command packed.
+
+The check reads the workflow by lines, so it refuses a line it cannot read: a
+quoted key, a space before a key's colon, a flow mapping, an alias, a step
+whose dash is followed by more than one space, a job whose keys do not stand
+at column 4, a name under the workflow's or a job's `env` in another form or
+at another column, and an input under `with` that is named twice, in
+`release.yml` and in the Windows action's steps. The runner takes an input's
+name in any case, and the check reads it so: `Files` is the release action's
+`files`. YAML reads `"if": false` as `if: false`; a check that
+stepped over that line would pass a read the runner skips. It also holds what
+else could put an unread archive on a release or change what the read runs.
+Where a list of what to refuse kept growing, it holds a list of what is
+there, and a step, a key or a name added to the workflow is added to the
+check's list in the change that adds it:
+
+- an upload's condition and patterns are read as the runner and the release
+  action read them (a status function's name and an input's name in any
+  case, `files` split on commas as well as on line ends), and the condition
+  names none of the four status functions: `success()` too, negated or
+  compared, runs the upload after a failed read;
+- as far as a command's own words show it, a file reaches a release through
+  the release action, or through the semver baseline's `gh release upload`;
+  the workflow runs no other `gh release` subcommand but `download`, `view`
+  and `list`, a publisher uses no action but its checkout, the artifact
+  download and the release action, and a job calls no reusable workflow of
+  another repository;
+- every checkout before a publisher's read counts, and the one there is
+  takes only the options that leave it this repository's tree at the
+  workflow's own commit;
+- a publisher's job keys are the ones the check names (no container, service,
+  matrix or job-level `env`), its `runs-on` is the one label that is there
+  (`ubuntu-24.04`, an Ubuntu image GitHub hosts; `ubuntu-latest` is another
+  image after each move), and the names under the workflow's own `env`,
+  which every job's environment holds, are the ones the check names;
+- a publisher's step that uses an action (its checkout, a download, an
+  upload) has the keys the check names and no `env`, which would be in the
+  action's own process;
+- a publisher's steps before its read and after its upload are the ones the
+  check holds by name: a step before the read runs in the tree and the
+  environment the read runs in, and a step after the upload runs with a
+  token that writes to the release;
+- neither a job that packs or publishes, nor the workflow above its jobs, nor
+  the action names a variable that changes what the shell, the interpreter
+  or the loader runs before the read (`BASH_ENV`, a `BASH_FUNC_` function,
+  `SHELLOPTS`, `BASHOPTS`, the `PYTHON*`, `LD_*` and `DYLD_*` variables), and
+  no step of a publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`;
+- no archive is written again after its read, in any of tar's spellings or
+  by `zip`.
+
+A pass says no more than that. A packing step that is skipped packs nothing,
+so no unread archive leaves it. Inside a packing step the check holds the
+read's line and the step's strict mode, not the shell around the read (a
+`set +e`, a condition or a subshell around it, a file copied over the
+archive after it). The lists of a publisher's step names see a step that is
+added, renamed or removed, not an edit inside one of them: a line that
+rewrites the check before the read, or one that uploads with a quoted or a
+computed `gh`, is shell, which no rule reads. The publisher's
+read is the one held whole: its step is
+the strict mode line and the read, and nothing else. What a reusable
+workflow of this repository does is not read by this check, and of where a
+publisher runs it reads the `runs-on` label, not the runners the repository
+has registered. The release action's
+patterns also match dot-named files, which the shell's do not; the step
+before each publisher's read fills its directory with exactly the expected
+names.
 
 A tag without a [prebuild](#pre-tag-prebuild) builds its binaries while its
 crates publish, and crate publication does not wait for them: when a build
@@ -758,12 +839,13 @@ head, which never reaches `main` before the tag.
   release before the tag's: they move only after a publication (see
   [In-repo products](#in-repo-products)). A version bump of that product on
   the branch therefore leaves them a second release behind, and the pin check
-  fails where it runs: at once in Core's release hook, and for a Meta bump in
-  CI's format and governance job, so that no tag follows. Merge the refresh
-  of the inputs from the tag's release into the branch first, as `main` takes
-  it, or hold them for the maintenance version with an allow entry `at` it.
-  A branch cut from a tag that is older than this rule carries that tag's
-  copy of the check, which warns and passes.
+  fails where it runs: at once in the product's release hook, Core's or
+  Meta's, and in CI's format and governance job, so that no tag follows. Merge
+  the refresh of the inputs from the tag's release into the branch first, as
+  `main` takes it, or hold them for the maintenance version with an allow
+  entry `at` it. A branch cut from a tag that is older than this rule carries
+  that tag's copy of the check, which warns and passes, and of Meta's release
+  hook, which does not run it.
 - Recovery dispatches run as for any release: the default `main` ref
   carries these rules and accepts such a tag
   (`VERSION=vX.Y.Z make release-assets`, and likewise `release-packages`

@@ -1612,6 +1612,8 @@ async def test_steps_after_a_pending_admission_report_renew_nothing(fixture, mon
 # under and the sentence that must end it. The body of the last one needs the
 # definition's port and is made in the row.
 LINES_WITHOUT_A_PAUSE = {
+    "lines-that-are-no-step-from-the-first-line": (
+        "while True:\n step('agent_restored')\n", {"START_TIMEOUT": 2}, NOTHING_REPORTED),
     "steps-up-to-the-limit-of-the-whole-start": (
         "while True:\n step('agent',identity='lead:main')\n", {"STARTUP_STEPS_TIMEOUT": 2},
         "The application did not finish starting within 2 seconds. "
@@ -1629,6 +1631,12 @@ LINES_WITHOUT_A_PAUSE = {
         "Its last startup phase: restore."),
     "lines-that-are-no-step-while-the-agent-runtime-starts": (
         "step('runtime_starting')\nwhile True:\n step('agent_restored')\n", {"STARTUP_STEPS_TIMEOUT": 2},
+        "The agent runtime did not finish starting within 2 seconds, the limit of a whole start."),
+    # A phase the gateway reported before the agent runtime's start began is
+    # a step like any other and is not that start's last phase.
+    "a-phase-reported-before-the-agent-runtime-starts": (
+        "step('gateway_phase',phase='restore')\nstep('runtime_starting')\nwhile True:\n step('agent_restored')\n",
+        {"STARTUP_STEPS_TIMEOUT": 2},
         "The agent runtime did not finish starting within 2 seconds, the limit of a whole start."),
     "steps-after-a-pending-admission-report": (None, {"PENDING_HEALTH_WINDOW": .5}, NOTHING_REPORTED),
 }
@@ -1770,3 +1778,134 @@ def test_the_gateways_own_deadline_is_the_whole_start_limit_under_a_launcher_tha
     assert selected_startup_timeout({worker.STARTUP_STEPS_VARIABLE: "1"}) == worker.STARTUP_STEPS_TIMEOUT == 1200
     assert worker.STARTUP_STEPS_VARIABLE == "MOBKIT_LAUNCH_READY_STEPS"
     assert worker.STARTUP_STEP_SILENCE == worker.START_TIMEOUT == 240
+
+
+def remaining_wait(record):
+    from datetime import datetime, timezone
+    return (datetime.fromisoformat(record["waits_until"]) - datetime.now(timezone.utc)).total_seconds()
+
+
+async def test_each_followed_step_records_how_long_the_workers_own_wait_still_runs(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    from launchkit.deployment_deadlines import followed_startup_steps
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})])
+    first, second = (supervisor.destination / name for name in ("release-first", "release-second"))
+    step_child(supervisor, definition,
+        "step('application_loaded')\n"
+        f"while not os.path.exists({str(first)!r}):\n time.sleep(.05)\n"
+        "step('runtime_starting')\n"
+        f"while not os.path.exists({str(second)!r}):\n time.sleep(.05)\n"
+        "step('runtime_ready')\nline(ready)\nos.close(fd)\n")
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", 60)
+    monkeypatch.setattr(worker, "STARTUP_STEPS_TIMEOUT", 600)
+    published = []
+    def on_ready():
+        published.append(True)
+        supervisor.stop.set()
+    task = asyncio.create_task(supervisor.start(definition, on_ready=on_ready))
+    try:
+        await reported_step(supervisor, task, "Your application definition is loaded.")
+        receipt = read_receipt(supervisor.directory)
+        record = receipt["startup_steps"]
+        assert set(record) == {"attempt_id", "count", "waits_until"}
+        assert record["attempt_id"] == receipt["startup_attempt_id"] and record["count"] == 1
+        # One silence after the step.
+        assert 30 < remaining_wait(record) <= 60
+        assert followed_startup_steps(receipt) == record
+        first.touch()
+        await reported_step(supervisor, task, "Starting the agent runtime.")
+        receipt = read_receipt(supervisor.directory)
+        record = receipt["startup_steps"]
+        assert record["attempt_id"] == receipt["startup_attempt_id"] and record["count"] == 2
+        # No silence limit while the agent runtime starts: what is left of the whole start.
+        assert 540 < remaining_wait(record) <= 600
+        assert followed_startup_steps(receipt) == record
+        second.touch()
+        await asyncio.wait_for(task, 30)
+        assert published == [True]
+        # Readiness ends what the record described.
+        final = read_receipt(supervisor.directory)
+        assert final["health"] == "ready" and final["startup_steps"] is None
+        assert followed_startup_steps(final) is None
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_pending_admission_report_ends_the_record_of_the_steps_before_it(fixture):
+    from test_admission_health import pending_payload
+    from launchkit.deployment_deadlines import followed_startup_steps
+    supervisor, definition, console = await fixture([])
+    pending = pending_payload()
+    pending["console_url"] = f"http://127.0.0.1:{definition['port']}/console"
+    release = supervisor.destination / "release-pending"
+    step_child(supervisor, definition,
+        "step('application_loaded')\n"
+        f"while not os.path.exists({str(release)!r}):\n time.sleep(.05)\n"
+        f"pending={pending!r}\npending['pid']=os.getpid()\nline(pending)\n")
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        await reported_step(supervisor, task, "Your application definition is loaded.")
+        receipt = read_receipt(supervisor.directory)
+        assert receipt["startup_steps"] is not None and followed_startup_steps(receipt) == receipt["startup_steps"]
+        release.touch()
+        await reported_step(supervisor, task, "Waiting for agent admission to finish. Your application is not ready yet.")
+        # From the pending report on, the worker's wait is the pending window.
+        # The record of the steps before it would still name the rest of a
+        # silence limit, so it ends with the report.
+        receipt = read_receipt(supervisor.directory)
+        assert receipt["health"] == "pending" and receipt["startup_steps"] is None
+        assert followed_startup_steps(receipt) is None
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_new_attempt_begins_without_the_record_of_an_earlier_one(fixture):
+    from launchkit.deployment_deadlines import followed_startup_steps, startup_steps_record
+    supervisor, definition, console = await fixture([])
+    # What an earlier attempt left: the record of its last step, with a wait that has not run out.
+    update_receipt(supervisor.directory, startup_attempt_id="an-earlier-attempt",
+                   startup_steps=startup_steps_record("an-earlier-attempt", 3, 240))
+    assert followed_startup_steps(read_receipt(supervisor.directory)) is not None
+    # An application that reports nothing.
+    step_child(supervisor, definition, "")
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        deadline = time.monotonic() + 30
+        while read_receipt(supervisor.directory)["startup_attempt_id"] == "an-earlier-attempt":
+            assert not task.done() and time.monotonic() < deadline, "The worker never recorded its new attempt"
+            await asyncio.sleep(.01)
+        # The record is gone with the attempt it belonged to, not only out of date by its attempt's name.
+        receipt = read_receipt(supervisor.directory)
+        assert receipt["startup_steps"] is None and followed_startup_steps(receipt) is None
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_a_step_record_counts_only_for_its_own_attempt_and_while_its_wait_runs():
+    from datetime import datetime, timedelta, timezone
+    from launchkit.deployment_deadlines import followed_startup_steps, startup_steps_record
+    record = startup_steps_record("attempt-one", 4, 240)
+    receipt = {"startup_attempt_id": "attempt-one", "startup_steps": record}
+    at = datetime.now(timezone.utc)
+    assert followed_startup_steps(receipt) == record
+    assert followed_startup_steps(receipt, at + timedelta(seconds=230)) == record
+    # The wait the worker described ran out: a worker that hangs or ended renews nothing.
+    assert followed_startup_steps(receipt, at + timedelta(seconds=250)) is None
+    # A wait is never longer than a whole start, whatever a record says.
+    assert followed_startup_steps({**receipt, "startup_steps": startup_steps_record("attempt-one", 4, 1260)}) is None
+    # A wait that is over already is recorded as ending at once, and counts for nothing.
+    over = startup_steps_record("attempt-one", 4, -5)
+    assert datetime.fromisoformat(over["waits_until"]) <= datetime.now(timezone.utc)
+    assert followed_startup_steps({**receipt, "startup_steps": over}) is None
+    for changed in [{"startup_attempt_id": "attempt-two"}, {"startup_attempt_id": None}, {"startup_steps": None},
+                    {"startup_steps": "attempt-one"}, {"startup_steps": {**record, "count": 0}},
+                    {"startup_steps": {**record, "count": True}}, {"startup_steps": {**record, "count": "4"}},
+                    {"startup_steps": {**record, "waits_until": None}},
+                    {"startup_steps": {**record, "waits_until": "soon"}},
+                    {"startup_steps": {**record, "waits_until": record["waits_until"][:-6]}},
+                    {"startup_steps": {**record, "note": "text"}},
+                    {"startup_steps": {key: record[key] for key in ("attempt_id", "count")}}]:
+        assert followed_startup_steps({**receipt, **changed}) is None, changed

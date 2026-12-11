@@ -21696,6 +21696,19 @@ function memberKickoffNotice(block) {
     ...peerIdentity ? { peerIdentity } : {}
   };
 }
+var MEMBER_KICKOFF_FRAME_KIND = "member_kickoff_updated";
+function memberKickoffRecord(data) {
+  const payload = record3(data);
+  const phase2 = text(payload.phase);
+  if (!MEMBER_KICKOFF_PHASES.includes(phase2)) return null;
+  const error48 = text(payload.error);
+  const role = text(payload.role);
+  return {
+    phase: phase2,
+    ...error48 ? { error: error48 } : {},
+    ...role ? { role } : {}
+  };
+}
 
 // ../packages/console-core/src/control-plane.ts
 function normalizeMemberProgress(value) {
@@ -24779,48 +24792,74 @@ var strings = (value) => Array.isArray(value) && value.every(string4);
 var oneOf = (value, values) => string4(value) && values.includes(value);
 var uuid3 = (value) => string4(value) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 var optionalStrings = (value, keys2) => keys2.every((key) => optional2(value[key], string4));
-var operation = (value) => oneOf(value, ["add", "remove", "reload"]);
-var phase = (value) => oneOf(value, ["pending", "applied", "draining", "forced", "failed"]);
+var SYSTEM_NOTICE_KINDS = [
+  "generic",
+  "comms",
+  "external_event",
+  "mcp_pending",
+  "mcp",
+  "background_job",
+  "tool_scope",
+  "tool_scope_warning",
+  "auth_reauth_required",
+  "tool_process_recovery"
+];
+var SYSTEM_NOTICE_DIRECTIONS = ["incoming", "outgoing", "internal"];
+var SENDER_CONTENT_TAINTS = ["clean", "tainted"];
+var BACKGROUND_JOB_TERMINAL_STATUSES = [
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "retired",
+  "terminated"
+];
+var TOOL_CONFIG_CHANGE_OPERATIONS = ["add", "remove", "reload"];
+var EXTERNAL_TOOL_DELTA_PHASES = ["pending", "applied", "draining", "forced", "failed"];
+var TOOL_CONFIG_CHANGE_DOMAINS = ["tool_scope", "deferred_catalog"];
+var operation = (value) => oneOf(value, TOOL_CONFIG_CHANGE_OPERATIONS);
+var phase = (value) => oneOf(value, EXTERNAL_TOOL_DELTA_PHASES);
+var IMAGE_SOURCE_VALIDATORS = {
+  inline: (block) => string4(block.data),
+  blob: (block) => string4(block.blob_id)
+};
+var VIDEO_SOURCE_VALIDATORS = {
+  inline: (block) => string4(block.data),
+  uri: (block) => string4(block.uri)
+};
+var IMAGE_SOURCES = Object.keys(IMAGE_SOURCE_VALIDATORS);
+var VIDEO_SOURCES = Object.keys(VIDEO_SOURCE_VALIDATORS);
+var tagged = (table4, tag, block) => string4(tag) && Object.hasOwn(table4, tag) && table4[tag](block);
+var CONTENT_BLOCK_VALIDATORS = {
+  text: (block) => string4(block.text),
+  image: (block) => string4(block.media_type) && tagged(IMAGE_SOURCE_VALIDATORS, block.source, block),
+  video: (block) => string4(block.media_type) && ordinal(block.duration_ms) && tagged(VIDEO_SOURCE_VALIDATORS, block.source, block),
+  structured: (block) => Object.hasOwn(block, "data"),
+  skill_context: (block) => {
+    const key = record5(block.skill_key);
+    return string4(block.text) && !!key && uuid3(key.source_uuid) && string4(key.skill_name) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
+  }
+};
+var CONTENT_BLOCK_TYPES = Object.keys(CONTENT_BLOCK_VALIDATORS);
 function contentBlock(value) {
   const block = record5(value);
-  if (!block) return false;
-  switch (block.type) {
-    case "text":
-      return string4(block.text);
-    case "image":
-      return string4(block.media_type) && (block.source === "inline" ? string4(block.data) : block.source === "blob" && string4(block.blob_id));
-    case "video":
-      return string4(block.media_type) && ordinal(block.duration_ms) && (block.source === "inline" ? string4(block.data) : block.source === "uri" && string4(block.uri));
-    case "structured":
-      return Object.hasOwn(block, "data");
-    case "skill_context": {
-      const key = record5(block.skill_key);
-      return string4(block.text) && !!key && uuid3(key.source_uuid) && string4(key.skill_name) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
-    }
-    default:
-      return false;
-  }
+  return !!block && tagged(CONTENT_BLOCK_VALIDATORS, block.type, block);
 }
+var TOOL_CONFIG_STATUS_VALIDATORS = {
+  boundary_applied: (status) => boolean4(status.base_changed) && boolean4(status.visible_changed) && ordinal(status.revision),
+  deferred_catalog_delta: (status) => ordinal(status.added_hidden_count) && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count),
+  warning_failed_closed: (status) => string4(status.error),
+  external_tool_delta: (status) => phase(status.phase) && optional2(status.detail, string4)
+};
+var TOOL_CONFIG_STATUS_KINDS = Object.keys(TOOL_CONFIG_STATUS_VALIDATORS);
 function toolConfigStatus(value) {
   const status = record5(value);
-  if (!status) return false;
-  switch (status.kind) {
-    case "boundary_applied":
-      return boolean4(status.base_changed) && boolean4(status.visible_changed) && ordinal(status.revision);
-    case "deferred_catalog_delta":
-      return ordinal(status.added_hidden_count) && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count);
-    case "warning_failed_closed":
-      return string4(status.error);
-    case "external_tool_delta":
-      return phase(status.phase) && optional2(status.detail, string4);
-    default:
-      return false;
-  }
+  return !!status && tagged(TOOL_CONFIG_STATUS_VALIDATORS, status.kind, status);
 }
 var lifecycleBit = (value) => Object.hasOwn(value, "settled") ? value.settled : value.persisted;
 function toolConfig(value) {
   const payload = record5(value);
-  return !!payload && operation(payload.operation) && string4(payload.target) && boolean4(lifecycleBit(payload)) && toolConfigStatus(payload.status_info) && optional2(payload.applied_at_turn, (value2) => ordinal(value2) && value2 <= 4294967295) && optional2(payload.domain, (value2) => oneOf(value2, ["tool_scope", "deferred_catalog"])) && optional2(payload.deferred_catalog_delta, (value2) => {
+  return !!payload && operation(payload.operation) && string4(payload.target) && boolean4(lifecycleBit(payload)) && toolConfigStatus(payload.status_info) && optional2(payload.applied_at_turn, (value2) => ordinal(value2) && value2 <= 4294967295) && optional2(payload.domain, (value2) => oneOf(value2, TOOL_CONFIG_CHANGE_DOMAINS)) && optional2(payload.deferred_catalog_delta, (value2) => {
     const delta = record5(value2);
     return !!delta && ["added_hidden_names", "removed_hidden_names", "pending_sources"].every((key) => defaulted(delta[key], strings));
   });
@@ -24831,10 +24870,10 @@ function noticeBlock(value) {
   const content3 = (value2) => Array.isArray(value2) && value2.every(contentBlock);
   switch (block.type) {
     case "comms":
-      return string4(block.kind) && oneOf(block.direction, ["incoming", "outgoing", "internal"]) && optional2(block.peer, (value2) => {
+      return string4(block.kind) && oneOf(block.direction, SYSTEM_NOTICE_DIRECTIONS) && optional2(block.peer, (value2) => {
         const peer = record5(value2);
         return !!peer && uuid3(peer.id) && optional2(peer.display_name, string4);
-      }) && optional2(block.sender_taint, (value2) => oneOf(value2, ["clean", "tainted"])) && optionalStrings(block, ["request_id", "intent", "status", "summary"]) && defaulted(block.content, content3);
+      }) && optional2(block.sender_taint, (value2) => oneOf(value2, SENDER_CONTENT_TAINTS)) && optionalStrings(block, ["request_id", "intent", "status", "summary"]) && defaulted(block.content, content3);
     case "external_event":
       return string4(block.source) && string4(block.event_type) && optionalStrings(block, ["summary", "body"]) && defaulted(block.content, content3);
     case "tool_config":
@@ -24842,7 +24881,7 @@ function noticeBlock(value) {
     case "mcp":
       return optionalStrings(block, ["server_id", "detail"]) && optional2(block.operation, operation) && optional2(block.phase, phase) && defaulted(block.settled, boolean4) && defaulted(block.persisted, boolean4) && defaulted(block.pending_sources, strings);
     case "background_job":
-      return string4(block.job_id) && oneOf(block.status, ["completed", "failed", "aborted", "cancelled", "retired", "terminated"]) && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean4);
+      return string4(block.job_id) && oneOf(block.status, BACKGROUND_JOB_TERMINAL_STATUSES) && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean4);
     case "auth":
       return string4(block.state) && optionalStrings(block, ["binding", "detail"]);
     case "runtime_notice":
@@ -24854,17 +24893,7 @@ function noticeBlock(value) {
   }
 }
 function canonicalNotice(message) {
-  return message.role === "system_notice" && oneOf(message.kind, [
-    "generic",
-    "comms",
-    "external_event",
-    "mcp_pending",
-    "mcp",
-    "background_job",
-    "tool_scope",
-    "tool_scope_warning",
-    "auth_reauth_required"
-  ]) && optional2(message.body, string4) && defaulted(message.blocks, (value) => Array.isArray(value) && value.every(noticeBlock)) && string4(message.created_at) && Number.isFinite(Date.parse(message.created_at));
+  return message.role === "system_notice" && oneOf(message.kind, SYSTEM_NOTICE_KINDS) && optional2(message.body, string4) && defaulted(message.blocks, (value) => Array.isArray(value) && value.every(noticeBlock)) && string4(message.created_at) && Number.isFinite(Date.parse(message.created_at));
 }
 function consoleCursor(value) {
   if (typeof value !== "string" || !/^console:\d+$/.test(value)) return null;
@@ -64036,6 +64065,25 @@ function createTimelineFold(agent, frames, options) {
       });
       return;
     }
+    const kickoffRecord = frame2.event === MEMBER_KICKOFF_FRAME_KIND ? memberKickoffRecord(frame2.data) : null;
+    if (kickoffRecord) {
+      const member = decodeMemberAlias(peerLastSegment(frame2.identity?.trim() || agent?.agent_id || "member"));
+      entries.push({
+        kind: "message",
+        id: entryId,
+        identity: COMMS_IDENTITY,
+        variant: "rich",
+        createdAt: isoFromTimestampMs(frame2.timestampMs),
+        blocks: [{
+          type: "member-kickoff",
+          phase: kickoffRecord.phase,
+          member,
+          ...kickoffRecord.role ? { role: kickoffRecord.role } : {},
+          copyText: "Kickoff ".concat(memberKickoffPhaseLabel(kickoffRecord.phase).toLowerCase(), ": ").concat(member)
+        }]
+      });
+      return;
+    }
     const runtimeEvent = runtimeEventFromFrame(frame2.event, frame2.data);
     entries.push({
       kind: "message",
@@ -67417,17 +67465,114 @@ async function resolveAmbiguousConsoleTopologyMutation(ambiguous, execute) {
 
 // src/lib/agent-buckets.ts
 var AGENT_BUCKET_ORDER = ["Personal", "Coordinators", "Domains", "Internal", "Other"];
-function bucketOf(a2) {
-  const g2 = (a2.group || "").toLowerCase();
-  const p2 = (a2.role || a2.kind || "").toLowerCase();
+function bucketNamedByGroup(group) {
+  const g2 = group.toLowerCase();
   if (g2.includes("coordinator")) return "Coordinators";
   if (g2.includes("personal")) return "Personal";
   if (g2.includes("internal")) return "Internal";
   if (g2.includes("domain") || g2.includes("responder") || g2.includes("communication") || g2.includes("specialist")) return "Domains";
+  return null;
+}
+function bucketOf(a2) {
+  const named = bucketNamedByGroup(a2.group || "");
+  if (named) return named;
+  const p2 = (a2.role || a2.kind || "").toLowerCase();
   if (p2.includes("coord") || p2.includes("triage") || p2.includes("router") || p2.includes("commander")) return "Coordinators";
   if (p2.includes("personal") || p2.includes("identity") || p2.includes("lead")) return "Personal";
   if (p2.includes("gate") || p2.includes("monitor") || p2.includes("scribe")) return "Internal";
   return "Domains";
+}
+function explicitAgentGroup(agent) {
+  return agent.labels?.console_group?.trim() || agent.labels?.group?.trim() || null;
+}
+function sectionOfExplicitGroup(group) {
+  const named = bucketNamedByGroup(group);
+  if (named) return named;
+  const lower = group.toLowerCase();
+  return lower === "other" || lower === "others" ? "Other" : group;
+}
+function agentSelectorValue(agent, selector2) {
+  const normalized = selector2.trim();
+  if (!normalized) return null;
+  if (normalized.startsWith("labels.")) return agent.labels?.[normalized.slice("labels.".length)]?.trim() || null;
+  if (normalized.startsWith("label:")) return agent.labels?.[normalized.slice("label:".length)]?.trim() || null;
+  switch (normalized) {
+    case "group":
+      return agent.group?.trim() || null;
+    case "subgroup":
+      return agent.subgroup?.trim() || null;
+    case "role":
+      return agent.role?.trim() || null;
+    case "kind":
+      return agent.kind?.trim() || null;
+    case "identity":
+      return agent.identity?.trim() || null;
+    case "member_id":
+      return agent.member_id?.trim() || null;
+    case "agent_id":
+      return agent.agent_id?.trim() || null;
+    default:
+      return agent.labels?.[normalized]?.trim() || null;
+  }
+}
+function configuredList(values) {
+  return (values || []).map((value) => value.trim()).filter(Boolean);
+}
+function withoutBlankGroupLabel(agent) {
+  const label2 = agent.labels?.group;
+  if (label2 === void 0 || label2 === null || label2.trim()) return agent;
+  return { ...agent, group: agent.role };
+}
+function agentSectionRule(config2) {
+  const selectors = configuredList(config2?.group_by);
+  const configuredOrder = configuredList(config2?.section_order);
+  const fallback = config2?.fallback_group?.trim() || "Agents";
+  return {
+    sectionOf(spawnChainFromRoot) {
+      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
+      const root4 = chain[0];
+      if (!root4) return selectors.length > 0 ? fallback : "Domains";
+      for (const candidate of chain) {
+        for (const selector2 of selectors) {
+          const value = agentSelectorValue(candidate, selector2);
+          if (value) return value;
+        }
+      }
+      const explicit = explicitAgentGroup(root4);
+      if (explicit) return sectionOfExplicitGroup(explicit);
+      return selectors.length > 0 ? fallback : bucketOf(root4);
+    },
+    order: selectors.length > 0 ? configuredOrder : configuredOrder.length > 0 ? [...configuredOrder, ...AGENT_BUCKET_ORDER] : AGENT_BUCKET_ORDER
+  };
+}
+var ruleByConfig = /* @__PURE__ */ new WeakMap();
+var DEFAULT_RULE = agentSectionRule(null);
+function agentSectionRuleFor(config2) {
+  if (!config2) return DEFAULT_RULE;
+  const cached2 = ruleByConfig.get(config2);
+  if (cached2) return cached2;
+  const rule = agentSectionRule(config2);
+  ruleByConfig.set(config2, rule);
+  return rule;
+}
+function orderSections(names, order2) {
+  const rank2 = new Map(order2.map((name2, index3) => [name2.toLowerCase(), index3]));
+  return Array.from(new Set(names)).sort((a2, b2) => {
+    const ar = rank2.get(a2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+    const br = rank2.get(b2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+    return ar !== br ? ar - br : a2.localeCompare(b2);
+  });
+}
+function spawnChain(agent, parentOf) {
+  const chain = [];
+  const seen = /* @__PURE__ */ new Set();
+  let current = agent;
+  while (current && !seen.has(current.member_id)) {
+    seen.add(current.member_id);
+    chain.push(current);
+    current = parentOf(current.member_id);
+  }
+  return chain.reverse();
 }
 
 // src/lib/agent-status.ts
@@ -67602,30 +67747,6 @@ function normalizeTopologyMemoryStore(overview) {
   }
   return { id: "team", label: "Team memory", records };
 }
-function configuredValue(agent, selector2) {
-  const name2 = selector2.trim();
-  if (!name2) return null;
-  if (name2.startsWith("labels.")) return text14(agent.labels?.[name2.slice("labels.".length)]) || null;
-  if (name2.startsWith("label:")) return text14(agent.labels?.[name2.slice("label:".length)]) || null;
-  switch (name2) {
-    case "group":
-      return text14(agent.group) || null;
-    case "subgroup":
-      return text14(agent.subgroup) || null;
-    case "role":
-      return text14(agent.role) || null;
-    case "kind":
-      return text14(agent.kind) || null;
-    case "identity":
-      return text14(agent.identity) || null;
-    case "member_id":
-      return text14(agent.member_id) || null;
-    case "agent_id":
-      return text14(agent.agent_id) || null;
-    default:
-      return text14(agent.labels?.[name2]) || null;
-  }
-}
 function topologyGrouping(config2) {
   if (!config2) return BUCKET_GROUPING;
   const cached2 = groupingByConfig.get(config2);
@@ -67636,25 +67757,8 @@ function topologyGrouping(config2) {
 }
 var groupingByConfig = /* @__PURE__ */ new WeakMap();
 function buildTopologyGrouping(config2) {
-  const selectors = (config2?.group_by || []).map((value) => value.trim()).filter(Boolean);
-  const configuredOrder = (config2?.section_order || []).map((value) => value.trim()).filter(Boolean);
-  if (selectors.length > 0) {
-    const fallback = text14(config2?.fallback_group) || "Agents";
-    return {
-      sectionOf: (agent) => {
-        for (const selector2 of selectors) {
-          const value = configuredValue(agent, selector2);
-          if (value) return value;
-        }
-        return fallback;
-      },
-      order: configuredOrder
-    };
-  }
-  return {
-    sectionOf: (agent) => bucketOf(agent),
-    order: configuredOrder.length > 0 ? [...configuredOrder, ...AGENT_BUCKET_ORDER] : AGENT_BUCKET_ORDER
-  };
+  const rule = agentSectionRuleFor(config2);
+  return { sectionOf: (agent) => rule.sectionOf([agent]), order: rule.order };
 }
 function topologyAgentStatus(agent, openRun = false) {
   const working = isAgentWorking(agent, { openRun });
@@ -69622,6 +69726,27 @@ function commsBlocks2(data) {
   }
   return blocks;
 }
+function kickoffEventKey(member, phase2, frame2) {
+  return "kickoff:".concat(member, ":").concat(phase2, ":").concat(frame2.timestampMs ? Math.floor(frame2.timestampMs / 6e4) : frame2.id);
+}
+function classifyMemberKickoff(frame2, data, who, directory) {
+  const kickoff = memberKickoffRecord(data);
+  if (!kickoff) return null;
+  const agent = frameAgent(frame2) ?? "";
+  const failed = kickoff.phase === "failed";
+  const phase2 = memberKickoffPhaseLabel(kickoff.phase).toLowerCase();
+  return {
+    family: "lifecycle",
+    tone: failed ? "warn" : "neutral",
+    title: "Kickoff ".concat(phase2),
+    verb: "kickoff ".concat(phase2),
+    segments: [who, "'s kickoff ".concat(phase2)],
+    // Why it failed, where the record says; else the member's role.
+    snippet: (failed && kickoff.error ? snippetOf(kickoff.error) : void 0) ?? (kickoff.role ? humanizeEnum(kickoff.role) : void 0),
+    // The member as its peers' notices name it, so the copies are one event.
+    eventKey: kickoffEventKey(peerKey(agent, directory) || agent, kickoff.phase, frame2)
+  };
+}
 function classifySystemNotice(frame2, data, who, directory) {
   const blocks = commsBlocks2(data);
   if (blocks.length === 0) {
@@ -69649,9 +69774,10 @@ function classifySystemNotice(frame2, data, who, directory) {
       actor: member,
       snippet: kickoff.role ? humanizeEnum(kickoff.role) : void 0,
       // Every peer of the member gets its own copy of one kickoff notice, and
-      // the copies share no id: the member, the phase, the member's comms
-      // peer id and the minute name the kickoff, so it lists once.
-      eventKey: "kickoff:".concat(member, ":").concat(kickoff.phase, ":").concat(kickoff.peerIdentity ?? "", ":").concat(frame2.timestampMs ? Math.floor(frame2.timestampMs / 6e4) : frame2.id)
+      // the member's own record is a frame beside them: all of them are the
+      // one event the key names.
+      eventKey: kickoffEventKey(member, kickoff.phase, frame2),
+      secondHand: true
     };
   }
   const block = blocks.find((candidate) => textValue(candidate.kind) !== "lifecycle" && textValue(candidate.kind) !== "response_progress");
@@ -69959,6 +70085,7 @@ function classifyUncached(frame2, directory) {
   const event = frame2.event;
   let parts = null;
   if (event === "system_notice") parts = classifySystemNotice(frame2, data, who, directory);
+  else if (event === MEMBER_KICKOFF_FRAME_KIND) parts = classifyMemberKickoff(frame2, data, who, directory);
   else if (event === "gating_decision") parts = classifyApproval(data, who);
   else if (event.startsWith("memory.")) parts = classifyMemory(frame2, data, who);
   parts ?? (parts = classifyTurn(frame2, data, who) ?? classifyTool(frame2, data, who, directory) ?? classifyLifecycle(frame2, data, who) ?? classifyRouting(frame2, data));
@@ -69978,6 +70105,7 @@ function classifyUncached(frame2, directory) {
     ...parts.span ? { span: parts.span } : {},
     ...parts.durationMs !== void 0 ? { durationMs: parts.durationMs } : {},
     eventKey: parts.eventKey ?? "frame:".concat(frame2.id || "".concat(event, ":").concat(frame2.identity ?? "", ":").concat(frame2.timestampMs ?? "")),
+    ...parts.secondHand ? { secondHand: true } : {},
     internal
   };
 }
@@ -71309,8 +71437,9 @@ function withRecipient(segments, recipient) {
   next[index3] = { agent: recipient };
   return next;
 }
-function copyRank(frame2, end) {
+function copyRank(frame2, classified, end) {
   let rank2 = 0;
+  if (classified.secondHand) rank2 += 1;
   if (frame2.sourceKind === "session_history") rank2 += 2;
   if (end?.end === "receive") rank2 += 4;
   return rank2;
@@ -71340,7 +71469,7 @@ function entryOf(frame2, classified, atMs, message) {
     ...frameRunId2(frame2) ? { runId: frameRunId2(frame2) } : {},
     ...message?.refused ? { refused: true } : {},
     message,
-    rank: copyRank(frame2, message)
+    rank: copyRank(frame2, classified, message)
   };
 }
 function merge3(into, other) {
@@ -82121,6 +82250,7 @@ function answeredRefusalOf(error48) {
   }
   return null;
 }
+var DISPLAY_GROUP_LABEL = "group";
 var EMPTY_NEW_AGENT_DRAFT = {
   profile: "",
   name: "",
@@ -82129,16 +82259,19 @@ var EMPTY_NEW_AGENT_DRAFT = {
   firstMessage: "",
   peers: [],
   addressability: "addressable",
-  runtimeMode: ""
+  runtimeMode: "",
+  group: ""
 };
 function createAgentsRequest(draft, toolOverrides) {
   const displayName = draft.displayName.trim();
+  const group = (draft.group ?? "").trim();
   return {
     agents: [{
       name: draft.name.trim(),
       profile: draft.profile,
       ...displayName ? { display_name: displayName } : {},
       ...draft.instructions.trim() ? { instructions: [draft.instructions] } : {},
+      ...group ? { labels: { [DISPLAY_GROUP_LABEL]: group } } : {},
       ...draft.firstMessage.trim() ? { first_message: draft.firstMessage } : {},
       ...draft.peers.length ? { peers: [...draft.peers] } : {},
       ...draft.addressability && draft.addressability !== "addressable" ? { addressability: draft.addressability } : {},
@@ -82152,7 +82285,8 @@ function editDraftOf(record14) {
     displayName: record14.displayName ?? "",
     instructions: record14.instructions.length ? [...record14.instructions] : [""],
     context: record14.context === void 0 ? "" : JSON.stringify(record14.context, null, 2),
-    labels: Object.entries(record14.labels).map(([key, value]) => ({ key, value })),
+    labels: Object.entries(record14.labels).filter(([key]) => key !== DISPLAY_GROUP_LABEL).map(([key, value]) => ({ key, value })),
+    group: record14.labels[DISPLAY_GROUP_LABEL] ?? "",
     profile: record14.profile,
     peers: [...record14.peers],
     addressability: record14.addressability ?? "addressable",
@@ -82181,9 +82315,12 @@ function updateAgentRequest(record14, draft) {
     return { contextError: "A context can be replaced, not removed." };
   }
   const labels2 = {};
+  const ownsGroup = draft.group !== void 0;
   for (const { key, value } of draft.labels) {
-    if (key.trim()) labels2[key.trim()] = value;
+    if (key.trim() && !(ownsGroup && key.trim() === DISPLAY_GROUP_LABEL)) labels2[key.trim()] = value;
   }
+  const group = (draft.group ?? "").trim();
+  if (ownsGroup && group) labels2[DISPLAY_GROUP_LABEL] = group;
   const labelsSet = {};
   for (const [key, value] of Object.entries(labels2)) {
     if (record14.labels[key] !== value) labelsSet[key] = value;
@@ -82249,9 +82386,13 @@ function refusalFormField(change, path2) {
   const member = path2.replace(/\[\d+\]$/, "");
   if (change === "create") {
     const own8 = /^agents\[0\]\.(.+)$/.exec(member);
+    if (own8 && (own8[1] === "labels" || own8[1].startsWith("labels."))) return "group";
     return own8 ? CREATE_FIELDS[own8[1]] ?? null : null;
   }
-  if (change === "update") return UPDATE_FIELDS[member] ?? null;
+  if (change === "update") {
+    if (member === "set.labels.".concat(DISPLAY_GROUP_LABEL)) return "group";
+    return UPDATE_FIELDS[member] ?? null;
+  }
   return null;
 }
 var NEXT_SESSION_REASONS = {
@@ -83173,6 +83314,35 @@ function useChangeSender(api, change, name2) {
   }, [waiting, listed2, endedAs]);
   return { busy, result, setResult, send, withdraw };
 }
+function GroupField({ value, onChange, error: error48, hostGroup }) {
+  const listId = import_react82.default.useId();
+  return /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
+    Field,
+    {
+      field: "group",
+      label: "Group",
+      hint: hostGroup ? "The host has set this agent's group to \"".concat(hostGroup, "\" (its console_group label). The host's console_group label is read before this field's value. Display only.") : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, is read before this field's value. Display only.",
+      error: error48,
+      children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime110.jsxs)(import_jsx_runtime110.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
+          "input",
+          {
+            className: "cc-input",
+            value,
+            onChange: (event) => onChange(event.target.value),
+            list: listId,
+            "aria-label": "Group",
+            "aria-describedby": ids.describedBy,
+            "aria-invalid": ids.invalid || void 0,
+            autoComplete: "off",
+            "data-testid": "identity-field:group"
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime110.jsx)("datalist", { id: listId, children: AGENT_BUCKET_ORDER.map((section) => /* @__PURE__ */ (0, import_jsx_runtime110.jsx)("option", { value: section }, section)) })
+      ] })
+    }
+  );
+}
 function fieldErrorOf(change, refusal) {
   const field = refusalFormField(change, refusal.field);
   return field ? { [field]: saidOf(refusal) } : null;
@@ -83349,6 +83519,7 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:display_name"
             }
           ) }),
+          /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
           /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(Field, { field: "instructions", label: "Instructions", hint: "Optional. The agent's standing brief.", error: errors.instructions, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
             "textarea",
             {
@@ -83644,6 +83815,15 @@ function EditAgentForm({
               "data-testid": "identity-field:display_name"
             }
           ) }),
+          /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
+            GroupField,
+            {
+              value: draft.group ?? "",
+              onChange: (value) => set3("group", "group", value),
+              error: errors.group,
+              hostGroup: draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null
+            }
+          ),
           /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(
             Field,
             {
@@ -84243,7 +84423,7 @@ function spawnedByOf(agent, lineage) {
 function isHelper(agent, lineage) {
   return Boolean(agent.side_chat_of || agent.labels?.side_chat_of || spawnedByOf(agent, lineage));
 }
-function rosterEntry(agent, ledger, nowMs, lineage) {
+function rosterEntry(agent, section, ledger, nowMs, lineage) {
   const activity = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity);
   const working = agentWorking(agent, activity);
@@ -84251,7 +84431,7 @@ function rosterEntry(agent, ledger, nowMs, lineage) {
     agent,
     key: agentKey(agent),
     name: agentDisplayTitle(agent),
-    bucket: bucketOf(agent),
+    bucket: section,
     activity,
     health,
     working,
@@ -84288,6 +84468,7 @@ function RosterPanel({
   now: now3,
   defaultOpenMemberId,
   lineage,
+  agentListConfig,
   identityChanges
 }) {
   const [creating, setCreating] = import_react83.default.useState(false);
@@ -84309,16 +84490,27 @@ function RosterPanel({
   import_react83.default.useEffect(() => {
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
-  const entries = import_react83.default.useMemo(
-    () => agents.map((agent) => rosterEntry(agent, ledger, nowMs, lineage)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agents, ledger.version, nowMs, lineage]
-  );
+  const sectionRule = agentSectionRuleFor(agentListConfig);
+  const entries = import_react83.default.useMemo(() => {
+    const byReference = /* @__PURE__ */ new Map();
+    for (const agent of agents) {
+      for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
+        if (reference && !byReference.has(reference)) byReference.set(reference, agent);
+      }
+    }
+    const byMember = new Map(agents.map((agent) => [agent.member_id, agent]));
+    const parentOf = (memberId) => {
+      const agent = byMember.get(memberId);
+      const parent = agent ? byReference.get(spawnedByOf(agent, lineage)) : void 0;
+      return parent && parent.member_id !== memberId ? parent : void 0;
+    };
+    return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, lineage));
+  }, [agents, ledger.version, nowMs, lineage, sectionRule]);
   const buckets = import_react83.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
-    return AGENT_BUCKET_ORDER.filter((bucket) => counts.has(bucket)).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
-  }, [entries]);
+    return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
+  }, [entries, sectionRule]);
   const rows2 = import_react83.default.useMemo(() => {
     const needle = query.trim().toLowerCase();
     return entries.filter((entry) => {
@@ -94825,34 +95017,7 @@ function configuredSelectors(config2, key) {
   return (config2?.[key] || []).map((value) => value.trim()).filter(Boolean);
 }
 function configuredFieldValue(agent, selector2) {
-  const normalized = selector2.trim();
-  if (!normalized) return null;
-  if (normalized.startsWith("labels.")) {
-    const key = normalized.slice("labels.".length);
-    return agent.labels?.[key]?.trim() || null;
-  }
-  if (normalized.startsWith("label:")) {
-    const key = normalized.slice("label:".length);
-    return agent.labels?.[key]?.trim() || null;
-  }
-  switch (normalized) {
-    case "group":
-      return agent.group?.trim() || null;
-    case "subgroup":
-      return agent.subgroup?.trim() || null;
-    case "role":
-      return agent.role?.trim() || null;
-    case "kind":
-      return agent.kind?.trim() || null;
-    case "identity":
-      return agent.identity?.trim() || null;
-    case "member_id":
-      return agent.member_id?.trim() || null;
-    case "agent_id":
-      return agent.agent_id?.trim() || null;
-    default:
-      return agent.labels?.[normalized]?.trim() || null;
-  }
+  return agentSelectorValue(agent, selector2);
 }
 function firstConfiguredValue(agent, selectors) {
   for (const selector2 of selectors) {
@@ -94860,27 +95025,6 @@ function firstConfiguredValue(agent, selectors) {
     if (value) return value;
   }
   return null;
-}
-function configuredAgentGroup(agent, config2, parentById, byId) {
-  const selectors = configuredSelectors(config2, "group_by");
-  if (selectors.length === 0) return null;
-  const chain = [];
-  let current = agent;
-  const seen = /* @__PURE__ */ new Set();
-  while (current && !seen.has(current.member_id)) {
-    seen.add(current.member_id);
-    chain.push(current);
-    if (!parentById || !byId) break;
-    const parentId = parentById.get(current.member_id);
-    if (!parentId) break;
-    current = byId.get(parentId);
-  }
-  const searchOrder = chain.length > 1 ? [...chain].reverse() : chain;
-  for (const candidate of searchOrder) {
-    const value = firstConfiguredValue(candidate, selectors);
-    if (value) return value;
-  }
-  return config2?.fallback_group?.trim() || "Agents";
 }
 function configuredAgentSubgroup(agent, config2, parentById, byId) {
   const selectors = configuredSelectors(config2, "subgroup_by");
@@ -94914,18 +95058,6 @@ function configuredAgentBadges(agent, config2) {
       tone: badge.tone
     };
   }).filter((badge) => Boolean(badge));
-}
-function bucketForAgent(a2, parentById, byId) {
-  const seen = /* @__PURE__ */ new Set();
-  let current = a2;
-  while (current) {
-    if (seen.has(current.member_id)) break;
-    seen.add(current.member_id);
-    const parentId = parentById.get(current.member_id);
-    if (!parentId) break;
-    current = byId.get(parentId);
-  }
-  return bucketOf(current || a2);
 }
 function depthForAgent(a2, parentById) {
   const seen = /* @__PURE__ */ new Set();
@@ -95164,9 +95296,14 @@ function classifySidebarAgents(filtered, config2) {
     const parent = findSpawnHost(a2, filtered, host);
     if (parent) parentById.set(a2.member_id, parent.member_id);
   }
+  const sections = agentSectionRuleFor(config2);
   for (const a2 of filtered) {
     const childOfHost = parentById.has(a2.member_id);
-    const key = configuredAgentGroup(a2, config2, parentById, byId) || bucketForAgent(a2, parentById, byId);
+    const chain = spawnChain(a2, (memberId) => {
+      const parentId = parentById.get(memberId);
+      return parentId ? byId.get(parentId) : void 0;
+    });
+    const key = sections.sectionOf(chain);
     const subgroup = configuredAgentSubgroup(a2, config2, parentById, byId);
     if (!rowsByBucket.has(key)) rowsByBucket.set(key, []);
     rowsByBucket.get(key).push({
@@ -97634,6 +97771,21 @@ function signalFromFrame(frame2, displayName, directory, turnLabels) {
         target: chatTarget(frame2)
       };
     }
+    case MEMBER_KICKOFF_FRAME_KIND: {
+      const kickoff = memberKickoffRecord(data);
+      if (!kickoff) break;
+      const member = base.agent;
+      const failed = kickoff.phase === "failed";
+      const name2 = displayName(member);
+      return {
+        ...base,
+        id: "kickoff:".concat(frame2.id || frame2.timestampMs || member),
+        severity: failed ? "warning" : base.severity,
+        label: "Kickoff ".concat(memberKickoffPhaseLabel(kickoff.phase).toLowerCase()),
+        detail: truncate(failed && kickoff.error ? "".concat(name2, " \xB7 ").concat(kickoff.error) : kickoff.role ? "".concat(name2, " (").concat(kickoff.role, ")") : name2),
+        target: { kind: "agent", identity: member }
+      };
+    }
     case "interaction_complete": {
       const reply = sessionHistoryAssistantReply(frame2, data);
       if (!isMeaningfulReply(reply)) return null;
@@ -97869,11 +98021,12 @@ function buildSignalGroups(frames, directory = EMPTY_AGENT_DIRECTORY, options = 
   const seenSemantic = /* @__PURE__ */ new Set();
   const next = [];
   const window2 = frames.slice(0, 260);
+  const copyRank2 = (frame2) => (classifyFrame(frame2, directory).secondHand ? 1 : 0) + (frame2.sourceKind === "session_history" ? 2 : 0);
   const shown = /* @__PURE__ */ new Map();
   for (const frame2 of window2) {
     const key = classifyFrame(frame2, directory).eventKey;
     const held = shown.get(key);
-    if (!held || held.sourceKind === "session_history" && frame2.sourceKind !== "session_history") shown.set(key, frame2);
+    if (!held || copyRank2(frame2) < copyRank2(held)) shown.set(key, frame2);
   }
   const turnLabels = /* @__PURE__ */ new Map();
   for (const frame2 of window2) {
@@ -102520,7 +102673,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "4006879c468f".trim() : "";
+  const named = true ? "f7051d79d4e9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -110052,6 +110205,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         {
           agents,
           lineage: topologyLineage(topologyQueryResult),
+          agentListConfig: experience?.console_config?.agent_list,
           selectedMemberId: selectedRosterMemberId,
           onSelect: (a2) => setSelectedRosterMemberId(a2.member_id),
           onChat: (a2) => openAgentChat(a2),

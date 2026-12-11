@@ -2400,28 +2400,33 @@ mod tests {
             .await
             .expect("the event is admitted");
         // The dispatch answers once the event is admitted; its turn runs
-        // after. Wait until the model was asked and the session is at rest.
-        let mut history = String::new();
+        // after. Wait until the event is in the committed history and the
+        // session is at rest, then read the history the assertions use: a
+        // history read before the two conditions can be older than the
+        // turn's commit.
+        let holds_the_event = |history: &str| {
+            history.contains("the scheduled event body") || history.contains("schedule.fired")
+        };
         for _ in 0..600 {
-            history = committed_history(&service, &session_id).await;
-            let asked = requests.lock().expect("request capture").len() > before;
+            let committed = holds_the_event(&committed_history(&service, &session_id).await);
             let at_rest = !service
                 .read(&session_id)
                 .await
                 .expect("read the session")
                 .state
                 .is_active;
-            if asked && at_rest {
+            if committed && at_rest {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let history = committed_history(&service, &session_id).await;
 
         let of_the_turn: Vec<String> = requests.lock().expect("request capture")[before..].to_vec();
         assert!(!of_the_turn.is_empty(), "the event's turn asked the model");
 
         assert!(
-            history.contains("the scheduled event body") || history.contains("schedule.fired"),
+            holds_the_event(&history),
             "the event's turn ran and the event is in the history: {history}"
         );
         // The occurrence's id alone is no sign of the line: the turn's

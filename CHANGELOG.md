@@ -460,6 +460,14 @@ them.
   it. A session that is no member's, and a member's session that is not
   archived, are answered as before.
 
+- WorkGraph tools of a mob member: a member's work graph call names the
+  member by the binding its mob seated it with, and a session resolver the
+  host installed (`WorkGraphService::with_attention_realm_resolver`) is no
+  longer asked for it (see Fixed). An embedder's own resolver is still asked
+  for the sessions that are not mob members. The stock resolver's answer for
+  a member's session is the same key, so with it no answer of a call
+  changes.
+
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
   domain is proved. Map contents, guard order, and transition effects stay
@@ -919,6 +927,32 @@ them.
   builds the member again on the same session, and its work reports to that
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
+
+- A mob member's work graph call no longer waits on a read of the member's
+  own session. A work graph tool call whose answer depends on its caller
+  (every write, such as `workgraph_create`, `workgraph_update`,
+  `workgraph_add_evidence` and `workgraph_close`, and `workgraph_events`
+  with `exclude_own`) resolved that caller in the dispatch by asking the
+  host's session resolver, which for a mob reads the member's session
+  through the session service. While the member's own run was in a lap that
+  read could stay unanswered, and the write waited until the tool timeout;
+  `workgraph_get`, `workgraph_list`, `workgraph_ready` and
+  `workgraph_snapshot`, which depend on no caller, were answered
+  throughout. On a host that uses named audiences those four resolve the
+  caller too and could wait the same way. A member's work graph tools are
+  built by its mob for the member it seats, so the mob now states the
+  member on that tool surface and each call is bound to the member's key
+  directly: no resolver is asked and no session is read for a member's work
+  graph call, a write or a read. The key is the one the member's binding
+  lowers to, which is what the stock resolver answered for the member's
+  session, so the `actor` of a write's event, the audiences a call is
+  judged by and the event feed without the caller's own events are
+  unchanged. For an embedder that builds a tool surface for one agent,
+  `WorkGraphToolSurface::with_caller` states its caller and
+  `WorkGraphService::for_caller_in_session` binds a call to a caller the
+  host states. Not covered: on the JSON-RPC server a standalone session's
+  work graph call still resolves its caller by a read of the session.
+  0.9.20 to 0.9.22 have this defect.
 
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load

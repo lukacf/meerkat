@@ -1254,15 +1254,17 @@ them.
   A respawn (`MobHandle::respawn`, `mob/respawn`, the `mob_respawn` tool)
   retires its member first. When that retirement failed before its start was
   recorded, the mob's actor stopped for cold recovery: the respawn answered
-  `ActorReplyChannelClosed` and the mob took no further command until it was
-  resumed in a new process, although nothing of that retirement had been
+  `ActorReplyChannelClosed`, and the mob served again only after it was
+  resumed from its stores, although nothing of that retirement had been
   recorded and there was nothing to recover. The respawn now answers the
   retirement's own failure, the member keeps its incarnation, and the mob
   serves on; a later respawn of the member runs as usual. A retirement that
   fails after its start was recorded is handled as before. A respawn of a
-  member that is already retiring, asked of a mob that is not running,
-  stopped the actor in the same way; it is now refused with the invalid
-  state transition a respawn of any other member gets there.
+  member that is already retiring stopped the actor in the same way when the
+  mob was stopped or completed. It is now refused, with an invalid state
+  transition, wherever the mob takes no member operations: when it is not
+  running, and while a stop, complete, reset, retire-all or destroy of the
+  mob is under way.
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

@@ -56743,12 +56743,14 @@ impl MobActor {
     /// The admission of a respawn that retires the incarnation `snapshot`
     /// names. A fresh-life respawn is MobMachine's to admit
     /// ([`Self::admit_fresh_life_respawn`]). A respawn of a member that is
-    /// already retiring finishes that retirement and has no admission of its
-    /// own in MobMachine. Outside a running mob it cannot end well:
-    /// MobMachine stages no replacement there, and the abandonment a failed
-    /// respawn ends in has no arm in a stopped or completed mob. It is
-    /// refused here, before anything is driven, with the fresh-life
-    /// admission's own answer.
+    /// already retiring finishes that retirement, and MobMachine has no
+    /// respawn admission for it. It is admitted where MobMachine admits its
+    /// replacement ([`Self::require_member_operation_eligible`]: the mob
+    /// runs, is not being destroyed, and no lifecycle step has closed it to
+    /// member operations). Elsewhere it cannot end well: MobMachine stages
+    /// no replacement there, and the abandonment a failed respawn ends in
+    /// has no arm in a stopped or completed mob. It is refused before
+    /// anything is driven, with that question's answer.
     #[allow(clippy::result_large_err)] // the respawn's typed refusal is its answer
     fn admit_respawn(
         &self,
@@ -56758,12 +56760,8 @@ impl MobActor {
         if !snapshot.cleanup_retry {
             return self.admit_fresh_life_respawn(agent_identity, snapshot);
         }
-        if self.state() != MobState::Running {
-            return Err(super::handle::MobRespawnError::from(
-                self.invalid_transition_to(MobState::Running),
-            ));
-        }
-        Ok(())
+        self.require_member_operation_eligible()
+            .map_err(super::handle::MobRespawnError::from)
     }
 
     async fn handle_respawn(

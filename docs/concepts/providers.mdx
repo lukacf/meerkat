@@ -1218,14 +1218,16 @@ result is not. A failed turn's error names the failure that ended the retries
 and no skipped target, and a successful turn's result names no fallback.
 
 **Where the events show.** `rkat run -v` and `rkat run --stream` print one
-line for each of the four events (from 0.9.23):
+line for each of the four events (from 0.9.23). `--stream` prints:
 
 ```text
-  ↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)
-  ↪ Model fallback staged: anthropic:claude-opus-4-8 → openai:gpt-5.4
-  ↪ Model fallback committed: anthropic:claude-opus-4-8 → openai:gpt-5.4
-  ↪ Model fallback target failed: openai:gpt-5.4: <the failure's message>
+↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)
+↪ Model fallback staged: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback committed: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback target failed: openai:gpt-5.4: <the failure's message>
 ```
+
+`-v` prints the same four lines, each behind two spaces.
 
 The Python and TypeScript SDKs give typed access to the four events (see the
 [Python](/sdks/python/reference#event-compatibility-note) and

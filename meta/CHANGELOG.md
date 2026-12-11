@@ -119,7 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   other kind (a person's key of kind `principal` is still an acceptor with
   no seat). An order that 0.9.21 or 0.9.22 stored under an agent key that
   holds a name alone stays `offered` until its offerer withdraws or
-  replaces it, or the time limit the offer stated runs out: `orders/list`
+  replaces it; past a time limit the offer stated, a read shows it
+  `offered` with the standing `offer_expired_unobserved`. `orders/list`
   with `all: true` shows it to an operator, as an order whose acceptor has
   no `seat` and whose key is no member's. See Upgrade notes.
 

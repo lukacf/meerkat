@@ -23,7 +23,9 @@
 //! the schedule mob hosts of this package, each of which says what it does
 //! about every method of its trait; that row reads the package's source
 //! tree, and the trait's methods from the facade file that declares the
-//! trait, when it runs.
+//! trait, when it runs. So does the row on the implementors that write
+//! `#[async_trait]`'s expansion out by hand: each such method hands on to
+//! its own helper, for every trait of the row's table.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -33,9 +35,6 @@ const META_GATEWAY_SOURCE: &str = include_str!("../src/bin/meta_gateway.rs");
 /// The stdin-RPC gateway lives in the library; its binary only delegates.
 const RPC_GATEWAY_SOURCE: &str = include_str!("../src/rpc_gateway.rs");
 const SCHEDULE_WIRING_SOURCE: &str = include_str!("../src/schedule_wiring.rs");
-/// The file that declares the session bridge trait and holds its two
-/// production implementors.
-const SESSION_BRIDGE_SOURCE: &str = include_str!("../src/identity_first/bridge.rs");
 
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
@@ -784,17 +783,19 @@ fn methods_at<'a>(block: &'a str, indentation: &str) -> Vec<&'a str> {
 }
 
 /// The block in which `source` declares `trait_name`: from the column-0
-/// line `pub trait <trait_name>` up to the first later line that is exactly
+/// line `trait <trait_name>`, with or without a visibility before it (`pub`,
+/// `pub(crate)`, `pub(super)`), up to the first later line that is exactly
 /// `}`. `None` when the text declares no such trait.
 fn trait_declaration<'a>(source: &'a str, trait_name: &str) -> Option<&'a str> {
-    let header = format!("pub trait {trait_name}");
+    let header = format!("trait {trait_name}");
     source
         .match_indices(header.as_str())
         .find(|(at, _)| {
-            let at_line_start = *at == 0 || source[..*at].ends_with('\n');
+            let line_start = source[..*at].rfind('\n').map_or(0, |newline| newline + 1);
+            let visibility = &source[line_start..*at];
             let whole_word = !source[at + header.len()..]
                 .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-            at_line_start && whole_word
+            ["", "pub ", "pub(crate) ", "pub(super) "].contains(&visibility) && whole_word
         })
         .map(|(at, _)| {
             let declaration = &source[at..];
@@ -942,8 +943,10 @@ fn method_range(
 /// hands on to the implementor's `<method>_boxed` helper
 /// ([`BOXED_HELPER_SUFFIX`]), in the helper's definition, read like a
 /// method's from an inherent block of the implementor (`impl <name> {` at
-/// the implementation's indentation). `None` when the method is not
-/// defined, or hands on to a helper that no such block defines.
+/// the implementation's indentation). After the helper's name stands its
+/// one lifetime, or its parameters where the receiver's lifetime is its
+/// only one and is left elided. `None` when the method is not defined, or
+/// hands on to a helper that no such block defines.
 fn method_body_range(
     production: &str,
     found: &TraitImpl<'_>,
@@ -957,13 +960,17 @@ fn method_body_range(
     let indentation = found.indentation;
     let header = format!("\n{indentation}impl {} {{\n", found.name);
     let block_close = format!("\n{indentation}}}\n");
-    let line = format!("\n{indentation}    fn {helper}<");
+    let lines = [
+        format!("\n{indentation}    fn {helper}<"),
+        format!("\n{indentation}    fn {helper}("),
+    ];
     let close = format!("\n{indentation}    }}\n");
     production
         .match_indices(header.as_str())
         .find_map(|(at, _)| {
             let block_end = at + production[at..].find(block_close.as_str())?;
-            let start = at + production[at..block_end].find(line.as_str())? + 1;
+            let block = &production[at..block_end];
+            let start = at + lines.iter().find_map(|line| block.find(line.as_str()))? + 1;
             let end = start + production[start..].find(close.as_str())? + close.len();
             (end <= block_end + 1).then_some(start..end)
         })
@@ -1139,14 +1146,20 @@ fn package_sources() -> (std::path::PathBuf, Sources) {
 /// depth, with the path its `#[path = "..."]` attribute names and whether an
 /// attribute above it compiles it for tests only (`#[cfg(test)]`,
 /// `#[cfg(all(test, ...))]`). One-line attributes and comment lines may
-/// stand between the attributes and the declaration; any other line ends
-/// them.
+/// stand between the attributes and the declaration, and so may an
+/// attribute written over several lines, which is passed over unread; any
+/// other line ends them.
 fn module_declarations(text: &str) -> Vec<(&str, Option<&str>, bool)> {
     let mut found = Vec::new();
     let mut attributes: Vec<&str> = Vec::new();
+    let mut open = 0_usize;
     for line in text.lines().map(str::trim) {
-        if line.starts_with("#[") && line.ends_with(']') {
-            attributes.push(line);
+        if open > 0 || line.starts_with("#[") {
+            let begins = open == 0;
+            open = (open + line.matches('[').count()).saturating_sub(line.matches(']').count());
+            if begins && open == 0 {
+                attributes.push(line);
+            }
             continue;
         }
         if line.starts_with("//") {
@@ -1261,20 +1274,30 @@ fn out_of_line_test_modules(
     tests
 }
 
-/// The production text of every file of `sources` that names the schedule
-/// mob host trait, by the file's path from `src`: the files that are no
-/// out-of-line test module ([`out_of_line_test_modules`]), each without its
-/// inline test modules ([`production_source`]).
-fn schedule_mob_host_production(sources: &Sources, src: &std::path::Path) -> Vec<(String, String)> {
+/// The production text of every file of `sources` that spells `word`, by
+/// the file's path from `src`: the files that are no out-of-line test module
+/// ([`out_of_line_test_modules`]), each without its inline test modules
+/// ([`production_source`]).
+fn production_spelling(
+    sources: &Sources,
+    src: &std::path::Path,
+    word: &str,
+) -> Vec<(String, String)> {
     let tests = out_of_line_test_modules(sources, src);
     sources
         .iter()
-        .filter(|(path, text)| !tests.contains(*path) && text.contains(SCHEDULE_MOB_HOST_TRAIT))
+        .filter(|(path, text)| !tests.contains(*path) && text.contains(word))
         .map(|(path, text)| {
             let file = path.strip_prefix(src).unwrap_or(path).display().to_string();
             (file, production_source(text))
         })
         .collect()
+}
+
+/// The production text of every file of `sources` that names the schedule
+/// mob host trait, by the file's path from `src` ([`production_spelling`]).
+fn schedule_mob_host_production(sources: &Sources, src: &std::path::Path) -> Vec<(String, String)> {
+    production_spelling(sources, src, SCHEDULE_MOB_HOST_TRAIT)
 }
 
 /// What a package's production text holds of the schedule mob host trait.
@@ -1463,7 +1486,8 @@ fn the_package_without_any_one_method_of_any_one_schedule_mob_host_is_refused() 
 /// library's modules and of a binary's, in a file beside its parent, in a
 /// `mod.rs` and below one, and in a file no declaration reaches. Left out:
 /// an inline test module's double; a file a test-only declaration names,
-/// with a `#[path]` and further attributes or without; and the files such a
+/// with a `#[path]` and further attributes or without, an attribute over
+/// several lines among them; and the files such a
 /// file declares in turn, by path or by name. A file both a test-only and a
 /// production declaration name is read. A comment that spells a header is
 /// counted and not read, which the census reports for its file.
@@ -1480,7 +1504,9 @@ fn the_schedule_mob_hosts_of_a_source_tree_are_read_without_its_test_modules() {
         (
             "lib.rs",
             "mod wiring;\npub mod other;\n#[cfg(test)]\nmod lib_rows;\n\
-             #[cfg(all(test, not(target_arch = \"wasm32\")))]\npub(crate) mod shared;\n"
+             #[cfg(all(test, not(target_arch = \"wasm32\")))]\npub(crate) mod shared;\n\
+             #[cfg(test)]\n#[allow(\n    dead_code,\n    reason = \"fixtures [shared]\"\n)]\n\
+             mod fixture_rows;\n"
                 .to_string(),
         ),
         (
@@ -1505,6 +1531,7 @@ fn the_schedule_mob_hosts_of_a_source_tree_are_read_without_its_test_modules() {
         ("wiring/shared_too.rs", host("SharedToo")),
         ("lib_rows.rs", format!("mod helpers;\n{}", host("LibDouble"))),
         ("lib_rows/helpers.rs", host("HelperDouble")),
+        ("fixture_rows.rs", host("FixtureDouble")),
         (
             "shared.rs",
             format!(
@@ -1532,6 +1559,7 @@ fn the_schedule_mob_hosts_of_a_source_tree_are_read_without_its_test_modules() {
     assert_eq!(
         out_of_line_test_modules(&sources, src),
         [
+            "fixture_rows.rs",
             "lib_rows.rs",
             "lib_rows/helpers.rs",
             "shared.rs",
@@ -1760,11 +1788,14 @@ fn a_schedule_mob_host_written_out_by_hand_is_read_through_to_its_helpers() {
 /// that answers with no helper, one that does more than hand on, and both
 /// methods of an implementor whose helpers stand in a block this reading
 /// does not take (`impl self::Name {`), whatever those helpers do. A call
-/// rustfmt breaks over lines is the same hand-on.
+/// rustfmt breaks over lines is the same hand-on, and a helper that leaves
+/// its receiver's lifetime elided is read like any other.
 #[test]
 fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_parameters() {
     const NAMED: &str = "self.member_named_boxed(mob_id, name)";
     const KEYED: &str = "self.member_keyed_boxed(mob_id, member_id)";
+    const ELIDED: &str =
+        "fn member_named_boxed(&self, mob_id: &str, name: &str) -> Boxed<'_, Member>";
     /// The trait's method as it is written out by hand, with what it does.
     fn method(method: &str, second: &str, does: &str) -> String {
         format!(
@@ -1845,6 +1876,12 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
         // An implementor named by a path is read with its helpers when
         // their block names it by the same path.
         host("super::ByPath", NAMED, KEYED, in_order),
+        // A helper may leave its receiver's lifetime elided: no generics
+        // stand after its name.
+        host("ElidedHelper", NAMED, KEYED, in_order).replace(
+            "fn member_named_boxed<'a>(&'a self, mob_id: &'a str, name: &'a str) -> Boxed<'a, Member>",
+            ELIDED,
+        ),
     ]
     .concat();
     let production = production_source(&wiring);
@@ -1873,7 +1910,12 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
                 refused(&["member_named", "member_keyed"])
             ),
             ("super::ByPath".to_string(), vec![]),
+            ("ElidedHelper".to_string(), vec![]),
         ]
+    );
+    assert!(
+        wiring.contains(ELIDED),
+        "the last implementor's first helper leaves its receiver's lifetime elided"
     );
     assert!(
         wiring.contains("\nimpl self::HelpersOutOfReach {\n    fn member_named_boxed<'a>("),
@@ -1897,92 +1939,421 @@ fn a_method_written_out_by_hand_hands_on_to_its_own_helper_with_its_own_paramete
     );
 }
 
-/// The session bridge trait, declared in [`SESSION_BRIDGE_SOURCE`].
-const SESSION_BRIDGE_TRAIT: &str = "SessionBridge";
+/// The lifetime `#[async_trait]`'s expansion bounds a method's future by. A
+/// method written out by hand ([`BOXED_HELPER_SUFFIX`]) names it in its
+/// generics, its bounds and its return type, and nothing else in this
+/// package's production text spells it.
+const ASYNC_TRAIT_LIFETIME: &str = "'async_trait";
 
-/// The exported session bridge, as the header of its trait impl spells it.
-const EXPORTED_SESSION_BRIDGE: &str = "super::PublicSessionBridge";
+/// A trait whose implementors in this package may write `#[async_trait]`'s
+/// expansion out by hand ([`BOXED_HELPER_SUFFIX`]), with what the row on
+/// them reads it by.
+struct HandWrittenTrait {
+    /// The trait's name, as the path an `impl` header names it by ends.
+    name: &'static str,
+    /// The file that declares the trait, from this package's directory.
+    declared_in: &'static str,
+    /// Methods the trait declares as `async`: a reading of the declaration
+    /// that loses one of them fails the row.
+    known_async: &'static [&'static str],
+    /// The implementors that take the form, each by its file from the
+    /// package's `src` and its name as its `impl` header spells it. The row
+    /// finds each of them and reads every definition it gives of the
+    /// trait's `async` methods, so it cannot pass by reading nothing.
+    implementors: &'static [(&'static str, &'static str)],
+}
 
-/// The exported session bridge writes `#[async_trait]`'s expansion out by
-/// hand, as the schedule hosts do ([`BOXED_HELPER_SUFFIX`]): each `async`
-/// method of the trait is one line in its trait block that hands on to a
-/// `_boxed` helper, and the helper holds the forward to the bridge it
-/// wraps. Many of the trait's methods have one signature, so the compiler
-/// takes a method handed on to another's helper. The rule is
-/// [`hand_on_faults`], applied to the methods the trait declares as
-/// `async`; its plain methods keep their bodies in the trait block.
+/// The traits whose implementors the row below holds. A further trait is a
+/// further entry here.
+const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 6] = [
+    HandWrittenTrait {
+        name: "SessionBridge",
+        declared_in: "src/identity_first/bridge.rs",
+        known_async: &[
+            "create_session",
+            "resume_session",
+            "deliver",
+            "retire_member",
+            "wire_peer",
+            "unwire_peer",
+        ],
+        implementors: &[("identity_first/bridge.rs", "super::PublicSessionBridge")],
+    },
+    HandWrittenTrait {
+        name: "WorkOrderHostFacts",
+        declared_in: "../../../crates/meerkat-workgraph/src/order_service.rs",
+        known_async: &[
+            "member_seat",
+            "offer_apply",
+            "exchange_generation",
+            "seat_end",
+            "sending_half_carried",
+        ],
+        implementors: &[
+            (
+                "unified_runtime/work_order_exchange_host.rs",
+                "MemberOrderFacts",
+            ),
+            (
+                "unified_runtime/work_order_exchange_host.rs",
+                "RuntimeOrderFacts",
+            ),
+        ],
+    },
+    HandWrittenTrait {
+        name: "SeatLookup",
+        declared_in: "src/work_order_exchange.rs",
+        known_async: &["seat_now", "seats_of"],
+        implementors: &[(
+            "unified_runtime/work_order_exchange_host.rs",
+            "RuntimeSeats",
+        )],
+    },
+    HandWrittenTrait {
+        name: "ConsoleScheduleDoor",
+        declared_in: "src/console_schedules.rs",
+        known_async: &["send"],
+        implementors: &[("http_console/schedules.rs", "ConsoleSendDoor")],
+    },
+    HandWrittenTrait {
+        name: "DeliveryReader",
+        declared_in: "src/identity_first/runtime.rs",
+        known_async: &["lets_through"],
+        implementors: &[("schedule_wiring.rs", "InHandReader")],
+    },
+    HandWrittenTrait {
+        name: "ScheduleRunnableHost",
+        declared_in: "../../../crates/meerkat-schedule/src/runnable.rs",
+        known_async: &["run_occurrence"],
+        implementors: &[
+            ("schedule_wiring.rs", "EndedHolderGuardedRunnables"),
+            ("console_schedules.rs", "WithConsoleScheduleRunnable"),
+        ],
+    },
+];
+
+/// What a package's production text holds of methods written out by hand.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HandWrittenCensus {
+    /// Every implementor of a held trait that hands a method on wrongly:
+    /// its file, its name and the faults ([`hand_on_faults`]).
+    faults: Vec<(String, String, Vec<MethodFault>)>,
+    /// Every file that names [`ASYNC_TRAIT_LIFETIME`] outside the blocks of
+    /// the implementors of the held traits and of the schedule mob host
+    /// trait: the file, the places that name the lifetime there, and the
+    /// line of the first of them.
+    outside: Vec<(String, usize, String)>,
+}
+
+/// The census of `sources` for the traits `held`, each given with the
+/// methods it declares as `async`. The files read are those whose
+/// production text names [`ASYNC_TRAIT_LIFETIME`] ([`production_spelling`]):
+/// an implementor under the attribute has no method to hand on.
+fn hand_written_census(
+    sources: &Sources,
+    src: &std::path::Path,
+    held: &[(&str, Vec<&str>)],
+) -> HandWrittenCensus {
+    let mut census = HandWrittenCensus::default();
+    for (file, production) in production_spelling(sources, src, ASYNC_TRAIT_LIFETIME) {
+        let mut blocks: Vec<_> = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT)
+            .into_iter()
+            .map(|found| found.block)
+            .collect();
+        for (name, declared) in held {
+            for found in trait_impls(&production, name) {
+                let wrong = hand_on_faults(&production, &found, declared);
+                if !wrong.is_empty() {
+                    census
+                        .faults
+                        .push((file.clone(), found.name.to_string(), wrong));
+                }
+                blocks.push(found.block);
+            }
+        }
+        let unheld: Vec<&str> = production
+            .match_indices(ASYNC_TRAIT_LIFETIME)
+            .filter(|(at, _)| !blocks.iter().any(|block| block.contains(at)))
+            .map(|(at, _)| {
+                let line_start = production[..at]
+                    .rfind('\n')
+                    .map_or(0, |newline| newline + 1);
+                production[line_start..].lines().next().unwrap_or("").trim()
+            })
+            .collect();
+        if let Some(first) = unheld.first() {
+            census
+                .outside
+                .push((file, unheld.len(), (*first).to_string()));
+        }
+    }
+    census
+}
+
+/// Every implementor in this package of a trait of [`HAND_WRITTEN_TRAITS`]
+/// that writes `#[async_trait]`'s expansion out by hand, as the schedule
+/// hosts do ([`BOXED_HELPER_SUFFIX`]), hands each such method on to its own
+/// helper: the method is one line in the trait's block that calls
+/// `self.<method>_boxed(..)` with its own parameters in their order, and the
+/// helper, in an `impl <implementor> {` block of the same file, takes them
+/// under the same names. Where two methods have one signature, or two
+/// parameters one type, the compiler takes every other hand-on as well. The
+/// rule is [`hand_on_faults`], applied to the methods each trait declares as
+/// `async`, read when the row runs from the file that declares the trait; a
+/// trait's plain methods keep their bodies in the trait's block.
 ///
-/// The rule is held for every implementor of the trait in the trait's own
-/// file, so that the next one to take this form is held from its first
-/// commit. The exported bridge is read whole: every `async` method of the
-/// trait has a definition in its block that this row finds, so the row
-/// cannot pass by reading nothing.
+/// The rule is held for every implementor of these traits in the package's
+/// production text, found by its header in any file below `src` (inline and
+/// out-of-line test modules left out), so the next implementor to take the
+/// form is held from its first commit. The implementors the table names are
+/// found, each in its file, and read whole: every `async` method of the
+/// trait that the implementor's block defines has a definition this row
+/// reads, written out or under the attribute, and there is at least one.
 ///
-/// Not seen: an implementor in another file (the test doubles); whether a
-/// helper's body forwards to the method of its own name (the library's row
-/// `public_session_bridge_forwards_every_method` reads that every method
-/// is defined, not what it does); and parameters an implementor names in
+/// A trait the table does not hold cannot take the form unseen: every line
+/// of the package's production text that names [`ASYNC_TRAIT_LIFETIME`]
+/// stands in the block of an implementor of a trait of the table or of the
+/// schedule mob host trait (whose row is
+/// `every_schedule_mob_host_of_the_package_decides_every_method_the_trait_declares`).
+///
+/// Not seen: an implementor in another package, or in this package's
+/// `tests`, `examples` or test modules; a trait imported under another
+/// name; a method written out by hand that names its future's lifetime
+/// otherwise; whether a helper's body does what the method's body did (for
+/// the exported session bridge the library's row
+/// `public_session_bridge_forwards_every_method` reads that every method is
+/// defined, not what it does); and parameters an implementor names in
 /// another order than the trait does, as for the schedule hosts.
 #[test]
-fn every_session_bridge_written_out_by_hand_hands_on_to_its_own_helpers() {
-    let production = production_source(SESSION_BRIDGE_SOURCE);
-    let declared = declared_async_trait_methods(&production, SESSION_BRIDGE_TRAIT);
-    for known in [
-        "create_session",
-        "resume_session",
-        "deliver",
-        "retire_member",
-        "wire_peer",
-        "unwire_peer",
-    ] {
-        assert!(
-            declared.contains(&known),
-            "the trait's `async` methods are read: {known} is not among {declared:?}"
-        );
-    }
-    for plain in ["tracks_turn_output", "mob_incarnation"] {
-        assert!(
-            declared_trait_methods(&production, SESSION_BRIDGE_TRAIT).contains(&plain)
-                && !declared.contains(&plain),
-            "{plain} is declared without `async` and is no method this rule holds"
-        );
-    }
-    let implementors = trait_impls(&production, SESSION_BRIDGE_TRAIT);
-    let faults: Vec<_> = implementors
+fn every_method_the_package_writes_out_by_hand_hands_on_to_its_own_helper() {
+    let (src, sources) = package_sources();
+    let declarations: Vec<String> = HAND_WRITTEN_TRAITS
         .iter()
-        .map(|found| (found.name, hand_on_faults(&production, found, &declared)))
-        .filter(|(_, faults)| !faults.is_empty())
+        .map(|entry| {
+            let path = package_dir().join(entry.declared_in);
+            std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!("the file of {}, {}: {error}", entry.name, path.display())
+            })
+        })
         .collect();
+    let held: Vec<(&str, Vec<&str>)> = HAND_WRITTEN_TRAITS
+        .iter()
+        .zip(&declarations)
+        .map(|(entry, declaration)| {
+            (
+                entry.name,
+                declared_async_trait_methods(declaration, entry.name),
+            )
+        })
+        .collect();
+    for (entry, (_, declared)) in HAND_WRITTEN_TRAITS.iter().zip(&held) {
+        for known in entry.known_async {
+            assert!(
+                declared.contains(known),
+                "the `async` methods of {} are read from {}: {known} is not among {declared:?}",
+                entry.name,
+                entry.declared_in
+            );
+        }
+    }
+
+    let census = hand_written_census(&sources, &src, &held);
     assert!(
-        faults.is_empty(),
-        "an implementor of {SESSION_BRIDGE_TRAIT} does more in a method it writes out by hand \
-         than hand it on. Such a method is \
+        census.outside.is_empty(),
+        "a method is written out by hand for a trait that `HAND_WRITTEN_TRAITS` does not hold: \
+         the package's production text names {ASYNC_TRAIT_LIFETIME} outside the block of every \
+         implementor of its traits. Add the trait's entry to the table, with the implementor \
+         (file, places that name the lifetime there, the first of them): {:#?}",
+        census.outside
+    );
+    assert!(
+        census.faults.is_empty(),
+        "an implementor of a trait of `HAND_WRITTEN_TRAITS` does more in a method it writes out \
+         by hand than hand it on. Such a method is \
          `self.<method>{BOXED_HELPER_SUFFIX}(<its own parameters in their order>)` and nothing \
          else, and its helper stands in an `impl <implementor> {{` block of the same file and \
-         names its parameters as the method does (implementor, faults): {faults:#?}"
+         names its parameters as the method does (file, implementor, faults): {:#?}",
+        census.faults
     );
-    let exported = implementors
-        .iter()
-        .find(|found| found.name == EXPORTED_SESSION_BRIDGE)
-        .unwrap_or_else(|| {
-            panic!(
-                "{EXPORTED_SESSION_BRIDGE} is among the implementors read: {:?}",
-                implementors
-                    .iter()
-                    .map(|found| found.name)
-                    .collect::<Vec<_>>()
-            )
-        });
-    let unread: Vec<&str> = declared
-        .iter()
-        .copied()
-        .filter(|method| method_range(&production, exported, method).is_none())
-        .collect();
-    assert!(
-        unread.is_empty(),
-        "{EXPORTED_SESSION_BRIDGE} defines every `async` method of the trait, written out or \
-         under the attribute, and this row reads each definition: {unread:?}"
+
+    for (entry, (_, declared)) in HAND_WRITTEN_TRAITS.iter().zip(&held) {
+        for (file, name) in entry.implementors {
+            let text = sources
+                .get(&src.join(file))
+                .unwrap_or_else(|| panic!("{file} is a file below the package's `src`"));
+            let production = production_source(text);
+            let implementors = trait_impls(&production, entry.name);
+            let found = implementors
+                .iter()
+                .find(|found| found.name == *name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} is among the implementors of {} read in {file}: {:?}",
+                        entry.name,
+                        implementors
+                            .iter()
+                            .map(|found| found.name)
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let defined = methods_at(
+                &production[found.block.clone()],
+                &format!("{}    ", found.indentation),
+            );
+            let own: Vec<&str> = declared
+                .iter()
+                .copied()
+                .filter(|method| defined.contains(method))
+                .collect();
+            let unread: Vec<&str> = own
+                .iter()
+                .copied()
+                .filter(|method| method_range(&production, found, method).is_none())
+                .collect();
+            assert!(
+                !own.is_empty() && unread.is_empty(),
+                "{name} in {file} defines `async` methods of {}, and this row reads each \
+                 definition, written out or under the attribute (defined: {own:?}; not read: \
+                 {unread:?})",
+                entry.name
+            );
+        }
+    }
+}
+
+/// The census on a source tree of its own, for a trait `Held`. Read: an
+/// implementor that hands its method on rightly, one that hands it on to
+/// another helper, and one under the attribute, which has nothing to hand
+/// on. An implementor of a trait the census was not given is reported for
+/// its file, with the places that name the lifetime there. Not reported: a
+/// schedule mob host written out by hand, whatever it hands on (its row is
+/// the schedule hosts' own); an inline test module's double; and a test
+/// module's file.
+#[test]
+fn the_methods_a_source_tree_writes_out_by_hand_are_read_without_its_test_modules() {
+    fn written_out(trait_name: &str, name: &str, hands_on: &str) -> String {
+        format!(
+            "impl {trait_name} for {name} {{\n    \
+             fn probe<'life0, 'async_trait>(&'life0 self) -> Boxed<'async_trait, u8>\n    \
+             where\n        'life0: 'async_trait,\n        Self: 'async_trait,\n    {{\n        \
+             {hands_on}\n    }}\n}}\n\nimpl {name} {{\n    \
+             fn probe_boxed<'a>(&'a self) -> Boxed<'a, u8> {{\n        \
+             Box::pin(async move {{ 1 }})\n    }}\n}}\n\n"
+        )
+    }
+    const RIGHT: &str = "self.probe_boxed()";
+    const WRONG: &str = "self.other_boxed()";
+    let src = std::path::Path::new("/package/src");
+    let sources: Sources = [
+        (
+            "lib.rs",
+            "mod held;\nmod unlisted;\nmod hosts;\n#[cfg(test)]\nmod rows;\n".to_string(),
+        ),
+        (
+            "held.rs",
+            format!(
+                "{}{}#[async_trait]\nimpl Held for UnderAttribute {{\n    \
+                 async fn probe(&self) -> u8 {{\n        1\n    }}\n}}\n\n\
+                 #[cfg(test)]\nmod tests {{\n    impl Unlisted for InlineDouble {{\n        \
+                 fn probe<'life0, 'async_trait>(&'life0 self) -> Boxed<'async_trait, u8>\n        \
+                 where\n            'life0: 'async_trait,\n            Self: 'async_trait,\n        \
+                 {{\n            Box::pin(async {{ 1 }})\n        }}\n    }}\n}}\n",
+                written_out("Held", "Right", RIGHT),
+                written_out("Held", "Wrong", WRONG)
+            ),
+        ),
+        ("unlisted.rs", written_out("Unlisted", "Stray", RIGHT)),
+        (
+            "hosts.rs",
+            written_out(SCHEDULE_MOB_HOST_TRAIT, "Lane", WRONG),
+        ),
+        ("rows.rs", written_out("Unlisted", "RowDouble", WRONG)),
+    ]
+    .into_iter()
+    .map(|(file, text)| (src.join(file), text))
+    .collect();
+
+    assert_eq!(
+        hand_written_census(&sources, src, &[("Held", vec!["probe"])]),
+        HandWrittenCensus {
+            faults: vec![(
+                "held.rs".to_string(),
+                "Wrong".to_string(),
+                vec![MethodFault::WrongHandOn("probe".to_string())],
+            )],
+            outside: vec![(
+                "unlisted.rs".to_string(),
+                4,
+                "fn probe<'life0, 'async_trait>(&'life0 self) -> Boxed<'async_trait, u8>"
+                    .to_string(),
+            )],
+        }
     );
+    // With no trait given, every file that writes one out is reported, the
+    // schedule hosts' excepted.
+    assert_eq!(
+        hand_written_census(&sources, src, &[])
+            .outside
+            .into_iter()
+            .map(|(file, places, _)| (file, places))
+            .collect::<Vec<_>>(),
+        [("held.rs".to_string(), 8), ("unlisted.rs".to_string(), 4)]
+    );
+}
+
+/// A trait's declaration is read whatever its visibility, by the trait's
+/// whole name, and its `async` methods are told from its plain ones.
+#[test]
+fn a_traits_async_methods_are_read_from_its_declaration() {
+    let source = [
+        "pub(crate) trait Reader: Send + Sync {",
+        "    /// Reads.",
+        "    async fn read(&self) -> u8;",
+        "",
+        "    fn plain(&self) -> u8;",
+        "}",
+        "",
+        "trait ReaderOfMore {",
+        "    async fn more(",
+        "        &self,",
+        "        count: u8,",
+        "    ) -> u8;",
+        "}",
+        "",
+        "mod inner {",
+        "    pub trait Nested {",
+        "        async fn nested(&self);",
+        "    }",
+        "}",
+        "",
+        "pub(super) trait Kept {",
+        "    async fn kept(&self) {}",
+        "    async fn other(&self);",
+        "}",
+        "",
+        "pub trait Exported {",
+        "    fn only_plain(&self);",
+        "}",
+        "",
+    ]
+    .join("\n");
+    let source = source.as_str();
+    assert_eq!(declared_async_trait_methods(source, "Reader"), ["read"]);
+    assert_eq!(declared_trait_methods(source, "Reader"), ["read", "plain"]);
+    assert_eq!(
+        declared_async_trait_methods(source, "ReaderOfMore"),
+        ["more"]
+    );
+    assert_eq!(
+        declared_async_trait_methods(source, "Kept"),
+        ["kept", "other"]
+    );
+    assert!(declared_async_trait_methods(source, "Exported").is_empty());
+    assert_eq!(declared_trait_methods(source, "Exported"), ["only_plain"]);
+    // A trait declared further in than column 0 and a name the text does
+    // not declare are not read.
+    assert!(trait_declaration(source, "Nested").is_none());
+    assert!(trait_declaration(source, "Read").is_none());
 }
 
 /// The two production lane wrappers of the schedule mob host (the launch

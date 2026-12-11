@@ -867,7 +867,8 @@ describe("agent tools: the reasons are a closed vocabulary", () => {
 
 describe("agent tools: the SDK sends no choice", () => {
   // Every member an update's `set` can carry. `satisfies` fails the type
-  // check when AgentSet gains a member this row does not give.
+  // check when AgentSet gains a member this row does not give. The display
+  // group is given as set; `clearDisplayGroup: true` beside it is refused.
   const everyMember = {
     displayName: "Scout II",
     instructions: ["Find primary sources."],
@@ -877,6 +878,8 @@ describe("agent tools: the SDK sends no choice", () => {
     profile: "senior-researcher",
     addressability: "internal_only",
     runtimeModeOverride: "turn_driven",
+    displayGroup: "Archive",
+    clearDisplayGroup: false,
   } as const satisfies Required<AgentSet>;
 
   it("an update of an agent that holds a choice leaves the choice", async () => {
@@ -924,7 +927,8 @@ describe("agent tools: the SDK sends no choice", () => {
       assert.ok(!JSON.stringify(params).includes("tool_overrides"));
     }
     // Every member the SDK's update can set was given: the set below is the
-    // whole of what it writes into `set`.
+    // whole of what it writes into `set`. The display group has no member
+    // of its own there: it is set, and cleared, as the label `group`.
     assert.deepEqual(Object.keys(updates[0].set).sort(), [
       "addressability",
       "context",
@@ -935,6 +939,7 @@ describe("agent tools: the SDK sends no choice", () => {
       "profile",
       "runtime_mode_override",
     ]);
+    assert.deepEqual(updates[0].set.labels, { area: "archives", group: "Archive" });
     assert.deepEqual(updates[1].set, {});
   });
 

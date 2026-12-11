@@ -688,8 +688,8 @@ own build is refused for the level in its profile, is answered the generic
 agent error (`-32013`) with a message and no `reasoning_effort_refused` data.
 
 **A Copilot account that needs a new sign-in.** When a GitHub Copilot device
-sign-in has to be renewed, a call fails in one of two typed forms. Both mean
-that a person has to sign in again:
+sign-in has to be renewed, a call fails in one of three typed forms. All
+three mean that a person has to sign in again:
 
 - **The level refusal with its cause.** `reasoning_effort_refusal(error)`
   returns a refusal whose `cause` is
@@ -712,18 +712,34 @@ that a person has to sign in again:
   (GitHub refused the Copilot token exchange without naming a reason): it
   may pass by itself, and if it keeps coming back a person signs in again
   or checks the account's access.
+- **The failed turn that names the binding.** A turn of a live session that
+  reaches its provider request on such a sign-in fails there on
+  authentication. `error.code` is `"-32010"`, as for every provider failure
+  of a turn, and `error.details["error"]` is the turn's error: `kind`
+  `"llm_failure"`, `retryable` false, and a `reason` whose `reason_type` is
+  `meerkat.AUTH_REAUTH_REQUIRED_REASON` (`"auth_reauth_required"`).
+  `sign_in_required(error)` returns a `SignInRequired` (`binding_key`, the
+  session's binding as `<realm>/<binding>`, and `message`), or `None` for
+  any other error. This form is not specific to Copilot: a turn on any
+  sign-in kept in the managed store answers it. A credential the provider
+  refuses while Meerkat still holds it as usable (a rejected API key, for
+  one) keeps the reason `llm_auth_error`, and a server from an earlier
+  release answers that reason in every case: `sign_in_required(error)`
+  returns `None` for both.
 
 ```python
 from meerkat import (
     REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
     MeerkatError,
     reasoning_effort_refusal,
+    sign_in_required,
 )
 
 try:
     result = await session.turn("Continue")
 except MeerkatError as error:
     refusal = reasoning_effort_refusal(error)
+    sign_in = sign_in_required(error)
     details = error.details if isinstance(error.details, dict) else {}
     if refusal is not None and refusal.cause == REASONING_CAUSE_NEW_SIGN_IN_REQUIRED:
         ...  # a live session's level was judged: ask the person to sign in again
@@ -732,6 +748,8 @@ except MeerkatError as error:
         and details.get("kind") == "user_reauth_required"
     ):
         ...  # no client could be built: ask the person to sign in again
+    elif sign_in is not None:
+        ...  # a provider request failed: sign in again for sign_in.binding_key
     else:
         raise
 ```
@@ -764,7 +782,9 @@ The provider-auth failure is not a reason: no `reason_type` names it, and
 a failed turn's error holds the failure's sentence in `detail`, not typed
 data. The typed failure is the error of the request that waits on the turn
 (a `MeerkatError` whose `details` hold `cause: "provider_auth"`, `kind` and
-`provider`), as for a session build.
+`provider`), as for a session build. The failed turn that names the binding
+is read from the request's error too: the run's failed event names the
+failure's cause kind and does not carry `auth_reauth_required`.
 
 A turn that would change the model identity of a session that has unfinished
 work is not queued behind that work (the rule of the JSON-RPC turn requests:

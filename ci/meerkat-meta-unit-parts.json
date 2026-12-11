@@ -293,6 +293,7 @@
       "runtime::module_process_tests",
       "runtime::remote_host::tests",
       "runtime::routing::member_keyed_route_tests",
+      "schedule_wiring::create_spec_tests",
       "schedule_wiring::tests",
       "shutdown_signal::tests",
       "sqlite_lock_profile_tests",

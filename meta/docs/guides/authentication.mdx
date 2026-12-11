@@ -284,6 +284,142 @@ Service identities are validated separately:
 - The email must start with `svc:` and have content after the prefix
 - The full `svc:` identity must appear in the allowlist
 
+## A console page of another gateway
+
+One console page can read several gateways. The gateway the page was loaded
+from, the first gateway, lists the others in its console configuration
+([Listed gateways](/reference/configuration#listed-gateways)). The page then
+asks each listed gateway, a second gateway, directly from the browser. The
+gateways do not speak to each other, neither learns the other's credentials,
+and a person signs in at each.
+
+A second gateway answers the pages of another origin only for the origins
+its host lists at launch, with `console_allowed_origins`:
+
+| Surface | Setting |
+|---------|---------|
+| `rpc_gateway` | `runtime_options.console_allowed_origins` |
+| `meta_gateway` | the `console_allowed_origins` init parameter |
+| Rust | `UnifiedRuntimeBuilder::console_allowed_origins(ConsoleAllowedOrigins::parse([...])?)` |
+| Python | `.console_allowed_origins([...])` |
+| TypeScript | `.consoleAllowedOrigins([...])` |
+
+The value is a list of at most 32 origins: `http` or `https`, a host and an
+optional port, with no path (so no trailing slash), query, fragment or
+credentials. A wildcard and `null` are refused, and a value outside the form
+fails the launch. No origin is listed by default, and a gateway that lists
+none answers no request from another origin's page, as before.
+
+Who the caller is, is decided at the second gateway alone, from the
+credential the request itself carries there and by the rules of this page.
+Nothing the page says and nothing the first gateway knows names the caller,
+and the first gateway's list is an address book that grants nothing. In
+short: listing an origin lets that origin's pages act at the second gateway
+as whoever is signed in there, within its rules. List only origins whose
+pages you trust as you trust the second gateway's own console page.
+
+### What a second gateway answers
+
+For a request whose `Origin` header is a listed origin, on the console's
+JSON routes, its two RPC endpoints, the blob route and its event streams
+(the live WebSocket route is not among them):
+
+- A preflight (`OPTIONS` with `Access-Control-Request-Method`) is answered
+  `204` with `Access-Control-Allow-Origin` naming that origin,
+  `Access-Control-Allow-Credentials: true`,
+  `Access-Control-Allow-Methods: GET, POST`,
+  `Access-Control-Allow-Headers: content-type, last-event-id` and
+  `Access-Control-Max-Age: 600`. A preflight carries no credential, and no
+  route runs for it.
+- Any other request is answered by its route as the route answers the
+  gateway's own page. Every answer, a 401 included, carries
+  `Access-Control-Allow-Origin` naming that origin,
+  `Access-Control-Allow-Credentials: true` and `Vary: Origin`. The wildcard
+  origin is never sent.
+- `authorization` is not among the allowed request headers: a page of a
+  listed origin cannot send a bearer token of its own. Its requests carry
+  what the browser holds for the second gateway, which is the cookie of the
+  sign-in in front of it (below).
+
+A request with no `Origin` header, with the gateway's own origin, or with an
+origin that is not listed is answered exactly as before, with none of these
+headers. A browser shows a page of another origin nothing of such an answer.
+
+### Refused while access control is off
+
+A second gateway answers a listed origin only while its
+[access control](/concepts/access-control) is on, so that its own rules
+decide what each person sees and does there. While it is off (no access
+configuration, or one whose `enabled` is not `true`), a request from a
+listed origin that is not a preflight is refused before any route runs, with
+status `403`, the headers above, and this body:
+
+```json
+{"error": "remote_reach_refused", "reason": "access_control_off", "message": "..."}
+```
+
+The two RPC endpoints answer this form too, not a JSON-RPC error. A stream
+opened from a listed origin ends when access control is switched off, and
+the request that opens it again is answered the refusal. The gateway's own
+page, and every caller whose request names no listed origin, are not
+affected.
+
+### The sign-in in front of a second gateway
+
+The console page holds no credential, and a browser attaches to a request
+only what it holds for the address it asks. So a second gateway is reached
+through a front that signs the person in, keeps a session cookie of its own
+and turns that cookie into the gateway's bearer token on each request, as a
+front does for the gateway's own page. For the first gateway's page to be
+answered, that front has to do five things:
+
+1. Let a preflight reach the gateway without a sign-in. A browser sends a
+   preflight without cookies, so a front that asks every request for a
+   session stops the request before it is sent.
+2. Pass the request's `Origin` header to the gateway, and the gateway's
+   `Access-Control-*` and `Vary` headers back to the browser, unchanged.
+3. Answer a request that has no session with the gateway's own 401 (pass
+   the request on without a token), or with a 401 or a redirect of its own
+   that carries `Access-Control-Allow-Origin` naming the listed origin and
+   `Access-Control-Allow-Credentials: true`. A browser shows a page nothing
+   of an answer without those headers, the status included: the first
+   gateway's page can then only say that the second gateway cannot be read,
+   not that a sign-in is needed.
+4. Check the `Origin` of every request that carries its cookie and changes
+   something, as any front with a cookie sign-in must: admit the gateway's
+   own origin and the listed origins, refuse every other. The answer
+   described above does not stop a browser from sending such a request; it
+   only keeps the page from reading the answer.
+5. Set its session cookie so that the browser sends it from the first
+   gateway's page (next section).
+
+The page signs nobody in. For a second gateway that asks for a sign-in it
+offers that gateway's own console in a new tab; the person signs in there
+and comes back.
+
+### One site
+
+Whether the browser sends the front's cookie from the first gateway's page
+depends on where the two gateways are:
+
+- **On one site** (the same scheme and the same registrable domain, such as
+  `https://east.ops.example.com` and `https://west.ops.example.com`): the
+  browser sends the cookie whatever its `SameSite` attribute. This is the
+  supported layout.
+- **On different sites**: the cookie must be `SameSite=None; Secure`, and
+  the person's browser must allow third-party cookies for it. Browsers that
+  block or partition third-party cookies do not send it, and the first
+  gateway's page keeps showing the second gateway as waiting for a sign-in,
+  or as unreadable, after the person signed in there.
+
+Give each gateway of one console a host name of its own. Two ports of one
+host name are one site too, but a browser does not keep cookies apart by
+port: the two fronts share their cookies unless the cookies' names differ,
+and each front is sent the other's cookie.
+
+There is no token path: the page cannot be handed a second gateway's token,
+`authorization` is not an allowed header, and the gateways exchange nothing.
+
 ## Token lifetime and revocation
 
 The Console accepts a token until 30 seconds after its `exp`. Issue every

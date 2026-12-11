@@ -277,6 +277,14 @@ that can answer (no live mob runtime, or an aggregator with no registered
 runtime), it is `null`, and the snapshot names it in an `unobserved` marker:
 `{"reason": "not_observed", "fields": ["running"]}`.
 
+`gateways` lists the other gateways the console page shows beside this one:
+the host's [listed gateways](/reference/configuration#listed-gateways), each
+as `{"id", "name", "base_url"}`, in the host's order. It is absent when the
+host lists none and the same for every caller the route answers. It grants
+nothing: the page asks each listed gateway directly, and that gateway
+decides what it answers (see
+[Requests from a page of another gateway](#requests-from-a-page-of-another-gateway)).
+
 An identity-first member's records take its session from the identity
 runtime, never from a walk made under an earlier identity binding. When the
 member's binding has moved (after a reset, retire or delete), a read collects
@@ -706,6 +714,32 @@ such as `meta/console/send`, `meta/blob/upload`, lifecycle controls, gating
 decisions, and metadata writes are omitted from `meta/capabilities` and return
 a read-only error if called directly.
 
+## Requests from a page of another gateway
+
+A gateway whose host lists origins with `console_allowed_origins` answers the
+console pages of those origins on the JSON endpoints above,
+`POST /console/rpc`, `POST /console/rpc/multipart`, `GET /blobs/{blob_id}` and
+the event streams. The live WebSocket route is not among them. The request's
+`Origin` header decides:
+
+| Request | Answer |
+|---------|--------|
+| No `Origin` header, or the origin of the gateway's own page (its host and port are those of the `Host` header) | As before. |
+| An `Origin` that is not listed, `null` included | As before, with none of the headers below. |
+| A listed `Origin`, `OPTIONS` with `Access-Control-Request-Method` (a preflight) | `204` with `Access-Control-Allow-Origin` naming that origin, `Access-Control-Allow-Credentials: true`, `Access-Control-Allow-Methods: GET, POST`, `Access-Control-Allow-Headers: content-type, last-event-id`, `Access-Control-Max-Age: 600` and `Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers`. No route runs, and it is answered whether access control is on or off. |
+| A listed `Origin`, any other request, access control on | The route's own answer, a refusal such as a 401 included, with `Access-Control-Allow-Origin` naming that origin, `Access-Control-Allow-Credentials: true` and `Vary: Origin`. |
+| A listed `Origin`, any other request, access control off | `403` with the same three headers and the body `{"error": "remote_reach_refused", "reason": "access_control_off", "message": "..."}`, before the route runs and before its 401. The two RPC endpoints answer this form too, not a JSON-RPC error. |
+
+A listed origin is compared as text with the request's `Origin` (scheme and
+host in lower case, a default port left out). The wildcard origin is never
+sent, and `authorization` is not an allowed request header: such a page's
+requests carry what the browser holds for this gateway. A stream opened from
+a listed origin ends when access control is switched off, and the request
+that opens it again is answered the refusal. See
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway)
+for what listing an origin means and what the sign-in in front of the
+gateway has to do.
+
 ## Error responses
 
 API errors return standard HTTP status codes with a JSON body:
@@ -722,7 +756,7 @@ API errors return standard HTTP status codes with a JSON body:
 | `200` | Success |
 | `400` | Bad request (invalid parameters) |
 | `401` | Unauthorized (missing or invalid token) |
-| `403` | Forbidden (read-only policy or insufficient access grants) |
+| `403` | Forbidden (read-only policy or insufficient access grants; `remote_reach_refused` for a page of a listed origin while access control is off) |
 | `404` | Not found |
 | `409` | Console timeline replay unavailable or console-send conflict/refusal |
 | `429` | Console-send admission backlog full (`admission_backlog_full`) |

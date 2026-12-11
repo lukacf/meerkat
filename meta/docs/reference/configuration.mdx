@@ -112,6 +112,7 @@ The stock SDK gateway (`rpc_gateway`) consumes the `runtime_options` object of `
 | `console_config_path` | String | Loads a TOML `ConsoleUiConfig` and projects it through `/console/experience` as `console_config`. Python `.console_config(path)`, TypeScript `.consoleConfig(path)`. |
 | `console_require_app_auth` | Boolean | Overrides `ConsolePolicy.require_app_auth`. The default is fail-closed: without `auth_config` the gateway's decision state trusts no signing key, so a console that still requires app auth refuses every request with 401, and the gateway logs a startup warning naming this. `false` is the explicit opt-out for a local or host-protected console. Python `.console_auth_required(False)`, TypeScript `.consoleAuthRequired(false)`; the Rust library twin is `RuntimeDecisionState::local_console`. |
 | `console_read_only` | Boolean | Sets `ConsolePolicy.read_only` for SDK `rpc_gateway` launches; mutating console RPCs are denied and omitted from capabilities while read/stream routes stay available. Python `.console_read_only()`, TypeScript `.consoleReadOnly()`. |
+| `console_allowed_origins` | List of origin strings | The origins of other gateways' console pages that this gateway's console answers: see [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway). Each entry is an `http` or `https` origin (scheme, host, optional port) with no path, so no trailing slash, and no query, fragment or credentials; at most 32 entries, and an origin named twice is listed once. A wildcard, `null` as an origin, an entry outside the form, more than 32 entries and a value that is not a list of strings refuse init with `-32602`, naming `runtime_options.console_allowed_origins` and the reason. Absent, `null` or an empty list lists no origin: the gateway then answers no request of another origin's page, as every earlier release did. A request from a listed origin is answered only while access control is on; while it is off the request is refused `403` `remote_reach_refused`. Listing an origin lets that origin's pages act at this gateway as whoever is signed in here, within its rules. A gateway older than this option refuses the key as an unsupported runtime option. Python `.console_allowed_origins([...])`, TypeScript `.consoleAllowedOrigins([...])`; the Rust builder's `console_allowed_origins(ConsoleAllowedOrigins::parse([...])?)`. `meta_gateway` takes the same list as its top-level `console_allowed_origins` init param, through the same parser and the same refusals; there the list joins the resume key, so a launch with `--resume-from-registry` is answered only by a live runtime whose launch listed the same origins, in any order, and a launch that lists none only by one that listed none. |
 | `console_list_nested_mobs` | Boolean | After Meta 0.9.17. Whether the console the gateway serves lists the mobs nested under its own mob (the mobs a member of its own mob created, and the mobs made under those at any depth) with their members. A mob the host created is a mob of its own, served by its own id beside the gateway's own mob, and is not listed there as a group: its members are reached by a request that names it in `mob_id`, and a read over every mob (`mobs=*`) lists it to a caller who may address it. Default `true`: each caller is listed the nested members the [access rules](/concepts/access-control#nested-mobs) let it see. `false` hides every nested mob and every member of one on every console read (the experience, the identity list, inspection, timelines, sends, send recovery and schedules), as Meta 0.9.17 and earlier did; members of the gateway's own mob are not affected. Python `.console_list_nested_mobs(False)`, TypeScript `.consoleListNestedMobs(false)`. `meta_gateway` takes the same switch as the `meta/init` param `console_list_nested_mobs`. |
 | `console_log` | Object `{retention_ms?}` | In Meta 0.9.22. How long the console log keeps the frames retention removes. `retention_ms` is a whole number of milliseconds, at least 3600000 (one hour). Absent, or an object without `retention_ms`, the log keeps every frame, as in every earlier release. With it the gateway removes, when it starts and then every hour, the removable frames older than that from the old end of the log. It keeps every send record, private reply, agent lifecycle record, app locator and record of a removal however old, and every frame of a kind this release does not name as removable: see [Console log retention](#console-log-retention). A value that is no object, a member other than `retention_ms`, a retention that is no whole number of milliseconds and one below one hour refuse init with `-32602`, and so does a console log store that cannot remove frames by age. A candidate launch (`mob_composition.authority = "candidate"`) removes no frame and starts no hourly run: it reads the old end of the log once and logs one `candidate launch census` line, at WARN, with the number of frames the first transaction of the authoritative launch's run will remove and whether further frames would go. A gateway older than this option refuses the key as an unsupported runtime option. Python `.console_log(retention_ms=N)`, TypeScript `.consoleLog({ retentionMs: N })`; the Rust builder's `with_console_log_retention(ConsoleLogRetention::from_millis(N)?)`. `meta_gateway` takes the same object as its top-level `console_log` init param, through the same parser and the same refusals; a top-level `console_log` sent to `rpc_gateway` is refused with `-32602` naming `runtime_options.console_log`. |
 | `console_fetch_timeout_ms` | Positive integer | Sets `RuntimeDecisionState.console.fetch_timeout_ms`, which the bundled console uses for JSON fetches after the initial 60s default. |
@@ -3056,6 +3057,11 @@ decide_href = "/host/decide?decision={decision_id}"
 href = "/logout"
 method = "post"
 
+[[gateways]]
+id = "east"
+name = "East operations"
+base_url = "https://east.ops.example.com"
+
 [actions]
 inspect_label = "Profile"
 chat_label = "Open chat"
@@ -3084,6 +3090,7 @@ subgroup_by = ["labels.org"]
 | `actions` | Operator-facing action labels and visibility toggles. |
 | `attention` | Host-provided attention items for **Needs you** (see below). |
 | `sign_out` | The host's sign-out, offered from the top bar's identity chip (see below). |
+| `gateways` | Other gateways this console's page shows beside its own (see [Listed gateways](#listed-gateways)). Read from the same file, and not part of `ConsoleUiConfig`. |
 | `realms.<id>` | Partial overlay applied when the gateway is launched for a realm. |
 
 Agent grouping selectors and badge fields support `labels.<key>`, `label:<key>`, raw label keys, and direct fields such as `group`, `subgroup`, `role`, `kind`, `identity`, `member_id`, and `agent_id`.
@@ -3118,6 +3125,20 @@ Before the browser leaves for `href`, **Sign out** tells this browser's other ta
 <Note>
 `ConsoleUiConfig` is intentionally view-level. It controls presentation, ordering, labels, default pins, and links; it does not decide runtime authorization, routing, or whether an agent exists.
 </Note>
+
+### Listed gateways
+
+`[[gateways]]` tables in the console configuration file name other gateways that this gateway's console page reads beside its own. `meta_gateway` reads them from `config/console.toml`, `rpc_gateway` from the file `runtime_options.console_config_path` names, and a Rust host hands `ConsoleListedGateways::from_console_config_path(path)?` to `UnifiedRuntimeBuilder::console_listed_gateways`. The list is read when the gateway starts, and it is the gateway's whichever realm it is launched for.
+
+| Key | Value |
+|-----|-------|
+| `id` | 1 to 32 characters of `a-z`, `0-9` and `-`, the first a letter or a digit; unique in the list. A key of the page only: no request carries it. |
+| `name` | 1 to 80 characters: the name a person reads in the console. |
+| `base_url` | The address a browser asks that gateway at: an `http` or `https` origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash. Unique in the list, and not this gateway's own address (a loopback name or its listen address with its port, or its public base URL). |
+
+All three keys are required and a table takes no other key; a host lists at most 16 gateways. A list that breaks a rule fails the start, as an invalid console configuration does: `rpc_gateway` refuses init with `-32602`, naming `runtime_options.console_config_path` and the reason.
+
+The list reaches the console page as `gateways` of `GET /console/experience`, the same for every caller the route answers. It is an address book: it tells the page where to ask and grants nothing. Each listed gateway decides what it answers, by its own sign-in and its own access rules, and it answers this console's page only when its own host lists this console's origin with `console_allowed_origins` (see [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway)).
 
 ## AuthPolicy
 

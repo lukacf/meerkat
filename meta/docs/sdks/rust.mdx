@@ -974,6 +974,43 @@ console auth or the `allow_remote` acknowledgement. After binding, call
 WARN line. These helpers and `GatewayHttpBinding` live in
 `meerkat_meta::gateway_composition`. See [Deployment](/guides/deployment).
 
+### A console that reads other gateways
+
+After 0.9.23, a runtime takes two lists for a console page that shows
+several gateways. Both are empty unless the host sets them:
+
+```rust
+use meerkat_meta::{ConsoleAllowedOrigins, ConsoleListedGateways, UnifiedRuntime};
+
+// The other gateways this runtime's own console page shows: the
+// `[[gateways]]` tables of the console configuration file.
+let listed = ConsoleListedGateways::from_console_config_path("config/console.toml")?;
+// The origins of other gateways' console pages that this runtime's console
+// answers.
+let origins = ConsoleAllowedOrigins::parse(["https://west.ops.example.com"])?;
+
+let runtime = UnifiedRuntime::builder()
+    .definition_path("config/mob.toml")
+    .console_listed_gateways(listed)
+    .console_allowed_origins(origins)
+    .build()
+    .await?;
+```
+
+`console_listed_gateways` is an address book for the page and grants nothing
+(see [Listed gateways](/reference/configuration#listed-gateways)).
+`console_allowed_origins` is whose pages this runtime's console answers:
+listing an origin lets that origin's pages act at this gateway as whoever is
+signed in here, within its rules, and such a page is answered only while
+access control is on (see
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway)).
+The console routers the runtime builds apply both lists. Both parsers refuse
+a value outside its form with a typed error
+(`ConsoleListedGatewaysError`, `ConsoleOriginError`), and a host that binds
+its own listener refuses a list that names its own address with
+`ConsoleListedGateways::refusing_own_origin(listen, public_base_url)`, as
+both bundled gateways do.
+
 ## See also
 
 - [Quickstart](/quickstart) -- getting started

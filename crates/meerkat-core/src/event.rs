@@ -1133,6 +1133,38 @@ impl From<&SkillError> for SkillResolutionFailureReason {
     }
 }
 
+/// A skill that was asked for and did not resolve: the two members of
+/// [`AgentEvent::SkillResolutionFailed`] as one value.
+///
+/// A session's build that leaves a preloaded skill out reports it with the
+/// event; this is the same fact for a caller that reads an answer and not
+/// the event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SkillResolutionFailure {
+    /// The skill that was asked for, when the resolution had one.
+    pub skill_key: Option<SkillKey>,
+    /// Why it did not resolve.
+    pub reason: SkillResolutionFailureReason,
+}
+
+impl SkillResolutionFailure {
+    /// The failure of `skill_key` for `reason`.
+    pub fn new(skill_key: Option<SkillKey>, reason: SkillResolutionFailureReason) -> Self {
+        Self { skill_key, reason }
+    }
+
+    /// The failure `event` reports, if it is a skill resolution failure.
+    pub fn of_event(event: &AgentEvent) -> Option<Self> {
+        match event {
+            AgentEvent::SkillResolutionFailed { skill_key, reason } => {
+                Some(Self::new(skill_key.clone(), reason.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl<T> EventEnvelope<T> {
     /// Create a new envelope with a UUIDv7 id and current wall-clock timestamp.
     pub fn new(source_id: impl Into<String>, seq: u64, mob_id: Option<String>, payload: T) -> Self {

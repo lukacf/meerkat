@@ -47,6 +47,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     one, read its occurrences for the member the detail names and write its
     `target` again without it.
 
+- **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
+  records nothing (behavior change):** With Core's mob refusing a reconcile
+  outside Running, a
+  whole-mob reconcile of a stopped or completed mob fails with
+  `UnifiedRuntimeReconcileError::Mob` carrying the mob's refusal
+  (`invalid state transition: Stopped -> Running`, or `Completed`), where
+  it answered a report built from the last reconcile the mob ran. A runtime
+  whose mob still waits for its activation refuses the call too,
+  where it answered Ok and did nothing. A destroyed mob answers an error,
+  as before. The desired specs are now recorded as the runtime's baseline
+  only after the mob has taken the reconcile: a refused reconcile leaves
+  the last baseline as it was, where it was replaced before the mob was
+  asked. A reconcile the mob takes records its baseline also when some
+  members failed, and returns `PartialFailure` with the report, as before.
+  A host that reconciles a stopped mob resumes it first; a host that
+  activates its runtime itself activates it first
+  (`activate_without_identity_context()`, or the identity bootstrap); a
+  runtime from `UnifiedRuntime::builder().build()` is already activated.
+
 ### Added
 
 - Console: the New agent and Edit forms have a Group field for an agent's
@@ -398,24 +417,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier does not have it.
 
 ### Changed
-
-- `UnifiedRuntime::reconcile` on a mob that does not run is refused and
-  records nothing. With Core's mob refusing a reconcile outside Running, a
-  whole-mob reconcile of a stopped or completed mob fails with
-  `UnifiedRuntimeReconcileError::Mob` carrying the mob's refusal
-  (`invalid state transition: Stopped -> Running`, or `Completed`), where
-  it answered a report built from the last reconcile the mob ran. A runtime
-  whose mob still waits for its activation refuses the call too,
-  where it answered Ok and did nothing. A destroyed mob answers an error,
-  as before. The desired specs are now recorded as the runtime's baseline
-  only after the mob has taken the reconcile: a refused reconcile leaves
-  the last baseline as it was, where it was replaced before the mob was
-  asked. A reconcile the mob takes records its baseline also when some
-  members failed, and returns `PartialFailure` with the report, as before.
-  A host that reconciles a stopped mob resumes it first; a host that
-  activates its runtime itself activates it first
-  (`activate_without_identity_context()`, or the identity bootstrap); a
-  runtime from `UnifiedRuntime::builder().build()` is already activated.
 
 - Console: the sidebar, the roster panel and the topology list an agent in
   the same section, by one rule: the console's `agent_list.group_by`

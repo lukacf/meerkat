@@ -1643,6 +1643,101 @@ elif name == "archive-shape-hosted-read-after-a-hash-line-of-a-continued-command
         '            echo "packing ${bin}"\\\n'
         "          #as the SDKs read it \\\n" + HOSTED_READ,
     )
+elif name == "archive-shape-hosted-repack-on-a-hash-line-of-a-continued-command":
+    # The same after the read: the line is the end of the `echo` before it
+    # and then a command of its own, which packs the archive again.
+    replace_once(
+        HOSTED_READ,
+        HOSTED_READ
+        + '            echo "read ${bin}"\\\n'
+        + '          #then; .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n',
+    )
+elif name == "archive-shape-hosted-second-read-on-a-hash-line-of-a-continued-command":
+    # Such a line that names the read is a read, and not the bare one.
+    replace_once(
+        HOSTED_READ,
+        HOSTED_READ
+        + '            echo "read ${bin}"\\\n'
+        + '          #then; python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}" || true\n',
+    )
+elif name == "archive-shape-hosted-own-tar-on-a-hash-line-of-a-continued-command":
+    # Such a line packs with the runner's own tar, on a runner that can be
+    # macOS.
+    replace_once(
+        HOSTED_READ,
+        '            echo "packing ${bin}"\\\n'
+        '          #then; tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"\n' + HOSTED_READ,
+    )
+elif name == "archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-continued-command":
+    # Such a line packs with the built tree's copy of the packing script.
+    replace_once(
+        HOSTED_READ,
+        '            echo "packing ${bin}"\\\n'
+        '          #then; scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n'
+        + HOSTED_READ,
+    )
+elif name == "archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment":
+    # A name is read on every line. A line that starts with `#` is not
+    # always a comment, and the rule need not know when: this one ends in a
+    # command.
+    replace_once(
+        HOSTED_READ,
+        HOSTED_READ
+        + '            note="\n'
+        + '            # "; echo "BASH_ENV=${PWD}/dist/profile" >> "${GITHUB_ENV}"\n',
+    )
+elif name == "archive-shape-publisher-github-path-on-a-hash-line-that-is-no-comment":
+    # The same in a step a publisher holds by name.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        '          note="\n'
+        '          # "; echo "${PWD}/prebuild-source" >> "${GITHUB_PATH}"\n'
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
+elif name == "archive-shape-publisher-comment-names-github-env":
+    # The price of reading every line: a comment that names the file is
+    # refused with the rest, and is reworded.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+        "          set -euo pipefail\n"
+        "          # nothing of this step is written to GITHUB_ENV\n"
+        '          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"\n'
+        '          prebuilt="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREBUILD_RUN_ID}" --jq .head_sha)"\n',
+    )
+elif name == "archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command":
+    # Such a line in a later step of the matrix build job writes an archive
+    # after the packing step has read its own.
+    replace_once(
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+        "      - name: Note the archives\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        '          echo "archives of ${{ matrix.surface.bin }}"\\\n'
+        '          #then; tar -czf "dist/again.tar.gz" -C dist .\n'
+        "\n"
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+    )
+elif name == "archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash":
+    # Equivalent: a comment line's backslash joins nothing, so the line after
+    # it starts where a command can start and is a comment too, whatever it
+    # names.
+    replace_once(
+        HOSTED_READ,
+        "            # packed once, by the script above, and not with \\\n"
+        '            # tar -czf "dist/${artifact_name}", which adds what the macOS tar adds\n' + HOSTED_READ,
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -2459,6 +2554,16 @@ elif name == "archive-shape-windows-check-reassigned":
         ".github/actions/build-windows-cross/action.yml",
         '        for bin in "${BINARIES[@]}"; do\n',
         "        SHAPE_CHECK=/dev/null\n"
+        '        for bin in "${BINARIES[@]}"; do\n',
+    )
+elif name == "archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-comment":
+    # The name is read on every line of the action, also on a line that
+    # starts with `#` and ends in a command.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '        for bin in "${BINARIES[@]}"; do\n',
+        '        note="\n'
+        '        # "; SHAPE_CHECK=/dev/null\n'
         '        for bin in "${BINARIES[@]}"; do\n',
     )
 elif name == "archive-shape-windows-action-steps-quoted":
@@ -3481,6 +3586,43 @@ expect_pass archive-shape-hosted-read-after-a-comment-that-ends-in-a-backslash "
 mutate archive-shape-hosted-read-after-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-of-a-continued-command.yml"
 expect_fail_named archive-shape-hosted-read-after-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-read-after-a-hash-line-of-a-continued-command.yml" \
   "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`echo \"packing \${bin}\" #as the SDKs read it python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\"\`)" archive-shape
+# Such a line is no comment line for any rule that reads a packing script by
+# lines: what it writes, reads or packs with is judged as on any other line.
+mutate archive-shape-hosted-repack-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-repack-on-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-hosted-repack-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-repack-on-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${REWRITTEN}" archive-shape
+mutate archive-shape-hosted-second-read-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-second-read-on-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-hosted-second-read-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-second-read-on-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` ${NOT_BARE} (\`echo \"read \${bin}\" #then; python3 .release-tooling/scripts/check-release-archive-shape \"dist/\${artifact_name}\" || true\`)" archive-shape
+mutate archive-shape-hosted-own-tar-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-own-tar-on-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-hosted-own-tar-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-own-tar-on-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` packs with a tar command of its own on a runner that can be macOS" archive-shape
+mutate archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-hosted-tag-tree-pack-script-on-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` does not run \`scripts/release-pack-archive\` from \`.release-tooling\`" archive-shape
+mutate archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command.yml"
+expect_fail_named archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command "${TEST_ROOT}/archive-shape-later-step-packs-on-a-hash-line-of-a-continued-command.yml" \
+  "job \`build_binaries\` packs release archives in 2 steps; expected exactly one" archive-shape
+# A comment line's backslash joins nothing, so the line after it starts where
+# a command can start: a second comment line there is a comment line.
+mutate archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash.yml"
+expect_pass archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash "${TEST_ROOT}/archive-shape-hosted-comment-after-a-comment-that-ends-in-a-backslash.yml" archive-shape
+# The three rules that read a name read it on every line and step over none.
+# A line that starts with `#` is not always a comment, and these rules need
+# not know when. The price is that a comment which names such a variable is
+# refused too.
+mutate archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-build-job-bash-env-on-a-hash-line-that-is-no-comment.yml" \
+  "job \`build_binaries\` names \`BASH_ENV\`" archive-shape
+mutate archive-shape-publisher-github-path-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-publisher-github-path-on-a-hash-line-that-is-no-comment.yml"
+expect_fail_named archive-shape-publisher-github-path-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-publisher-github-path-on-a-hash-line-that-is-no-comment.yml" \
+  "job \`publish_critical_release_assets\` names \`GITHUB_PATH\`" archive-shape
+mutate_tree archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-comment"
+expect_tree_fail_named archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-comment "${TEST_ROOT}/archive-shape-windows-check-reassigned-on-a-hash-line-that-is-no-comment" \
+  "\`.github/actions/build-windows-cross/action.yml\` assigns \`SHAPE_CHECK\` in a script" archive-shape
+mutate archive-shape-publisher-comment-names-github-env "${TEST_ROOT}/archive-shape-publisher-comment-names-github-env.yml"
+expect_fail_named archive-shape-publisher-comment-names-github-env "${TEST_ROOT}/archive-shape-publisher-comment-names-github-env.yml" \
+  "job \`publish_critical_release_assets\` names \`GITHUB_ENV\`" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

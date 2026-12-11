@@ -3019,8 +3019,8 @@ fn a_retired_transition_variant_is_an_enum_name_and_nothing_else() {
         );
         assert!(
             kernel.contains(&format!(
-                "    /// Retired: never fired. No transition has this id any more; the\n    \
-                 /// variant keeps its place so that no published discriminant moves.\n    \
+                "    /// Retired: no transition has this id any more. The variant keeps\n    \
+                 /// its place so that no published discriminant moves.\n    \
                  {name},"
             )),
             "the kernel documents {name} as retired"
@@ -3087,8 +3087,8 @@ fn session_document_retired_transition_variant_keeps_its_published_index() {
     );
     assert!(
         kernel.contains(&format!(
-            "    /// Retired: never fired. No transition has this id any more; the\n    \
-             /// variant keeps its place so that no published discriminant moves.\n    \
+            "    /// Retired: no transition has this id any more. The variant keeps\n    \
+             /// its place so that no published discriminant moves.\n    \
              {RETIRED},"
         )),
         "the kernel documents {RETIRED} as retired"
@@ -3162,8 +3162,8 @@ fn mob_retired_reconcile_variants_keep_their_published_index() {
         );
         assert!(
             kernel.contains(&format!(
-                "    /// Retired: never fired. No transition has this id any more; the\n    \
-                 /// variant keeps its place so that no published discriminant moves.\n    \
+                "    /// Retired: no transition has this id any more. The variant keeps\n    \
+                 /// its place so that no published discriminant moves.\n    \
                  {name},"
             )),
             "the kernel documents {name} as retired"

@@ -2526,11 +2526,11 @@ fn render_kernel_module_inner(
             PublicTransitionVariant::Retired(name) => {
                 pushln!(
                     &mut out,
-                    "    /// Retired: never fired. No transition has this id any more; the"
+                    "    /// Retired: no transition has this id any more. The variant keeps"
                 );
                 pushln!(
                     &mut out,
-                    "    /// variant keeps its place so that no published discriminant moves."
+                    "    /// its place so that no published discriminant moves."
                 );
                 pushln!(&mut out, "    {name},");
             }

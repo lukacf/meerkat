@@ -1468,6 +1468,85 @@ async fn a_restart_keeps_the_definitions_choice_for_a_member_placed_afterwards()
     orders.scripted.shutdown();
 }
 
+/// The stored half of the row above, over the bytes a durable store keeps.
+/// The fixture's store keeps a definition as a value, so the row above
+/// holds that a resume takes the choice from the stored definition, and not
+/// that the choice is in what a store writes. Here a mob is created over the
+/// SQLite storage and its actor ends: the definition the store file holds,
+/// read as a resume selects it, sets the key where the profile set it and
+/// leaves it unset where it did not, and the spec projection beside it holds
+/// the same definition.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_definitions_choice_is_in_the_definition_a_durable_store_holds() {
+    for sets_the_key in [true, false] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let database = temp.path().join("mob.db");
+        let paths = support::ControllingMobPaths::new(temp.path());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let service: Arc<dyn meerkat_mob::MobSessionService> =
+            support::persistent_service(&paths, runtime_store);
+        let runtime_adapter = service
+            .acquire_runtime_adapter(None)
+            .expect("acquire runtime authority")
+            .expect("the persistent service exposes a runtime adapter");
+
+        let mob_id =
+            meerkat_mob::MobId::from(format!("orders-stored-{}", uuid::Uuid::new_v4().simple()));
+        let worker = meerkat_mob::ProfileName::from(PROFILE);
+        let mut definition = meerkat_mob::MobDefinition::explicit(mob_id.clone());
+        definition.profiles.insert(
+            worker.clone(),
+            support::controlling_mob_definition(mob_id)
+                .profiles
+                .remove(&worker)
+                .expect("the fixture definition carries the worker profile"),
+        );
+        if sets_the_key {
+            set_placed_work_orders(&mut definition);
+        }
+
+        let storage =
+            meerkat_mob::MobStorage::persistent(&database).expect("the SQLite mob storage");
+        let handle = meerkat_mob::MobBuilder::new(definition, storage)
+            .with_session_service(service)
+            .with_runtime_adapter(runtime_adapter)
+            .create()
+            .await
+            .expect("create the mob over the SQLite storage");
+        handle.shutdown().await.expect("the mob's actor ends");
+        drop(handle);
+
+        let snapshot = meerkat_mob::MobStorage::read_definition_snapshot(&database)
+            .await
+            .expect("the store file reads")
+            .expect("the store holds the mob's definition");
+        let stored = snapshot.definition();
+        let Some(meerkat_mob::ProfileBinding::Inline(profile)) = stored.profiles.get(&worker)
+        else {
+            panic!("the stored definition carries the inline {PROFILE} profile: {stored:?}");
+        };
+        assert_eq!(
+            profile.tools.placed_work_orders, sets_the_key,
+            "the key in the definition the store file holds (set by the profile: {sets_the_key})"
+        );
+
+        let reopened =
+            meerkat_mob::MobStorage::persistent(&database).expect("the storage opens again");
+        let health = reopened
+            .definition_projection_health()
+            .await
+            .expect("the projection reads");
+        assert!(
+            matches!(
+                health,
+                Some(meerkat_mob::MobDefinitionProjectionHealth::Healthy { .. })
+            ),
+            "the spec projection holds the definition the journal holds: {health:?}"
+        );
+    }
+}
+
 /// The spec `scripted` was last sent for `member`, as written.
 fn spec_sent_to(scripted: &support::ScriptedHostPeer, member: &str) -> Value {
     let spec = scripted
@@ -2914,6 +2993,63 @@ async fn a_host_that_stops_declaring_fails_its_status_checks_until_the_member_is
     .await;
 
     orders.scripted.shutdown();
+}
+
+/// The rising twin of the row above: a member host that starts declaring
+/// member work orders after its bind is taken at its word by the next status
+/// answer of the running mob, and nobody binds it again. Until then a
+/// profile declared for the tools is not placed on it; afterwards the same
+/// spawn commits and its spec carries the tools.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_starts_declaring_is_taken_at_its_next_status_answer() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let label = "orders-declared-later";
+    let controlling =
+        create_controlling_mob_with_builder(label, configured(host_workgraph(), Declared::Both))
+            .await;
+    let scripted = spawn_scripted_host_peer(&format!("{label}-host")).await;
+    let report = controlling.bind_scripted(&scripted).await;
+    assert_eq!(
+        host_shown(&controlling).0,
+        Some(false),
+        "a host that declared nothing is recorded so"
+    );
+    let member =
+        Arc::new(spawn_peer_comms_endpoint(&format!("{label}-member-{PLACED}"), true, None).await);
+    scripted.script_member_identity(PLACED, member_identity_of(&member));
+    let refused = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    assert!(
+        matches!(
+            &refused,
+            Some(meerkat_mob::MobError::MemberWorkOrdersNotDeclared { host_id })
+                if host_id == &report.host_id
+        ),
+        "before the host declares, the spawn is refused with the host named: {refused:?}"
+    );
+
+    // The host declares from now on, and no bind follows.
+    scripted.declare_member_work_orders();
+    wait_until(
+        "the next status answer to be taken with what the host declares now",
+        || async { host_shown(&controlling).0 == Some(true) },
+    )
+    .await;
+    let placed = controlling
+        .spawn_placed(PROFILE, PLACED, &report.host_id)
+        .await
+        .err();
+    assert!(
+        placed.is_none(),
+        "the placed spawn commits once a status answer carried the declaration: {placed:?}"
+    );
+    assert_eq!(scripted.materialize_count(), 1);
+    let written = spec_sent_to(&scripted, PLACED);
+    assert_eq!(written["overlay"]["work_orders"], json!(true), "{written}");
+
+    scripted.shutdown();
 }
 
 /// The requirement survives a restart of the controlling host: the committed

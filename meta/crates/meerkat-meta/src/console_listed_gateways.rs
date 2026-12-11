@@ -1121,6 +1121,21 @@ mod tests {
         assert!(headers.contains(&line("access-control-allow-origin", LISTED)));
         assert!(headers.contains(&line("access-control-allow-credentials", "true")));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        // An `OPTIONS` request that asks for no method is no preflight: it is
+        // a request like any other, answered by its route (which serves no
+        // `OPTIONS`) and readable too.
+        let (status, headers, _) =
+            answer(&door, request("OPTIONS", "/read", Some(LISTED), false)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(headers.contains(&line("access-control-allow-origin", LISTED)));
+        assert!(
+            headers
+                .iter()
+                .all(|(name, _)| name != "access-control-allow-methods"),
+            "{headers:?}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// While access control is off (no controller, or a disabled one) a
@@ -1169,6 +1184,11 @@ mod tests {
             );
             let (status, _, _) = answer(&door, request("GET", "/read", Some(LISTED), true)).await;
             assert_eq!(status, StatusCode::NO_CONTENT, "access control {state}");
+            // An `OPTIONS` request that asks for no method is no preflight:
+            // it is refused as any request is.
+            let (status, _, _) =
+                answer(&door, request("OPTIONS", "/read", Some(LISTED), false)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "access control {state}");
         }
     }
 

@@ -90,6 +90,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`activate_without_identity_context()`, or the identity bootstrap); a
   runtime from `UnifiedRuntime::builder().build()` is already activated.
 
+- **A work order offered to an agent key that holds a name alone names the
+  member of that name, and is refused where no member holds the name
+  (behavior change):** Core's own designation of an acceptor
+  (`{kind: "local", key}`) takes any owner key, and an agent key with no mob
+  before its id (`{"kind": "agent", "id": "team:alice"}`) is the key a
+  member writes as the `owner` of an item it claims as itself. As the
+  acceptor of an order such a key named nobody. 0.9.21 and 0.9.22 answered
+  the offer `committed`, whatever the name, and stored the order under that
+  key with no seat, and no caller can act as that party: a member the name
+  names found nothing pending, read `order_not_found` for the order's id,
+  and could neither accept nor decline it. Only the offerer and an operator
+  could read the order, and nothing ended it but its offerer (a withdrawal,
+  or a later offer that replaced it) or the time limit the offer stated.
+  The order door (`meta/workgraph/orders/offer`) and a member's own
+  `workgraph_order_offer` now read such a key as the member of their mob
+  that its id names, before the offer is decided: a name by the name rule,
+  and a string that begins with `mk--` as a member id. A member's tool
+  reads the key in the member's own mob. Where the name names a member, the
+  order is stored under the member's own key, with its seat, and the member
+  finds it pending and can accept it. Where no member of the mob holds the
+  name, the offer is refused `authority_not_live`, as an offer that names
+  nobody in any other spelling is, where it was answered `committed`. A
+  member with no seat is answered the same, and a member private to a
+  person is refused as by its own key. Two keys are stored as written, as
+  before: an agent key whose id holds a slash and has not the form
+  `mob/<mob_id>/agent/<member_id>`, which names no member, and a key of any
+  other kind (a person's key of kind `principal` is still an acceptor with
+  no seat). An order that 0.9.21 or 0.9.22 stored under an agent key that
+  holds a name alone stays `offered` until its offerer withdraws or
+  replaces it, or the time limit the offer stated runs out: `orders/list`
+  with `all: true` shows it to an operator, as an order whose acceptor has
+  no `seat` and whose key is no member's. See Upgrade notes.
+
 ### Added
 
 - A held identity request shows it when a profile gives its placed agents
@@ -727,36 +760,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   error), the designations of the register tools (`to`, `participant`,
   `decider`), and the targets of `workgraph_attention_reassign` and
   `workgraph_policy_escalate`.
-- A work order offered to an agent key that holds a member's name alone
-  reaches that member. Core's own designation of an acceptor
-  (`{kind: "local", key}`) takes any owner key, and an agent key with no mob
-  before its id (`{"kind": "agent", "id": "team:alice"}`) is the key a
-  member writes as the `owner` of an item it claims as itself. As the
-  acceptor of an order such a key named nobody. 0.9.21 and 0.9.22 answered
-  the offer `committed` and stored the order under that key with no seat,
-  and no caller can act as that party: the member the name names found
-  nothing pending, read `order_not_found` for the order's id, and could
-  neither accept nor decline it. Only the offerer and an operator could read
-  the order, and nothing ended it but its offerer (a withdrawal, or a later
-  offer that replaced it) or the time limit the offer stated. The order door
-  (`meta/workgraph/orders/offer`) and a member's own `workgraph_order_offer`
-  now read such a key as the member of their mob that its id names, before
-  the offer is decided: a name by the name rule, and a string that begins
-  with `mk--` as a member id. A member's tool reads the key in the member's
-  own mob. The order is stored under the member's own key, with its seat,
-  and the member finds it pending and can accept it. So an offer that was
-  answered `committed` and reached nobody now reaches the member, or is
-  answered as any offer to that member is: a name no member holds and a
-  member with no seat are answered `authority_not_live`, and a member
-  private to a person is refused as by its own key. Two keys are stored as
-  written, as before: an agent key whose id holds a slash and has not the
-  form `mob/<mob_id>/agent/<member_id>`, which names no member, and a key
-  of any other kind (a person's key of kind `principal` is still an
-  acceptor with no seat). An order offered to such a key before this
-  release stays `offered` until its offerer withdraws or replaces it, or
-  the time limit the offer stated runs out: `orders/list` with `all: true`
-  shows it to an operator, as an order whose acceptor has no `seat` and
-  whose key is no member's.
 - The Console shows a session's runtime notices after a restart interrupted
   one of its tool processes. Core writes a notice of kind
   `tool_process_recovery` for that (since Core 0.8.49), and the Console's
@@ -1574,6 +1577,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped mob first (through `mob_handle()`); a host that activates its
   runtime itself activates it first (`activate_without_identity_context()`,
   or the identity bootstrap); then reconcile.
+
+- Hosts and agents that offer a work order to an agent key that holds a
+  name alone (`{"kind": "local", "key": {"kind": "agent", "id": "<name>"}}`).
+  0.9.21 and 0.9.22 answered such an offer `committed` whatever the name
+  and kept an order nobody could accept or decline. Where no member of the
+  mob holds the name, or the member has no seat, the order door and a
+  member's own `workgraph_order_offer` now refuse the offer
+  `authority_not_live`, and a member private to a person is refused as by
+  its own key (see Breaking). Name a member of the mob that can take the
+  order: its name or its member id in such a key, or
+  `{kind: "member", member}` at the order door.
 
 ## [0.9.22] - 2026-12-10
 

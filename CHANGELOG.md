@@ -843,8 +843,10 @@ them.
   where the session's model declares a context window: one for the
   compaction check and one for the budget of its request. The transcript
   now keeps the sums of the assistant rows it has measured, so each row is
-  serialized once while the session is in memory, and a later estimate
-  measures only the other rows and the rows added since. The estimates are
+  serialized once for as long as the transcript is only added to, and a
+  later estimate measures only the other rows and the rows added since; a
+  rewrite of the transcript, as a compaction makes one, has its rows
+  measured again. The estimates are
   the same, value for value, and so are the request sent to the model and
   the measures a `Compactor` is given; the kept sums are never stored or
   sent, and no public type or signature changes. The first model call after

@@ -1184,7 +1184,8 @@ impl crate::unified_runtime::HostMobIdentityComposer for HostMobIdentities {
                 bridge: Some(Arc::new(bridge)),
                 default_timeout: None,
             })
-            .with_runtime_services(runtime_services),
+            .with_runtime_services(runtime_services)
+            .with_compaction_floors(Arc::clone(&compaction_floors)),
         );
         identity_runtime.set_error_hook(self.error_hook.clone());
         if self.candidate_launch {

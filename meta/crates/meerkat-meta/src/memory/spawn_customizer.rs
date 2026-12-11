@@ -396,6 +396,76 @@ mod tests {
         );
     }
 
+    /// Pins today's behaviour, which is a limit of this release and not the
+    /// design: a member placed on a member host is meant to have agent
+    /// memory as a local one does. Until its memory can follow it, the
+    /// spawn customizer gives a placed spawn no memory surface (no recorder
+    /// dispatcher, which Core refuses on a placed spawn; no recorder
+    /// protocol and no memory section, which both name that tool) and does
+    /// not refuse it. The same spec without a placement is given all three.
+    #[tokio::test]
+    async fn a_member_placed_on_a_member_host_is_given_no_memory_surface_yet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = sqlite_store(dir.path());
+        seed_record(
+            &store,
+            "agent:mem",
+            "Deploy window",
+            "Deploys go out on Tuesdays.",
+        )
+        .await;
+        let customizer = MemorySpawnCustomizer::new(
+            store,
+            AgentMemoryConfig {
+                selection: crate::identity_first::AgentMemorySelection::Always,
+                ..AgentMemoryConfig::default()
+            },
+        );
+        let mob_id = MobId::from("test-mob");
+
+        let mut local = spec_for("agent:mem");
+        customizer
+            .apply(&mob_id, None, &mut local)
+            .expect("apply succeeds for a local member");
+        assert!(
+            local.external_tools.is_some(),
+            "a local member is given the recorder"
+        );
+        let given = local
+            .additional_instructions
+            .as_ref()
+            .expect("a local member is given instructions");
+        assert!(
+            given
+                .iter()
+                .any(|section| section.contains("Memory recorder protocol")),
+            "a local member is given the recorder protocol: {given:#?}"
+        );
+        assert!(
+            given
+                .iter()
+                .any(|section| section.contains("Deploys go out on Tuesdays.")),
+            "a local member is given its memory at the build: {given:#?}"
+        );
+
+        let mut placed = spec_for("agent:mem");
+        placed.placement = Some(meerkat_mob::machines::mob_machine::HostId::from(
+            "12D3KooWRemoteHost",
+        ));
+        customizer
+            .apply(&mob_id, None, &mut placed)
+            .expect("a placed spawn is not refused for agent memory");
+        assert!(
+            placed.external_tools.is_none(),
+            "a placed spawn carries no dispatcher of this process"
+        );
+        assert!(
+            placed.additional_instructions.is_none(),
+            "a placed spawn is given no recorder protocol and no memory section: {:#?}",
+            placed.additional_instructions
+        );
+    }
+
     #[tokio::test]
     async fn injects_build_time_memory_block_for_seeded_identity() {
         let dir = tempfile::tempdir().expect("temp dir");

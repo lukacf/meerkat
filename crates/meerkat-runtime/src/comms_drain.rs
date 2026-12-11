@@ -9041,6 +9041,7 @@ mod tests {
     mod peer_attachment_lines;
     mod peer_input_ended_unrun;
     mod peer_message_marks;
+    mod supervisor_route_refresh;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(

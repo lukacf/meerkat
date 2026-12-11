@@ -14105,15 +14105,19 @@ async fn a_store_without_the_floor_methods_forgets_a_floor_at_a_restart() {
 /// What a method of a record store answers.
 type StoreResult<T> = Result<T, crate::runtime::MetadataStoreError>;
 
-/// A record store whose compaction floor record cannot be written: the
-/// write fails. Its required methods are an in-memory store's.
+/// A record store with a fault in its compaction floor records: the write
+/// of a record fails (`writes_fail`), or the list of the records does
+/// (`lists_fail`, which a row can clear). Without its fault a compaction
+/// floor method is an in-memory store's, and so is every required method.
 #[derive(Default)]
-struct FloorRecordWritesFail {
+struct FloorRecordFaults {
     inner: crate::runtime::InMemoryMetadataStore,
+    writes_fail: bool,
+    lists_fail: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
-impl crate::runtime::PersistentMetadataStore for FloorRecordWritesFail {
+impl crate::runtime::PersistentMetadataStore for FloorRecordFaults {
     async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
         self.inner.get_subscription_cursor(mob_id).await
     }
@@ -14163,11 +14167,32 @@ impl crate::runtime::PersistentMetadataStore for FloorRecordWritesFail {
 
     async fn set_compaction_floor_record(
         &self,
-        _record: &crate::runtime::CompactionFloorRecord,
+        record: &crate::runtime::CompactionFloorRecord,
     ) -> StoreResult<Option<crate::runtime::RecordRetention>> {
-        Err(crate::runtime::MetadataStoreError::Io(
-            "floor record writes fail".to_string(),
-        ))
+        if self.writes_fail {
+            return Err(crate::runtime::MetadataStoreError::Io(
+                "floor record writes fail".to_string(),
+            ));
+        }
+        self.inner.set_compaction_floor_record(record).await
+    }
+
+    async fn clear_compaction_floor_record(&self, mob_id: &str, identity: &str) -> StoreResult<()> {
+        self.inner
+            .clear_compaction_floor_record(mob_id, identity)
+            .await
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> StoreResult<Vec<crate::runtime::CompactionFloorRecord>> {
+        if self.lists_fail.load(Ordering::SeqCst) {
+            return Err(crate::runtime::MetadataStoreError::Io(
+                "floor record lists fail".to_string(),
+            ));
+        }
+        self.inner.compaction_floor_records(mob_id).await
     }
 
     async fn lifecycle_projection_cursor(
@@ -14264,8 +14289,10 @@ async fn a_compaction_floor_that_cannot_be_recorded_refuses_its_step_with_nothin
     let alice = identity("personal:alice");
     let session = SessionId::new();
     let core = floor_record_core();
-    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
-        Arc::new(FloorRecordWritesFail::default());
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> = Arc::new(FloorRecordFaults {
+        writes_fail: true,
+        ..FloorRecordFaults::default()
+    });
     let process = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
 
     let refused = process.floor_step(&alice).await;
@@ -14293,6 +14320,67 @@ async fn a_compaction_floor_that_cannot_be_recorded_refuses_its_step_with_nothin
         .await
         .expect("the member that kept its seat answers a delivery");
     assert_eq!(lock(&core.delivered).len(), 1, "one delivery");
+}
+
+/// A floor is not recorded, and not seated, while the records a stopped
+/// process left cannot be read. A process writes a record of its own only
+/// after it has read those: a read made later must never meet the record of
+/// a step that is under way, whose first fact Core has not journaled yet,
+/// and drop it. Here the store's list of the records fails: the floor's
+/// step answers an error that says nothing was asked of Core, Core was
+/// asked for no successor, the registry holds no floor for the identity,
+/// and the store holds no record. Once the list reads again, the step is
+/// carried out and the store lists its record.
+///
+/// RED before the step read the records first: the step went on with the
+/// records unread, and Core seated the successor with the floor.
+#[tokio::test]
+async fn a_compaction_floor_is_not_recorded_while_a_stopped_processes_records_cannot_be_read() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = floor_record_core();
+    let faults = Arc::new(FloorRecordFaults {
+        lists_fail: std::sync::atomic::AtomicBool::new(true),
+        ..FloorRecordFaults::default()
+    });
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> = faults.clone();
+    let process = FloorProcess::start(&core, &records, &alice, Some(&session)).await;
+
+    let refused = process.floor_step(&alice).await;
+
+    let said = match &refused {
+        Ok(_) => String::new(),
+        Err(failure) => failure.error.to_string(),
+    };
+    faults.lists_fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        (
+            said.contains("nothing was asked of Core"),
+            lock(&core.successors).len(),
+            process.registry.get(&alice),
+            listed_floor_records(&records).await.len(),
+        ),
+        (true, 0, None, 0),
+        "(whether the step's error says that nothing was asked of Core, the successors Core was \
+         asked for, the registry's floor for the identity, the records the store lists) while \
+         the list of the records fails; the step's error: {said:?}; the step answered {refused:?}"
+    );
+
+    // The list reads again: the step is carried out, and its record is
+    // listed.
+    process
+        .floor_step(&alice)
+        .await
+        .expect("the floor's step is carried out once the records read");
+    assert_eq!(
+        (
+            lock(&core.successors).len(),
+            listed_floor_records(&records).await.len(),
+        ),
+        (1, 1),
+        "(the successors Core was asked for, the records the store lists) after the step that \
+         follows a read of the records"
+    );
 }
 
 /// A maintenance rebuild that names a compaction floor, for a member no

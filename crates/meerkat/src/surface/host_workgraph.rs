@@ -295,6 +295,113 @@ mod tests {
         );
     }
 
+    /// A member binding on a build is not what makes a WorkGraph call the
+    /// member's. The factory restores a stored binding at any resume, so a
+    /// session that was a mob member's can be built outside its mob, over
+    /// these tools. They state no caller: a mob states one only where its
+    /// provisioner builds the tool surface of a member it seats. So the
+    /// session's write is the session's, in its commit origin and in the
+    /// actor of its event, as any session's on this host, and the feed
+    /// without the caller's own events leaves it out for that session. That
+    /// the factory binds such a session's waits to the member is a separate
+    /// fact, untouched here.
+    #[tokio::test]
+    async fn a_stored_member_binding_on_these_tools_leaves_the_write_to_the_session() {
+        let origins = Arc::new(Origins::default());
+        let observer: Arc<dyn WorkGraphCommitObserver> = origins.clone();
+        let service = WorkGraphService::with_scope(
+            Arc::new(MemoryWorkGraphStore::new()),
+            "resumed-member-realm",
+            WorkNamespace::default(),
+        )
+        .with_commit_observer(observer);
+        let session = meerkat_core::SessionId::new();
+        let binding = meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        };
+        // As the factory builds them for a session whose build carries the
+        // binding.
+        let tools = crate::factory::workgraph_tools_of_the_built_session(
+            session_workgraph_tools(service),
+            &session,
+            Some(&binding),
+        )
+        .expect("the tools of a member's stored session");
+        let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+        let answer = |outcome: meerkat_core::ops::ToolDispatchOutcome| -> serde_json::Value {
+            serde_json::from_str(&outcome.result.text_content()).expect("tool result json")
+        };
+
+        let args = create_item_args();
+        tools
+            .dispatch_with_context(
+                ToolCallView {
+                    id: "create",
+                    name: "workgraph_create",
+                    args: &args,
+                },
+                &context,
+            )
+            .await
+            .expect("the session's create");
+
+        let sessions_key = WorkOwnerKey::session(session.to_string()).expect("session key");
+        assert_eq!(
+            *origins.0.lock().expect("origins"),
+            vec![WorkGraphCommitOrigin::Member(sessions_key.clone())],
+            "the write's origin is the session, not the member the binding names"
+        );
+
+        let whole = RawValue::from_string(json!({}).to_string()).expect("arguments");
+        let feed = answer(
+            tools
+                .dispatch_with_context(
+                    ToolCallView {
+                        id: "events",
+                        name: "workgraph_events",
+                        args: &whole,
+                    },
+                    &context,
+                )
+                .await
+                .expect("the feed"),
+        );
+        let actors: Vec<serde_json::Value> = feed["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|event| event["actor"].clone())
+            .collect();
+        assert_eq!(
+            actors,
+            vec![serde_json::to_value(&sessions_key).expect("owner key json")],
+            "the event names the session as its actor, not the member: {feed}"
+        );
+
+        let without_own =
+            RawValue::from_string(json!({ "exclude_own": true }).to_string()).expect("arguments");
+        let left = answer(
+            tools
+                .dispatch_with_context(
+                    ToolCallView {
+                        id: "events",
+                        name: "workgraph_events",
+                        args: &without_own,
+                    },
+                    &context,
+                )
+                .await
+                .expect("the feed without the caller's own events"),
+        );
+        assert_eq!(
+            left["events"].as_array().map(Vec::len),
+            Some(0),
+            "the session's own write is left out of its feed: {left}"
+        );
+    }
+
     /// What the ledger records for a new pursuing binding, through the
     /// service values of an opted-in host: the goal a session makes onto
     /// its own session, through the value its tools are built over, is its

@@ -10178,14 +10178,19 @@ nothing does not.
 
 - The removal is tried only while the member holds no work: the gateway's
   runtime holds no accepted input for the member's session that is queued,
-  held or running, records no run as current, and holds no open operation
-  for the session. A member whose run has ended and that waits, for a job
-  it bound a wait for or for a background operation, holds work: the
-  removal's step would end its wait. A delivery that finds the member at
-  work asks for nothing, and the removal waits for a later delivery: a
-  maintenance removal ends no run and no wait that nobody chose to end. The
-  runtime records a run's end shortly after the run's reply, so a delivery
-  sent the moment a reply arrives can still find the member at work.
+  held or running, records no run as current, and holds no operation for
+  the session that has not ended, the member's own seat aside. A member
+  whose run has ended and that waits, for a job it bound a wait for or for
+  a background operation, holds work: the removal's step would end its
+  wait. A member under whose session another member is seated (a delegate,
+  a helper, a member it spawned) holds work until that member has ended. A
+  delivery that finds the member at work asks for nothing, and the removal
+  waits for a later delivery: a maintenance removal ends no run and no wait
+  that nobody chose to end. A member that keeps another member seated under
+  its session therefore keeps the threshold until the next
+  `meta/compact_member` for the identity. The runtime records a run's end
+  shortly after the run's reply, so a delivery sent the moment a reply
+  arrives can still find the member at work.
 - A delivery that fails one of the two checks every delivery is held to
   makes no removal: the try makes them first. They are that the member
   alias the delivery expects is the member's current one, and that the

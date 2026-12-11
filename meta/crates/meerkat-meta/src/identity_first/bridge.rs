@@ -5900,12 +5900,27 @@ pub trait SessionBridge: Send + Sync {
     /// Whether the runtime of this process holds work for `session_id` now:
     /// an accepted input that is queued, held or running
     /// (`MeerkatMachine::session_has_active_inputs`), a run it records as
-    /// current (`MeerkatMachine::current_run`), or an open operation of the
-    /// session (a wait the session bound for a job, a background operation;
-    /// `MeerkatMachine::ops_lifecycle_registry`). Open is not terminal and
-    /// not the standing operation of a seated member, as the runtime's own
-    /// read of a registry counts it. A member whose run has ended and that
-    /// waits holds work: its wait ends with the session's registration.
+    /// current (`MeerkatMachine::current_run`), or an operation in the
+    /// session's registry (`MeerkatMachine::ops_lifecycle_registry`) that is
+    /// not terminal: a wait the session bound for a job, a background
+    /// operation, a member seated under the session (a delegate, a helper,
+    /// a member it spawned). A member whose run has ended and that waits
+    /// holds work: its wait ends with the session's registration. A member
+    /// under whose session another member is seated holds work until that
+    /// member has ended.
+    ///
+    /// One operation is left out although it is not terminal: the session's
+    /// own seat. A member that no other session seated has its seat in its
+    /// own session's registry: an operation of kind `MobMemberChild` whose
+    /// source names the session itself as its child
+    /// (`OperationSource::SessionChild`), `Running` for as long as the
+    /// member is seated. Counted as work, it would make every such member
+    /// hold work for as long as it is seated, and no delivery would ever
+    /// take a threshold off. It is left out only while it is `Running`: a
+    /// seat that is being seated or retired counts as work. Every other
+    /// operation of that kind is a member seated under this session, and
+    /// counts as work while it is not terminal.
+    ///
     /// `None` when this bridge cannot observe it, or when the session's
     /// operations cannot be listed.
     ///
@@ -10403,25 +10418,40 @@ impl SessionBridge for MobSessionBridge {
             return Some(true);
         }
         // A member whose run has ended can still wait. An operation of its
-        // session that is open (a wait it bound for a job, a background
-        // operation) ends with the session's registration, so a member that
-        // waits holds work. Open is what the runtime's own read of a
-        // registry counts as open: not terminal, and not the standing
-        // operation of a seated member (kind `MobMemberChild` in `Running`),
-        // which every seated member's session holds. A session the runtime
-        // keeps no operations for has none; operations that cannot be
-        // listed are not taken for none.
+        // session that is not terminal counts as work: a wait it bound for
+        // a job and a background operation, which end with the session's
+        // registration, and a member seated under the session (a delegate,
+        // a helper, a member it spawned), until that member has ended.
+        //
+        // One operation is left out although it is not terminal: the
+        // session's own seat. A member that no other session seated has
+        // its seat in its own session's registry: an operation of kind
+        // `MobMemberChild` whose source names this session as its child
+        // (`OperationSource::SessionChild` of `session_id`), `Running` for
+        // as long as the member is seated. Counted as work, it would make
+        // every such member hold work for as long as it is seated, and no
+        // delivery would ever take a threshold off. A member seated under
+        // this session is an operation of the same kind and status, and
+        // its source tells it apart: it names another session, or none.
+        // The own seat counts as work while it is not `Running` (being
+        // seated or retired).
+        //
+        // A session the runtime keeps no operations for has none;
+        // operations that cannot be listed are not taken for none.
         let Some(operations) = machine.ops_lifecycle_registry(session_id).await else {
             return Some(false);
         };
         let operations =
             meerkat_core::ops_lifecycle::OpsLifecycleRegistry::list_operations(&*operations)
                 .ok()?;
+        let own_seat_source =
+            meerkat_core::ops_lifecycle::OperationSource::session_child(session_id.clone());
         Some(operations.iter().any(|operation| {
-            let standing_member = operation.kind
+            let own_seat = operation.kind
                 == meerkat_core::ops_lifecycle::OperationKind::MobMemberChild
-                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running;
-            !operation.terminal && !standing_member
+                && operation.status == meerkat_core::ops_lifecycle::OperationStatus::Running
+                && operation.operation_source.as_ref() == Some(&own_seat_source);
+            !operation.terminal && !own_seat
         }))
     }
 

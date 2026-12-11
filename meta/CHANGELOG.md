@@ -525,9 +525,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   identity, and also at the member's next delivery through the gateway
   (`meta/send`, `meta/dispatch`, a schedule's fire, a Console message; a
   wake that delivers nothing does not try), while the member holds no
-  work: a delivery that finds the member in a run, or waiting after its
-  run for a job or a background operation, asks for nothing, and no run
-  and no wait is ended for a removal. A delivery the gateway refuses for
+  work: a delivery that finds the member in a run, waiting after its run
+  for a job or a background operation, or with another member seated under
+  its session (a delegate, a helper, a member it spawned), asks for
+  nothing, and no run and no wait is ended for a removal. A delivery the
+  gateway refuses for
   its expected alias or spec digest tries nothing, and one delivery tries
   once. The delivery that makes the removal wakes the member's successor
   and pays that start; a wake that fails refuses it. A try the host

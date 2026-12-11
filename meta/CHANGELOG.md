@@ -98,8 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   eight names. An entry carries the kind and never the failure's text.
   Python SDK: `StatusResult.retrying_members`, a list of the new
   `RetryingMember` (`member_id`, `kind`), empty when the gateway names
-  none. TypeScript SDK: `StatusResult.retryingMembers`, optional, of the
-  new `RetryingMember` (`memberId`, `kind`). A delivery refused for the
+  none, and `retrying_members_error`, the gateway's text when it could not
+  list them (`None` otherwise). TypeScript SDK:
+  `StatusResult.retryingMembers`, optional, of the new `RetryingMember`
+  (`memberId`, `kind`), and `retryingMembersError`, optional. In both, an
+  error text beside an empty or absent list means the list is unknown. A
+  delivery refused for the
   session limit (`-32052`) is the plainest case: the member is named until
   its next wake ends live. Shown by rows over the real gateway for the
   status read; the init result writes the list through the same function,

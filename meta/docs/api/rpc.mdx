@@ -10999,11 +10999,13 @@ moment the gateway became ready, and the gateway logs one warning at ready
 with the count and the names of up to 8 of them. When Core cannot list the
 entries, the result says so in `retrying_members_error` and carries no
 list: an absent field with no error means none. The SDKs' typed status
-carries the list: `StatusResult.retrying_members` in Python (a list of
-`RetryingMember`, empty when the gateway names none) and
-`StatusResult.retryingMembers` in TypeScript (absent when the gateway
-names none), each entry with the member's id and the kind as the gateway
-wrote it.
+carries both: `StatusResult.retrying_members` in Python (a list of
+`RetryingMember`, empty when the gateway names none) with
+`retrying_members_error` (`None` unless the gateway said the list is
+unknown), and `StatusResult.retryingMembers` with `retryingMembersError`
+in TypeScript (each absent unless the gateway wrote it). An entry carries
+the member's id and the kind as the gateway wrote it. An empty or absent
+list beside an error text is an unknown list, not an empty one.
 
 <Accordion title="retrying_members entries">
 | Field | Type | Description |

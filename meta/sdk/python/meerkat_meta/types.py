@@ -128,10 +128,11 @@ class RetryingMember:
     not come up since.
 
     Such a member is not broken. It serves nothing until a wake of it ends
-    live, and the runtime wakes it again itself. ``kind`` is the kind of
-    that failure, never its text: ``resume_gate_unavailable``,
-    ``hosting_claim_held``, ``wake_timed_out`` or
-    ``build_preparation_refused``. A later gateway may name another kind.
+    live. The runtime wakes it again itself where it owes the member its
+    start; a member that is owed none is woken by its next delivery.
+    ``kind`` is the kind of that failure, never its text:
+    ``resume_gate_unavailable``, ``hosting_claim_held``, ``wake_timed_out``
+    or ``build_preparation_refused``. A later gateway may name another kind.
     """
 
     member_id: str
@@ -154,14 +155,19 @@ class StatusResult:
     # ``None`` when mob announcements are disabled, their store could not be
     # read, or the gateway predates the object.
     mob_announcements: MobAnnouncementsStatus | None = None
-    # The members whose wake is being retried (``retrying_members``). Empty
-    # when there is none, and for a gateway that predates the list.
+    # The members whose last wake ended retryable and that have not come up
+    # since (``retrying_members``). Empty when there is none, and for a
+    # gateway that predates the list.
     retrying_members: list[RetryingMember] = field(default_factory=list)
+    # Set when the gateway could not list those members
+    # (``retrying_members_error``): the list is then unknown, not empty.
+    retrying_members_error: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StatusResult:
         announcements = data.get("mob_announcements")
         retrying = data.get("retrying_members")
+        retrying_error = data.get("retrying_members_error")
         return cls(
             contract_version=data["contract_version"],
             running=data["running"],
@@ -177,6 +183,9 @@ class StatusResult:
             ]
             if isinstance(retrying, list)
             else [],
+            retrying_members_error=retrying_error
+            if isinstance(retrying_error, str)
+            else None,
         )
 
 

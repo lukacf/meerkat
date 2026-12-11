@@ -280,7 +280,9 @@ them.
   `MobHandle::identity_entries`) gains `wake_retrying`, an
   `Option<MemberWakeRetryableKind>`: the kind of the retryable end of the
   member's last wake (`ResumeGateUnavailable`, `HostingClaimHeld`,
-  `WakeTimedOut`, `BuildPreparationRefused`), `None` once a wake of the
+  `WakeTimedOut`, `BuildPreparationRefused`; no wake ends
+  `HostingClaimHeld` today, the kind is in the mob machine's vocabulary
+  and no step sends it), `None` once a wake of the
   member ends live, the member is recorded broken or its seat ends. Such a
   member was readable only as dormant, with the cause in a log line. The
   kind is MobMachine's: one state field, `member_wake_retrying`, written

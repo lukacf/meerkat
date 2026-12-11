@@ -281,8 +281,23 @@ describe("parseStatusResult", () => {
   it("names no retrying members where the gateway names none", () => {
     const absent = parseStatusResult({ running: true });
     assert.equal("retryingMembers" in absent, false);
+    assert.equal("retryingMembersError" in absent, false);
     const malformed = parseStatusResult({ running: true, retrying_members: "team:a" });
     assert.equal("retryingMembers" in malformed, false);
+  });
+
+  it("reads a list the gateway could not read as unknown and not as empty", () => {
+    const unknown = parseStatusResult({
+      running: true,
+      retrying_members_error: "the entries were not listed",
+    });
+    assert.equal(unknown.retryingMembersError, "the entries were not listed");
+    assert.equal("retryingMembers" in unknown, false);
+    // A status that says the list is unknown is not the status that names none.
+    assert.notDeepEqual(unknown, parseStatusResult({ running: true }));
+    // A value that is no text is not an error text.
+    const noText = parseStatusResult({ running: true, retrying_members_error: 7 });
+    assert.equal("retryingMembersError" in noText, false);
   });
 });
 

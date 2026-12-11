@@ -283,7 +283,9 @@ pub enum MemberWakeRetryableKind {
     /// credential could not be had, work was still in flight on the session,
     /// or the session service had no place under its limit.
     ResumeGateUnavailable,
-    /// Another holder has the member's hosting claim.
+    /// Another holder has the member's hosting claim. No wake ends so today:
+    /// the mob machine's vocabulary holds the kind and no step of the mob
+    /// sends it.
     HostingClaimHeld,
     /// The wake, or the readiness step of a member held for its readiness,
     /// outlasted its bound.

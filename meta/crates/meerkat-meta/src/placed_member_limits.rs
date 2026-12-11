@@ -30,6 +30,9 @@ use meerkat_mob::{
     SpawnMemberSpec,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Why a host of this crate does not place a member on a member host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlacedMemberRefusal {

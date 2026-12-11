@@ -67,10 +67,16 @@ export function useListedGatewayStates(gateways: readonly ListedGateway[], shown
     const read = listed.filter((gateway) => gateway.id !== shownId);
     if (read.length === 0) return undefined;
     let ended = false;
+    // The answer that stands for a gateway is the one to its newest read: a
+    // read that answers after a later one was made says what was true
+    // before it (a sign-in that has since happened in another tab).
+    const newest = new Map<string, number>();
     const readAll = () => {
       for (const gateway of read) {
+        const made = (newest.get(gateway.id) ?? 0) + 1;
+        newest.set(gateway.id, made);
         void readListedGatewayState(gateway).then((state) => {
-          if (ended) return;
+          if (ended || newest.get(gateway.id) !== made) return;
           setStates((current) => {
             const known = current[gateway.id];
             const same = known?.kind === state.kind

@@ -135,6 +135,32 @@ describe("the states of the listed gateways", () => {
     visibility.mockRestore();
   });
 
+  it("keeps the answer of the newest read: an older read that answers later changes nothing", async () => {
+    // A read is still unanswered when the person signs in at the listed
+    // gateway in another tab and comes back. The read made on the return
+    // answers first; the older one answers after it, with what was true
+    // when it was made.
+    let release: (answer: Response) => void = () => {};
+    const slow = new Promise<Response>((resolve) => { release = resolve; });
+    const answers: Array<() => Response | Promise<Response>> = [
+      () => json({ error: "unauthorized" }, 401),
+      () => slow,
+      () => signedIn(4),
+    ];
+    const { readsOf } = gateways({ [EAST.baseUrl]: () => (answers.shift() ?? (() => signedIn(4)))() });
+    const hook = renderHook(() => useListedGatewayStates([EAST], null));
+    await answered();
+    expect(hook.result.current).toEqual({ east: { kind: "sign_in" } });
+    await act(async () => { window.dispatchEvent(new Event("focus")); await vi.advanceTimersByTimeAsync(0); });
+    expect(hook.result.current).toEqual({ east: { kind: "sign_in" } });
+    await act(async () => { window.dispatchEvent(new Event("focus")); await vi.advanceTimersByTimeAsync(0); });
+    expect(readsOf(EAST)).toBe(3);
+    expect(hook.result.current).toEqual({ east: { kind: "signed_in", agents: 4 } });
+    release(json({ error: "unauthorized" }, 401));
+    await answered();
+    expect(hook.result.current).toEqual({ east: { kind: "signed_in", agents: 4 } });
+  });
+
   it("forgets a gateway that leaves the list, and reads nothing once the list is empty", async () => {
     const { requests, readsOf } = gateways({ [EAST.baseUrl]: () => signedIn(3), [WEST.baseUrl]: () => signedIn(1) });
     const hook = renderHook(({ listed }: { listed: ListedGateway[] }) => useListedGatewayStates(listed, null), { initialProps: { listed: [EAST, WEST] } });

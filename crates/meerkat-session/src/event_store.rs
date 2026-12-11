@@ -8470,6 +8470,93 @@ mod tests {
         Ok(())
     }
 
+    /// The event projection writes the derived session files from the log
+    /// read back from the row it has just appended, with the unbounded read,
+    /// which a process that holds no index of the log answers by building
+    /// one. So the first event projected after a restart validates the
+    /// whole log, in the projection's own pass, and an exact append that
+    /// follows it reads the log no second time.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_first_projected_event_of_a_cold_process_validates_the_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let history: Vec<_> = (0..2_048)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        let writer = FileEventStore::new(&root);
+        writer.append(&session_id, &history).await?;
+        // The derived files hold every row of the log, as they do when the
+        // process that wrote them stops.
+        let projector = crate::projector::SessionProjector::new(temp.path().join("derived"));
+        let mut projected_through = 0;
+        for _ in 0..2_048 {
+            if projected_through >= 2_048 {
+                break;
+            }
+            projected_through = projector
+                .project(&writer, &session_id, projected_through + 1)
+                .await?;
+        }
+        assert_eq!(projected_through, 2_048);
+
+        // A new process reads the log's last rows, as a restore does for
+        // the stream tail: from the end of the log.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let tail = cold.read_from_bounded(&session_id, 2_033, 16).await?;
+        assert_eq!(tail.len(), 16);
+        let read_for_tail = cold.decoded_rows();
+        assert!(
+            read_for_tail <= 17,
+            "the last page is read from the end of the log: {read_for_tail} rows read"
+        );
+
+        // The projection's pass for the first event after the restart. The
+        // append relies on the durable head.
+        cold.append(
+            &session_id,
+            &[AgentEvent::TurnStarted {
+                turn_number: 2_048,
+                assistant_message_id: None,
+            }],
+        )
+        .await?;
+        let read_for_append = cold.decoded_rows() - read_for_tail;
+        assert!(
+            read_for_append < 2_048,
+            "the append reads no log: {read_for_append} rows read"
+        );
+        // The read of the appended row validates the whole log, once.
+        let before_projection = cold.decoded_rows();
+        assert_eq!(projector.project(&cold, &session_id, 2_049).await?, 2_049);
+        let read_for_projection = cold.decoded_rows() - before_projection;
+        assert!(
+            (2_049..2 * 2_048).contains(&read_for_projection),
+            "the projection's read of the appended row validates the whole log once: \
+             {read_for_projection} rows read"
+        );
+
+        // An exact append after it uses the index that pass built.
+        let before_terminal = cold.decoded_rows();
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        cold.append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await?;
+        let read_for_terminal = cold.decoded_rows() - before_terminal;
+        assert!(
+            read_for_terminal < 2_048,
+            "the exact append reads the log no second time: {read_for_terminal} rows read"
+        );
+        assert_eq!(cold.last_seq(&session_id).await?, 2_050);
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn file_event_store_index_tracks_clone_and_independent_append_growth()

@@ -581,18 +581,26 @@ them.
   read, which validates the whole log as before; non-Unix platforms always
   take that read. The validation is not removed, it moves: it is made once
   per process and log by the first read or exact append that needs the
-  index. For a restored session that is the publication of its first
-  interaction terminal (`InteractionComplete`, `InteractionFailed`,
-  `InteractionCallbackPending`). That terminal is appended, and only then
-  published live, after the index is built: about half a second later at
-  that size, once per session and process, and growing with the log. A
-  requester that waits for that terminal, and anything that forwards the
-  session's live events, sees it that much later, and the rows of that
-  turn reach the log that much later; the turn's own result does not wait.
-  A process that stops inside that time has appended neither the
-  terminal's row nor those rows. Whether they reach the log then depends
-  on the stop waiting for the event log's writes, as it did for the few
-  milliseconds this took before. The terminal is kept either way: the
+  index. Where the event projection is installed (it writes a session's
+  events to the log and the derived session files), that is the
+  projection's pass for the first event after the restore: it appends the
+  event's row and then reads the log back from that row, with an unbounded
+  read, which builds the index. So the validation starts with the
+  session's first event after the restore and runs in the projection,
+  beside the turn: about half a second at that size, once per session and
+  process, and growing with the log. The rows of that turn and the derived
+  session files reach disk that much later; the turn's own result does not
+  wait, nor do the session's live events, which are published before the
+  projection handles them (read from the source). An interaction terminal
+  (`InteractionComplete`, `InteractionFailed`,
+  `InteractionCallbackPending`) is appended before it is published live,
+  with an exact append that needs the same index: one published after that
+  validation does not wait for the log, and one published while it runs
+  waits for the rest of it (the second read from the source, not run). A
+  process that stops inside that time has not appended the rows the
+  projection still holds. Whether they reach the log then depends on the
+  stop waiting for the event log's writes, as it did for the few
+  milliseconds this took before. A terminal is kept either way: the
   runtime commits it to the interaction's outbox before it is published,
   and the next start publishes what an outbox still holds, which appends
   the row once. A damaged row elsewhere in a log is reported by the first
@@ -609,7 +617,9 @@ them.
   appends of every other session of the store waited for the read. A
   restore built the index, so this met a session only after the store had
   dropped its index (it keeps those of 256 logs); with the entry above it
-  would have met the first interaction terminal of every restored session.
+  would have met a restored session's first exact append wherever no read
+  of the log had built the index before it (a terminal that a start
+  publishes from an outbox is one such).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.

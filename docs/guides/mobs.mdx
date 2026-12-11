@@ -4575,7 +4575,10 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   left out when it is false, so a definition that does not state it is the
   definition earlier releases took. It changes nothing for a member on the
   controlling host, whose WorkGraph tools are the `workgraph` key, and a
-  profile that sets `workgraph` is still refused on a placement. A Rust host
+  profile that sets `workgraph` is still refused on a placement. The key
+  acts where a host places members; which hosts do is said above, under
+  "Not every host places a member": through the stock JSON-RPC server and
+  the CLI it is taken and stored and has nothing to act on. A Rust host
   can make the same choice on its builder,
   `MobBuilder::with_placed_member_work_order_tools(["worker"])`, and the two
   add up: a placed member is given the tools when either names its profile.

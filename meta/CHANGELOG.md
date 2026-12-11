@@ -63,8 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   failure class `runtime_rejected`, where it ended `completed` with nothing
   delivered; the schedule itself is not changed, paused or deleted. Not
   changed: a send to an externally bound agent, a governed send, and a send
-  to a member that is no registered long-term agent. Messages between
-  agents are not affected.
+  to a member that is no registered long-term agent. Where such a member
+  runs on another host, a send to it is still answered accepted and fails
+  at its dispatch. Messages between agents are not affected.
 
 - **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
   records nothing (behavior change):** With Core's mob refusing a reconcile

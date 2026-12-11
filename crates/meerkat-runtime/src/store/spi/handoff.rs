@@ -110,16 +110,17 @@
 //!   it. A line about a wait for a scope or for the gate ends with the call
 //!   that waits ([`WaitedForBy`]).
 //!
-//! A line about a wait that still lasts names the call whose wait it
-//! reports last, after what it waits behind: the store method that call
-//! gave, or that it gave none. Of several stalled calls a log then says
-//! which waits for what. The line that ends a wait names the lock alone
-//! ([`WaitEnded`]): by then the record speaks of the call that waited, which
-//! has the lock, or of calls behind it. No stored value reaches a line. One
-//! part of a scope's id is left out of every line about a wait: the key of
-//! a continuation key binding, which holds the binding's owner and a key
-//! that a caller supplied. Such a scope is named by its family alone
-//! ([`ScopeInLine`]).
+//! A line about a wait for a scope or for the gate that still lasts names
+//! the call whose wait it reports last, after what it waits behind: the
+//! store method that call gave, or that it gave none. Of several stalled
+//! calls a log then says which waits for what. A line about a wait for the
+//! image names no waiting call. The line that ends a wait names the lock
+//! alone ([`WaitEnded`]): by then the record speaks of the call that waited,
+//! which has the lock, or of calls behind it. No stored value reaches a
+//! line. One part of a scope's id is left out of every line about a wait:
+//! the key of a continuation key binding, which holds the binding's owner
+//! and a key that a caller supplied. Such a scope is named by its family
+//! alone ([`ScopeInLine`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;

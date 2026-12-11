@@ -1086,6 +1086,7 @@ them.
   method is the runtime store's own (`load_input_states`, for example), not
   the surface method that asked for it, and the wait for the end of a
   controller custody of the in-memory image is reported as before.
+
 - Turns on a GitHub Copilot device sign-in keep running while the sign-in's
   own renewal gets no answer. When the renewal request timed out or failed
   on the network before any answer, or GitHub's token endpoint answered

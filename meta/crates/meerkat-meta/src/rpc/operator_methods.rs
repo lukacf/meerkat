@@ -1265,13 +1265,16 @@ impl CompactOperation {
     /// restart.
     const FORGOTTEN_AT_A_RESTART: &str = "a gateway restart forgets that its removal is owed";
 
-    /// The end of an answer whose call may have left its temporary
-    /// threshold on the member: [`Self::MAY_STILL_BE_ON`], and before it,
+    /// The end of an answer whose call ends with the removal of its
+    /// temporary threshold owed: [`Self::MAY_STILL_BE_ON`], and before it,
     /// where the identity records' store answered that it keeps no record
     /// of the threshold across a restart (it keeps none, or only for the
     /// life of the process), that a gateway restart forgets the removal
     /// that is owed. A store that keeps the record across restarts, and a
-    /// store this process has not yet asked, add nothing.
+    /// store this process has not yet asked, add nothing. An answer given
+    /// while the call's operation goes on, or for an entry that owes
+    /// nothing, ends with [`Self::MAY_STILL_BE_ON`] alone: no removal is
+    /// owed there.
     fn may_still_be_on(&self) -> String {
         use crate::identity_first::runtime::FloorRecordKeeping;
         use crate::runtime::RecordRetention;
@@ -1413,7 +1416,7 @@ impl CompactOperation {
                 "admission",
                 format!(
                     "a prior compaction floor remains unsettled; {}",
-                    self.may_still_be_on()
+                    Self::MAY_STILL_BE_ON
                 ),
             );
         }
@@ -1530,7 +1533,7 @@ impl CompactOperation {
                         format!(
                             "maintenance admission outcome is unknown: {error}; original key and \
                              cleanup ownership retained without resubmission; {}",
-                            self.may_still_be_on()
+                            Self::MAY_STILL_BE_ON
                         ),
                         data,
                     );
@@ -1615,7 +1618,7 @@ impl CompactOperation {
                          terminal is pending/unknown; runtime retains completion and \
                          profile-cleanup ownership, no retire or rebuild attempted; {}",
                         self.timeout_ms,
-                        self.may_still_be_on()
+                        Self::MAY_STILL_BE_ON
                     ),
                 );
                 let _ = sender.send(response);
@@ -1639,7 +1642,7 @@ impl CompactOperation {
                                 "exact compaction terminal is unknown after read failure: \
                                  {error}; runtime retains completion and profile-cleanup \
                                  ownership, no retire or rebuild attempted; {}",
-                                self.may_still_be_on()
+                                Self::MAY_STILL_BE_ON
                             ),
                         );
                         let _ = sender.send(response);
@@ -1696,7 +1699,7 @@ impl CompactOperation {
                     format!(
                         "compact_member {deadline_detail}exact input ended as {class}; profile \
                          restoration was not authorized; {}",
-                        self.may_still_be_on()
+                        Self::MAY_STILL_BE_ON
                     ),
                     data,
                 );
@@ -4675,15 +4678,62 @@ comms = true
         harness.teardown().await;
     }
 
+    /// The answer of a call that ends with its removal owed says when a
+    /// gateway restart forgets that removal. The harness's identity runtime
+    /// keeps its identity records for the life of the process, so the
+    /// answer ends with that clause and then with the words every such
+    /// answer ends with. The row below shows the answer without the clause,
+    /// over a store that keeps the record across restarts.
+    ///
+    /// RED before the answer named the forgetting: it ended with the fixed
+    /// words alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_thresholds_answer_says_when_a_restart_forgets_it() {
+        let harness = operator_verb_harness("worker:main", "operator-compact-owed-forgotten").await;
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                response["error"]["message"].as_str().map(|message| {
+                    message.ends_with(
+                        "a gateway restart forgets that its removal is owed; the temporary \
+                         threshold may still be on the member",
+                    )
+                }),
+            ),
+            (Some("compact_member_rebuild_failed"), Some(true)),
+            "a call that leaves its removal owed, over records kept for the life of the \
+             process: (kind, whether the answer ends with the clause on a restart and the \
+             fixed words): {response:#}"
+        );
+        drop(places);
+        harness.teardown().await;
+    }
+
     /// The removal a `meta/compact_member` call left owed (as in the rows
     /// above) outlives the process that owed it, on the stock bridge and a
     /// real Core. The harness's identity runtime keeps its identity records
-    /// in a store the row holds, as a gateway's composition hands it one:
+    /// in a SQLite store on a file the row holds, as a gateway's composition
+    /// hands it one, and the next process opens that file again:
     ///
     /// - the call seats the temporary threshold and cannot take it off
-    ///   again; a turn of the member then runs on that seat, while the host
-    ///   still refuses the seat's build, and ends;
-    /// - the store lists one record, for the identity and the threshold;
+    ///   again, and its answer does not say that a gateway restart forgets
+    ///   the removal: the store keeps the record across restarts; a turn of
+    ///   the member then runs on that seat, while the host still refuses
+    ///   the seat's build, and ends;
+    /// - the store lists one record, for the identity and the threshold,
+    ///   with the head of Core's journal the step read;
     /// - the next process is a second identity runtime, composed as the
     ///   harness composes its own over the same mob and session service,
     ///   with the floor registry of a bridge of its own, which holds
@@ -4700,8 +4750,12 @@ comms = true
         const MOB: &str = "operator-compact-owed-across-a-restart";
         const DELIVERY: &str = "the first delivery of the next process";
         let harness = operator_verb_harness("worker:main", MOB).await;
-        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
-            Arc::new(crate::runtime::InMemoryMetadataStore::new());
+        let records_dir = tempfile::tempdir().expect("a directory for the identity records");
+        let records_path = records_dir.path().join("meta.sqlite");
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> = Arc::new(
+            crate::runtime::SqliteMetadataStore::open(&records_path)
+                .expect("the identity records' store opens"),
+        );
         harness
             .identity_runtime
             .set_identity_records(Arc::clone(&records), MOB.to_string());
@@ -4743,13 +4797,18 @@ comms = true
             (
                 response["error"]["data"]["kind"].as_str(),
                 registry_and_seat(&harness).await,
+                response["error"]["message"]
+                    .as_str()
+                    .map(|message| message.contains("a gateway restart forgets")),
             ),
             (
                 Some("compact_member_rebuild_failed"),
                 (Some(256), Some(256)),
+                Some(false),
             ),
-            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
-             threshold)): {response:#}"
+            "the call leaves its removal owed, over a store that keeps the record across \
+             restarts: (kind, (the registry's floor, the seat's threshold), whether the answer \
+             says that a gateway restart forgets the removal): {response:#}"
         );
         drop(places);
 
@@ -4803,7 +4862,12 @@ comms = true
             })
             .with_compaction_floors(floors),
         );
-        successor.set_identity_records(Arc::clone(&records), MOB.to_string());
+        // The next process opens the record store again, from its file.
+        let reopened: Arc<dyn crate::runtime::PersistentMetadataStore> = Arc::new(
+            crate::runtime::SqliteMetadataStore::open(&records_path)
+                .expect("the next process opens the identity records' store"),
+        );
+        successor.set_identity_records(Arc::clone(&reopened), MOB.to_string());
         let host = Arc::new(CountsBuilds {
             asked: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -4837,7 +4901,7 @@ comms = true
             (
                 harness.seat_threshold().await,
                 host.asked.load(Ordering::SeqCst) > 0,
-                recorded_floors(&records).await.len(),
+                recorded_floors(&reopened).await.len(),
             ),
             (None, true, 0),
             "the next process's first delivery: (the seat's threshold, whether the host was \

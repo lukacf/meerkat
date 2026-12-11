@@ -1216,6 +1216,12 @@ Each step of a fallback is a typed event of the session (wire shapes in the
 The first three carry `retry`, the retry the step belongs to
 (`retry.plan.attempt` is the number of the failed attempt).
 
+No model fallback event is emitted for a turn that is refused or held at
+its start on a fallback target (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)):
+`model_fallback_target_failed` reports a failed model call, and none was
+made.
+
 The events are the carrier. A caller that reads the session's event stream is
 told which targets were skipped and why; a caller that reads only the turn's
 result is not. A failed turn's error names the failure that ended the retries

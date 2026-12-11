@@ -1149,7 +1149,10 @@ them.
   admitted too, and its turn ends at its request with the resolver's error
   (`llm_auth_error`, "credential refresh required"), as on a session's own
   binding. Where a fallback target is chosen the rule is unchanged: only a
-  credential that is usable as it stands is taken.
+  credential that is usable as it stands is taken. No model fallback event
+  is emitted for a turn that is refused or held at its start:
+  `model_fallback_target_failed` reports a failed model call on the fallback
+  target, and none was made.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

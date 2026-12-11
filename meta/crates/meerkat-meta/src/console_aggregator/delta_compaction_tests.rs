@@ -248,9 +248,14 @@ async fn replays_after_compaction_store_no_duplicate_fragment() {
             .record_source_watermark(RUNTIME, ConsoleFrameSourceKind::ConsoleEvent, "before")
             .await
             .expect("watermark");
-        recover_lagged_source_events(fixture.aggregator.inner.clone(), RUNTIME, &fixture.events)
-            .await
-            .expect("lag recovery");
+        recover_lagged_source_events(
+            fixture.aggregator.inner.clone(),
+            RUNTIME,
+            &fixture.events,
+            &mut None,
+        )
+        .await
+        .expect("lag recovery");
         assert_eq!(fixture.rows().await, expected, "lag recovery");
 
         // The shutdown drain projects every event of its final drains.

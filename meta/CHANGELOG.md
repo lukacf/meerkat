@@ -530,6 +530,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Console log: a runtime's position among its console events is written when
+  its projection has caught up, not with every event. The live projection of
+  a runtime registered for the default mob stored the position of the last
+  event it had written, the watermark its recovery after a lag replays from,
+  in a statement of its own after every event: a second commit beside the
+  frame's. It now hands the position to the log when it has caught up with
+  its channel and before a recovery reads it, and a recovery hands over one
+  position for its whole replay, where it wrote one with each of up to 4,096
+  events. A projection that keeps up writes a position with every event, as
+  before, and so do a registration's replay at its start and a shutdown's
+  last projection. Nothing replays from that position after a restart (a
+  registration writes everything its event store holds), so a crash loses
+  what it lost before: the events its process had not written. A position
+  the log refuses the live projection or its recovery is kept and written
+  the next time, and is warned of as a position. Before, it was dropped and
+  warned of as an event that was not written, and inside a recovery it
+  ended the replay; a registration's replay at its start and a shutdown's
+  last projection still treat it so.
 - Grant gates and identity tools: a member whose profile both denies an
   identity tool and puts it behind a grant (`tools.deny` and
   `tools.grant_gated` name the same identity tool) is now built, and the

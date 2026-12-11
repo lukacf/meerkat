@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   MODEL_FALLBACK_SKIP_REASONS,
@@ -63,6 +64,59 @@ const everyEvent: ReadonlyArray<
   [committed, isModelFallbackCommitted],
   [targetFailed, isModelFallbackTargetFailed],
 ];
+
+/** The parts of a JSON schema node that the reader below follows. */
+interface SchemaNode {
+  readonly $ref?: string;
+  readonly $defs?: Readonly<Record<string, SchemaNode>>;
+  readonly oneOf?: readonly SchemaNode[];
+  readonly properties?: Readonly<Record<string, SchemaNode>>;
+  readonly enum?: readonly unknown[];
+  readonly const?: unknown;
+}
+
+/**
+ * The skip reasons the wire allows: the values the events schema gives the
+ * `reason` of the `target` of a `model_fallback_skipped` event. The schema is
+ * generated from the runtime's own event type: `make regen-schemas` writes it
+ * at the repository root and `make verify-schema-freshness` fails when it is
+ * stale. A schema of a shape this reader does not know is an error, never a
+ * shorter list.
+ */
+function wireSkipReasons(): string[] {
+  const schema = (
+    JSON.parse(
+      readFileSync(new URL("../../../../artifacts/schemas/events.json", import.meta.url), "utf8"),
+    ) as { readonly AgentEvent: SchemaNode }
+  ).AgentEvent;
+  const resolved = (node: SchemaNode | undefined, what: string): SchemaNode => {
+    let current = node;
+    while (current?.$ref !== undefined) {
+      current = schema.$defs?.[current.$ref.replace("#/$defs/", "")];
+    }
+    assert.ok(current !== undefined, `the events schema has ${what}`);
+    return current;
+  };
+  const skippedEvents = (schema.oneOf ?? []).filter(
+    (variant) => variant.properties?.type?.const === "model_fallback_skipped",
+  );
+  assert.equal(skippedEvents.length, 1, "the events schema has one model_fallback_skipped event");
+  const skippedTarget = resolved(skippedEvents[0].properties?.target, "the skipped event's target");
+  const reason = resolved(skippedTarget.properties?.reason, "the skipped target's reason");
+  const names: string[] = [];
+  for (const branch of reason.oneOf ?? [reason]) {
+    assert.ok(
+      branch.enum !== undefined || "const" in branch,
+      `a branch of the reason's schema lists constants or is one: ${JSON.stringify(branch)}`,
+    );
+    for (const name of branch.enum ?? [branch.const]) {
+      assert.equal(typeof name, "string", `a skip reason is a string: ${JSON.stringify(name)}`);
+      names.push(name as string);
+    }
+  }
+  assert.equal(new Set(names).size, names.length, `no skip reason is named twice: ${names}`);
+  return names;
+}
 
 describe("model-fallback events", () => {
   it("a skipped target says which model and why", () => {
@@ -206,6 +260,23 @@ describe("model-fallback events", () => {
         "tool_choice_unsupported",
         "reasoning_effort_unsupported",
       ],
+    );
+  });
+
+  it("the listed skip reasons are the ones the wire's schema names", () => {
+    const wire = new Set(wireSkipReasons());
+    const listed = new Set<string>(MODEL_FALLBACK_SKIP_REASONS);
+    const unlisted = [...wire].filter((reason) => !listed.has(reason));
+    assert.deepEqual(
+      unlisted,
+      [],
+      `the wire names skip reasons that MODEL_FALLBACK_SKIP_REASONS does not list: ${unlisted}`,
+    );
+    const unnamed = [...listed].filter((reason) => !wire.has(reason));
+    assert.deepEqual(
+      unnamed,
+      [],
+      `MODEL_FALLBACK_SKIP_REASONS lists skip reasons that the wire does not name: ${unnamed}`,
     );
   });
 });

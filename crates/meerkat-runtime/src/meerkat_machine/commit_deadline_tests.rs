@@ -849,7 +849,7 @@ async fn a_write_refused_after_the_deadline_is_not_made_again() {
     // The held write reaches the inner store when it is released, and the
     // inner store answers that it did not begin.
     inner.refuse_next_atomic_input_persists([write_not_begun()]);
-    let asked_before = inner.atomic_input_persist_attempts();
+    inner.count_next_atomic_input_write();
     let hold = admission_past_its_deadline(&machine, &store, &session_id, input).await;
     let witness = machine
         .current_session_registration_witness(&session_id)
@@ -864,7 +864,7 @@ async fn a_write_refused_after_the_deadline_is_not_made_again() {
     })
     .await;
     assert_eq!(
-        inner.atomic_input_persist_attempts() - asked_before,
+        inner.counted_atomic_input_write_attempts(),
         1,
         "no further attempt is started after the deadline"
     );
@@ -906,7 +906,7 @@ async fn a_second_attempt_refused_after_the_deadline_is_the_last() {
     let input_id = input.id().clone();
     inner.refuse_next_atomic_input_persists([write_not_begun()]);
     inner.refuse_next_atomic_input_persist_after(PAST_THE_DEADLINE, write_not_begun());
-    let asked_before = inner.atomic_input_persist_attempts();
+    inner.count_next_atomic_input_write();
 
     let admitted = tokio::time::timeout(
         TYPED_END_BOUND,
@@ -939,7 +939,7 @@ async fn a_second_attempt_refused_after_the_deadline_is_the_last() {
     })
     .await;
     assert_eq!(
-        inner.atomic_input_persist_attempts() - asked_before,
+        inner.counted_atomic_input_write_attempts(),
         2,
         "one further attempt before the deadline, none after it"
     );

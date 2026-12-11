@@ -535,8 +535,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   cleanup: it logs a warning that names the phases that did not complete, or
   says that there was no report. Where the only thing left is durable child
   mobs held until the process exits, it says that. Its exit status is
-  unchanged. Nothing else changes: the same skip, the same error kinds and
-  the same wire shape.
+  unchanged. The choice of that line is new public Rust API:
+  `GatewayRuntimeShutdown::closing()` returns the non-exhaustive enum
+  `gateway_composition::GatewayRuntimeClosing`. Nothing else changes: the
+  same skip, the same error kinds and the same wire shape.
 
 - A host tool call carries its dedupe key. Meerkat makes a dedupe key for
   every tool call of a run's tool round (the run, the round, the call's id,

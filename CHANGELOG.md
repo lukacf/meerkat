@@ -672,10 +672,21 @@ them.
   fact, `RuntimeStoreError::WriteNotBegun` (a new variant of the
   non-exhaustive enum, with the backend's answer inside), raised only where
   the write transaction did not begin, and the admission writes the same
-  rows again in place: at most twice more, each attempt bounded by the
-  store's busy wait, with no second authentication of the input. A write
-  that still has not begun then marks the session as before, and so does
-  every other failed write.
+  rows again in place, with no second authentication of the input: at most
+  twice more, and not once its commit outcome deadline has passed. On the
+  SQLite runtime store an attempt waits up to 60 seconds for the database
+  and the deadline is 120 seconds from the start of the write, so there the
+  admission gets one further attempt. A database that is busy for 60 to 120
+  seconds now admits the input. One that stays busy longer has the
+  admission refused at the deadline: after 120 seconds where it was 60, and
+  with the deadline's retryable refusal and `runtime_admission_deadline`
+  where it was `admission_commit`. As for any admission past its deadline,
+  resubmit the input with the same idempotency key. A store that answers at
+  once gets both further attempts and then marks the session
+  `admission_commit` as before, and every other failed write marks it at
+  once. The driver's other input writes that meet a busy begin fail as
+  before; their reason text now carries `Store write did not begin:` before
+  the store's answer.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one

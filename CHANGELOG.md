@@ -1357,6 +1357,35 @@ them.
   (authorization code and refresh) of every provider. Only the code is kept
   of such an answer.
 
+- A sign-in whose refresh token the token endpoint refuses asks for a new
+  sign-in. The OAuth `error` code `bad_refresh_token` joins the refusals the
+  credential lifecycle lists as permanent, under an error status and under a
+  success status alike. It is the code GitHub documents for a refresh token
+  that is invalid or expired, with a new sign-in as the remedy; its token
+  endpoint is reported to answer it under a success status. Such a
+  refresh used to be held as temporary: the sign-in stayed due, the same
+  refresh token was sent again at every use, and every turn failed with
+  `llm_auth_error` without saying that a new sign-in was needed. The turn
+  that meets the refusal now fails with the reason `auth_reauth_required`,
+  which names the binding to sign in to, and the refused token is not sent
+  again. A refresh token serves once, so a host can also meet this refusal
+  when another process on the same stored sign-in, which does not share its
+  refresh lock, renewed it first. When the refusal arrives before that
+  process's renewed sign-in is in the credential store, the host takes that
+  sign-in the next time it resolves the stored one and nobody has to sign
+  in: the GitHub Copilot client resolves it at every request, so its next
+  request is served, where such a host used to fail every request as stale
+  until it was restarted. A client that is kept for the session (a ChatGPT,
+  Claude.ai or Google sign-in) asks its lease first and answers
+  `user_reauth_required` until a session is built, as it does for
+  `invalid_grant`. One case is unchanged: when the other process's sign-in
+  is in the store before the refusal arrives, the refusal is not applied
+  and the host's requests fail as stale until it is restarted or a person
+  signs in through it. An MCP server sign-in and a connector sign-in follow
+  the same list: a refresh refused with this code now ends their stored
+  credential, as `invalid_grant` does, where it was tried again at every
+  use.
+
 - Schedules that create a session: the keys a host keeps for itself and the
   realm of the created session are the host's to decide, and a create spec
   no longer decides them. What is refused, what answers at each door and

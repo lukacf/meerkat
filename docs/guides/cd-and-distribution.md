@@ -922,6 +922,15 @@ backend selection is separate from per-push CI, which is Cargo-only on
 GitHub-hosted runners; the full BuildBuddy graph runs nightly and on the tag
 while `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true`.
 
+The two backends do not build the same `rkat-rpc`. BuildBuddy builds the
+Linux and macOS `rkat-rpc` with `live-webrtc`. The GitHub-hosted backend
+builds every package with its default features, as the Windows cross-build
+does on both backends, and `live-webrtc` is not among them. So a release
+whose Linux and macOS binaries are built on the GitHub-hosted backend ships
+`rkat-rpc` without `live-webrtc` on every platform (each serves `--live-ws`
+only), and its release notes must say so: whoever cuts such a release writes
+that into its notes.
+
 For local Make commands, `MEERKAT_BUILDBUDDY=1` selects the optional BuildBuddy
 developer backend:
 

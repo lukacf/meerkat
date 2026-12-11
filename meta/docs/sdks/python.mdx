@@ -2857,6 +2857,17 @@ offers the whole of an item the caller holds, as it is at that revision;
 that is created when the offer is accepted. `acceptor` is the name of a
 member of the handle's mob, or a designation object: `work_order_member(name)`,
 or Core's `{"kind": "local", "key": ...}` for another owner of this graph.
+A member is named by its name or by its member id. The gateway reads a name
+by the mob's name rule, so a name that is no member id (`team:alice`: a
+colon, a dot or a non-ASCII letter in it, or a digit first) names the member
+seated under the id the rule gives it (`mk--team_calice`); a name that
+begins with `mk--` is read as a member id. A 0.9.21 or 0.9.22 gateway
+admitted only the member id for such a member. A list filter is different:
+the `acceptor` and `offerer` of `workgraph_orders_list` take Core's
+designation, and its key is compared as an order stores it, with the member
+id in it as the order answers show it (`mk--team_calice`). A name is not
+read there in this release: a key that holds one selects no order, and no
+error is answered.
 The gateway refuses a `counterpart` designation as invalid params: an order
 between two mobs is offered by a member's own tool, never through these
 calls. `terms` (`offer_expires_at`, `holder_lease_seconds`,

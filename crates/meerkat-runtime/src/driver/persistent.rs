@@ -763,6 +763,17 @@ impl PersistentRuntimeDriver {
         }
     }
 
+    /// Whether the session was marked as needing a durability reload while
+    /// a write of this driver is in flight. A write starts only on a ready
+    /// session, and while it runs it holds the session's gate and this
+    /// driver, so the one mark that can appear is its own commit outcome
+    /// deadline passing: the caller was answered then.
+    fn marked_while_writing(&self) -> bool {
+        self.durability_health
+            .as_ref()
+            .is_some_and(|health| health.require_ready().is_err())
+    }
+
     /// Clone the shared fail-closed handle for a cancellation guard that must
     /// outlive a borrow of this driver across an async durable commit.
     pub(crate) fn durability_health_handle(
@@ -2819,14 +2830,18 @@ impl PersistentRuntimeDriver {
         // A write the store refused before it began wrote nothing, and
         // `records` is still the exact delta of this admission, so it is
         // written again in place: no rollback and no second authentication.
-        // Each attempt is bounded by the store's own busy wait. Any other
-        // failure may have reached the store and is never written again.
+        // Each attempt is bounded by the store's own busy wait, and none is
+        // started once this admission's commit outcome deadline has passed:
+        // its caller was answered then, and a further attempt could only
+        // admit the input late or fail later. Any other failure may have
+        // reached the store and is never written again.
         let mut further_attempts = 0;
         while further_attempts < ADMISSION_WRITE_FURTHER_ATTEMPTS
             && matches!(
                 written,
                 Err(crate::store::RuntimeStoreError::WriteNotBegun { .. })
             )
+            && !self.marked_while_writing()
         {
             further_attempts += 1;
             tracing::warn!(

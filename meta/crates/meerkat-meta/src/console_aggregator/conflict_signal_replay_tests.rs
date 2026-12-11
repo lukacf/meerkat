@@ -144,7 +144,7 @@ async fn a_conflict_signal_stored_after_a_lag_is_shown_to_an_administrator_only(
         // The console catches up twice: the second pass finds the same
         // retained events again.
         for pass in ["the first catch-up", "a second catch-up"] {
-            recover_lagged_source_events(aggregator.inner.clone(), RUNTIME, &events)
+            recover_lagged_source_events(aggregator.inner.clone(), RUNTIME, &events, &mut None)
                 .await
                 .expect("lag recovery");
             let frames = system_page(&aggregator).await;

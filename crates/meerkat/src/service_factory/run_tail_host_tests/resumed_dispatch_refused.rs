@@ -18,9 +18,11 @@
 //! registration closes run A once, the queued prompt runs once there, and a
 //! later prompt completes.
 //!
-//! A failure of a resumed run inside the session service's own apply is not
-//! this: the service answers a stop itself, in both layouts, and these rows
-//! do not go through that answer.
+//! A failure of a resumed run inside the session service's own apply ends
+//! the same way: the service hands such a failure on as the run's own error,
+//! and the runtime loop settles the run as it does here. These rows do not
+//! enter that apply; meerkat-session's unit rows and the mob crate's
+//! long-run rows do.
 
 use super::*;
 use meerkat_core::lifecycle::RuntimeExecutionKind;

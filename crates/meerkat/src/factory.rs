@@ -2294,6 +2294,95 @@ pub fn wire_member_tool_grant_gate(
     }
 }
 
+/// Judge, where a host releases the run starts it held a mob member's build
+/// for, the tool names of the member's own grant gate that the build could
+/// not judge (`names`).
+///
+/// A member build its host holds until it has published the member's tools
+/// (the `ToolsNotPublished` run-start hold) comes before those tools: its
+/// own gate cannot tell a name the host is about to publish from a name that
+/// nothing will ever provide, and a build that refused for either left a
+/// member broken whose gate was right. The mob runtime therefore hands each
+/// tool name of such a build's own gate to the build as an entry the gate
+/// installs where the build mounts the tool
+/// ([`AgentBuildConfig::grant_gated_tools_where_mounted`]), which never
+/// refuses the build and gates the tool from the moment it appears, and asks
+/// here at the release, when the host says the tools are published and
+/// before the member starts a run:
+///
+/// - a name the member's live session offers nowhere (`catalog`, its tool
+///   catalog as it stands) is refused:
+///   [`GrantGateBuildError::ToolNotMounted`] for a built-in tool's name,
+///   [`GrantGateBuildError::UnknownTool`] for any other, as a build refuses
+///   them. One answer differs from a build's: a name that only the member's
+///   declared tool vocabulary knows is `UnknownTool` here and
+///   `ToolNotMounted` at a build, which is given that vocabulary where this
+///   judge is not. As at a build, no name is refused for that while a tool
+///   source may still provide one:
+///   a source still connecting (`catalog`, or `sources_may_follow`, which
+///   the caller answers from what the catalog does not report), and an MCP
+///   server the gate gates that may be attached later (`running`, or
+///   `sources_may_follow`). A session whose service reports no catalog
+///   (`None`) has no name refused for that either;
+/// - a name the held build's tool policy refused, which that build
+///   installed as not mounted (`running`), is refused as
+///   [`GrantGateBuildError::PolicyRefused`], whether or not the session
+///   offers it.
+///
+/// A missing name is answered before a refused one, and the first in name
+/// order, as a build answers them. The policy is judged by name, as a build
+/// judges a name it does not mount yet: a name the policy refuses only for
+/// its tool's kind of effect is not refused here, and the policy still
+/// denies every call of it.
+///
+/// # Errors
+/// The refusal, as the member's build would have given it but for the one
+/// answer named above.
+pub fn judge_held_member_grant_gate(
+    names: &BTreeSet<meerkat_core::types::ToolName>,
+    sources_may_follow: bool,
+    running: &meerkat_core::tool_grant::RunningToolGrantGate,
+    catalog: Option<&meerkat_core::ToolCatalogView>,
+) -> Result<(), GrantGateBuildError> {
+    let missing = catalog.filter(|catalog| {
+        !(sources_may_follow
+            || !catalog.pending_sources.is_empty()
+            || running.gate.gates_unconfigured_servers)
+    });
+    if let Some(catalog) = missing {
+        let offered: std::collections::HashSet<&str> = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let vocabulary: std::collections::HashSet<&str> = builtin_tool_vocabulary()
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        // A name the held build's policy refused is the policy's to answer
+        // below, whether or not the session offers it.
+        if let Some(name) = names.iter().find(|name| {
+            !offered.contains(name.as_str()) && !running.gate.not_mounted_names.contains(*name)
+        }) {
+            let tool = name.to_string();
+            return Err(if vocabulary.contains(name.as_str()) {
+                GrantGateBuildError::ToolNotMounted { tool }
+            } else {
+                GrantGateBuildError::UnknownTool { tool }
+            });
+        }
+    }
+    match names
+        .iter()
+        .find(|name| running.gate.not_mounted_names.contains(*name))
+    {
+        Some(name) => Err(GrantGateBuildError::PolicyRefused {
+            tool: name.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod member_grant_answer_tests {
@@ -2303,6 +2392,187 @@ mod member_grant_answer_tests {
         GrantGatedTools, InstalledToolGrantGate, RunningToolGrantGate, ToolGrantTarget,
     };
     use meerkat_core::types::ToolName;
+
+    /// The gate a held member build runs: `gated` are the names it gates,
+    /// `not_mounted` the names it ignored.
+    fn held_running(gated: &[&str], not_mounted: &[&str]) -> RunningToolGrantGate {
+        let names = |names: &[&str]| names.iter().copied().map(ToolName::from).collect();
+        RunningToolGrantGate {
+            gate: InstalledToolGrantGate {
+                gated: names(gated),
+                gated_servers: BTreeSet::new(),
+                gates_unconfigured_servers: false,
+                ungated_servers: BTreeSet::new(),
+                not_mounted_names: names(not_mounted),
+            },
+            open: BTreeSet::new(),
+            attached_servers: BTreeSet::new(),
+        }
+    }
+
+    /// A live session's tool catalog that offers `offered`, with `pending`
+    /// sources still connecting.
+    fn held_catalog(offered: &[&str], pending: &[&str]) -> meerkat_core::ToolCatalogView {
+        meerkat_core::ToolCatalogView {
+            mode: meerkat_core::ToolCatalogMode::Inline,
+            exact_catalog: true,
+            pending_sources: pending.iter().map(ToString::to_string).collect(),
+            staged_changes_pending: false,
+            entries: offered
+                .iter()
+                .map(|name| meerkat_core::ToolCatalogViewEntry {
+                    name: ToolName::from(*name),
+                    plane: meerkat_core::ToolPlaneClass::Session,
+                    deferred_eligibility: meerkat_core::ToolCatalogDeferredEligibility::InlineOnly,
+                    callability: meerkat_core::ToolCallability::Callable,
+                    visibility: meerkat_core::ToolCatalogVisibility::Hidden,
+                })
+                .collect(),
+        }
+    }
+
+    fn held_names(names: &[&str]) -> BTreeSet<ToolName> {
+        names.iter().copied().map(ToolName::from).collect()
+    }
+
+    /// The release of a held member build judges the tool names its own
+    /// gate left to it as a build judges them. A name the member's live
+    /// session offers stands. A name nothing offers is refused: as unknown
+    /// when no tool source provides it, as not mounted when it is a built-in
+    /// tool's, and the first such name in name order is answered.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_that_nothing_provides() {
+        let running = held_running(&["notes_lookup", "notes_lookups", "shell"], &[]);
+        let catalog = held_catalog(&["notes_lookup", "read_file"], &[]);
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&held_names(&["shell"]), false, &running, Some(&catalog)),
+            Err(GrantGateBuildError::ToolNotMounted {
+                tool: "shell".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["zz_missing", "aa_missing"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "aa_missing".to_string()
+            }),
+            "the first missing name in name order is answered"
+        );
+    }
+
+    /// As at a build, no held gate name is refused for being offered nowhere
+    /// while a tool source may still provide one: a source the caller knows
+    /// may follow, a source the catalog reports still connecting, the gate's
+    /// unconfigured-servers mode, and a session whose service reports no
+    /// catalog.
+    #[test]
+    fn a_release_refuses_no_missing_name_while_a_tool_source_may_follow() {
+        let names = held_names(&["notes_lookups"]);
+        let running = held_running(&["notes_lookups"], &[]);
+        let catalog = held_catalog(&["read_file"], &[]);
+        assert!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)).is_err(),
+            "the control: with no source to follow the name is refused"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, Some(&catalog)),
+            Ok(()),
+            "a source the caller knows may follow"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &names,
+                false,
+                &running,
+                Some(&held_catalog(&["read_file"], &["tickets"]))
+            ),
+            Ok(()),
+            "a source the catalog reports still connecting"
+        );
+        let mut mode = held_running(&["notes_lookups"], &[]);
+        mode.gate.gates_unconfigured_servers = true;
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &mode, Some(&catalog)),
+            Ok(()),
+            "the gate's unconfigured-servers mode"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, None),
+            Ok(()),
+            "a session whose service reports no catalog"
+        );
+    }
+
+    /// A held gate name the held build's tool policy refused, which that
+    /// build installed as not mounted, is refused at the release as the
+    /// policy's refusal, whether or not a tool source may follow and whether
+    /// or not the session offers the name. A missing name is answered before
+    /// a refused one.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_the_tool_policy_refused() {
+        let running = held_running(&["notes_lookup"], &["notes_delete"]);
+        let catalog = held_catalog(&["notes_lookup", "notes_delete"], &[]);
+        let refused = Err(GrantGateBuildError::PolicyRefused {
+            tool: "notes_delete".to_string(),
+        });
+        let names = held_names(&["notes_delete", "notes_lookup"]);
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)),
+            refused
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, None),
+            refused,
+            "the policy's refusal does not wait for a tool source"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete"]),
+                false,
+                &running,
+                Some(&held_catalog(&["notes_lookup"], &[]))
+            ),
+            refused,
+            "a refused name the session does not offer is the policy's refusal, not a missing \
+             name"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            }),
+            "a missing name is answered before a refused one"
+        );
+    }
 
     /// An identity grant applies now when the member's running build gates
     /// its target, except a gated MCP server the member's build configures
@@ -29505,6 +29775,259 @@ auth_profile = "openai_key"
         assert_eq!(
             round_tripped.prompt_context_fork_source,
             options.prompt_context_fork_source
+        );
+    }
+
+    /// Default build options change nothing of a build: a request that
+    /// carries them is built as one that carries none
+    /// ([`AgentBuildConfig::from_create_session_request`] applies a
+    /// request's options only when it has them). The session service gives
+    /// a request default options when it has an entry of its own to hand to
+    /// the build, the labels its create names. Every field of the build is
+    /// named here and judged by its own value: the type's `Debug` is written
+    /// by hand and leaves fields out, and a field added to the build is
+    /// bound below, so it is judged before this compiles without a warning.
+    #[test]
+    fn default_session_build_options_change_nothing_of_a_build() {
+        let plain = AgentBuildConfig::new("claude-sonnet-4-5");
+        let mut with_defaults = AgentBuildConfig::new("claude-sonnet-4-5");
+        with_defaults.apply_session_build_options(&SessionBuildOptions::default());
+
+        macro_rules! unset_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert!(
+                    $field.is_none() && with_defaults.$field.is_none(),
+                    "`{}` is unset in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+        macro_rules! empty_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert!(
+                    $field.is_empty() && with_defaults.$field.is_empty(),
+                    "`{}` is empty in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+        macro_rules! equal_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert_eq!(
+                    &with_defaults.$field,
+                    $field,
+                    "`{}` is the same in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+
+        let AgentBuildConfig {
+            model_fallback,
+            model,
+            provider,
+            self_hosted_server_id,
+            custom_models,
+            image_generation_provider,
+            auto_compact_threshold_override,
+            compaction_curator_override,
+            max_tokens,
+            system_prompt,
+            output_schema,
+            structured_output_retries,
+            hooks_override,
+            keep_alive,
+            comms_name,
+            peer_meta,
+            resume_session,
+            resume_session_intent,
+            budget_limits,
+            event_tx,
+            llm_client_override,
+            agent_llm_client_override,
+            agent_llm_client_decorator,
+            provider_params,
+            external_tools,
+            recoverable_tool_defs,
+            blob_store_override,
+            #[cfg(not(target_arch = "wasm32"))]
+            detached_job_store_override,
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_job_delivery_projector_override,
+            image_generation_machine_override,
+            image_generation_executor_override,
+            web_search_executor_override,
+            override_builtins,
+            override_shell,
+            override_memory,
+            override_schedule,
+            override_workgraph,
+            override_mob,
+            override_comms,
+            override_image_generation,
+            override_web_search,
+            schedule_tools,
+            workgraph_tools,
+            workgraph_namespace_grant,
+            host_tools,
+            mob_tool_authority_context,
+            mob_tools,
+            preload_skills,
+            realm_id,
+            instance_id,
+            backend,
+            config_generation,
+            auth_binding,
+            mob_member_binding,
+            mob_incarnation,
+            silent_comms_intents,
+            max_inline_peer_notifications,
+            tool_dispatcher_override,
+            session_store_override,
+            hook_engine_override,
+            skill_engine_override,
+            app_context,
+            fork_source,
+            prompt_context_fork_source,
+            additional_instructions,
+            wait_for_mcp,
+            mcp_servers,
+            refused_mcp_servers,
+            shell_env,
+            shell_timeout_secs,
+            checkpointer,
+            call_timeout_override,
+            resume_override_mask,
+            runtime_build_mode,
+            initial_metadata_entries,
+            initial_tool_visibility_state,
+            initial_tool_filter,
+            tool_access_policy,
+            declared_tool_restriction,
+            tool_discovery,
+            tool_dispatch_admission,
+            grant_gated_tools,
+            grant_gated_tools_where_mounted,
+            application_tool_policy,
+            tool_consequence_policy_registry,
+            session_comms_runtime_override,
+            prepared_controller,
+            host_prompt_sections,
+            #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+            mcp_auth_resolver,
+        } = &plain;
+
+        unset_in_both!(
+            model_fallback,
+            provider,
+            self_hosted_server_id,
+            image_generation_provider,
+            auto_compact_threshold_override,
+            compaction_curator_override,
+            max_tokens,
+            output_schema,
+            structured_output_retries,
+            comms_name,
+            peer_meta,
+            resume_session,
+            budget_limits,
+            event_tx,
+            llm_client_override,
+            agent_llm_client_override,
+            agent_llm_client_decorator,
+            provider_params,
+            external_tools,
+            recoverable_tool_defs,
+            blob_store_override,
+            image_generation_machine_override,
+            image_generation_executor_override,
+            web_search_executor_override,
+            schedule_tools,
+            workgraph_tools,
+            workgraph_namespace_grant,
+            host_tools,
+            mob_tool_authority_context,
+            mob_tools,
+            preload_skills,
+            realm_id,
+            instance_id,
+            backend,
+            config_generation,
+            auth_binding,
+            mob_member_binding,
+            mob_incarnation,
+            max_inline_peer_notifications,
+            tool_dispatcher_override,
+            session_store_override,
+            hook_engine_override,
+            skill_engine_override,
+            app_context,
+            fork_source,
+            prompt_context_fork_source,
+            additional_instructions,
+            shell_env,
+            shell_timeout_secs,
+            checkpointer,
+            initial_tool_visibility_state,
+            initial_tool_filter,
+            tool_access_policy,
+            declared_tool_restriction,
+            tool_dispatch_admission,
+            grant_gated_tools,
+            grant_gated_tools_where_mounted,
+            tool_consequence_policy_registry,
+            session_comms_runtime_override,
+            prepared_controller,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            unset_in_both!(
+                detached_job_store_override,
+                shell_job_delivery_projector_override,
+            );
+        }
+        #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+        {
+            unset_in_both!(mcp_auth_resolver);
+        }
+        empty_in_both!(
+            custom_models,
+            silent_comms_intents,
+            mcp_servers,
+            refused_mcp_servers,
+            initial_metadata_entries,
+        );
+        equal_in_both!(
+            model,
+            system_prompt,
+            hooks_override,
+            keep_alive,
+            resume_session_intent,
+            override_builtins,
+            override_shell,
+            override_memory,
+            override_schedule,
+            override_workgraph,
+            override_mob,
+            override_comms,
+            override_image_generation,
+            override_web_search,
+            wait_for_mcp,
+            call_timeout_override,
+            resume_override_mask,
+            tool_discovery,
+            application_tool_policy,
+            host_prompt_sections,
+        );
+        assert!(
+            matches!(
+                runtime_build_mode,
+                meerkat_core::RuntimeBuildMode::StandaloneEphemeral
+            ) && matches!(
+                with_defaults.runtime_build_mode,
+                meerkat_core::RuntimeBuildMode::StandaloneEphemeral
+            ),
+            "`runtime_build_mode` is the standalone one in both builds"
         );
     }
 

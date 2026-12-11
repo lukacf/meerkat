@@ -1776,7 +1776,7 @@ enum RebaseFailureGuard {
     /// The run never re-based (or its re-base definitely did not apply).
     None,
     /// The run's re-base committed: its inputs are committed history.
-    Rebased(Arc<StoreCheckpointer>),
+    Rebased,
     /// The re-base's outcome is unknown and the store could not settle it:
     /// the failure stops the executor, holding the run for the next start's
     /// recovery, and nothing is requeued or discarded.
@@ -1797,14 +1797,6 @@ enum RebaseReread {
     Unknown,
 }
 
-/// How a re-based run's failure that the runtime would replay ends.
-enum RebasedRunFailure {
-    /// Through the failed-but-applied route, its inputs consumed.
-    Consume(meerkat_core::TurnErrorMetadata),
-    /// With a fail-closed executor stop, its tail and bound inputs kept.
-    Stop(SessionError),
-}
-
 /// What the failed-turn path did with the provisional tail of a run whose
 /// turn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1819,17 +1811,25 @@ enum ReplayedRunTail {
     /// A tail stands that the discard did not remove: the session's runtime
     /// reloads before anything of the failure is realized.
     ReloadRequired,
-    /// The run's tail records that the run re-based, or cannot be read, so
-    /// its inputs may already be committed history: the tail is kept, and the
-    /// failure stops the executor instead of replaying them.
-    RebasedKept,
     /// The run was dispatched as a resumed run (`ResumeRun`): its rounds may
     /// have answered calls whose processes ran before the restart as
     /// outcome-uncertain, and a replay would ask the model afresh without
-    /// them. The tail is kept, and the failure stops the executor instead of
-    /// replaying the run's inputs; the next start repairs the run from its
-    /// tail as interrupted.
+    /// them. The tail is kept, and the failure goes to the runtime as the
+    /// run's own error: the runtime loop settles a failed resumed run in the
+    /// process, ending its inputs with it and closing the tail as an
+    /// interrupted run.
     ResumedKept,
+    /// The run's provisional tail holds committed work of the run
+    /// (`MeerkatMachine::run_tail_holds_committed_work`): a call the run
+    /// asked for, which may have run, or the record of the run's re-base,
+    /// which put its inputs into the committed body. A replay would ask the
+    /// model for the call again from the committed body, without it, or
+    /// append the inputs again. The tail is kept on either store profile,
+    /// and the failure goes to the runtime as the run's own error: the
+    /// runtime loop asks the same question, ends the run's inputs with the
+    /// run instead of replaying them, closes the tail as an interrupted run
+    /// and keeps the session serving.
+    CommittedWorkKept,
 }
 
 /// The run cursor a held provisional checkpoint carried when it was written.
@@ -4677,30 +4677,6 @@ fn pending_blob_is_definitively_invalid(error: &meerkat_core::ImageBlobIntegrity
     }
 }
 
-/// Extract session labels from a metadata map.
-///
-/// Looks for `SESSION_LABELS_KEY` and deserializes the value as
-/// `BTreeMap<String, String>`. Returns an empty map on missing or
-/// malformed data.
-fn extract_labels_from_metadata(
-    metadata: &serde_json::Map<String, serde_json::Value>,
-) -> BTreeMap<String, String> {
-    match metadata.get(SESSION_LABELS_KEY) {
-        Some(v) => match serde_json::from_value::<BTreeMap<String, String>>(v.clone()) {
-            Ok(labels) => labels,
-            Err(e) => {
-                tracing::warn!(
-                    key = SESSION_LABELS_KEY,
-                    error = %e,
-                    "failed to deserialize session labels from metadata"
-                );
-                BTreeMap::new()
-            }
-        },
-        None => BTreeMap::new(),
-    }
-}
-
 fn view_from_authoritative_session(session: &Session) -> SessionView {
     let metadata = session.session_metadata();
     SessionView {
@@ -4719,7 +4695,7 @@ fn view_from_authoritative_session(session: &Session) -> SessionView {
                 .map(|metadata| metadata.provider)
                 .unwrap_or(meerkat_core::Provider::Other),
             last_assistant_text: session.last_assistant_text(),
-            labels: extract_labels_from_metadata(session.metadata()),
+            labels: crate::labels_from_metadata(session.metadata()),
         },
         billing: SessionUsage {
             total_tokens: session.total_tokens(),
@@ -10489,6 +10465,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         instructions: ForkInstructionPolicies,
         kind: DurableForkKind,
     ) -> Result<SessionForkResult, SessionError> {
+        // The labels a create named are that session's own. The child copied
+        // its source's metadata, and with it the source's labels: it starts
+        // with none, and the build that first seats it writes its own. A
+        // child that kept them would be listed under its source's labels, a
+        // mob member's `mob_id` and `agent_identity` among them.
+        forked.remove_metadata(SESSION_LABELS_KEY);
         // The fork instruction policy decides, before anything is committed,
         // what the child does with the activation rows it copied: refuse the
         // fork, or append the child's own re-activation rows so the single
@@ -17370,19 +17352,19 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await;
                 self.report_uncommitted_runtime_turn_image(id, &discarded_run_id)
                     .await;
-                // A run whose tail records its re-base never replays: its
-                // inputs are committed history, so the executor stops. Nor
-                // does a resumed run, whose tail keeps what its rounds
-                // answered.
-                let error = match tail {
-                    ReplayedRunTail::RebasedKept => {
-                        Self::rebased_run_stop(&discarded_run_id, &error)
-                    }
-                    ReplayedRunTail::ResumedKept => {
-                        Self::resumed_run_stop(&discarded_run_id, &error)
-                    }
-                    _ => error,
-                };
+                // A tail the failed-turn path kept (a resumed run's, or one
+                // that holds committed work of the run, the record of a
+                // re-base included) is no stop: the failure goes to the
+                // runtime as the run's own error, and the runtime loop,
+                // which asks the same question of the store, ends the run's
+                // inputs with it, closes the tail as an interrupted run and
+                // keeps the session serving.
+                tracing::debug!(
+                    session_id = %id,
+                    run_id = %discarded_run_id,
+                    ?tail,
+                    "the failed-turn path settled the run's provisional tail"
+                );
                 Err((error, admission))
             }
             ok => ok,
@@ -17408,7 +17390,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             return RebaseFailureGuard::None;
         };
         if checkpointer.run_rebased(run_id) {
-            return RebaseFailureGuard::Rebased(checkpointer);
+            return RebaseFailureGuard::Rebased;
         }
         if !checkpointer.rebase_outcome_unknown(run_id) {
             return RebaseFailureGuard::None;
@@ -17421,7 +17403,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             "a run's re-base outcome was unknown; the store settles its failure's route"
         );
         match reread {
-            RebaseReread::Landed => RebaseFailureGuard::Rebased(checkpointer),
+            RebaseReread::Landed => RebaseFailureGuard::Rebased,
             RebaseReread::NotLanded => RebaseFailureGuard::None,
             RebaseReread::Unknown => RebaseFailureGuard::Hold,
         }
@@ -17481,53 +17463,79 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
-    /// How a failure the runtime would replay ends a run whose re-base
-    /// committed: its inputs are in the session's committed history since the
-    /// re-base, so they never run again.
+    /// Whether a failure the runtime would replay stops the executor because
+    /// of the run's re-base, where `guard` is what the run's failure must
+    /// respect about it.
     ///
-    /// - Consumed through the failed-but-applied route when the failure leaves
-    ///   the session serving (it requires no teardown) and the held checkpoint
-    ///   owes no staged calls (it carries no cursor, or an `AwaitingModel`
-    ///   one): the boundary promotes that checkpoint, and nothing that ran is
-    ///   lost.
-    /// - Otherwise stopped: a teardown-class failure writes nothing more, and
-    ///   a checkpoint whose round still owes its staged calls (the round's
-    ///   first commit, its second refused) would commit a body without calls
-    ///   that ran. The executor stops fail-closed instead, and the run's tail
-    ///   keeps its cursor, so the next start repairs the run from it as
-    ///   interrupted, its committed rounds kept. The stop itself ends the
-    ///   run's inputs, and the session's other unfinished inputs, as stopped
-    ///   (unless an unregister that keeps queued work is draining): they do
-    ///   not run again, so their callers resubmit what they still need.
+    /// A run whose re-base committed has its inputs in the session's
+    /// committed history, so they never run again. Its failure goes to the
+    /// runtime as the run's own error, as the failure of any run whose
+    /// provisional tail holds committed work does: the store is asked the one
+    /// question (`MeerkatMachine::run_tail_holds_committed_work`, which a
+    /// tail that records a re-base answers with yes), the tail is kept, and
+    /// the runtime loop, which asks the same question, ends the run's inputs
+    /// with the run, closes the tail as an interrupted run with its rounds
+    /// kept and keeps the session serving.
     ///
-    /// A consumed failure can promote an `AwaitingModel` round commit (a run
-    /// that compacted again and failed before its next write takes no closing
-    /// save), so that committed boundary keeps the run's cursor until the
-    /// session's next run commits over it. Nothing resumes from a committed
-    /// boundary's cursor: a resume reads only a provisional tail's.
-    fn rebased_run_failure(
-        checkpointer: &StoreCheckpointer,
+    /// Three cases keep the fail-closed stop, which ends the run's inputs,
+    /// and the session's other unfinished inputs, as stopped (unless an
+    /// unregister that keeps queued work is draining) and leaves the run's
+    /// tail for the next start to repair: a re-base whose outcome the store
+    /// could not settle; a failure that requires a reload, which writes
+    /// nothing more, so that nothing hands the run's inputs back; and a
+    /// re-based run whose tail the store does not show as holding committed
+    /// work, or cannot be asked about, so that the runtime loop would not
+    /// settle it.
+    async fn rebased_run_failure_stops(
+        &self,
+        id: &SessionId,
         run_id: &RunId,
+        guard: &RebaseFailureGuard,
         error: &SessionError,
-    ) -> RebasedRunFailure {
-        let requires_teardown = Self::failure_requires_teardown(error);
-        if !requires_teardown && !checkpointer.held_checkpoint_owes_staged_calls(run_id) {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "a re-based run failed: its inputs are committed history, so the run ends failed with them consumed"
-            );
-            RebasedRunFailure::Consume(meerkat_core::TurnErrorMetadata::runtime_apply_failure(
-                format!("re-based run {run_id} failed after its inputs were committed: {error}"),
-            ))
-        } else {
-            tracing::warn!(
-                %run_id,
-                %error,
-                requires_teardown,
-                "a re-based run failed with its last committed round owing its calls, or with a failure that requires a reload: the executor stops"
-            );
-            RebasedRunFailure::Stop(Self::rebased_run_stop(run_id, error))
+    ) -> bool {
+        if !Self::runtime_turn_failure_replays_inputs(error) {
+            return false;
+        }
+        match guard {
+            RebaseFailureGuard::None => false,
+            RebaseFailureGuard::Hold => true,
+            RebaseFailureGuard::Rebased => {
+                if Self::failure_requires_teardown(error) {
+                    tracing::warn!(
+                        %run_id,
+                        %error,
+                        "a re-based run failed with a failure that requires a reload: the executor stops"
+                    );
+                    return true;
+                }
+                match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            "a re-based run failed: its inputs are committed history, so the failure goes to the runtime, which ends them with the run"
+                        );
+                        false
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            "a re-based run failed and the store shows no tail of it that holds committed work: the executor stops"
+                        );
+                        true
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            %reason,
+                            "a re-based run failed and its tail could not be read: the executor stops"
+                        );
+                        true
+                    }
+                }
+            }
         }
     }
 
@@ -17536,15 +17544,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     fn rebased_run_stop(run_id: &RunId, error: &SessionError) -> SessionError {
         SessionError::runtime_executor_stopped(format!(
             "re-based run {run_id} failed after its inputs were committed: {error}; the executor stops, which ends the run's inputs as stopped, and the next start repairs the run from its tail"
-        ))
-    }
-
-    /// The stop a resumed run's failure becomes: a resumed run never replays
-    /// its inputs, so its tail is kept for the next start to repair, and the
-    /// stop ends the inputs as stopped.
-    fn resumed_run_stop(run_id: &RunId, error: &SessionError) -> SessionError {
-        SessionError::runtime_executor_stopped(format!(
-            "resumed run {run_id} failed: {error}; a resumed run never replays its inputs: the executor stops, which ends them as stopped, and the next start repairs the run from its tail"
         ))
     }
 
@@ -17646,8 +17645,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         )))
     }
 
-    /// Discard the provisional tail of a failed runtime turn whose inputs the
-    /// runtime replays, before the runtime realizes the failure.
+    /// Settle the provisional tail of a failed runtime turn whose inputs the
+    /// runtime would replay, before the runtime realizes the failure: the
+    /// tail is discarded where the replay may go ahead, and kept where the
+    /// run must not be replayed.
     ///
     /// Per-round commits leave the run's rounds in a provisional tail, and
     /// that tail holds the content of the very inputs the runtime puts back in
@@ -17663,28 +17664,41 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// is already gone (a resumed run dispatched before its actor was seeded,
     /// for one).
     ///
-    /// A run dispatched as a resumed run (`resumed`) never replays its inputs:
-    /// its WholeBlob tail is kept (`ReplayedRunTail::ResumedKept`), with the
-    /// rounds it resumed and answered, and the caller stops the executor
-    /// instead, so the next start repairs the run as interrupted. A
-    /// HeadCanonical tail is applied and never discarded here, so such a run
-    /// takes the reload below, as every applied tail does.
+    /// Two kinds of run never replay their inputs, and their tail is kept.
+    /// Neither is a stop, and neither asks for a reload: the failure goes on
+    /// as the run's own error, and the runtime loop settles the run in the
+    /// process. It ends the run's inputs with the run, closes the tail as an
+    /// interrupted run with every row kept, and keeps the session serving.
     ///
-    /// A run whose WholeBlob tail records that it re-based keeps its tail
-    /// (`ReplayedRunTail::RebasedKept`): its inputs are in the committed body
-    /// since the re-base, so they must not run again, and the caller stops the
-    /// executor instead. The store's tail is read for this, not the live
-    /// checkpointer: a resumed run refused before it runs (no seeded receipt,
-    /// a diverged image) has no in-memory mark, or none read yet. A tail whose
-    /// document or cursor cannot be decoded, or whose cursor names another
-    /// run, is kept too: nothing proves its inputs are not committed.
+    /// - A run dispatched as a resumed run (`resumed`): its rounds may have
+    ///   answered calls whose processes ran before the restart, and a replay
+    ///   would ask the model afresh without them
+    ///   (`ReplayedRunTail::ResumedKept`). The runtime loop knows such a run
+    ///   by its dispatch. Its WholeBlob tail is kept whatever it holds; its
+    ///   HeadCanonical checkpoint is kept when it is applied.
+    /// - A run whose provisional tail holds committed work of the run
+    ///   (`ReplayedRunTail::CommittedWorkKept`). The store is asked before
+    ///   any discard, on both profiles, by the one method that answers the
+    ///   question (`MeerkatMachine::run_tail_holds_committed_work`: a
+    ///   WholeBlob tail whose document shows a call of the run, stages one or
+    ///   records the run's re-base, a document or cursor that does not
+    ///   decode, a HeadCanonical checkpoint of the run that is applied or of
+    ///   which the store cannot say). The runtime loop asks the same question
+    ///   of the same store. The store's tail is read for this, not the live
+    ///   checkpointer: a resumed run refused before it runs has no in-memory
+    ///   mark, or none read yet.
+    ///
+    /// The WholeBlob tail of a fresh run that asked for no tool and never
+    /// re-based is discarded as before, an incomplete HeadCanonical intent
+    /// too, and a run that failed at its first model call left none.
     ///
     /// A failure the runtime ends without replaying (a stop, a cancellation,
     /// a machine-owned terminal) keeps its tail for recovery to judge. A
-    /// discard that fails, or loses its exact-authority race, requires a cold
-    /// reload of the session's runtime: nothing the runtime realizes for this
-    /// failure is committed then, so the inputs stay bound and the next
-    /// recovery resumes or repairs the run.
+    /// discard that fails, or loses its exact-authority race, and a store
+    /// that cannot be asked require a cold reload of the session's runtime:
+    /// nothing the runtime realizes for this failure is committed then, so
+    /// the inputs stay bound and the next recovery resumes or repairs the
+    /// run.
     async fn discard_replayed_run_provisional_tail(
         &self,
         id: &SessionId,
@@ -17718,20 +17732,26 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                             );
                             return ReplayedRunTail::ResumedKept;
                         }
-                        if Self::replayed_tail_keeps_its_inputs(run_id, tail.candidate_bytes()) {
-                            tracing::warn!(
-                                session_id = %id,
-                                %run_id,
-                                %error,
-                                "a failed run's tail records its re-base, or cannot be read: it is kept, and its inputs are not replayed"
-                            );
-                            return ReplayedRunTail::RebasedKept;
+                        match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                            Ok(true) => {
+                                tracing::warn!(
+                                    session_id = %id,
+                                    %run_id,
+                                    %error,
+                                    "a failed run's tail holds committed work of the run: it is kept, and its inputs are not replayed"
+                                );
+                                return ReplayedRunTail::CommittedWorkKept;
+                            }
+                            Ok(false) => self
+                                .runtime_store
+                                .discard_whole_blob_provisional_tail(&runtime_id, tail.authority())
+                                .await
+                                .map(Some)
+                                .map_err(|error| {
+                                    format!("the store refused to discard it: {error}")
+                                }),
+                            Err(reason) => Err(reason),
                         }
-                        self.runtime_store
-                            .discard_whole_blob_provisional_tail(&runtime_id, tail.authority())
-                            .await
-                            .map(Some)
-                            .map_err(|error| format!("the store refused to discard it: {error}"))
                     }
                     Ok(Some(tail)) => Err(format!(
                         "the provisional tail of another run, {}, stands in its place",
@@ -17747,12 +17767,33 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_head_canonical_provisional_tail(&runtime_id)
                     .await
                 {
-                    Ok(Some(authority)) if authority.run_id() == run_id => self
-                        .runtime_store
-                        .discard_head_canonical_provisional_tail(&runtime_id, &authority)
-                        .await
-                        .map(Some)
-                        .map_err(|error| format!("the store refused to discard it: {error}")),
+                    Ok(Some(authority)) if authority.run_id() == run_id => {
+                        match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                            Ok(true) => {
+                                tracing::warn!(
+                                    session_id = %id,
+                                    %run_id,
+                                    %error,
+                                    resumed,
+                                    "a failed run's provisional checkpoint is applied: it is kept, and its inputs are not replayed"
+                                );
+                                return if resumed {
+                                    ReplayedRunTail::ResumedKept
+                                } else {
+                                    ReplayedRunTail::CommittedWorkKept
+                                };
+                            }
+                            Ok(false) => self
+                                .runtime_store
+                                .discard_head_canonical_provisional_tail(&runtime_id, &authority)
+                                .await
+                                .map(Some)
+                                .map_err(|error| {
+                                    format!("the store refused to discard it: {error}")
+                                }),
+                            Err(reason) => Err(reason),
+                        }
+                    }
                     Ok(Some(authority)) => Err(format!(
                         "the provisional tail of another run, {}, stands in its place",
                         authority.run_id()
@@ -17810,21 +17851,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
-    /// Whether a replaying failure must keep `run_id`'s WholeBlob provisional
-    /// tail, given the tail document `candidate`: its run cursor names the run
-    /// and records that the run re-based, so the run's inputs are in the
-    /// committed body. A document or cursor that does not decode, or a cursor
-    /// of another run, is kept as well (fail closed). A tail without a cursor
-    /// (a run's closing save) or one whose cursor records no re-base is not.
-    fn replayed_tail_keeps_its_inputs(run_id: &RunId, candidate: &[u8]) -> bool {
-        let Ok(document) = Session::decode_whole_blob_document(candidate) else {
-            return true;
-        };
-        match document.session().try_run_cursor() {
-            Ok(None) => false,
-            Ok(Some(cursor)) => cursor.run_id != *run_id || cursor.rebased,
-            Err(_) => true,
-        }
+    /// Whether `run_id`'s provisional tail holds committed work of the run,
+    /// asked of the store through the one method that answers it
+    /// (`MeerkatMachine::run_tail_holds_committed_work`), which the runtime
+    /// loop asks too when the failure reaches it. `Err`: the reason the
+    /// question stayed open, in the words the failed-discard path uses, so
+    /// the session's runtime reloads before anything of the failure is
+    /// realized.
+    async fn failed_run_tail_holds_committed_work(
+        &self,
+        id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<bool, String> {
+        MeerkatMachine::run_tail_holds_committed_work(self.runtime_store.as_ref(), id, run_id)
+            .await
+            .map_err(|error| format!("the store refused to read it: {error}"))
     }
 
     /// Whether the runtime replays the inputs of a run whose turn failed with
@@ -18171,28 +18212,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )
                     .await
                     .map_err(|error| (error, None))
-                } else if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error)
-                {
-                    let route = match &guard {
-                        RebaseFailureGuard::Rebased(checkpointer) => {
-                            Self::rebased_run_failure(checkpointer, &run_id, &error)
-                        }
-                        _ => RebasedRunFailure::Stop(Self::rebased_run_stop(&run_id, &error)),
-                    };
-                    match route {
-                        RebasedRunFailure::Consume(error) => self
-                            .build_runtime_output_after_live_mutation(
-                                id,
-                                run_id,
-                                boundary,
-                                contributing_input_ids,
-                                Some(CoreApplyTerminal::MachineTerminalFailure { error }),
-                            )
-                            .await
-                            .map_err(|error| (error, None)),
-                        RebasedRunFailure::Stop(error) => Err((error, None)),
-                    }
                 } else if matches!(
                     error,
                     SessionError::Agent(meerkat_core::error::AgentError::Cancelled)
@@ -18207,17 +18226,23 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 }
             }
         };
-        // Whatever else fails a re-based run, a failed build included, stops
-        // the executor: the run's inputs are committed history, so neither the
-        // failed-turn discard nor a replay may see them.
+        // A failure the runtime would replay stops the executor where the
+        // run's re-base requires it (`Self::rebased_run_failure_stops`), a
+        // failed build of the run's output included: the run's inputs are
+        // committed history, so neither the failed-turn discard nor a replay
+        // may see them. Otherwise it goes on as the run's own error.
         match outcome {
-            Err((error, admission))
-                if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error) =>
-            {
-                Err((Self::rebased_run_stop(&failed_run_id, &error), admission))
+            Err((error, admission)) => {
+                if self
+                    .rebased_run_failure_stops(id, &failed_run_id, &guard, &error)
+                    .await
+                {
+                    Err((Self::rebased_run_stop(&failed_run_id, &error), admission))
+                } else {
+                    Err((error, admission))
+                }
             }
-            outcome => outcome,
+            ok => ok,
         }
     }
 
@@ -18257,18 +18282,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await;
                 self.report_uncommitted_runtime_turn_image(id, &discarded_run_id)
                     .await;
-                // As in the recoverable apply: a tail that records its run's
-                // re-base, or a resumed run's tail, stops the executor instead
-                // of replaying the inputs.
-                match tail {
-                    ReplayedRunTail::RebasedKept => {
-                        Err(Self::rebased_run_stop(&discarded_run_id, &error))
-                    }
-                    ReplayedRunTail::ResumedKept => {
-                        Err(Self::resumed_run_stop(&discarded_run_id, &error))
-                    }
-                    _ => Err(error),
-                }
+                // As in the recoverable apply: a kept tail is no stop, and
+                // the failure goes on as the run's own error, for the
+                // runtime loop to settle.
+                tracing::debug!(
+                    session_id = %id,
+                    run_id = %discarded_run_id,
+                    ?tail,
+                    "the failed-turn path settled the run's provisional tail"
+                );
+                Err(error)
             }
             ok => ok,
         }
@@ -18377,28 +18400,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         Some(terminal),
                     )
                     .await
-                } else if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error)
-                {
-                    let route = match &guard {
-                        RebaseFailureGuard::Rebased(checkpointer) => {
-                            Self::rebased_run_failure(checkpointer, &run_id, &error)
-                        }
-                        _ => RebasedRunFailure::Stop(Self::rebased_run_stop(&run_id, &error)),
-                    };
-                    match route {
-                        RebasedRunFailure::Consume(error) => {
-                            self.build_runtime_output_after_live_mutation(
-                                id,
-                                run_id,
-                                boundary,
-                                contributing_input_ids,
-                                Some(CoreApplyTerminal::MachineTerminalFailure { error }),
-                            )
-                            .await
-                        }
-                        RebasedRunFailure::Stop(error) => Err(error),
-                    }
                 } else if matches!(
                     error,
                     SessionError::Agent(meerkat_core::error::AgentError::Cancelled)
@@ -18412,14 +18413,20 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 }
             }
         };
+        // As in the recoverable apply: the stop the run's re-base requires,
+        // or the failure as the run's own error.
         match outcome {
-            Err(error)
-                if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error) =>
-            {
-                Err(Self::rebased_run_stop(&failed_run_id, &error))
+            Err(error) => {
+                if self
+                    .rebased_run_failure_stops(id, &failed_run_id, &guard, &error)
+                    .await
+                {
+                    Err(Self::rebased_run_stop(&failed_run_id, &error))
+                } else {
+                    Err(error)
+                }
             }
-            outcome => outcome,
+            ok => ok,
         }
     }
 
@@ -49099,20 +49106,20 @@ mod tests {
         );
     }
 
-    /// A re-based run's failure the runtime would replay never replays:
-    /// - its held checkpoint carries no cursor: the failure is committed
-    ///   through the failed-but-applied route (a machine terminal failure),
-    ///   its inputs consumed (RED before the route: an error the runtime
-    ///   realized as an executor stop, the run resumed at every start);
-    /// - its held checkpoint still owes its staged calls (a round's first
-    ///   commit): the executor stops fail-closed, so the tail keeps its
-    ///   cursor for the next start's repair (RED before: that checkpoint was
-    ///   promoted, losing calls that ran);
+    /// A re-based run's failure the runtime would replay never replays, and
+    /// the store decides its route:
+    /// - the store shows no tail of the run that holds committed work (here
+    ///   the run is re-based in the checkpointer's memory alone): the
+    ///   executor stops fail-closed, because the runtime loop, which asks the
+    ///   same store, would not settle the run and would replay its inputs;
     /// - a run that never re-based still fails with an error the runtime
     ///   replays.
-    /// Unrun: written while Cargo is not run.
+    /// The rows after this one hold a re-based run whose tail the store does
+    /// show: its failure goes on as the run's own error. Up to 0.9.22 a
+    /// re-based run whose held checkpoint carried no cursor was answered
+    /// through the failed-but-applied route with its inputs consumed.
     #[tokio::test]
-    async fn a_rebased_runs_failure_is_consumed_or_stops_never_replayed() {
+    async fn a_rebased_runs_failure_stops_without_a_tail_and_is_never_replayed() {
         let runtime_store = Arc::new(InMemoryRuntimeStore::new());
         let service = PersistentSessionService::new(
             CheckpointerHoldingBuilder::new(FailingRunBuilder),
@@ -49133,47 +49140,21 @@ mod tests {
             .cloned()
             .and_then(|checkpointer| checkpointer.upgrade())
             .expect("the created actor registers its checkpointer");
-        let rebase = |run_id: &RunId, cursor: HeldCheckpointCursor| {
-            *checkpointer
-                .rebased_run
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
-            checkpointer.record_held_checkpoint_cursor(Some((run_id.clone(), cursor)));
-        };
-
-        let consumed_run = RunId::new();
-        rebase(&consumed_run, HeldCheckpointCursor::Absent);
-        let output = service
+        let stopped_run = RunId::new();
+        *checkpointer
+            .rebased_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stopped_run.clone());
+        let stopped = service
             .apply_runtime_turn(
                 &created.session_id,
-                consumed_run,
+                stopped_run,
                 runtime_content_turn_request("the re-based run's prompt"),
                 RunApplyBoundary::RunStart,
                 vec![meerkat_core::lifecycle::InputId::new()],
             )
             .await
-            .expect("a re-based run's failure is applied, not answered as an error");
-        assert!(
-            matches!(
-                output.terminal,
-                Some(CoreApplyTerminal::MachineTerminalFailure { .. })
-            ),
-            "the failure rides the failed-but-applied route: {:?}",
-            output.terminal
-        );
-
-        let stopped_run = RunId::new();
-        rebase(&stopped_run, HeldCheckpointCursor::ToolsPending);
-        let stopped = service
-            .apply_runtime_turn(
-                &created.session_id,
-                stopped_run,
-                runtime_content_turn_request("the next re-based run's prompt"),
-                RunApplyBoundary::RunStart,
-                vec![meerkat_core::lifecycle::InputId::new()],
-            )
-            .await
-            .expect_err("a run whose last round still owes its calls is not applied");
+            .expect_err("a re-based run of which the store shows no tail is not applied");
         assert!(
             stopped.requests_runtime_executor_stop(),
             "the executor stops fail-closed: {stopped}"
@@ -49194,18 +49175,23 @@ mod tests {
 
     /// The checkpointer records, with the receipt it holds, the cursor the
     /// checkpointed session carried: a round's first commit (ToolsPending)
-    /// written through `checkpoint_run` is held as owing its staged calls, so
-    /// a re-based run's replaying failure over it stops the executor instead
-    /// of promoting it. Unrun: written while Cargo is not run.
+    /// written through `checkpoint_run` is held as owing its staged calls. A
+    /// re-based run's replaying failure over it is not stopped: the store
+    /// shows the run's tail staging the round's calls, so the failure goes on
+    /// as the run's own error and the tail is kept for the runtime loop,
+    /// whose close answers the staged calls as outcome-unknown. Up to 0.9.22
+    /// the executor stopped here, because the failed-but-applied route would
+    /// have promoted a checkpoint that still owed its calls.
     #[tokio::test]
-    async fn a_rebased_run_over_a_held_tools_pending_commit_stops() {
+    async fn a_rebased_run_over_a_held_first_commit_of_a_round_goes_on_as_the_runs_error() {
         use meerkat_core::SessionCheckpointer as _;
 
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
         let service = PersistentSessionService::new(
             CheckpointerHoldingBuilder::new(FailingRunBuilder),
             4,
             Arc::new(MemoryStore::new()),
-            Arc::new(InMemoryRuntimeStore::new()),
+            runtime_store.clone(),
             memory_blob_store(),
         );
         let created = service
@@ -49263,19 +49249,152 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
 
-        let stopped = service
-            .apply_runtime_turn(
-                &created.session_id,
-                run_id,
-                runtime_content_turn_request("the run's prompt"),
-                RunApplyBoundary::RunStart,
-                vec![meerkat_core::lifecycle::InputId::new()],
-            )
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &created.session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// A re-based run whose tail records the re-base in its run cursor (a
+    /// round commit after the re-base, its round complete) is not stopped by
+    /// a failure the runtime would replay either: the store shows the
+    /// re-base, so the failure goes on as the run's own error and the tail is
+    /// kept for the runtime loop to close. The run's inputs are in the
+    /// committed body since the re-base; the loop ends them with the run.
+    #[tokio::test]
+    async fn a_rebased_run_whose_tail_records_its_rebase_goes_on_as_the_runs_error() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    1,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                tail.set_run_cursor(&cursor)
+                    .expect("the round's commit carries the run's cursor");
+            })
+            .await;
+        let checkpointer = service
+            .live_checkpointers
+            .lock()
             .await
-            .expect_err("the held checkpoint owes its calls, so nothing is applied");
+            .get(&session_id)
+            .cloned()
+            .and_then(|checkpointer| checkpointer.upgrade())
+            .expect("the created actor registers its checkpointer");
+        *checkpointer
+            .rebased_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// The three stops a re-based run's replaying failure keeps, each asked
+    /// of the decision itself over a tail that records the run's re-base,
+    /// the tail over which an ordinary failure goes on as the run's error:
+    /// - a re-base whose outcome the store could not settle holds: the
+    ///   executor stops whatever the run's tail holds;
+    /// - a failure that requires a reload stops: such a run writes nothing
+    ///   more, so nothing would hand its inputs back;
+    /// - a tail the store cannot read stops: nothing shows that the runtime
+    ///   loop, which asks the same store, would settle the run.
+    /// Without one of them the failure would go on to a loop that may not
+    /// settle the run and would then replay inputs that the committed body
+    /// already holds.
+    #[tokio::test]
+    async fn a_rebased_runs_failure_keeps_its_three_stops() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    1,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                tail.set_run_cursor(&cursor)
+                    .expect("the round's commit carries the run's cursor");
+            })
+            .await;
+        let ordinary = || {
+            SessionError::Agent(AgentError::InternalError(
+                "the run's model call failed".to_string(),
+            ))
+        };
+        let needs_a_reload =
+            SessionError::Agent(AgentError::session_durable_projection_authority_unknown(
+                "the projection's authority can no longer be proved",
+            ));
+
         assert!(
-            stopped.requests_runtime_executor_stop(),
-            "the executor stops fail-closed: {stopped}"
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: over a tail that records the re-base an ordinary failure goes on"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Hold,
+                    &ordinary()
+                )
+                .await,
+            "a re-base whose outcome the store could not settle stops the executor"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &needs_a_reload
+                )
+                .await,
+            "a failure that requires a reload stops the executor, whatever the tail holds"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(true);
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "a tail the store cannot read stops the executor"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(false);
+        assert!(
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: read again, the same tail lets the same failure go on"
         );
     }
 
@@ -49383,13 +49502,15 @@ mod tests {
 
     /// A resumed run whose dispatch is refused before it runs (its actor's
     /// image does not continue the run's provisional tail) never replays its
-    /// inputs: its WholeBlob tail is kept and the failure stops the executor,
-    /// so the next start repairs the run from the tail as interrupted. A
-    /// replay would ask the model afresh from the committed body while a call
-    /// of the run's rounds may already have run. RED before: the failed-turn
-    /// path discarded the tail, and the runtime replayed the inputs.
+    /// inputs: its WholeBlob tail is kept and the failure goes on as the
+    /// run's own error, so the runtime loop, which knows a resumed run by its
+    /// dispatch, ends the run's inputs with it and closes the tail as an
+    /// interrupted run. A replay would ask the model afresh from the
+    /// committed body while a call of the run's rounds may already have run.
+    /// Up to 0.9.22 the failure stopped the executor here, and the next
+    /// start repaired the run.
     #[tokio::test]
-    async fn a_resumed_run_refused_before_it_runs_keeps_its_whole_blob_tail_and_stops() {
+    async fn a_resumed_run_refused_before_it_runs_keeps_its_whole_blob_tail_and_goes_on() {
         let run_id = RunId::new();
         let (service, runtime_store, session_id) =
             whole_blob_session_with_a_tail_the_actor_does_not_continue(&run_id).await;
@@ -49407,25 +49528,200 @@ mod tests {
             .await
             .expect_err("the resume is refused before anything runs");
         assert!(
-            refused.requests_runtime_executor_stop(),
-            "a resumed run's failure stops the executor instead of replaying: {refused}"
+            !refused.requests_runtime_executor_stop(),
+            "a resumed run's failure is no executor stop: {refused}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&refused),
+            "it goes on as the run's own error, of the class the runtime would replay: {refused}"
         );
         assert_eq!(
             whole_blob_tail_run(&runtime_store, &session_id).await,
             Some(run_id),
-            "the resumed run's tail is kept for the next start to repair"
+            "the resumed run's tail is kept for the runtime loop to close"
         );
+    }
+
+    /// The call a run's round asks for, in the tails of the rows below.
+    fn call_of_the_run() -> meerkat_core::AssistantBlock {
+        meerkat_core::AssistantBlock::ToolUse {
+            id: "call-of-the-run".to_string(),
+            name: "probe".into(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+            meta: None,
+        }
+    }
+
+    /// A WholeBlob session whose store holds a provisional tail of `run_id`,
+    /// written through the live actor's checkpointer: the run's prompt and
+    /// what `round` adds to it.
+    async fn whole_blob_session_with_a_tail_of_a_run(
+        run_id: &RunId,
+        round: impl FnOnce(&mut Session, &RunId),
+    ) -> (
+        PersistentSessionService<CheckpointerHoldingBuilder<FailingRunBuilder>>,
+        Arc<InMemoryRuntimeStore>,
+        SessionId,
+    ) {
+        use meerkat_core::SessionCheckpointer as _;
+
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            CheckpointerHoldingBuilder::new(FailingRunBuilder),
+            4,
+            Arc::new(MemoryStore::new()),
+            runtime_store.clone(),
+            memory_blob_store(),
+        );
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create_session should succeed");
+        let checkpointer = service
+            .live_checkpointers
+            .lock()
+            .await
+            .get(&created.session_id)
+            .cloned()
+            .and_then(|checkpointer| checkpointer.upgrade())
+            .expect("the created actor registers its checkpointer");
+        let mut tail = service
+            .inner
+            .export_session(&created.session_id)
+            .await
+            .expect("the created actor exports its session");
+        tail.push(Message::User(UserMessage::text(
+            "the run's prompt".to_string(),
+        )));
+        round(&mut tail, run_id);
+        checkpointer
+            .checkpoint_run(&mut tail, run_id, None)
+            .await
+            .expect("the tail checkpoints")
+            .expect("a durable session writes a provisional tail");
+        (service, runtime_store, created.session_id)
+    }
+
+    /// Fail `run_id` over the tail the store holds for it, with a failure the
+    /// runtime would replay, and assert that the tail is kept, that the
+    /// failure goes on as the run's own error and not as an executor stop,
+    /// and that no reload is asked: the runtime loop settles such a run in
+    /// the process.
+    async fn assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+        service: &PersistentSessionService<CheckpointerHoldingBuilder<FailingRunBuilder>>,
+        runtime_store: &InMemoryRuntimeStore,
+        session_id: &SessionId,
+        run_id: RunId,
+    ) {
+        let failed = service
+            .apply_runtime_turn(
+                session_id,
+                run_id.clone(),
+                runtime_content_turn_request("the run's prompt"),
+                RunApplyBoundary::RunStart,
+                vec![meerkat_core::lifecycle::InputId::new()],
+            )
+            .await
+            .expect_err("the run fails");
+        assert!(
+            !failed.requests_runtime_executor_stop(),
+            "a failure after committed work is no executor stop: {failed}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&failed),
+            "it goes on as the run's own error, of the class the runtime would replay: {failed}"
+        );
+        assert_eq!(
+            whole_blob_tail_run(runtime_store, session_id).await,
+            Some(run_id),
+            "the run's tail is kept for the runtime loop to close"
+        );
+    }
+
+    /// A run whose provisional tail holds committed work never replays its
+    /// inputs: a failure the runtime would replay keeps the run's WholeBlob
+    /// tail, which holds a call the run asked for, and goes on as the run's
+    /// own error, so the runtime loop, which asks the store the same
+    /// question, ends the run's inputs with the run and closes the tail as an
+    /// interrupted run. A replay would ask the model afresh from the
+    /// committed body, without a call that may have run. Here the tail's
+    /// transcript holds the round, the call and its result, and no run
+    /// cursor, as the closing save of a failed run leaves it. The control is
+    /// `an_ordinary_runs_failure_still_discards_its_whole_blob_tail`: a tail
+    /// that holds no call of the run is discarded, and the run replays.
+    #[tokio::test]
+    async fn a_failed_run_with_a_committed_round_keeps_its_whole_blob_tail() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                tail.push(run_stamped_assistant(
+                    run_id,
+                    vec![call_of_the_run()],
+                    StopReason::ToolUse,
+                ));
+                tail.push(Message::ToolResults {
+                    results: vec![ToolResult::new(
+                        "call-of-the-run".to_string(),
+                        "ok".to_string(),
+                        false,
+                    )],
+                    created_at: std::time::SystemTime::now().into(),
+                });
+            })
+            .await;
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// The same for a round whose first commit alone landed: the tail's run
+    /// cursor stages the model's response with its call, which is dispatched
+    /// after that commit and may have run, and the transcript does not hold
+    /// the round yet.
+    #[tokio::test]
+    async fn a_failed_run_with_a_staged_round_keeps_its_whole_blob_tail() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut staged = meerkat_core::BlockAssistantMessage::new(
+                    vec![call_of_the_run()],
+                    StopReason::ToolUse,
+                );
+                staged.identity.run_id = Some(run_id.clone());
+                tail.set_run_cursor(&meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    0,
+                    meerkat_core::RunResumePoint::ToolsPending {
+                        assistant_message: staged,
+                    },
+                ))
+                .expect("the round's first commit carries the run's cursor");
+            })
+            .await;
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
     }
 
     /// The next start after a resumed run's refused dispatch kept its
     /// WholeBlob tail repairs the run from that tail as interrupted, which is
-    /// what makes keeping the tail safe. The tail's run has no open bound
-    /// input (the executor stop ends the run's inputs), so it is no
-    /// continuable run: the recovery commits it with the run's rows kept and
-    /// the interrupted notice appended, and the tail is gone. Nothing of the
-    /// run is lost, and nothing is replayed. RED before the resumed-run rule:
-    /// the failure discarded the tail, so the next start found nothing to
-    /// repair and the run's rows were gone.
+    /// what makes keeping the tail safe: the runtime loop closes the tail in
+    /// the process, and a process that ends between the failure and that
+    /// close leaves the tail for this start. The tail's run has no open bound
+    /// input here, so it is no continuable run: the recovery commits it with
+    /// the run's rows kept and the interrupted notice appended, and the tail
+    /// is gone. Nothing of the run is lost, and nothing is replayed. RED
+    /// before the resumed-run rule: the failure discarded the tail, so the
+    /// next start found nothing to repair and the run's rows were gone.
     #[tokio::test]
     async fn the_next_start_repairs_a_kept_resumed_run_as_interrupted_whole_blob() {
         let run_id = RunId::new();
@@ -49447,8 +49743,8 @@ mod tests {
             .await
             .expect_err("the resume is refused before anything runs");
         assert!(
-            refused.requests_runtime_executor_stop(),
-            "the refused resume stops the executor: {refused}"
+            !refused.requests_runtime_executor_stop(),
+            "the refused resume is no executor stop: {refused}"
         );
         let kept_rows =
             RuntimeStore::load_whole_blob_provisional_tail(runtime_store.as_ref(), &runtime_id)
@@ -49505,9 +49801,9 @@ mod tests {
         );
     }
 
-    /// An ordinary run's failure over its WholeBlob tail still replays: the
-    /// tail is discarded first, so the replay and a later recovery cannot
-    /// both carry the run's inputs.
+    /// An ordinary run's failure over a WholeBlob tail that holds no round of
+    /// the run still replays: the tail is discarded first, so the replay and
+    /// a later recovery cannot both carry the run's inputs.
     #[tokio::test]
     async fn an_ordinary_runs_failure_still_discards_its_whole_blob_tail() {
         let run_id = RunId::new();
@@ -49750,11 +50046,14 @@ mod tests {
         );
     }
 
-    /// The HeadCanonical control: an applied round commit is never discarded,
-    /// so a resumed run's refused dispatch takes the reload it always took.
-    /// The tail stands, and the failure is not turned into an executor stop.
+    /// The HeadCanonical twin: an applied round commit is never discarded,
+    /// so a resumed run's refused dispatch keeps it, as on a WholeBlob store.
+    /// The tail stands, the failure is not turned into an executor stop, and
+    /// it goes on as the run's own error for the runtime loop to settle. Up
+    /// to 0.9.22 the discard was tried, the store refused it, and the
+    /// registration was marked for a reload.
     #[tokio::test]
-    async fn a_resumed_run_refused_before_it_runs_keeps_its_head_canonical_reload() {
+    async fn a_resumed_run_refused_before_it_runs_keeps_its_applied_head_canonical_checkpoint() {
         let (_directory, service, checkpointer, committed) =
             caller_turn_fork_source_fixture(false).await;
         let id = committed.id().clone();
@@ -49776,7 +50075,11 @@ mod tests {
             .expect_err("the resume is refused before anything runs");
         assert!(
             !refused.requests_runtime_executor_stop(),
-            "HeadCanonical takes the reload path, not the resumed run's stop: {refused}"
+            "a resumed run's failure is no executor stop: {refused}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&refused),
+            "it goes on as the run's own error, of the class the runtime would replay: {refused}"
         );
         assert_eq!(
             service
@@ -49992,7 +50295,7 @@ mod tests {
         );
         assert!(matches!(
             service.rebase_failure_guard(&id, &run_id).await,
-            RebaseFailureGuard::Rebased(_)
+            RebaseFailureGuard::Rebased
         ));
     }
 
@@ -50045,18 +50348,21 @@ mod tests {
 
     /// A resumed run whose dispatch the session refuses before it runs (here
     /// its actor holds no seeded receipt, so nothing in memory marks a
-    /// re-base) keeps its provisional tail, and the failure stops the
-    /// executor instead of discarding the tail and replaying the inputs:
+    /// re-base) keeps its provisional tail, and the failure goes on as the
+    /// run's own error instead of discarding the tail and replaying the
+    /// inputs:
     /// - a tail whose cursor records the re-base: the run's inputs are
     ///   already in the committed body;
     /// - a tail whose cursor records no re-base: a resumed run never replays
     ///   its inputs, since a call of its rounds may already have run.
+    /// The runtime loop settles such a run in the process. Up to 0.9.22 the
+    /// failure stopped the executor.
     ///
     /// RED before: the failed-turn path discarded the tail of every failure
     /// it replayed, and then a refused resume of a run that never re-based
     /// still did.
     #[tokio::test]
-    async fn a_refused_resume_of_a_rebased_run_keeps_its_tail_and_stops() {
+    async fn a_refused_resume_of_a_rebased_run_keeps_its_tail_and_goes_on() {
         for rebased in [true, false] {
             let runtime_store = Arc::new(InMemoryRuntimeStore::new());
             let service = PersistentSessionService::new(
@@ -50132,12 +50438,12 @@ mod tests {
                 .expect("the tail read answers")
                 .is_some();
             assert!(
-                error.requests_runtime_executor_stop(),
-                "a refused resume stops the executor (rebased {rebased}): {error}"
+                !error.requests_runtime_executor_stop(),
+                "a refused resume is no executor stop (rebased {rebased}): {error}"
             );
             assert!(
                 tail_stands,
-                "the resumed run's tail is kept for the next start (rebased {rebased})"
+                "the resumed run's tail is kept for the runtime loop to close (rebased {rebased})"
             );
         }
     }
@@ -68475,6 +68781,767 @@ mod tests {
                  service's tail recovery commits nothing: the tail stands and the steer stays \
                  bound to the run"
             );
+        }
+    }
+
+    /// Rows for the labels a session was created with, through the
+    /// persistent session service. The service's create gives them to the
+    /// build as the session's own metadata entry, so the session's document
+    /// carries them from its first save: the list, a filtered list and a read
+    /// answer them after a run and from a second service over the same
+    /// stores. A build that names none keeps the document's, and a fork
+    /// child starts without its source's.
+    ///
+    /// The module's builder writes a build's initial metadata entries into
+    /// the session it builds, as the agent factory does, so these rows hold
+    /// the service's half. The factory's own write is held by the rows of
+    /// the surfaces that build through it (JSON-RPC, REST, MCP, the CLI).
+    mod session_labels_service {
+        use super::*;
+        use meerkat_core::service::SessionServiceTranscriptEditExt;
+
+        /// Writes the build's initial metadata entries into the session it
+        /// builds, as the agent factory does.
+        struct EntryApplyingBuilder;
+
+        #[async_trait::async_trait]
+        impl SessionAgentBuilder for EntryApplyingBuilder {
+            type Agent = DummyAgent;
+
+            fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+                meerkat_core::SessionCommsIdentityRoot::NotKept
+            }
+
+            async fn build_agent(
+                &self,
+                req: &CreateSessionRequest,
+                event_tx: tokio::sync::mpsc::Sender<meerkat_core::event::AgentEvent>,
+            ) -> Result<Self::Agent, SessionError> {
+                let agent = DummyBuilder.build_agent(req, event_tx).await?;
+                if let Some(build) = req.build.as_ref() {
+                    let mut session = agent
+                        .session
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (key, value) in &build.initial_metadata_entries {
+                        session
+                            .try_set_metadata(key, value.clone())
+                            .map_err(|error| {
+                                SessionError::Agent(AgentError::InternalError(error.to_string()))
+                            })?;
+                    }
+                }
+                Ok(agent)
+            }
+        }
+
+        type Service = PersistentSessionService<EntryApplyingBuilder>;
+        type Stores = (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>);
+
+        fn whole_blob_stores() -> Stores {
+            (
+                Arc::new(MemoryStore::new()),
+                Arc::new(InMemoryRuntimeStore::new()),
+            )
+        }
+
+        fn head_canonical_stores(directory: &tempfile::TempDir) -> Stores {
+            let database_path = directory.path().join("runtime.sqlite3");
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::new(
+                meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&database_path)
+                    .expect("head-canonical runtime store"),
+            );
+            let store: Arc<dyn SessionStore> = Arc::new(
+                meerkat_store::SqliteSessionStore::open(&database_path)
+                    .expect("co-located head-canonical session store"),
+            );
+            (store, runtime_store)
+        }
+
+        /// A service over `stores`: a second one over the same stores is
+        /// what a process started again has.
+        fn service_over(stores: &Stores) -> Service {
+            PersistentSessionService::new(
+                EntryApplyingBuilder,
+                4,
+                Arc::clone(&stores.0),
+                Arc::clone(&stores.1),
+                memory_blob_store(),
+            )
+        }
+
+        fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+
+        fn create_with(labels: Option<&BTreeMap<String, String>>) -> CreateSessionRequest {
+            let mut req = create_request("hello", InitialTurnPolicy::Defer);
+            req.labels = labels.cloned();
+            req
+        }
+
+        /// The labels the list answers for `id`, or `None` when the list
+        /// under `filter` does not return the session.
+        async fn listed_labels<B: SessionAgentBuilder + 'static>(
+            service: &PersistentSessionService<B>,
+            id: &SessionId,
+            filter: Option<&BTreeMap<String, String>>,
+        ) -> Option<BTreeMap<String, String>> {
+            service
+                .list(SessionQuery {
+                    labels: filter.cloned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions")
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.labels)
+        }
+
+        /// The list, a filtered list and the read all answer `named` for
+        /// `id`, and a filter on another value does not return it. Every
+        /// answer is taken before any is judged, so a failure names each
+        /// answer that differs.
+        async fn assert_answers(
+            service: &Service,
+            id: &SessionId,
+            named: &BTreeMap<String, String>,
+            stage: &str,
+        ) {
+            let mut differing = Vec::new();
+            let listed = listed_labels(service, id, None).await;
+            if listed.as_ref() != Some(named) {
+                differing.push(format!("the list answers {listed:?}"));
+            }
+            for (key, value) in named {
+                let this_value = labels(&[(key.as_str(), value.as_str())]);
+                let filtered = listed_labels(service, id, Some(&this_value)).await;
+                if filtered.as_ref() != Some(named) {
+                    differing.push(format!("a filter on {key}={value} answers {filtered:?}"));
+                }
+                let another_value = labels(&[(key.as_str(), "another value")]);
+                if listed_labels(service, id, Some(&another_value))
+                    .await
+                    .is_some()
+                {
+                    differing.push(format!(
+                        "a filter on another value of {key} returns the session"
+                    ));
+                }
+            }
+            let read = service
+                .read(id)
+                .await
+                .expect("read the session")
+                .state
+                .labels;
+            if &read != named {
+                differing.push(format!("the read answers {read:?}"));
+            }
+            assert!(
+                differing.is_empty(),
+                "{stage}: the session's labels are {named:?}, and {}",
+                differing.join("; ")
+            );
+        }
+
+        async fn labels_are_answered_before_and_after_a_run(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            let unlabelled = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+
+            assert_answers(&service, &id, &named, "after the create").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after the first run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after the second run").await;
+
+            assert_eq!(
+                listed_labels(&service, &unlabelled, None).await,
+                Some(BTreeMap::new()),
+                "a session created without labels is listed without any"
+            );
+            assert_eq!(
+                listed_labels(&service, &unlabelled, Some(&labels(&[("env", "test")]))).await,
+                None,
+                "and a label filter does not return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_whole_blob() {
+            labels_are_answered_before_and_after_a_run(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_before_and_after_a_run(head_canonical_stores(&directory)).await;
+        }
+
+        async fn labels_are_answered_by_a_second_service(stores: Stores) {
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let first = service_over(&stores);
+            let id = first
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&first, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            first
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(first);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+
+            // The resume names no labels: the session keeps its document's,
+            // and its live read answers them.
+            let stored = second
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            second
+                .create_session(resume_request(stored))
+                .await
+                .expect("resume the session without naming labels");
+            assert!(
+                second
+                    .has_live_session(&id)
+                    .await
+                    .expect("ask whether the session is live"),
+                "the resume made the session live"
+            );
+            assert_answers(&second, &id, &named, "resumed without naming labels").await;
+            committed_content_turn(&second, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&second, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_whole_blob() {
+            labels_are_answered_by_a_second_service(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_by_a_second_service(head_canonical_stores(&directory)).await;
+        }
+
+        /// A build that names labels gives the session those: they replace
+        /// the labels its document held, through the session's next run and
+        /// for a second service over the same stores.
+        async fn labels_a_resume_names_replace_the_documents(stores: Stores) {
+            let service = service_over(&stores);
+            let first = labels(&[("env", "test")]);
+            let id = service
+                .create_session(create_with(Some(&first)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let renamed = labels(&[("env", "prod"), ("tier", "gold")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(renamed.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under other labels");
+            assert_answers(&service, &id, &renamed, "resumed under other labels").await;
+            assert_eq!(
+                listed_labels(&service, &id, Some(&first)).await,
+                None,
+                "a filter on the labels the session had before does not return it"
+            );
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(
+                &service,
+                &id,
+                &renamed,
+                "after a run of the resumed session",
+            )
+            .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(
+                &second,
+                &id,
+                &renamed,
+                "a second service, the session stored",
+            )
+            .await;
+            assert_eq!(
+                listed_labels(&second, &id, Some(&first)).await,
+                None,
+                "a second service: a filter on the labels the session had before does not \
+                 return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_whole_blob() {
+            labels_a_resume_names_replace_the_documents(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_a_resume_names_replace_the_documents(head_canonical_stores(&directory)).await;
+        }
+
+        /// A session whose document holds no labels (one created without
+        /// any, or stored by a release that kept a session's labels on its
+        /// live handle only) is given labels by a later build that names
+        /// them, and keeps them from then on.
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let id = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            assert!(
+                !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                "the stored document holds no labels"
+            );
+
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(named.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under labels");
+            assert_answers(&service, &id, &named, "resumed under labels").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_whole_blob() {
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A fork child is a session of its own: it starts without its
+        /// source's labels, in its document and in the list, and the source
+        /// keeps its own.
+        async fn a_fork_child_starts_without_its_sources_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the session")
+                .session_id;
+
+            assert_answers(&service, &source, &named, "the source of a fork").await;
+            assert_eq!(
+                listed_labels(&service, &child, None).await,
+                Some(BTreeMap::new()),
+                "the fork child is listed without its source's labels"
+            );
+            for (key, value) in &named {
+                let one_label = labels(&[(key.as_str(), value.as_str())]);
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "a filter on the source's {key}={value} does not return the fork child"
+                );
+            }
+            let stored_child = service
+                .load_authoritative_session(&child)
+                .await
+                .expect("load the fork child")
+                .expect("the fork child is stored");
+            assert!(
+                !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                "the fork child's document holds no labels"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_whole_blob() {
+            a_fork_child_starts_without_its_sources_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_fork_child_starts_without_its_sources_labels(head_canonical_stores(&directory)).await;
+        }
+
+        /// The listing a mob reads. The attention bound to a member is given
+        /// to the newest session that is listed under the member's `mob_id`
+        /// and `agent_identity` and was built as the member. After a
+        /// member's session is forked, and before the child is built under
+        /// labels of its own, the child is not listed under the source
+        /// member's labels: the sessions listed there are the source alone.
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let member = labels(&[
+                ("mob_id", "alpha"),
+                ("agent_identity", "planner"),
+                ("role", "worker"),
+            ]);
+            let source = service
+                .create_session(create_with(Some(&member)))
+                .await
+                .expect("create the member's session")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the member's session")
+                .session_id;
+
+            let mut listed = service
+                .list(SessionQuery {
+                    labels: Some(labels(&[
+                        ("mob_id", "alpha"),
+                        ("agent_identity", "planner"),
+                    ])),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions under the member's labels");
+            // Newest first, as the attention is given.
+            listed.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|summary| &summary.session_id)
+                    .collect::<Vec<_>>(),
+                [&source],
+                "the sessions listed under the member's labels, newest first, are the source \
+                 alone: the fork child {child} is not among them"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_whole_blob()
+         {
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A build that names an empty set of labels names none: the session
+        /// keeps the labels its document holds. No call of the service
+        /// clears a session's labels.
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let mut resume = resume_request(stored);
+            resume.labels = Some(BTreeMap::new());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under an empty set of labels");
+            assert_answers(&service, &id, &named, "resumed under an empty set").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_whole_blob() {
+            an_empty_set_at_a_resume_keeps_the_documents_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            an_empty_set_at_a_resume_keeps_the_documents_labels(head_canonical_stores(&directory))
+                .await;
+        }
+
+        /// A build may carry an entry of its own under the labels key. Under
+        /// a create that names no labels it is the session's labels: the
+        /// builder writes it into the document, and the list, a filtered
+        /// list and the read answer it before and after a run.
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut req = create_with(None);
+            req.build
+                .get_or_insert_with(Default::default)
+                .initial_metadata_entries
+                .insert(
+                    SESSION_LABELS_KEY.to_string(),
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            let id = service
+                .create_session(req)
+                .await
+                .expect("create a session whose build carries the entry")
+                .session_id;
+            assert_answers(&service, &id, &named, "created, before any run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after a run").await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_whole_blob() {
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(whole_blob_stores())
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(head_canonical_stores(
+                &directory,
+            ))
+            .await;
+        }
+
+        /// Every durable fork entry point commits a child without its
+        /// source's labels: the service's own forks (at a message, with a
+        /// replacement) and the forks made of a mob member's session (to a
+        /// target, at a turn boundary, under a planned identity). The source
+        /// keeps its labels. The source's document is given its labels
+        /// directly, so the row holds the fork alone.
+        #[tokio::test]
+        async fn every_fork_entry_commits_a_child_without_its_sources_labels() {
+            let (service, _store, runtime_store, source_id) = transcript_edit_fixture().await;
+            seed_fork_source_execution(
+                &service,
+                &runtime_store,
+                &source_id,
+                Some(populated_fork_source_build_state()),
+            )
+            .await;
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .load_authoritative_session_base(&source_id)
+                .await
+                .expect("load the source")
+                .expect("the source is stored");
+            let source = mutate_test_session(source, "labels", |source| {
+                source.set_metadata(
+                    SESSION_LABELS_KEY,
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            });
+            runtime_store
+                .commit_session_snapshot(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(&source_id),
+                    meerkat_runtime::store::SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&source)
+                            .expect("serialize the source")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("commit the source with its labels");
+            let one_label = labels(&[("env", "test")]);
+            assert_eq!(
+                listed_labels(&service, &source_id, Some(&one_label))
+                    .await
+                    .as_ref(),
+                Some(&named),
+                "the source is listed under its labels before any fork"
+            );
+
+            for entry in ForkEntry::ALL {
+                let child = fork_through(&service, &source_id, entry)
+                    .await
+                    .unwrap_or_else(|error| panic!("{entry:?} forks: {error}"));
+                let stored_child = service
+                    .load_authoritative_session_base(&child)
+                    .await
+                    .expect("load the child")
+                    .expect("the child is committed");
+                assert!(
+                    !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                    "{entry:?}: the child's document holds no labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, None).await,
+                    Some(BTreeMap::new()),
+                    "{entry:?}: the child is listed without its source's labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "{entry:?}: a filter on the source's labels does not return the child"
+                );
+                assert_eq!(
+                    listed_labels(&service, &source_id, Some(&one_label))
+                        .await
+                        .as_ref(),
+                    Some(&named),
+                    "{entry:?}: the source keeps its labels"
+                );
+            }
+        }
+
+        /// A create that names no labels, or an empty set, writes no labels
+        /// into the session's document.
+        #[tokio::test]
+        async fn a_create_that_names_no_labels_writes_none() {
+            let stores = whole_blob_stores();
+            let service = service_over(&stores);
+            for (named, what) in [
+                (None, "no labels"),
+                (Some(BTreeMap::new()), "an empty set of labels"),
+            ] {
+                let id = service
+                    .create_session(create_with(named.as_ref()))
+                    .await
+                    .expect("create a session")
+                    .session_id;
+                let stored = service
+                    .load_authoritative_session(&id)
+                    .await
+                    .expect("load the stored session")
+                    .expect("the session is stored");
+                assert!(
+                    !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                    "a create that names {what} writes no labels key"
+                );
+                assert_eq!(
+                    listed_labels(&service, &id, None).await,
+                    Some(BTreeMap::new()),
+                    "a create that names {what} is listed without labels"
+                );
+            }
         }
     }
 }

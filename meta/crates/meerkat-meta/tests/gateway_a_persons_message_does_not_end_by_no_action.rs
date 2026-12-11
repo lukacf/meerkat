@@ -148,6 +148,7 @@ fn row(label: &str, console: Console) -> Row {
         auth_config,
         candidate: false,
         runtime_options: None,
+        host_tools: None,
     });
     Row {
         gateway,

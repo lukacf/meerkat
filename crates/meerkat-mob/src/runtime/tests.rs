@@ -8051,6 +8051,11 @@ struct FaultInjectedMobEventStore {
     terminal_repair_attempted: tokio::sync::Notify,
     stall_replay: AtomicBool,
     replay_released: tokio::sync::Notify,
+    /// Armed by [`Self::fail_replays_after_a_failed_append`]: the next
+    /// append this store fails turns `fail_replays` on.
+    fail_replays_after_failed_append: AtomicBool,
+    /// While set, every `replay_all` fails.
+    fail_replays: AtomicBool,
 }
 
 /// SQLite-backed store that can faithfully model a committed append whose
@@ -8200,6 +8205,8 @@ impl FaultInjectedMobEventStore {
             terminal_repair_attempted: tokio::sync::Notify::new(),
             stall_replay: AtomicBool::new(false),
             replay_released: tokio::sync::Notify::new(),
+            fail_replays_after_failed_append: AtomicBool::new(false),
+            fail_replays: AtomicBool::new(false),
         }
     }
 
@@ -8254,6 +8261,27 @@ impl FaultInjectedMobEventStore {
     fn release_replay(&self) {
         self.stall_replay.store(false, Ordering::SeqCst);
         self.replay_released.notify_waiters();
+    }
+
+    /// From the next append this store fails (refused, or written with its
+    /// acknowledgement lost), fail every `replay_all` until
+    /// [`Self::allow_replays`]: the journal cannot be read back, so the
+    /// caller of the failed append cannot tell whether its row is durable.
+    fn fail_replays_after_a_failed_append(&self) {
+        self.fail_replays_after_failed_append
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn allow_replays(&self) {
+        self.fail_replays_after_failed_append
+            .store(false, Ordering::SeqCst);
+        self.fail_replays.store(false, Ordering::SeqCst);
+    }
+
+    fn note_failed_append(&self) {
+        if self.fail_replays_after_failed_append.load(Ordering::SeqCst) {
+            self.fail_replays.store(true, Ordering::SeqCst);
+        }
     }
 
     fn allow_clear(&self) {
@@ -8539,6 +8567,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
     async fn append(&self, event: NewMobEvent) -> Result<MobEvent, MobStoreError> {
         let kind_label = Self::kind_label(&event.kind);
         if self.append_refused(kind_label).await {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected append failure for {kind_label}"
             )));
@@ -8570,6 +8599,7 @@ impl MobEventStore for FaultInjectedMobEventStore {
             .await
             .contains(kind_label)
         {
+            self.note_failed_append();
             return Err(MobStoreError::Internal(format!(
                 "fault-injected lost append acknowledgement for {kind_label}"
             )));
@@ -8648,6 +8678,11 @@ impl MobEventStore for FaultInjectedMobEventStore {
                 break;
             }
             released.await;
+        }
+        if self.fail_replays.load(Ordering::SeqCst) {
+            return Err(MobStoreError::Internal(
+                "fault-injected journal read failure".to_string(),
+            ));
         }
         Ok(self.events.read().await.clone())
     }

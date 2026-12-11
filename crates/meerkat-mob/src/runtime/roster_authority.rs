@@ -150,6 +150,13 @@ impl RosterAuthority {
         self.roster.owed_kickoff_prompt(identity)
     }
 
+    /// Whether the kickoff phases of the current incarnation of `identity`
+    /// are told to its wired peers, from its spawn row
+    /// ([`Roster::kickoff_notices`]).
+    pub(crate) fn kickoff_notices(&self, identity: &AgentIdentity) -> crate::KickoffNotices {
+        self.roster.kickoff_notices(identity)
+    }
+
     /// What the next build of `identity`'s current incarnation sets on its
     /// request ([`Roster::next_build`]).
     pub(crate) fn next_build(

@@ -373,6 +373,13 @@ export interface SpawnSpec {
   context?: Record<string, unknown>;
   additional_instructions?: string[];
   model_override?: string;
+  /**
+   * Whether the phases of the member's kickoff are told to its wired peers:
+   * `'wired_peers'` (what a spec that omits it does, as before) or `'off'`.
+   * With `'off'` no peer is sent a kickoff notice; the first message still
+   * runs once and the member's own status holds the kickoff's phase.
+   */
+  kickoff_notices?: 'wired_peers' | 'off';
 }
 
 /**

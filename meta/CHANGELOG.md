@@ -66,6 +66,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`activate_without_identity_context()`, or the identity bootstrap); a
   runtime from `UnifiedRuntime::builder().build()` is already activated.
 
+- **A work order exchange declaration that names its accepting member by the
+  member's name holds that member (behavior change):** A row of the
+  declaration names the member that accepts (`acceptor_member`) by a text
+  the host writes. A member is seated under a member id, which is its name
+  only where the name has the shape of one (an ASCII letter or `_` first,
+  then ASCII letters, digits, `-` and `_`); any other name is seated under
+  the member id the mob's name rule gives it (`team:alice` under
+  `mk--team_calice`). Where a row named such a member by its NAME, the row
+  held nothing until this release: an apply reached no seat
+  (`exchanges/apply` and `exchanges/get` read the member `not_pinned` with
+  the reason `no_live_seat` at every step, seated or not), and a local
+  offer to the member was admitted without an apply, as an offer to a
+  member no row names is. A row that named the member by its member id held
+  it, and a host whose members are all named in the shape of a member id
+  was not affected. The accepting member of a row is now read as an offer's
+  acceptor is: a name by the name rule, and a text that begins with `mk--`
+  as a member id as written. So an apply reaches the seat of the member the
+  name names; the member's row reads `no_apply_in_this_load` once the
+  member is seated and `pinned` after the apply; and the member takes no
+  local offer, offered by its name or by its member id, from the host door
+  or from a colleague's own tool, until `exchanges/apply` has reached its
+  seat in this load of its mob. Such an offer is answered
+  `authority_not_live`, where it was committed. The row keeps the text the
+  host wrote, and every read shows that text. Two things are as they were:
+  the members of `offerer_members` are read as written, and an order from
+  another mob reaches only an accepting member that its row names by member
+  id. See Upgrade notes.
+
 ### Added
 
 - Console: the New agent and Edit forms have a Group field for an agent's
@@ -1505,6 +1533,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped mob first (through `mob_handle()`); a host that activates its
   runtime itself activates it first (`activate_without_identity_context()`,
   or the identity bootstrap); then reconcile.
+
+- Hosts whose work order exchange declaration names an accepting member by
+  a name that is no member id (`acceptor_member = "team:alice"`, a member
+  seated as `mk--team_calice`). Such a row held nothing until now, and the
+  member took local offers with no apply. From this release the row holds:
+  the member takes no local offer until `exchanges/apply` has reached its
+  seat in this load of its mob, and an offer made before that is answered
+  `authority_not_live`. Apply the declaration once the member is seated,
+  and again after each load of its mob, as for a member a row names by its
+  member id. The same text applied again is enough: it answers `unchanged`
+  and confirms the seat the member has now, and `exchanges/get` then shows
+  the member `pinned`. A host that does not mean to hold the member takes
+  the row out of its declaration.
 
 ## [0.9.22] - 2026-12-10
 

@@ -940,6 +940,15 @@ impl RuntimeSeats {
             let Some(handle) = self.loaded(&MobId::from(mob)) else {
                 return SeatNow::MobNotLoaded;
             };
+            // `member` is the text a row of the declaration holds for the
+            // member, as its host wrote it: a member's name, or a member
+            // id. The mob seats a member under a member id, so the text is
+            // read as an offer's acceptor is: a name by the name rule, a
+            // member id as written. A row that names a member by its name
+            // is then a row of the member seated under that name, and an
+            // apply reaches its seat.
+            let member = crate::member_comms_id::work_order_acceptor_member_id(member);
+            let member = member.as_ref();
             // The same read as for each member under a row of every member:
             // a member the mob still holds and seats as active no more (its
             // retirement is under way) has no live seat.

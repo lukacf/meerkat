@@ -14534,3 +14534,88 @@ async fn a_member_of_a_mob_that_is_not_loaded_reads_as_that_by_its_name_and_by_i
         );
     }
 }
+
+// The rows below read the functions a declared member is read by.
+
+/// The name that names the member seated under a member id, beside the
+/// member id itself
+/// ([`crate::member_comms_id::work_order_member_name_of`]): the name the
+/// member id spells, and only where the reading of an acceptor
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]) reads that
+/// name as this member id. So a row is asked about a member under at most
+/// two texts, and each of them is read as that member.
+#[test]
+fn a_member_id_is_named_by_itself_and_by_the_name_the_name_rule_seats_under_it() {
+    use crate::member_comms_id::{
+        work_order_acceptor_member_id as read, work_order_member_name_of as name_of,
+    };
+
+    // The member id the name rule writes for a name: that name names it,
+    // and both texts are read as the member id.
+    assert_eq!(name_of(SEATED_AS).as_deref(), Some(NAMED));
+    for text in [NAMED, SEATED_AS] {
+        assert_eq!(read(text), SEATED_AS, "{text}");
+    }
+    let dotted = meerkat_mob::ids::member_id_for_name("2nd.shift");
+    assert_eq!(name_of(&dotted).as_deref(), Some("2nd.shift"));
+    // A member id that is its own name has no other text.
+    assert_eq!(name_of("clerk"), None);
+    assert_eq!(name_of("desk-7"), None);
+    // A member id in the reserved form that the rule does not write: the
+    // name it spells is its own member id, another member's, and is no
+    // text for this one.
+    assert_eq!(meerkat_mob::ids::name_for_member_id("mk--desk-7"), "desk-7");
+    assert_eq!(read("desk-7"), "desk-7");
+    assert_eq!(name_of("mk--desk-7"), None);
+    // One that spells no name at all has none either.
+    assert_eq!(name_of("mk--desk_7"), None);
+    // The member id the rule writes for a name that begins with the marker:
+    // that name is read as a member id as written, so it is no text for the
+    // member the rule seats it under.
+    let seated_as = meerkat_mob::ids::member_id_for_name("mk--night");
+    assert_ne!(seated_as, "mk--night");
+    assert_eq!(read("mk--night"), "mk--night");
+    assert_eq!(name_of(&seated_as), None);
+    // A name is not a member id: asked for the name of a name, there is
+    // none beside it.
+    assert_eq!(name_of(NAMED), None);
+}
+
+/// The one answer for a member under two texts
+/// ([`crate::work_order_exchange::OfferAnswer::stricter_of`]), for every
+/// pair of answers, in both orders: not known where either is; else not
+/// applied where either is; else applied with the one seat, and not applied
+/// where the two texts name different seats; not declared only where
+/// neither text is declared.
+#[test]
+fn the_answer_for_a_member_under_two_texts_is_the_stricter_of_the_two() {
+    use crate::work_order_exchange::{MemberSeat, OfferAnswer};
+    let incarnation = meerkat_core::service::MobIncarnationId::mint();
+    let seat = |member_generation| MemberSeat {
+        mob_incarnation: incarnation,
+        member_generation,
+    };
+    let applied = OfferAnswer::AppliedInThisLoad(seat(1));
+    let applied_elsewhere = OfferAnswer::AppliedInThisLoad(seat(2));
+    let not_declared = OfferAnswer::NotDeclared;
+    let not_applied = OfferAnswer::NotApplied;
+    let not_known = OfferAnswer::NotKnown;
+
+    let rows = [
+        (not_declared, not_declared, not_declared),
+        (not_declared, applied, applied),
+        (not_declared, not_applied, not_applied),
+        (not_declared, not_known, not_known),
+        (applied, applied, applied),
+        (applied, applied_elsewhere, not_applied),
+        (applied, not_applied, not_applied),
+        (applied, not_known, not_known),
+        (not_applied, not_applied, not_applied),
+        (not_applied, not_known, not_known),
+        (not_known, not_known, not_known),
+    ];
+    for (one, other, both) in rows {
+        assert_eq!(one.stricter_of(other), both, "{one:?} with {other:?}");
+        assert_eq!(other.stricter_of(one), both, "{other:?} with {one:?}");
+    }
+}

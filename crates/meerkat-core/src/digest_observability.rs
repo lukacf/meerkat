@@ -192,13 +192,17 @@ pub(crate) enum TranscriptPass {
     BoundaryCopy,
     /// A pressure estimate (tokens and request bytes) of every row.
     PressureEstimate,
+    /// The assistant rows a pressure estimate serialized to take their
+    /// length: the part of an estimate whose cost follows the bytes of the
+    /// transcript. Its rows are assistant rows, not transcript rows.
+    AssistantRowSerialization,
     /// A walk of every row for the tool application observations.
     ObservationWalk,
 }
 
 impl TranscriptPass {
     #[cfg(test)]
-    const KINDS: usize = 4;
+    const KINDS: usize = 5;
 
     #[cfg(test)]
     const fn index(self) -> usize {
@@ -207,6 +211,7 @@ impl TranscriptPass {
             Self::BoundaryCopy => 1,
             Self::PressureEstimate => 2,
             Self::ObservationWalk => 3,
+            Self::AssistantRowSerialization => 4,
         }
     }
 }

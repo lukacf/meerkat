@@ -123,6 +123,8 @@ mod activation_places_tests;
 mod activation_retirement;
 #[cfg(test)]
 mod assistant_message_identity_tests;
+#[cfg(test)]
+mod assistant_rows_pressure_tests;
 pub mod context_control;
 mod digest_accumulator;
 mod guidance;
@@ -8041,6 +8043,17 @@ impl Session {
     /// revision and two stamps.
     pub(crate) fn transcript_rows_stamp(&self) -> TranscriptRowsStamp {
         self.messages.rows_stamp()
+    }
+
+    /// The sums a pressure estimate takes of the transcript's assistant
+    /// rows, with their shape, when the transcript buffer can vouch for
+    /// them. The buffer measures each assistant row once and keeps the
+    /// sums; they are process-local, never stored, never sent, and part of
+    /// no digest ([`crate::agent::compact::AssistantRowsPressure`]).
+    pub(crate) fn assistant_rows_pressure(
+        &self,
+    ) -> Option<crate::agent::compact::AssistantRowsPressure> {
+        self.messages.assistant_rows_pressure()
     }
 
     /// Everything [`Self::messages_for_model_boundary`] reads of this

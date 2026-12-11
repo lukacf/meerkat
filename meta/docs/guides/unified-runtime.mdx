@@ -802,10 +802,12 @@ mob stop fails.
 - **Flow runs:** the mob stop settles active flow runs first, because
   meerkat's Stop refuses while a flow run is active. It cancels each one,
   awaits its terminal on the mob event ledger, and then stops the mob.
-- **Bound:** the stop is bounded by `MOB_STOP_FLOW_SETTLE_BUDGET`. A run
-  that does not end in time is reported as
-  `MobRuntimeError::MobStopFlowRunsUnsettled`, naming the runs and the last
-  stop refusal.
+- **Bound:** the stop is bounded by `MOB_STOP_FLOW_SETTLE_BUDGET`. Past it
+  the stop is reported as `MobRuntimeError::MobStopFlowRunsUnsettled`, in one
+  of two shapes. With flow runs that did not end in time, or with a Stop that
+  was refused and not admitted since, it names the runs and the last stop
+  refusal. With neither, the mob did not answer in time: its text says so,
+  speaks of no flow run, and says nothing of what the mob did with the Stop.
 - **Other refusals:** any other refusal is returned as is. Teardown never
   re-sends the stop on a timer and never cancels member work, because
   meerkat's Stop settles member runs itself.
@@ -817,7 +819,8 @@ let report: UnifiedRuntimeShutdownReport = runtime.shutdown().await;
 Read the report before assuming that shutdown completed. In Meta 0.9.18,
 if `report.mob_stop` is an error, `report.mob_terminal_shutdown` is
 `SkippedMobStopFailed`: the runtime did not attempt terminal teardown of the
-root mob or stand down any durable child mobs it owns.
+root mob or stand down any durable child mobs it owns. The runtime logs one
+warning on that path, which says how the stop ended and what was skipped.
 
 Even when `mob_terminal_shutdown` is `Completed`, check its member report:
 not every member necessarily settled. The runtime waits for the root actor
@@ -1012,7 +1015,7 @@ let runtime = UnifiedRuntime::builder()
 | `actor_loop_terminated` | `detail`, `stall_id?` | the probe observed the actor's command or reply channel closing; the actor is gone |
 | `host_loop_crash` | `member_id`, `error` | a member run failed (`run_failed` during event drain); a run that ended cancelled, by an interrupt, a stop or a shutdown, does not fire it |
 | `rediscover_failure` | `error` | `rediscover` failed |
-| `event_log_flush_failure` | `error` | the operational event log could not flush: the batch is kept and retried after a wait (the flush interval, doubled for each further refusal in a row up to 30 seconds, or the flush interval when that is longer; one flush interval while events are being dropped), and past 4,096 kept events the oldest are dropped and counted in `error`. Events dropped during a wait are counted in the next report, which can be the one for a flush that succeeded (`event log dropped N oldest events ...`). On a quiet log the retry runs at the first flush tick after its wait, so it can come up to one interval later. Also fired once when the log's flush task has ended (its store or filter panicked): the events it had buffered, the batch it was writing and every later event are lost |
+| `event_log_flush_failure` | `error` | the operational event log could not flush: the batch is kept and retried after a wait (the flush interval, doubled for each further refusal in a row up to 30 seconds, or the flush interval when that is longer; one flush interval while events are being dropped), and past 4,096 kept events the oldest are dropped and counted in `error`, which also says how many events are kept for the retry. Events dropped during a wait are counted in the next report, which can be the one for a flush that succeeded (`event log dropped N oldest events ...`). On a quiet log the retry runs at the first flush tick after its wait, so it can come up to one interval later. Also fired once when the log's flush task has ended (its store or filter panicked): the events it had buffered, the batch it was writing and every later event are lost. At shutdown the log sends what it still holds in one last flush, and `shutdown()` waits for it until the end of its event drain window (`drain_timeout`, 30 seconds by default), which starts before the mob's own stop and teardown: a store that answers within what is left of the window has the batch when the call returns, and a shutdown whose teardown used the window up gives the flush no wait. A refusal of the last flush is not retried, and `error` says how many events are lost. A last flush still running when shutdown stops waiting is reported with the number of events the store has not taken (`event log flush did not end within the shutdown's event drain window; N events not yet in the store, ...`) and left running: those events reach the store only if the store answers before the process exits. A log that holds no event is not reported |
 | `identity_materialization_failure` | `identity`, `initiator?`, `operation`, `error` | a materialization an operator or a background warm asked for failed (`operation` `materialize_all` or the background warm's); nothing is throttled, and the next request asks Core again. `initiator` is no longer set: Meta no longer materializes a member's peers |
 | `mob_stop_proceeded_without_interrupt` | `waited_ms`, `member?`, `error` | not produced since 0.8.46 (meerkat 0.8.51's Stop no longer refuses on runtime-attach readiness); kept for wire compatibility |
 | `retired_member_release_failed` | `identity`, `agent_runtime_id`, `session_id?`, `cause`, `error` | a gateway host's retirement hook (`GatewayHostComposition::identity_member_retired`) answered an error for a retired incarnation, or, for an incarnation Core ended, did not answer within its 30-second deadline on any of its three attempts (`error` then says it timed out). The retirement stands and the hook is not called for it again; `cause` is `unlisted`, `retire`, `scoped`, `reset`, `delete`, `role_move` or `rotated` |
@@ -1048,7 +1051,10 @@ callback sees only the gateway's stderr ERROR line, which the SDKs inherit by
 default (see [Gateway logging](/sdks/python#gateway-logging-stderr)).
 `meta_gateway` installs no hook and relies on the log sink alone. Both
 binaries install a stderr `tracing` subscriber whose default filter is
-`warn,meerkat_meta=info,<binary>=info`; `RUST_LOG` overrides it.
+`warn,meerkat_meta=info,<binary>=info,meerkat_runtime::idle_memory_return=info`;
+`RUST_LOG` overrides it. The last target is the
+[idle memory return](/guides/deployment#idle-memory-return)'s own, which
+logs only on a gateway that turned it on.
 
 **Rust library hosts must install a tracing subscriber before `build()`.**
 `meerkat-meta` emits `tracing` events and installs no subscriber of its own.

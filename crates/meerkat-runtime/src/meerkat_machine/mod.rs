@@ -1418,6 +1418,10 @@ pub mod dsl;
 pub(crate) mod dsl_authority;
 mod dsl_effects;
 mod durability_health;
+#[cfg(not(target_arch = "wasm32"))]
+mod idle_pass;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use idle_pass::process_idle_look;
 #[cfg(feature = "live")]
 mod live_context_preparation;
 mod llm_reconfigure;
@@ -1967,6 +1971,21 @@ pub enum StoppedRegistrationTakeover {
     /// the caller's bound on joining it ran out. Nothing was decided and
     /// nothing changed; the cleanup goes on, owned by the runtime.
     StopCleanupPending,
+}
+
+/// What
+/// [`MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`]
+/// did for one session.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBindingsOrStoppedResidue {
+    /// The session is registered and these are its local bindings, as
+    /// [`MeerkatMachine::prepare_local_session_bindings`] answers them.
+    Bindings(meerkat_core::SessionRuntimeBindings),
+    /// The session's registration was the completed residue of a stopped
+    /// attachment. It was taken over: its canonical unregister completed,
+    /// and nothing was registered in its place.
+    TookOverStoppedResidue,
 }
 
 /// Where a detached registration's machine-owned unregister stands.
@@ -11290,6 +11309,7 @@ pub struct LiveProviderTurnStartedAuthority {
     binding: crate::live_execution::LiveDelegationRuntimeBinding,
     interaction_id: meerkat_core::InteractionId,
     provider_turn_ref: String,
+    superseded_held_turn: bool,
 }
 
 #[cfg(feature = "live")]
@@ -11307,6 +11327,21 @@ impl LiveProviderTurnStartedAuthority {
     #[must_use]
     pub fn provider_turn_ref(&self) -> &str {
         &self.provider_turn_ref
+    }
+
+    /// Whether this start took the place of a turn the channel still
+    /// recorded as open.
+    ///
+    /// A provider holds one user turn open per channel, so a fresh turn's
+    /// start says the held one has ended although its end never reached the
+    /// machine. The machine abandoned the held turn's interaction with this
+    /// start (the generated `LiveHeldProviderTurnAbandoned` effect). A holder
+    /// of a record of the channel's open turn replaces that record with this
+    /// turn when this is true; the held turn's own end, should it still
+    /// arrive, is refused.
+    #[must_use]
+    pub const fn superseded_held_turn(&self) -> bool {
+        self.superseded_held_turn
     }
 }
 
@@ -12537,6 +12572,12 @@ pub struct MeerkatMachineShared {
     /// Source of [`RuntimeSessionRegistrationUse`] stamps: one machine-wide
     /// sequence, so no two stamps this machine hands out are equal.
     registration_use_sequence: std::sync::atomic::AtomicU64,
+    /// Whether this machine is on the process's list for the idle pass
+    /// (`idle_pass`). Its first registration sets it and takes the list's
+    /// lock; every later registration reads it here and takes no lock that
+    /// machines share.
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_pass_membership: idle_pass::Membership,
     /// The issuing consent owner's owner-loss settlement, installed by the
     /// composition before any session is registered. Empty: nothing is
     /// settled and nothing is recorded as settled.
@@ -14865,6 +14906,8 @@ impl MeerkatMachine {
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
                 sessions: RwLock::new(HashMap::new()),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
@@ -15161,6 +15204,8 @@ impl MeerkatMachine {
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
                 sessions: RwLock::new(HashMap::new()),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
@@ -16254,8 +16299,14 @@ mod registration_use_tests;
 #[cfg(test)]
 mod quiescence_read_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_pass_tests;
+
 #[cfg(test)]
 mod durability_gate_wait_tests;
+
+#[cfg(test)]
+mod reload_after_stop_tests;
 
 #[cfg(test)]
 mod commit_deadline_tests;
@@ -16265,6 +16316,9 @@ mod pending_resumed_run_read_tests;
 
 #[cfg(test)]
 mod lost_admission_ack_tests;
+
+#[cfg(test)]
+mod admission_write_not_begun_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retained_run_fence_tests;
@@ -16280,6 +16334,9 @@ impl Drop for MeerkatMachineShared {
     /// (an exported configured-attachment authority) may still observe one of
     /// its agent bindings as current.
     fn drop(&mut self) {
+        // The process's list of machines names this one no longer.
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::delist(self);
         for entry in self.sessions.get_mut().values() {
             entry.agent_binding.retire();
             entry.tool_surface_gate.retire();
@@ -16290,15 +16347,31 @@ impl Drop for MeerkatMachineShared {
     }
 }
 
-impl MeerkatMachineShared {
+impl MeerkatMachine {
     /// A fresh [`RuntimeSessionRegistrationUse`] stamp value: the next value
     /// of the machine-wide sequence.
+    ///
+    /// Every registration of a session takes its stamp here, a new one and
+    /// an adopted one alike, so this is also where a machine joins the
+    /// process's list for the idle pass (`idle_pass`): at its first
+    /// registration, when it first has a session to look at. Only that first
+    /// registration takes the list's lock, the one lock the machines of a
+    /// process share; every later one reads the machine's own word that it
+    /// is listed. A machine that was only built is not listed: it is still
+    /// its builder's alone, and the installation of a work authorization
+    /// host proves exactly that by taking the machine's shared state
+    /// exclusively, which a handle on a list would refuse. On wasm32, which
+    /// has no idle memory return, nothing is listed.
     fn next_registration_use(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::enlist(&self.shared);
         self.registration_use_sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
+}
 
+impl MeerkatMachineShared {
     fn require_governed_execution_custody(&self) -> Result<(), RuntimeDriverError> {
         if self.store.is_none()
             || self

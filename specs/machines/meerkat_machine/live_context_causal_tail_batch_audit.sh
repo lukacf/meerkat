@@ -55,7 +55,7 @@ cp "${ci_cfg}" "${audit_cfg}"
 replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${audit_cfg}"
 replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${audit_cfg}"
 replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"runtime_1"}' "${audit_cfg}"
-replace_exact_line "  SessionLlmIdentityValues = {}" '  SessionLlmIdentityValues = {"identity_1"}' "${audit_cfg}"
+replace_exact_line "  SessionLlmIdentityValues <- SessionLlmIdentityValuesCi" '  SessionLlmIdentityValues <- AuditIdentityValues' "${audit_cfg}"
 replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "append_3", "append_4", "digest_2", "digest_3", "digest_4", "commit_2", "commit_3", "commit_4", "obs_1", "obs_2"}' "${audit_cfg}"
 replace_exact_line "INVARIANTS" "PROPERTIES
   AuditPendingRunCoversOnlyHeardSpeechReplays

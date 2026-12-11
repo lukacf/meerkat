@@ -967,3 +967,463 @@ async fn the_first_wait_drives_a_run_when_another_row_moved_the_journals_cursor(
         "the run's events lie after the record"
     );
 }
+
+/// A mob id of its own for a row of the journal reader.
+fn journal_reader_mob_id() -> String {
+    static NEXT_TEST_MOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "journal-reader-mob-{}",
+        NEXT_TEST_MOB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// The metadata store of a row, in a file of its own.
+fn metadata_store_in(dir: &TempDir) -> Arc<meerkat_meta::SqliteMetadataStore> {
+    let path = dir.path().join("meta.sqlite");
+    Arc::new(meerkat_meta::SqliteMetadataStore::open(&path).expect("open the metadata store"))
+}
+
+/// A runtime over `events` as the journal of the mob `mob_id`, whose
+/// metadata is kept in a store file the row reads: the place the runtime's
+/// reader of the journal has reached is stored there.
+async fn build_fixture_with_stored_place(
+    mob_id: String,
+    events: Arc<meerkat_mob::InMemoryMobEventStore>,
+    metadata: Arc<meerkat_meta::SqliteMetadataStore>,
+) -> Fixture {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let session_path = temp_dir.path().join("sessions");
+    std::fs::create_dir_all(&session_path).expect("session path");
+
+    let factory = AgentFactory::new(&session_path).comms(true);
+    let session_service = Arc::new(build_ephemeral_service(factory, Config::default(), 16));
+
+    let definition = MobDefinition::from_toml(&format!(
+        r#"
+[mob]
+id = "{mob_id}"
+
+[profiles.lead]
+model = "gpt-5.5"
+external_addressable = true
+
+[profiles.lead.tools]
+comms = true
+
+[flows.demo]
+description = "demo"
+
+[flows.demo.steps.first]
+role = "lead"
+message = "first"
+"#,
+    ))
+    .expect("parse mob definition");
+
+    let mob_spec =
+        MobBootstrapSpec::new(definition, MobStorage::with_events(events), session_service)
+            .with_options(MobBootstrapOptions {
+                allow_ephemeral_sessions: true,
+                notify_orchestrator_on_resume: true,
+                default_llm_client: Some(Arc::new(TestClient::default())),
+            });
+    let module_config = MetaConfig {
+        modules: vec![],
+        discovery: DiscoverySpec {
+            namespace: "journal-reader-test".to_string(),
+            modules: vec![],
+        },
+        pre_spawn: vec![],
+    };
+
+    let runtime = Box::pin(
+        UnifiedRuntime::builder()
+            .mob_spec(mob_spec)
+            .module_config(module_config)
+            .timeout(Duration::from_secs(2))
+            .persistent_metadata(metadata)
+            .build(),
+    )
+    .await
+    .expect("build the runtime");
+
+    Fixture {
+        _temp_dir: temp_dir,
+        runtime,
+        mob_id,
+    }
+}
+
+/// The place stored for the reader of `mob_id`'s journal, read until it is
+/// at least `at_least` or five seconds have passed.
+async fn stored_place_reaching(
+    metadata: &meerkat_meta::SqliteMetadataStore,
+    mob_id: &str,
+    at_least: u64,
+) -> Option<u64> {
+    use meerkat_meta::PersistentMetadataStore as _;
+
+    let mut place = None;
+    for _ in 0..500 {
+        place = metadata
+            .get_subscription_cursor(mob_id)
+            .await
+            .expect("read the stored place");
+        if place.is_some_and(|place| place >= at_least) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    place
+}
+
+/// How long a row waits for the runtime's stream to show its next event. A
+/// reader that subscribes again pauses between its attempts, up to five
+/// seconds: a shorter wait could end before the reader's next attempt.
+const STREAM_QUIET: Duration = Duration::from_secs(15);
+
+/// The cursors the runtime's stream shows, read until it shows `last` or
+/// shows nothing for `quiet`.
+async fn stream_cursors_through(
+    stream: &mut tokio::sync::broadcast::Receiver<meerkat_meta::MobStructuralEventEnvelope>,
+    last: u64,
+    quiet: Duration,
+) -> Vec<u64> {
+    let mut shown = Vec::new();
+    while let Ok(Ok(envelope)) = tokio::time::timeout(quiet, stream.recv()).await {
+        shown.push(envelope.cursor);
+        if envelope.cursor >= last {
+            break;
+        }
+    }
+    shown
+}
+
+/// Whether `cursors` ascend with none twice.
+fn ascends_with_none_twice(cursors: &[u64]) -> bool {
+    cursors
+        .iter()
+        .zip(cursors.iter().skip(1))
+        .all(|(earlier, later)| earlier < later)
+}
+
+/// One run of the demo flow, asked for while reads of the journal fail: the
+/// answer is not read.
+async fn ask_for_a_run(runtime: &UnifiedRuntime, id: &str) {
+    let _ = handle_unified_rpc_json(
+        runtime,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "meta/run_flow",
+            "params": { "flow_id": "demo", "params": null }
+        })
+        .to_string(),
+        Duration::from_secs(2),
+        None,
+        None,
+    )
+    .await;
+}
+
+/// Waits until the journal holds an event past `cursor`, read from the whole
+/// journal (which is no read by cursor).
+async fn an_event_past(events: &meerkat_mob::InMemoryMobEventStore, cursor: u64) {
+    use meerkat_mob::MobEventStore as _;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let wrote_an_event = events
+            .replay_all()
+            .await
+            .expect("the journal's events")
+            .iter()
+            .any(|event| event.cursor > cursor);
+        if wrote_an_event {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fixture: no event was written past cursor {cursor} while the journal's reads failed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The runtime's reader of the mob's journal after one read of the journal
+/// failed. The reader follows the mob's events through the mob's event
+/// subscription, which reads the journal by cursor when an event's cursor is
+/// not the next one (a host's record took the cursor between). A read that
+/// fails ends that subscription. The mob goes on and writes its later events
+/// to the journal: the runtime's own stream must show each of them once, in
+/// the journal's order, and the place stored for the reader must follow.
+#[tokio::test]
+async fn the_runtime_reader_follows_the_journal_again_after_one_failed_read() {
+    use meerkat_mob::MobEventStore as _;
+
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let metadata = metadata_store_in(&store_dir);
+    let events = Arc::new(meerkat_mob::InMemoryMobEventStore::new());
+    let fixture =
+        build_fixture_with_stored_place(journal_reader_mob_id(), events.clone(), metadata.clone())
+            .await;
+    let mut stream = fixture.runtime.subscribe_mob_events();
+
+    // Control: the reader follows the mob. A run's events reach the stream
+    // and the stored place is the last of them.
+    drive_a_flow(&fixture.runtime).await;
+    let (settled, _) = journal_with_every_run_ended(events.as_ref(), 1).await;
+    let shown_before = stream_cursors_through(&mut stream, settled, Duration::from_secs(5)).await;
+    let last_before = *shown_before
+        .last()
+        .expect("control: the first run's events reach the runtime's stream");
+    assert_eq!(
+        last_before, settled,
+        "control: the stream showed the journal up to its last event"
+    );
+    let place_before = stored_place_reaching(&metadata, &fixture.mob_id, last_before).await;
+    assert_eq!(
+        place_before,
+        Some(last_before),
+        "control: the stored place is the last event shown"
+    );
+
+    // A host's record takes the journal's next cursor, so the cursor of the
+    // next event is not the one the subscription expects and it reads the
+    // journal to catch up. That read fails.
+    let record = events
+        .append_record(meerkat_mob::NewMobJournalRecord::for_test(
+            meerkat_mob::MobId::from(fixture.mob_id.as_str()),
+            meerkat_mob::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        ))
+        .await
+        .expect("append the record");
+    events.fail_reads_by_cursor(true);
+    ask_for_a_run(&fixture.runtime, "run-inside-the-window").await;
+    // The fixture reached the window: an event was written past the record
+    // while reads by cursor failed.
+    an_event_past(events.as_ref(), record.cursor).await;
+    // Time for the subscription to meet that event and its failed read.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    events.fail_reads_by_cursor(false);
+
+    // After the failed read the mob still runs, and its events are in the
+    // journal.
+    let (before, runs) = journal_with_every_run_ended(events.as_ref(), 2).await;
+    drive_a_flow(&fixture.runtime).await;
+    journal_with_every_run_ended(events.as_ref(), runs + 1).await;
+    let written: Vec<u64> = events
+        .poll(last_before, 512)
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|event| event.cursor)
+        .collect();
+    let last_written = *written
+        .last()
+        .expect("control: the journal holds later events");
+    assert!(
+        last_written > before,
+        "control: the mob wrote events after the failed read ({written:?})"
+    );
+
+    // The stream shows each of them once, in the journal's order, and the
+    // stored place follows.
+    let shown_after = stream_cursors_through(&mut stream, last_written, STREAM_QUIET).await;
+    let place_after = stored_place_reaching(&metadata, &fixture.mob_id, last_written).await;
+    assert!(
+        shown_after == written && place_after == Some(last_written),
+        "after one failed read of the journal: the journal holds the events {written:?} past \
+         cursor {last_before}, the runtime's stream showed {shown_after:?}, and the stored place \
+         is {place_after:?} (it stood at {place_before:?} before the failed read)"
+    );
+}
+
+/// Behind a failed read of the journal the reader's subscribes are refused
+/// for a while: a subscribe reads the journal's latest cursor, and that read
+/// fails. Once the journal answers again the reader follows the mob: the
+/// runtime's stream shows every event written since the last one it showed,
+/// once, in the journal's order, and the stored place follows.
+///
+/// The reader's first subscribe cannot be refused this way in a row: the mob
+/// reads the journal's latest cursor at its own start and does not start
+/// without it.
+#[tokio::test]
+async fn the_runtime_reader_follows_the_journal_after_subscribes_refused_behind_a_failed_read() {
+    use meerkat_mob::MobEventStore as _;
+
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let metadata = metadata_store_in(&store_dir);
+    let events = Arc::new(meerkat_mob::InMemoryMobEventStore::new());
+    let fixture =
+        build_fixture_with_stored_place(journal_reader_mob_id(), events.clone(), metadata.clone())
+            .await;
+    let mut stream = fixture.runtime.subscribe_mob_events();
+
+    // Control: the reader follows the mob.
+    drive_a_flow(&fixture.runtime).await;
+    let (settled, _) = journal_with_every_run_ended(events.as_ref(), 1).await;
+    let shown_before = stream_cursors_through(&mut stream, settled, Duration::from_secs(5)).await;
+    assert_eq!(
+        shown_before.last(),
+        Some(&settled),
+        "control: the stream showed the journal up to its last event"
+    );
+    let place_before = stored_place_reaching(&metadata, &fixture.mob_id, settled).await;
+    assert_eq!(
+        place_before,
+        Some(settled),
+        "control: the stored place is the last event shown"
+    );
+
+    // The reader's subscription ends at a failed read of the journal: a
+    // host's record takes the next cursor, and the read that catches up
+    // behind the next event fails.
+    let record = events
+        .append_record(meerkat_mob::NewMobJournalRecord::for_test(
+            meerkat_mob::MobId::from(fixture.mob_id.as_str()),
+            meerkat_mob::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        ))
+        .await
+        .expect("append the record");
+    events.fail_reads_by_cursor(true);
+    ask_for_a_run(&fixture.runtime, "run-inside-the-window").await;
+    an_event_past(events.as_ref(), record.cursor).await;
+    // That run to its end, so that nothing of the mob reads the journal
+    // while its latest cursor cannot be read.
+    journal_with_every_run_ended(events.as_ref(), 2).await;
+    // From here a subscribe is refused. The time is longer than the
+    // reader's longest pause between two attempts, so at least one of its
+    // subscribes falls into it.
+    events.fail_latest_cursor_reads(true);
+    events.fail_reads_by_cursor(false);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    events.fail_latest_cursor_reads(false);
+
+    drive_a_flow(&fixture.runtime).await;
+    let (latest, _) = journal_with_every_run_ended(events.as_ref(), 3).await;
+    let written: Vec<u64> = events
+        .poll(settled, 512)
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|event| event.cursor)
+        .collect();
+    let shown = stream_cursors_through(&mut stream, latest, STREAM_QUIET).await;
+    let place = stored_place_reaching(&metadata, &fixture.mob_id, latest).await;
+    assert!(
+        shown == written && place == Some(latest),
+        "after subscribes refused behind a failed read of the journal: the journal holds the \
+         events {written:?} past cursor {settled}, the runtime's stream showed {shown:?}, and \
+         the stored place is {place:?} (it stood at {place_before:?} before)"
+    );
+}
+
+/// The reader starts from a stored place and its first read of the journal
+/// by cursor fails. Once the journal answers again the reader shows every
+/// event after that place once, in the journal's order, and the stored
+/// place follows.
+#[tokio::test]
+async fn the_runtime_reader_follows_the_journal_after_a_failed_first_read_from_its_stored_place() {
+    use meerkat_meta::PersistentMetadataStore as _;
+    use meerkat_mob::MobEventStore as _;
+
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let metadata = metadata_store_in(&store_dir);
+    let events = Arc::new(meerkat_mob::InMemoryMobEventStore::new());
+    let mob_id = journal_reader_mob_id();
+    // A place at the journal's start is stored under the mob's id, so the
+    // reader subscribes after it and reads the journal by cursor first.
+    metadata
+        .set_subscription_cursor(&mob_id, 0)
+        .await
+        .expect("store a place");
+    events.fail_reads_by_cursor(true);
+    let fixture = build_fixture_with_stored_place(mob_id, events.clone(), metadata.clone()).await;
+    let mut stream = fixture.runtime.subscribe_mob_events();
+    // Time for the reader's first read, which fails.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    events.fail_reads_by_cursor(false);
+
+    drive_a_flow(&fixture.runtime).await;
+    let (latest, _) = journal_with_every_run_ended(events.as_ref(), 1).await;
+    let written: Vec<u64> = events
+        .poll(0, 512)
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|event| event.cursor)
+        .collect();
+    let shown = stream_cursors_through(&mut stream, latest, STREAM_QUIET).await;
+    let place = stored_place_reaching(&metadata, &fixture.mob_id, latest).await;
+    assert!(
+        shown == written && place == Some(latest),
+        "after a failed first read from the stored place 0: the journal holds the events \
+         {written:?}, the runtime's stream showed {shown:?}, and the stored place is {place:?}"
+    );
+}
+
+/// The reader has no stored place and has been shown no event when a read
+/// of the journal fails under its first subscription. The mob goes on and
+/// writes events. Once the journal answers again the reader shows every
+/// event written since it began, once, in the journal's order, and the
+/// stored place follows: the reader reads on from where its first
+/// subscription began, not from the journal's end as it stands when it
+/// subscribes again.
+#[tokio::test]
+async fn the_runtime_reader_with_no_place_shows_the_events_written_while_its_first_read_failed() {
+    use meerkat_meta::PersistentMetadataStore as _;
+    use meerkat_mob::MobEventStore as _;
+
+    let store_dir = tempfile::tempdir().expect("temp dir");
+    let metadata = metadata_store_in(&store_dir);
+    let events = Arc::new(meerkat_mob::InMemoryMobEventStore::new());
+    // No place is stored for the reader. Its first subscription reads the
+    // journal by cursor at its start (the tail of a reader with no place),
+    // and that read fails.
+    events.fail_reads_by_cursor(true);
+    let fixture =
+        build_fixture_with_stored_place(journal_reader_mob_id(), events.clone(), metadata.clone())
+            .await;
+    let mut stream = fixture.runtime.subscribe_mob_events();
+    // Time for the reader's first subscription and its failed read.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let place_before = metadata
+        .get_subscription_cursor(&fixture.mob_id)
+        .await
+        .expect("read the stored place");
+    assert_eq!(
+        place_before, None,
+        "fixture: a place was stored for the reader before the mob's run"
+    );
+    // The reader began before this cursor was read.
+    let began_by = events.latest_cursor().await.expect("the journal's end");
+
+    // A run while the journal's reads by cursor still fail.
+    ask_for_a_run(&fixture.runtime, "run-while-reads-fail").await;
+    an_event_past(events.as_ref(), began_by).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    events.fail_reads_by_cursor(false);
+
+    let (latest, _) = journal_with_every_run_ended(events.as_ref(), 1).await;
+    let written: Vec<u64> = events
+        .poll(began_by, 512)
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|event| event.cursor)
+        .collect();
+    let shown = stream_cursors_through(&mut stream, latest, STREAM_QUIET).await;
+    let shown_past_the_start: Vec<u64> = shown
+        .iter()
+        .copied()
+        .filter(|cursor| *cursor > began_by)
+        .collect();
+    let place = stored_place_reaching(&metadata, &fixture.mob_id, latest).await;
+    assert!(
+        shown_past_the_start == written && ascends_with_none_twice(&shown) && place == Some(latest),
+        "a reader with no place whose first read of the journal failed: the journal holds the \
+         events {written:?} past cursor {began_by}, the runtime's stream showed {shown:?}, and \
+         the stored place is {place:?}"
+    );
+}

@@ -2108,7 +2108,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -31280,7 +31280,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -46981,7 +46981,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -64321,7 +64321,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -90176,7 +90176,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -110378,7 +110378,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -189436,7 +189436,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -214877,6 +214877,23 @@
     "title": "WireMobInstructionDisposition",
     "type": "string"
   },
+  "WireMobKickoffNotices": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Whether a spawned member's kickoff phases are told to its wired peers:\n`kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.\n\nThe host states it per spawn. It is recorded with the member, and the\nmember's respawn keeps it. The kickoff itself is the same for both\nvalues: the first message runs once, also after a process death, and the\nmember's own status holds the phase.",
+    "oneOf": [
+      {
+        "const": "wired_peers",
+        "description": "Each phase of the member's kickoff is sent to every peer wired to it\nas a lifecycle notice the receiving agent is shown. The default.",
+        "type": "string"
+      },
+      {
+        "const": "off",
+        "description": "No peer is sent a notice of the member's kickoff.",
+        "type": "string"
+      }
+    ],
+    "title": "WireMobKickoffNotices"
+  },
   "WireMobLifecycleFailure": {
     "$defs": {
       "ErrorCode": {
@@ -219684,6 +219701,1012 @@
       "host"
     ],
     "title": "WireRouteInstallObligation",
+    "type": "object"
+  },
+  "WireRunAnswer": {
+    "$defs": {
+      "CapabilityId": {
+        "description": "Slug-validated capability identifier for skill requirements.\n\nReplaces the legacy `Vec<String>` capability lists with a typed\nnamespace. Parsed at construction, so callers cannot smuggle invalid\nidentifiers into descriptors or requirements.",
+        "type": "string"
+      },
+      "EffortLevel": {
+        "description": "Reasoning/effort control level, the shared typed vocabulary behind both\nAnthropic `output_config.effort` and OpenAI `reasoning.effort`.\n\nThe two providers expose effort in different request shapes but draw from\nthe same level vocabulary; modeling it as a typed enum keeps the catalog\nvalue-domain compiler-checked instead of relying on raw string literals.\nEach catalog row declares its accepted subset via `effort_levels`.",
+        "oneOf": [
+          {
+            "const": "none",
+            "description": "OpenAI `reasoning.effort: \"none\"` - reasoning disabled.",
+            "type": "string"
+          },
+          {
+            "const": "minimal",
+            "description": "OpenAI realtime `reasoning.effort: \"minimal\"`.",
+            "type": "string"
+          },
+          {
+            "const": "low",
+            "description": "Lowest active reasoning effort.",
+            "type": "string"
+          },
+          {
+            "const": "medium",
+            "description": "Medium reasoning effort.",
+            "type": "string"
+          },
+          {
+            "const": "high",
+            "description": "High reasoning effort.",
+            "type": "string"
+          },
+          {
+            "const": "xhigh",
+            "description": "Extended-high reasoning effort.",
+            "type": "string"
+          },
+          {
+            "const": "max",
+            "description": "Maximum reasoning effort (Anthropic and GPT-5.6 top tier).",
+            "type": "string"
+          }
+        ]
+      },
+      "ExtractionError": {
+        "description": "Structured-output extraction failure details for a run whose main agentic\nturn completed successfully.",
+        "properties": {
+          "attempts": {
+            "description": "Number of extraction attempts made before the failure was reported.\n\nFor validation exhaustion this is the number of failed validation\nattempts. Other extraction failures may report the attempts completed\nbefore the failing extraction step.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_output": {
+            "description": "The committed main-turn assistant output that extraction attempted to\ntransform.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Human-readable extraction failure reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "last_output",
+          "attempts",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ModelApi": {
+        "description": "The provider API a request is sent on.",
+        "oneOf": [
+          {
+            "const": "responses",
+            "description": "The OpenAI Responses API.",
+            "type": "string"
+          },
+          {
+            "const": "chat_completions",
+            "description": "The OpenAI Chat Completions API and endpoints compatible with it.",
+            "type": "string"
+          },
+          {
+            "const": "messages",
+            "description": "The Anthropic Messages API.",
+            "type": "string"
+          },
+          {
+            "const": "generate_content",
+            "description": "The Gemini `generateContent` API.",
+            "type": "string"
+          },
+          {
+            "const": "realtime",
+            "description": "The OpenAI realtime API.",
+            "type": "string"
+          }
+        ]
+      },
+      "PresentedTokenConvention": {
+        "description": "Provider-native convention used to normalize tokens presented to a model.",
+        "oneOf": [
+          {
+            "const": "anthropic_disjoint_input_components",
+            "description": "Anthropic reports uncached, cache-write, and cache-read input as\ndisjoint components. The normalized total is their saturating sum.",
+            "type": "string"
+          },
+          {
+            "const": "open_ai_input_includes_cached_subset",
+            "description": "OpenAI prompt/input tokens already include the cached-token subset.",
+            "type": "string"
+          },
+          {
+            "const": "gemini_prompt_includes_cached_subset",
+            "description": "Gemini prompt tokens already include the cached-content subset.",
+            "type": "string"
+          },
+          {
+            "const": "open_ai_compatible_prompt_includes_cache_details",
+            "description": "OpenAI-compatible prompt tokens are treated as the provider's inclusive\nprompt total; cache detail fields are observational subsets only.",
+            "type": "string"
+          },
+          {
+            "const": "host_declared_inclusive_input_total",
+            "description": "A custom/embedded client explicitly declares its `input_tokens` field\nas an inclusive presented-input total. This is never inferred from\ncache detail fields.",
+            "type": "string"
+          }
+        ]
+      },
+      "Provider": {
+        "description": "Supported LLM providers.\n\n`JsonSchema` is derived unconditionally (schemars is a non-optional\nmeerkat-core dependency): config-owned types such as\n[`crate::config::CustomModelConfig`] embed the typed provider directly and\nderive their schemas without the `schema` feature.",
+        "enum": [
+          "anthropic",
+          "openai",
+          "gemini",
+          "self_hosted",
+          "other"
+        ],
+        "type": "string"
+      },
+      "ProviderTokenAccounting": {
+        "additionalProperties": false,
+        "description": "One provider adapter's normalized accounting for a single model turn.",
+        "properties": {
+          "aggregation": {
+            "$ref": "#/$defs/TokenAggregationProvenance"
+          },
+          "convention": {
+            "$ref": "#/$defs/PresentedTokenConvention"
+          },
+          "model": {
+            "type": "string"
+          },
+          "presented_tokens": {
+            "description": "Tokens presented to the model for this request. Output tokens are not\nincluded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          }
+        },
+        "required": [
+          "provider",
+          "model",
+          "presented_tokens",
+          "convention",
+          "aggregation"
+        ],
+        "type": "object"
+      },
+      "QuarantinedSkillIdentity": {
+        "description": "Identity of a quarantined skill entry.\n\nDeliberately NOT a [`SkillKey`]: a quarantined entry is, by definition, an\nentry that failed validation, so it must never be confusable with a\ncanonical, loadable key. The raw identifier is preserved verbatim for\noperator diagnostics (it may be an invalid slug, e.g. `\"Not A Valid\nSlug\"`), but it cannot be parsed back into a `SkillKey` and handed to\n`load()`. This closes the \"fabricated canonical-looking SkillKey\" gap: a\nquarantine placeholder can never shadow or collide with a real skill named\n`invalid-skill`.",
+        "properties": {
+          "raw_id": {
+            "description": "Raw, possibly-invalid skill identifier as it appeared at the source\n(directory name, catalog `name`, etc.). Not validated as a `SkillName`.",
+            "type": "string"
+          },
+          "source_uuid": {
+            "$ref": "#/$defs/SourceUuid",
+            "description": "Source that emitted the invalid entry."
+          }
+        },
+        "required": [
+          "source_uuid",
+          "raw_id"
+        ],
+        "type": "object"
+      },
+      "ReasoningEffortDecidedBy": {
+        "description": "Who decided the level a request was sent with.",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The level the request named.",
+            "type": "string"
+          },
+          {
+            "const": "preference",
+            "description": "A reasoning preference replaced the level.",
+            "type": "string"
+          }
+        ]
+      },
+      "ReasoningEffortReport": {
+        "description": "The run result block: the level a run's requests named and the distinct\nresolutions the run sent, in first-use order. A run that continues a\ncallback suspension keeps its report; a run resumed from its durable run\ncursor after a restart reports the requests it sends from the resume on.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "properties": {
+          "requested": {
+            "$ref": "#/$defs/EffortLevel",
+            "description": "The level the run's requests named."
+          },
+          "sent": {
+            "description": "The distinct resolutions sent, in first-use order.",
+            "items": {
+              "$ref": "#/$defs/ReasoningEffortSent"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "requested",
+          "sent"
+        ],
+        "type": "object"
+      },
+      "ReasoningEffortSent": {
+        "description": "One distinct resolution a run sent, with the number of provider requests\nthat carried it. It has no `requested` of its own: the report holds it.\n\nNon-exhaustive: a later release can add a field, so code outside this\ncrate reads the fields and does not build the value with a struct\nliteral (a value is read from its wire form).",
+        "properties": {
+          "decided_by": {
+            "$ref": "#/$defs/ReasoningEffortDecidedBy",
+            "description": "Who decided `level`."
+          },
+          "facts": {
+            "$ref": "#/$defs/ReasoningFactsSource",
+            "description": "The source of the levels the route accepts for the model."
+          },
+          "fields": {
+            "description": "The wire paths the level was written to.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "level": {
+            "$ref": "#/$defs/EffortLevel",
+            "description": "The level sent."
+          },
+          "model": {
+            "description": "The model the requests used.",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider",
+            "description": "The provider family of the model."
+          },
+          "requests": {
+            "description": "The number of provider requests sent with this resolution.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "route": {
+            "$ref": "#/$defs/ReasoningRoute",
+            "description": "The route the requests were served on."
+          }
+        },
+        "required": [
+          "level",
+          "provider",
+          "model",
+          "route",
+          "fields",
+          "facts",
+          "decided_by",
+          "requests"
+        ],
+        "type": "object"
+      },
+      "ReasoningFactsSource": {
+        "description": "The source of the effort levels a route accepts for a model. Each\nbackend kind names its own (`reasoning_levels_source()` on the\nprovider-matrix kinds, [`ReasoningBackend::levels_source`]); a refusal\nand a resolution report it as `facts`.",
+        "oneOf": [
+          {
+            "const": "catalog",
+            "description": "The model's catalog row: the backend forwards the provider's own API\nto the provider's own validation.",
+            "type": "string"
+          },
+          {
+            "const": "account",
+            "description": "The account's model list entry for the model: the backend answers\nfor itself, and the catalog row is never a source of its levels.",
+            "type": "string"
+          },
+          {
+            "const": "operator",
+            "description": "The levels the operator declared in the model's configuration.",
+            "type": "string"
+          }
+        ]
+      },
+      "ReasoningRoute": {
+        "description": "The route a request is served on, in its reported form:\n`{\"backend\": \"<provider-matrix string>\", \"api\": \"<snake_case API>\"}`.\n\nBuilt by [`ReasoningRoute::new`] from a typed backend, or read from that\nform, which refuses a backend that is not a provider-matrix backend\nstring. Either way `backend` is always one. Displays as `backend/api`.",
+        "properties": {
+          "api": {
+            "$ref": "#/$defs/ModelApi",
+            "description": "The provider API of the route."
+          },
+          "backend": {
+            "description": "The provider-matrix backend string (`openai_api`, `copilot`,\n`bedrock`, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend",
+          "api"
+        ],
+        "type": "object"
+      },
+      "SchemaWarning": {
+        "description": "Warnings emitted during schema lowering.",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          }
+        },
+        "required": [
+          "provider",
+          "path",
+          "message"
+        ],
+        "type": "object"
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "SkillKey": {
+        "description": "Canonical runtime identity for a skill.\n\nThis is the single identity carried across every surface — the wire parses\ndirectly into this struct, tools receive this struct, the registry stores\nthis struct. There is no slash-delimited string path form.",
+        "properties": {
+          "skill_name": {
+            "$ref": "#/$defs/SkillName"
+          },
+          "source_uuid": {
+            "$ref": "#/$defs/SourceUuid"
+          }
+        },
+        "required": [
+          "source_uuid",
+          "skill_name"
+        ],
+        "type": "object"
+      },
+      "SkillName": {
+        "description": "Canonical skill slug (lowercase, dash-separated).",
+        "type": "string"
+      },
+      "SkillQuarantineDiagnostic": {
+        "description": "Per-skill quarantine diagnostic.",
+        "properties": {
+          "error_class": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "first_seen_unix_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "identity": {
+            "$ref": "#/$defs/QuarantinedSkillIdentity",
+            "description": "Typed, non-loadable identity of the quarantined entry."
+          },
+          "last_seen_unix_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "location": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identity",
+          "location",
+          "error_code",
+          "error_class",
+          "message",
+          "first_seen_unix_secs",
+          "last_seen_unix_secs"
+        ],
+        "type": "object"
+      },
+      "SkillResolutionFailureReason": {
+        "oneOf": [
+          {
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/SkillKey"
+              },
+              "reason_type": {
+                "const": "not_found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "capability": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "key": {
+                "$ref": "#/$defs/SkillKey"
+              },
+              "reason_type": {
+                "const": "capability_unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "key",
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "load",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "parse",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "existing_fingerprint": {
+                "type": "string"
+              },
+              "new_fingerprint": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "source_uuid_collision",
+                "type": "string"
+              },
+              "source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "source_uuid",
+              "existing_fingerprint",
+              "new_fingerprint"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "existing_source_uuid": {
+                "type": "string"
+              },
+              "fingerprint": {
+                "type": "string"
+              },
+              "mutated_source_uuid": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "source_uuid_mutation_without_lineage",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "fingerprint",
+              "existing_source_uuid",
+              "mutated_source_uuid"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_id": {
+                "type": "string"
+              },
+              "event_kind": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "missing_skill_remaps",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "event_id",
+              "event_kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "from_skill_name": {
+                "type": "string"
+              },
+              "from_source_uuid": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "remap_without_lineage",
+                "type": "string"
+              },
+              "to_skill_name": {
+                "type": "string"
+              },
+              "to_source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "from_source_uuid",
+              "from_skill_name",
+              "to_source_uuid",
+              "to_skill_name"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "unknown_skill_alias",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "alias"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason_type": {
+                "const": "remap_cycle",
+                "type": "string"
+              },
+              "skill_name": {
+                "type": "string"
+              },
+              "source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "source_uuid",
+              "skill_name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The turn carried an explicit, nonempty skill selection but the agent\nwas built without a skill engine, so the selection cannot resolve.\nThe turn fails before any provider call instead of silently running\nas an ordinary turn without the selected skills.",
+            "properties": {
+              "reason_type": {
+                "const": "no_skill_engine",
+                "type": "string"
+              },
+              "requested": {
+                "items": {
+                  "$ref": "#/$defs/SkillKey"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "reason_type",
+              "requested"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SkillRuntimeDiagnostics": {
+        "description": "Runtime-visible diagnostics for skill health and quarantined entries.",
+        "properties": {
+          "collection_fault": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SkillResolutionFailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed fault recorded when run-terminal diagnostics collection failed.\n\nWhen set, `source_health` and `quarantined` are vacuous defaults — NOT\nobserved truth. Surfaces must read this fault instead of treating the\ndefault snapshot as a successful healthy observation (dogma row #239:\ncollection faults are typed run-result facts, never silently dropped)."
+          },
+          "quarantined": {
+            "items": {
+              "$ref": "#/$defs/SkillQuarantineDiagnostic"
+            },
+            "type": "array"
+          },
+          "source_health": {
+            "$ref": "#/$defs/SourceHealthSnapshot"
+          }
+        },
+        "required": [
+          "source_health",
+          "quarantined"
+        ],
+        "type": "object"
+      },
+      "SourceHealthSnapshot": {
+        "description": "Source health snapshot reported by sources.",
+        "properties": {
+          "failure_streak": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "handshake_failed": {
+            "type": "boolean"
+          },
+          "invalid_count": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "invalid_ratio": {
+            "format": "float",
+            "type": "number"
+          },
+          "state": {
+            "$ref": "#/$defs/SourceHealthState"
+          },
+          "total_count": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "invalid_ratio",
+          "invalid_count",
+          "total_count",
+          "failure_streak",
+          "handshake_failed"
+        ],
+        "type": "object"
+      },
+      "SourceHealthState": {
+        "description": "Source health state.",
+        "enum": [
+          "healthy",
+          "degraded",
+          "unhealthy"
+        ],
+        "type": "string"
+      },
+      "SourceUuid": {
+        "description": "Canonical source identifier.",
+        "type": "string"
+      },
+      "TokenAggregationProvenance": {
+        "description": "How the provider adapter obtained the normalized presented-token total.",
+        "oneOf": [
+          {
+            "const": "sum_disjoint_provider_components",
+            "description": "Sum of provider-documented disjoint input components.",
+            "type": "string"
+          },
+          {
+            "const": "provider_inclusive_input_total",
+            "description": "Provider-issued inclusive prompt/input total copied without adding\ncache detail fields.",
+            "type": "string"
+          }
+        ]
+      },
+      "TurnTerminalCauseKind": {
+        "description": "Closed machine-owned classifier for why a turn reached a terminal failure.",
+        "enum": [
+          "unknown",
+          "hook_denied",
+          "hook_failure",
+          "llm_failure",
+          "tool_failure",
+          "structured_output_validation_failed",
+          "budget_exhausted",
+          "time_budget_exceeded",
+          "retry_exhausted",
+          "turn_limit_reached",
+          "runtime_apply_failure",
+          "fatal_failure"
+        ],
+        "type": "string"
+      },
+      "WireSkillResolutionFailure": {
+        "description": "A skill that a session's build asked for and left out: the skill and why.\n\nThese are the two members of the `skill_resolution_failed` event. A\ncaller that takes a turn's events reads the event; a caller that reads\nonly the answer reads this.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/SkillResolutionFailureReason",
+            "description": "Why it did not resolve."
+          },
+          "skill_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SkillKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The skill that was asked for, when the resolution had one."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "WireTurnUsage": {
+        "description": "One provider turn with adapter-authored normalized accounting evidence.",
+        "properties": {
+          "accounting": {
+            "$ref": "#/$defs/ProviderTokenAccounting"
+          },
+          "cache_creation_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cache_read_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reasoning_tokens": {
+            "description": "Reasoning (thinking) tokens, a subset of `output_tokens`. Absent when\nthe provider does not report a separate reasoning count.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "total_tokens",
+          "accounting"
+        ],
+        "type": "object"
+      },
+      "WireUsage": {
+        "description": "Canonical token usage for wire protocol.",
+        "properties": {
+          "cache_creation_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cache_read_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reasoning_tokens": {
+            "description": "Reasoning (thinking) tokens, a subset of `output_tokens`. Absent when\nthe provider does not report a separate reasoning count.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "total_tokens"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What a session create or a turn answers: the run result and, beside it,\nthe skills the session's build left out.\n\nThe run result's members are this object's own members, so an answer\nwith nothing left out is the JSON of [`WireRunResult`] itself: the list\nis written only when it holds something. It is written on the answers of\nthe first turn after a build, and only to a request that did not take\nthat turn's events, where the `skill_resolution_failed` event says the\nsame. Nothing of it is part of the run result or is stored with it.",
+    "properties": {
+      "extraction_error": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ExtractionError"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "reasoning_effort": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ReasoningEffortReport"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The provider-neutral `reasoning_effort` level the run's requests\nnamed and what the run sent; see `RunResult::reasoning_effort`."
+      },
+      "request_usage": {
+        "description": "One row per provider request this run made, in order; see\n`RunResult::request_usage`.",
+        "items": {
+          "$ref": "#/$defs/WireTurnUsage"
+        },
+        "type": "array"
+      },
+      "run_usage": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireUsage"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Usage accrued by this run alone; see `RunResult::run_usage`."
+      },
+      "schema_warnings": {
+        "items": {
+          "$ref": "#/$defs/SchemaWarning"
+        },
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "session_id": {
+        "$ref": "#/$defs/SessionId"
+      },
+      "session_ref": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "skill_diagnostics": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/SkillRuntimeDiagnostics"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "skill_resolution_failures": {
+        "description": "The skills the session's build asked for and left out. The run went\non without them.",
+        "items": {
+          "$ref": "#/$defs/WireSkillResolutionFailure"
+        },
+        "type": "array"
+      },
+      "structured_output": true,
+      "terminal_cause_kind": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TurnTerminalCauseKind"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "text": {
+        "type": "string"
+      },
+      "tool_calls": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "turns": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "usage": {
+        "$ref": "#/$defs/WireUsage",
+        "description": "Session-cumulative usage; see `RunResult::usage`."
+      }
+    },
+    "required": [
+      "session_id",
+      "text",
+      "turns",
+      "tool_calls",
+      "usage"
+    ],
+    "title": "WireRunAnswer",
     "type": "object"
   },
   "WireRunResult": {
@@ -232301,6 +233324,302 @@
       "entries"
     ],
     "title": "WireSessionTranscriptRevisionList",
+    "type": "object"
+  },
+  "WireSkillResolutionFailure": {
+    "$defs": {
+      "CapabilityId": {
+        "description": "Slug-validated capability identifier for skill requirements.\n\nReplaces the legacy `Vec<String>` capability lists with a typed\nnamespace. Parsed at construction, so callers cannot smuggle invalid\nidentifiers into descriptors or requirements.",
+        "type": "string"
+      },
+      "SkillKey": {
+        "description": "Canonical runtime identity for a skill.\n\nThis is the single identity carried across every surface — the wire parses\ndirectly into this struct, tools receive this struct, the registry stores\nthis struct. There is no slash-delimited string path form.",
+        "properties": {
+          "skill_name": {
+            "$ref": "#/$defs/SkillName"
+          },
+          "source_uuid": {
+            "$ref": "#/$defs/SourceUuid"
+          }
+        },
+        "required": [
+          "source_uuid",
+          "skill_name"
+        ],
+        "type": "object"
+      },
+      "SkillName": {
+        "description": "Canonical skill slug (lowercase, dash-separated).",
+        "type": "string"
+      },
+      "SkillResolutionFailureReason": {
+        "oneOf": [
+          {
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/SkillKey"
+              },
+              "reason_type": {
+                "const": "not_found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "capability": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "key": {
+                "$ref": "#/$defs/SkillKey"
+              },
+              "reason_type": {
+                "const": "capability_unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "key",
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "load",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "parse",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "existing_fingerprint": {
+                "type": "string"
+              },
+              "new_fingerprint": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "source_uuid_collision",
+                "type": "string"
+              },
+              "source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "source_uuid",
+              "existing_fingerprint",
+              "new_fingerprint"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "existing_source_uuid": {
+                "type": "string"
+              },
+              "fingerprint": {
+                "type": "string"
+              },
+              "mutated_source_uuid": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "source_uuid_mutation_without_lineage",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "fingerprint",
+              "existing_source_uuid",
+              "mutated_source_uuid"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_id": {
+                "type": "string"
+              },
+              "event_kind": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "missing_skill_remaps",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "event_id",
+              "event_kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "from_skill_name": {
+                "type": "string"
+              },
+              "from_source_uuid": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "remap_without_lineage",
+                "type": "string"
+              },
+              "to_skill_name": {
+                "type": "string"
+              },
+              "to_source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "from_source_uuid",
+              "from_skill_name",
+              "to_source_uuid",
+              "to_skill_name"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "unknown_skill_alias",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "alias"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason_type": {
+                "const": "remap_cycle",
+                "type": "string"
+              },
+              "skill_name": {
+                "type": "string"
+              },
+              "source_uuid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "source_uuid",
+              "skill_name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The turn carried an explicit, nonempty skill selection but the agent\nwas built without a skill engine, so the selection cannot resolve.\nThe turn fails before any provider call instead of silently running\nas an ordinary turn without the selected skills.",
+            "properties": {
+              "reason_type": {
+                "const": "no_skill_engine",
+                "type": "string"
+              },
+              "requested": {
+                "items": {
+                  "$ref": "#/$defs/SkillKey"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "reason_type",
+              "requested"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason_type": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason_type",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceUuid": {
+        "description": "Canonical source identifier.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A skill that a session's build asked for and left out: the skill and why.\n\nThese are the two members of the `skill_resolution_failed` event. A\ncaller that takes a turn's events reads the event; a caller that reads\nonly the answer reads this.",
+    "properties": {
+      "reason": {
+        "$ref": "#/$defs/SkillResolutionFailureReason",
+        "description": "Why it did not resolve."
+      },
+      "skill_key": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/SkillKey"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The skill that was asked for, when the resolution had one."
+      }
+    },
+    "required": [
+      "reason"
+    ],
+    "title": "WireSkillResolutionFailure",
     "type": "object"
   },
   "WireSpawnContinuityIntent": {

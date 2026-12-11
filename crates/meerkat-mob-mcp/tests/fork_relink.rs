@@ -120,6 +120,73 @@ async fn relink_delivers_a_finished_childs_result_exactly_once() {
     fixture.teardown().await;
 }
 
+/// The same restart on a host that serves a launch that does not speak for
+/// the composition of its mob storage
+/// (`MobMcpState::set_composition_authority`): told so before its first
+/// verb, the state schedules no re-link for the mob it is handed, and
+/// nothing is recorded in the forker's transcript.
+/// [`relink_delivers_a_finished_childs_result_exactly_once`] is the same
+/// restart for a launch that speaks.
+#[tokio::test]
+async fn a_host_that_does_not_speak_for_its_composition_relinks_no_fork() {
+    let fixture = CouncilFixture::new(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let handle = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .unwrap();
+    let job_id = "job-left-to-the-launch-that-speaks".to_string();
+
+    let (_fork, run) = handle
+        .fork_member_then_run_detached(
+            &AgentIdentity::from("forker"),
+            child_spec("relink-child"),
+            None,
+            "fork_off_result",
+            16 * 1024,
+            meerkat_core::DurableForkSourceAdmission::Quiescent,
+            None,
+            Some(ForkJobBinding {
+                job_id: job_id.clone(),
+                owner_session_id: owner.clone(),
+                retained_work: None,
+            }),
+        )
+        .await
+        .expect("fork");
+    assert!(matches!(
+        run.outcome().await,
+        Some(ForkChildRunOutcome::Completed(_))
+    ));
+    assert_eq!(completion_records(&fixture, &owner, &job_id).await, 0);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = Arc::new(
+        meerkat_mob_mcp::MobMcpState::new(
+            fixture.service.clone(),
+            meerkat_mob::MobControlPrincipal::Owner,
+        )
+        .expect("construct runtime authority"),
+    );
+    restarted
+        .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+        .expect("the authority is said once");
+    fixture.bind_continuations(&restarted);
+    restarted
+        .mob_insert_handle(fixture.source_mob_id(), handle.clone())
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(
+        completion_records(&fixture, &owner, &job_id).await,
+        0,
+        "a state that does not speak for its composition re-links no fork"
+    );
+    fixture.teardown().await;
+}
+
 /// The compactor's summary of a compacted child.
 const COMPACTION_SUMMARY: &str = "COMPACTED-HANDOFF-SUMMARY-7Q";
 /// Prompts of the forker's own turns before the fork.
@@ -2477,13 +2544,54 @@ async fn retire_until_settled(
     .expect("the retirement settles within the bound")
 }
 
+/// Whether `answer` says that `held`'s retirement of its member is stuck at
+/// its ingress detach on the refusal of a reload that asked before the
+/// member's released boundary commit, of `run_id`, had reported its outcome
+/// to the member's runtime.
+///
+/// Releasing the store lets the commit answer. The retirement's quiesce ends
+/// as the run's commit lands, but the commit's own task reports the store's
+/// answer to the runtime only when it runs next. A retirement whose ingress
+/// detach asks for its reload before then is refused, typed and retryable,
+/// and stays stuck on exactly that refusal: a plain retry only reports it,
+/// and a redrive of the retirement drives it.
+fn stuck_on_the_unreported_commit(
+    answer: &meerkat_mob::MobError,
+    held: &GatedChild,
+    run_id: &meerkat_core::lifecycle::RunId,
+) -> bool {
+    let meerkat_mob::MobError::MemberRetirementStuck { stage, cause, .. } = answer else {
+        return false;
+    };
+    stage == "retire-ingress-detach"
+        && matches!(
+            cause.as_ref(),
+            meerkat_mob::MobError::MemberReloadRepairBlocked {
+                session_id,
+                reason,
+                evidence_digest: None,
+            } if *session_id == held.child_session
+                && *reason
+                    == format!(
+                        "runtime commit of run {run_id} has not reported its durable outcome; retry the reload after it does"
+                    )
+        )
+}
+
 /// A retire that started before its member's session degraded behind a
 /// boundary commit the store has not answered waits at its quiesce stage for
-/// the commit. Once the commit reports, the retirement reaches its ingress
+/// the commit. Once the commit lands, the retirement reaches its ingress
 /// detach with the session still degraded. The stage reloads the member's
 /// registration first, as the quiesce does, and detaches the cold successor,
 /// so a plain retry completes the retirement with no manual reload. Before,
 /// the runtime refused the detach and the retirement stuck there.
+///
+/// A stage whose reload asks before the landed commit has reported is
+/// refused, and the retirement stays stuck on exactly that refusal
+/// ([`stuck_on_the_unreported_commit`]). The row takes that one answer as
+/// "not yet": it redrives the retirement once the commit reports, and the
+/// redriven retirement reloads the member and completes, with no manual
+/// reload either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commit_reports() {
     let held = fork_child_whose_boundary_commit_hangs_measured_in(
@@ -2498,11 +2606,24 @@ async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commi
         .await
         .unwrap();
     retire_before_the_member_degrades(&held, &handle).await;
+    let run_id = held
+        .store
+        .held_run()
+        .expect("the held boundary commit carries its run's receipt");
     held.store.release();
 
-    retire_until_settled(&held, &handle)
-        .await
-        .expect("the retirement reloads the degraded member at its ingress detach and completes");
+    let settled = match retire_until_settled(&held, &handle).await {
+        Err(stuck) if stuck_on_the_unreported_commit(&stuck, &held, &run_id) => {
+            tokio::time::timeout(
+                DEGRADED_DESTROY_BOUND,
+                redrive_once_the_released_commit_reports(&held, &handle),
+            )
+            .await
+            .expect("the redriven retirement finishes")
+        }
+        settled => settled,
+    };
+    settled.expect("the retirement reloads the degraded member and completes");
     assert!(
         handle
             .get_member(&held.child)
@@ -2527,25 +2648,28 @@ async fn a_retire_whose_member_degraded_while_it_waited_completes_once_the_commi
     );
 }
 
-/// A retire whose reload at its ingress detach has not settled when the
-/// caller's budget ends answers that the retirement is in progress at its
-/// ingress detach, retryable by a plain retry; it does not stick. Once the
-/// reload settles, a plain retry completes the retirement.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles() {
-    let held = fork_child_whose_boundary_commit_hangs_measured_in(
-        "retire-held-reload-child",
-        DEGRADING_RETIRE_BUSY_WINDOW,
-    )
-    .await;
-    let handle = held
-        .fixture
-        .state
-        .handle_for(&held.fixture.source_mob_id())
-        .await
-        .unwrap();
-    retire_before_the_member_degrades(&held, &handle).await;
-    let (reload_entered, release_reload) = held
+/// Retire `held`'s member before its session degrades, arm the runtime's hold
+/// of the member session's reload, release the member's boundary commit, and
+/// retire until the retirement is in progress at its ingress detach: the two
+/// ends of the hold, the reload's entry and its release.
+///
+/// `None` when the stage's reload asked before the released commit had
+/// reported ([`stuck_on_the_unreported_commit`]): the runtime refused that
+/// reload before the hold could take it, so this child's retirement shows no
+/// held reload at its ingress detach. Any other answer fails the row.
+async fn retire_to_a_held_ingress_reload(
+    held: &GatedChild,
+    handle: &meerkat_mob::MobHandle,
+) -> Option<(
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    retire_before_the_member_degrades(held, handle).await;
+    let run_id = held
+        .store
+        .held_run()
+        .expect("the held boundary commit carries its run's receipt");
+    let hold = held
         .runtime
         .arm_reload_required_discard_before_mutation_gate_test_hook(held.child_session.clone());
     held.store.release();
@@ -2556,17 +2680,66 @@ async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_sett
                 Err(meerkat_mob::MobError::MemberRetirementInProgress { stage, .. })
                     if stage == "retire-ingress-detach" =>
                 {
-                    return;
+                    return Some(hold);
                 }
                 Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }) => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(stuck) if stuck_on_the_unreported_commit(&stuck, held, &run_id) => {
+                    return None;
                 }
                 other => panic!("the retire waits on its held ingress reload: {other:?}"),
             }
         }
     })
     .await
-    .expect("the retirement reaches its ingress detach");
+    .expect("the retirement reaches its ingress detach")
+}
+
+/// The children [`a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles`]
+/// may take, one after the other, until one shows a held reload at its
+/// ingress detach.
+const HELD_RELOAD_CHILDREN: [&str; 3] = [
+    "retire-held-reload-child",
+    "retire-held-reload-child-2",
+    "retire-held-reload-child-3",
+];
+
+/// A retire whose reload at its ingress detach has not settled when the
+/// caller's budget ends answers that the retirement is in progress at its
+/// ingress detach, retryable by a plain retry; it does not stick. Once the
+/// reload settles, a plain retry completes the retirement.
+///
+/// The reload the row holds is one the runtime admitted. A stage whose reload
+/// asks before the released commit has reported is refused instead, before
+/// the hold, and the retirement stays stuck on exactly that refusal
+/// ([`stuck_on_the_unreported_commit`]). Such a child cannot show a held
+/// reload at its ingress detach, so the row takes a fresh child, up to three
+/// in all: a third child that meets the same answer fails the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retire_whose_ingress_reload_is_held_answers_in_progress_until_it_settles() {
+    // A child whose ingress reload asked before its commit reported stays to
+    // the row's end, beside the next one.
+    let mut refused = Vec::new();
+    let mut children = HELD_RELOAD_CHILDREN.into_iter();
+    let (held, handle, (reload_entered, release_reload)) = loop {
+        let child = children.next().expect(
+            "the ingress reload of one child in three asks after its released commit reported",
+        );
+        let held =
+            fork_child_whose_boundary_commit_hangs_measured_in(child, DEGRADING_RETIRE_BUSY_WINDOW)
+                .await;
+        let handle = held
+            .fixture
+            .state
+            .handle_for(&held.fixture.source_mob_id())
+            .await
+            .unwrap();
+        match retire_to_a_held_ingress_reload(&held, &handle).await {
+            Some(hold) => break (held, handle, hold),
+            None => refused.push((held, handle)),
+        }
+    };
     tokio::time::timeout(DEGRADED_DESTROY_BOUND, reload_entered)
         .await
         .expect("the ingress detach reloads the degraded member")
@@ -4237,6 +4410,63 @@ async fn an_on_demand_load_relinks_the_fork_children_of_the_mob_it_loads() {
     fixture.teardown().await;
 }
 
+/// The eager restore of a restarted host manages the forker's mob, and the
+/// set's own re-link pass delivers the outcome of a child that finished in
+/// the earlier process to its forker, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_relinks_the_fork_children_of_the_mobs_it_manages() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let source = fixture.source_mob_id();
+    let job_id = "job-finished-before-an-eager-restore";
+    a_finished_fork_child_never_delivered(&fixture, &owner, "restored-child", job_id).await;
+
+    fixture.shut_down_predecessor().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = fixture.restart_state();
+    restarted
+        .mob_status(&source)
+        .await
+        .expect("the restore manages the mob");
+    assert_relinked_exactly_once(&fixture, &restarted, &owner, job_id).await;
+    fixture.teardown().await;
+}
+
+/// The same restart by a host that does not speak for the composition of
+/// its mob storage (`MobMcpState::set_composition_authority`), told so
+/// before its first verb: its restore manages the forker's mob and re-links
+/// nothing. The outcome stays undelivered for the launch that speaks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_does_not_speak_for_its_composition_relinks_no_fork() {
+    let fixture =
+        CouncilFixture::new_runtime_backed(|_| ScriptedTurn::Text(CHILD_REPLY.to_string()));
+    fixture.seed_source_mob(&["forker"]).await;
+    let owner = forker_session(&fixture).await;
+    let source = fixture.source_mob_id();
+    let job_id = "job-finished-before-a-restore-that-does-not-speak";
+    a_finished_fork_child_never_delivered(&fixture, &owner, "unspoken-child", job_id).await;
+
+    fixture.shut_down_predecessor().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let restarted = fixture.restart_state();
+    restarted
+        .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+        .expect("the authority is said before the first verb");
+    restarted
+        .mob_status(&source)
+        .await
+        .expect("the restore manages the mob");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        completion_records(&fixture, &owner, job_id).await,
+        0,
+        "a restore that does not speak re-links nothing"
+    );
+    fixture.teardown().await;
+}
+
 /// Seat `owner` in a second mob of the fixture, which the restarted state
 /// will not manage: to the re-link its session is a plain session (the
 /// test's owner hook revives it through this mob). Returns the mob's handle
@@ -5321,7 +5551,7 @@ const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// member's turns run on the host's runtime, where they ran on Core's
 /// cleanup runtime before, so the fork child's text-only turn is polled on
 /// these workers, beneath the session task's own poll frame. In a debug build
-/// the restart re-link scenario needs 1,196,032 bytes for it (1,191,936
+/// the restart re-link scenario needs 1,204,224 bytes for it (1,200,128
 /// overflows, at the compaction check of the turn's effects). It needed
 /// 1,343,488 when this budget was set, and 1,519,616 before the run loop,
 /// the run's failure handling and the session task's commands that are not
@@ -5335,7 +5565,7 @@ const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// inline. The budget was 1,179,648 then. Session creation, which runs no
 /// turn, needed 901,120.
 ///
-/// This budget leaves about 31.5% (376,832 bytes) over the 1,196,032 need and
+/// This budget leaves about 30.6% (368,640 bytes) over the 1,204,224 need and
 /// stays 25% (524,288 bytes) under a host's 2 MiB, so a regression that eats
 /// that headroom fails here before it nears a host's limit;
 /// [`RELINK_WORKER_STACK_HEADROOM_TARGET`] holds the headroom itself.
@@ -5344,18 +5574,29 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// headroom under the [`WORKER_STACK_BUDGET`]
 /// ([`restart_relink_keeps_its_worker_stack_headroom`]).
 ///
-/// In a debug build the scenario needs 1,196,032 bytes (1,191,936 overflows,
-/// in the member's turn, at the compaction check of its turn effects) with
-/// the run loop, the run's failure handling and the session task's commands
-/// that are not a turn awaited through boxed forms. This target is that need
-/// plus 28,672 bytes, so the path keeps 348,160 bytes (22%) under the budget.
-/// The need is that of a build of this package alone with its test features,
-/// the build the figure below was measured in.
+/// The target has been 1,224,704 bytes since it was set in November 2026. On
+/// 2 December 2026 the scenario needed 1,196,032 bytes in a debug build
+/// (1,191,936 overflowed, in the member's turn, at the compaction check of
+/// its turn effects), 28,672 under the target, with the run loop, the run's
+/// failure handling and the session task's commands that are not a turn
+/// awaited through boxed forms and with the notices refresh of the agent's
+/// model boundary (`refresh_calling_llm_boundary_notices` of `meerkat-core`)
+/// built and boxed in its own frame. The target leaves 348,160 bytes (22%)
+/// to the budget. Every need here is that of a build of this package alone
+/// with its test features.
 ///
-/// At this change the scenario needs 1,196,032 bytes in a package-alone
-/// build, 28,672 under this target: the notices refresh of the agent's model
-/// boundary (`refresh_calling_llm_boundary_notices` of `meerkat-core`) is
-/// built and boxed in its own frame.
+/// Measured on 10 December 2026 the scenario needs 1,204,224 bytes
+/// (1,200,128 overflows, at the same place), 20,480 under this target. Main
+/// needed 1,212,416 before this change, 12,288 under it. Read under a
+/// debugger at the overflow, frame by frame, the path had grown by 17,328
+/// bytes since 2 December: 9,984 in the frame of a run
+/// (`Agent::run_inner`), which had come to await the run-start guidance of a
+/// fresh run inline; 3,616 in the generated machine authority's apply, which
+/// is now two frames; and 3,728 in the other frames of a turn.
+/// With this change the run-start guidance (`resolve_due_guidance` and
+/// `record_run_start_guidance` of `meerkat-core`) is built and boxed in frames
+/// of its own, which gives the run's frame 9,424 bytes back and takes nothing
+/// else off the path.
 ///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see. Take the growth off the path where it arose (box

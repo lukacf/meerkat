@@ -334,6 +334,54 @@ enum CliRuntimeTurnResult {
     CallbackPending(CliCallbackPending),
 }
 
+/// What a `run` or `resume` turn ended with and, beside it, the preloaded
+/// skills the session's build left out when the turn was the first one
+/// after that build. The run goes on without such a skill and exits 0; this
+/// is how the command says which one it was.
+#[derive(Debug, Clone)]
+struct CliTurnAnswer {
+    result: CliRuntimeTurnResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+/// The skills the session's build left out, for the turn that applied the
+/// input `outcome` names. Read while the session is live, before the
+/// command shuts its service down.
+#[cfg(feature = "session-store")]
+async fn cli_build_skill_resolution_failures(
+    service: &meerkat::PersistentSessionService<FactoryAgentBuilder>,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
+}
+
+/// One stderr line for each preloaded skill a session's build left out, for
+/// the text and HTML outputs of a run that did not stream. A streamed run
+/// showed each as the stream's own line, and the JSON output carries them
+/// in its answer.
+fn print_cli_skills_left_out(skill_resolution_failures: &[meerkat_core::SkillResolutionFailure]) {
+    for failure in skill_resolution_failures {
+        match &failure.skill_key {
+            Some(key) => eprintln!(
+                "Warning: preloaded skill {key} was left out, the run went on without it: {}",
+                failure.reason
+            ),
+            None => eprintln!(
+                "Warning: a preloaded skill was left out, the run went on without it: {}",
+                failure.reason
+            ),
+        }
+    }
+}
+
 fn completion_outcome_to_cli_runtime_turn_result(
     outcome: meerkat_runtime::completion::CompletionOutcome,
     session_id: &SessionId,
@@ -577,6 +625,7 @@ fn open_html_artifact_in_browser(
 
 async fn print_completed_run_result(
     result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
     output: &CliOutputSelection,
     stream: bool,
     scope: &RuntimeScope,
@@ -588,7 +637,16 @@ async fn print_completed_run_result(
             let session_id = result.session_id.clone();
             let mut wire: meerkat_contracts::WireRunResult = result.into();
             wire.session_ref = Some(format_session_ref(&scope.locator.realm, &session_id));
-            println!("{}", serde_json::to_string_pretty(&wire)?);
+            // The answer names the skills the build left out beside the run
+            // result. With none it is the run result's own JSON.
+            let answer = meerkat_contracts::WireRunAnswer::new(
+                wire,
+                skill_resolution_failures
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         CliOutputFormat::Html => {
             let path = write_html_output_artifact(scope, &result).await?;
@@ -600,6 +658,9 @@ async fn print_completed_run_result(
                     "Warning: failed to open HTML artifact in browser: {error}. Open {} manually.",
                     path.display()
                 );
+            }
+            if !stream {
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -625,6 +686,7 @@ async fn print_completed_run_result(
         CliOutputFormat::Text => {
             if !stream {
                 println!("{}", result.text);
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -15122,6 +15184,13 @@ impl SessionService for RunMobSessionService {
         self.inner.read_no_action_record(id).await
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -17480,7 +17549,7 @@ async fn run_agent_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &runtime_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = runtime_adapter
+            let (outcome, handle) = runtime_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17509,7 +17578,7 @@ async fn run_agent_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17519,13 +17588,21 @@ async fn run_agent_with_llm_override(
                         &session_id,
                         &storage_scope.locator.realm,
                         true,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // The session is live here; the command shuts its service down
+            // before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
@@ -17533,7 +17610,15 @@ async fn run_agent_with_llm_override(
         // The runtime adapter, comms drain, and detached wake will inject new turns
         // automatically. Without this, the process exits after the first turn.
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: initial turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -17545,7 +17630,7 @@ async fn run_agent_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -17587,7 +17672,7 @@ async fn run_agent_with_llm_override(
             eprintln!("Warning: failed to persist ATIF trajectory: {error}");
         }
         // Output the result
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
@@ -17595,6 +17680,7 @@ async fn run_agent_with_llm_override(
                 let storage_fell_back = storage_scope.locator.realm != scope.locator.realm;
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     storage_scope,
@@ -17994,7 +18080,7 @@ async fn resume_session_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &resume_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = resume_adapter
+            let (outcome, handle) = resume_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -18023,7 +18109,7 @@ async fn resume_session_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -18033,18 +18119,35 @@ async fn resume_session_with_llm_override(
                         &session_id,
                         &scope.locator.realm,
                         false,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // A resume rebuilds the session, and its build leaves out a
+            // stored skill this surface can no longer load. The session is
+            // live here; the command shuts its service down before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: resume turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -18053,7 +18156,7 @@ async fn resume_session_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -18098,13 +18201,14 @@ async fn resume_session_with_llm_override(
         }
         // Output the result
         log_stage("print_result");
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
                 }
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     scope,
@@ -20590,6 +20694,19 @@ impl MobCliSessionService {
     fn new(inner: Arc<meerkat::PersistentSessionService<FactoryAgentBuilder>>) -> Self {
         Self { inner }
     }
+
+    /// The sessions of the inner list that this wrapper's list names: none.
+    /// Mob reconciliation requires live comms runtimes in-process; persisted
+    /// snapshots alone are not wire-ready. The listing kept the sessions the
+    /// inner list reported as active, and that list reported none, so it has
+    /// named no session. It names none still: the inner list's flag, which
+    /// now says that a session runs a turn, does not answer which sessions a
+    /// mob's reconciliation should be shown.
+    fn named_to_mobs(
+        _listed: Vec<meerkat_core::service::SessionSummary>,
+    ) -> Vec<meerkat_core::service::SessionSummary> {
+        Vec::new()
+    }
 }
 
 #[async_trait::async_trait]
@@ -20600,6 +20717,13 @@ impl SessionService for MobCliSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -20686,10 +20810,7 @@ impl SessionService for MobCliSessionService {
         query: SessionQuery,
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
-        // Mob reconciliation requires live comms runtimes in-process; persisted
-        // snapshots alone are not wire-ready.
-        let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(|summary| summary.is_active);
+        let mut summaries = Self::named_to_mobs(self.inner.list(SessionQuery::default()).await?);
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {
@@ -42210,6 +42331,90 @@ default_model = "gpt-5.4"
         assert_boundary_discard_wrapper_publication(&wrapper, witness).await;
     }
 
+    /// The CLI's persistent mob session wrapper lists no session, whatever its
+    /// inner service lists: a session the inner list names is not in the
+    /// wrapper's list.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn mob_cli_session_service_lists_no_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(store)
+            .builtins(false)
+            .shell(false);
+        let (inner, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let wrapper = MobCliSessionService::new(Arc::clone(&inner));
+        let session = Session::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session.id().clone())
+            .await
+            .unwrap();
+        let mut request = boundary_discard_wrapper_request();
+        let build = request.build.as_mut().unwrap();
+        build.resume_session = Some(session);
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        let created = wrapper.create_session(request).await.unwrap();
+
+        let inner_list = inner
+            .list(SessionQuery::default())
+            .await
+            .expect("the inner service's list");
+        assert!(
+            inner_list
+                .iter()
+                .any(|summary| summary.session_id == created.session_id),
+            "the inner service lists the session: {inner_list:?}"
+        );
+        let listed = wrapper
+            .list(SessionQuery::default())
+            .await
+            .expect("the wrapper's list");
+        assert!(
+            listed.is_empty(),
+            "the wrapper's list names no session: {listed:?}"
+        );
+    }
+
+    /// The wrapper's list names no session of the inner list, whether the
+    /// inner list says that the session runs a turn or not.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[test]
+    fn mob_cli_session_service_names_no_listed_session_running_or_not() {
+        let listed = [false, true]
+            .into_iter()
+            .map(|is_active| meerkat_core::service::SessionSummary {
+                session_id: SessionId::new(),
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                updated_at: std::time::SystemTime::UNIX_EPOCH,
+                message_count: 1,
+                total_tokens: 0,
+                is_active,
+                labels: std::collections::BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let named = MobCliSessionService::named_to_mobs(listed);
+        assert!(
+            named.is_empty(),
+            "an inner list of a session at rest and a session in a turn names none: {named:?}"
+        );
+    }
+
     /// The CLI's persistent mob session wrapper forwards the cold predecessor
     /// settlement to its inner service: the settlement's own checks answer (a
     /// claim of another session refused `ClaimNotOwned`, nothing touched),
@@ -43425,6 +43630,101 @@ default_model = "gpt-5.4"
         ) -> Result<(), meerkat::ScheduleDomainError> {
             self.host.make_wake_target_live(session_id).await
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the persistence was opened
+    /// for: the schedule service the host takes from it states that realm,
+    /// and a session the host's schedule session host builds from a create
+    /// spec that names no realm stands in it.
+    #[cfg(feature = "session-store")]
+    #[tokio::test]
+    async fn test_cli_schedule_service_stands_in_the_realm_its_scheduled_sessions_are_built_in() {
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(temp.path().to_path_buf(), "schedule-home");
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let own = meerkat_core::RealmId::parse("schedule-home").expect("realm id");
+        assert_eq!(
+            persistence.schedule_service().realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened for"
+        );
+
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+
+        // What the CLI's schedule session host builds from a create spec
+        // that names no realm.
+        let session_id = SessionId::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should be prepared");
+        let create = meerkat::SessionMaterializationSpec {
+            model: "gpt-5.4".to_string(),
+            system_prompt: None,
+            max_tokens: Some(32),
+            provider: None,
+            output_schema: None,
+            structured_output_retries: None,
+            provider_params: None,
+            comms_name: None,
+            peer_meta: None,
+            labels: Default::default(),
+            preload_skills: Vec::new(),
+            additional_instructions: Vec::new(),
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            keep_alive: false,
+            app_context: None,
+        };
+        let mut build = cli_scheduled_session_build(&create, session_id.clone(), None, bindings);
+        let llm_override: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        build.llm_client_override = Some(meerkat::encode_llm_client_override_for_service(
+            llm_override,
+        ));
+        service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: create.model.clone(),
+                prompt: String::new().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: create.max_tokens,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            })
+            .await
+            .expect("the scheduled session is built");
+        let session = service
+            .export_live_session(&session_id)
+            .await
+            .expect("the built session exports");
+        assert_eq!(
+            session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id),
+            Some(own),
+            "a create spec that names no realm is built in the schedule's own realm"
+        );
     }
 
     /// The CLI's schedule host reads the work item a wake refers to as the

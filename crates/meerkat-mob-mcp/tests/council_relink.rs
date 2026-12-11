@@ -554,6 +554,82 @@ async fn a_meta_style_host_recovers_and_relinks_councils_after_restore() {
     fixture.teardown().await;
 }
 
+/// The same host serving a launch that does not speak for the composition
+/// of its mob storage (`MobMcpState::set_composition_authority`): told so
+/// before its first verb, it schedules no council sweep. The record a dead
+/// coordinator left stays unsealed although its lease has lapsed, nothing is
+/// delivered to the convener, and the authority is said once.
+/// [`a_meta_style_host_recovers_and_relinks_councils_after_restore`] is the
+/// same host for a launch that speaks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_does_not_speak_for_its_composition_recovers_no_council() {
+    let fixture = CouncilFixture::new(|_| ScriptedTurn::Text("unused".to_string()));
+    fixture.seed_source_mob(&["convener"]).await;
+    let owner = member_session(&fixture, "convener").await;
+    let job_id = "council-job-not-spoken-for";
+    let handle = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .expect("source mob handle");
+
+    let council_store: std::sync::Arc<dyn meerkat_mob::store::TemporaryCouncilStore> =
+        std::sync::Arc::new(
+            meerkat_mob::store::SqliteTemporaryCouncilStore::open(
+                meerkat_mob_mcp::MobMcpState::persistent_forked_participant_store_path(
+                    &fixture.root.join("state"),
+                ),
+            )
+            .expect("open the durable council store"),
+        );
+    let council_id = fixture.council_id("relink-not-spoken-for");
+    write_interrupted_council(&council_store, &council_id, job_id, &owner).await;
+
+    let restarted = meerkat_mob_mcp::MobMcpState::new(
+        fixture.service.clone(),
+        meerkat_mob::MobControlPrincipal::Owner,
+    )
+    .expect("construct runtime authority")
+    .with_temporary_council_store(council_store.clone())
+    .into_shared();
+    restarted
+        .set_composition_authority(meerkat_mob::MobCompositionAuthority::NonAuthoritative)
+        .expect("the authority is said once");
+    assert!(
+        restarted
+            .set_composition_authority(meerkat_mob::MobCompositionAuthority::Authoritative)
+            .is_err(),
+        "and only once"
+    );
+    fixture.bind_continuations(&restarted);
+    // The dead coordinator's lease has lapsed for this state before its
+    // first verb: a sweep, were one scheduled, would seal the council at its
+    // first pass.
+    restarted.set_temporary_council_clock_offset(chrono::Duration::seconds(700));
+    restarted
+        .mob_insert_handle(fixture.source_mob_id(), handle)
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert!(
+        council_store
+            .load(&council_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .is_none(),
+        "a state that does not speak for its composition seals no council"
+    );
+    assert!(
+        completion_records(&fixture, &owner, job_id)
+            .await
+            .is_empty(),
+        "and delivers no outcome"
+    );
+    fixture.teardown().await;
+}
+
 /// A convener whose session no longer exists can never receive the outcome.
 /// The re-link reports it as typed OwnerGone and settles the job, so later
 /// restarts skip it instead of retrying forever.

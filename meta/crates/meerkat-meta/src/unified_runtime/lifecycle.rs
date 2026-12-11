@@ -46,7 +46,9 @@ use tokio::sync::watch;
 use crate::mob_handle_runtime::MobRuntimeError;
 use crate::runtime::RuntimeDecisionState;
 
-use super::event_log::{EventLogIntakeEnded, EventLogRoom};
+use super::event_log::{
+    EventLogHandle, EventLogIntakeEnded, EventLogRoom, LastFlush, not_awaited_line,
+};
 use super::types::{
     IdentityAuthorityReleaseOutcome, MemberMcpSettlement, MobStopOutcome,
     MobTerminalShutdownOutcome, RediscoverReport, RetiredSupervisorCleanupOutcome,
@@ -96,9 +98,21 @@ pub(super) fn run_failed_crash_error(
 /// [`UnifiedRuntime::rediscover`] for the steps): its own roster, discovery,
 /// managed edges and edge policy. A failure is reported on the host's
 /// error hook, whichever mob it was.
+///
+/// A candidate launch certifies a composition without acting for it. A
+/// rediscover resets the mob, which retires every member, before it asks
+/// the discovery and spawns what that names: a candidate with a discovery
+/// is refused before the reset, and the error hook is not told
+/// ([`MobRuntimeError::is_candidate_launch_refusal`]). With no discovery
+/// there is nothing to rediscover, for any launch.
 pub(super) async fn rediscover_in(
     mob: &super::MobEntryRef<'_>,
 ) -> Result<Option<RediscoverReport>, MobRuntimeError> {
+    if mob.entry().discovery.is_some() && !mob.speaks_for_composition() {
+        return Err(MobRuntimeError::candidate_launch_refusal(
+            crate::mob_handle_runtime::CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB,
+        ));
+    }
     match rediscover_steps(mob).await {
         Ok(report) => Ok(report),
         Err(err) => {
@@ -169,6 +183,11 @@ impl UnifiedRuntime {
     ///
     /// This is the default mob's form of the operation: it resets and
     /// rediscovers the mob the launch names.
+    ///
+    /// A candidate launch with a discovery resets and rediscovers no mob:
+    /// the call is refused before the reset
+    /// ([`MobRuntimeError::is_candidate_launch_refusal`]). It does not ask
+    /// its discovery at its start either.
     pub async fn rediscover(&self) -> Result<Option<RediscoverReport>, MobRuntimeError> {
         rediscover_in(&self.default_mob_resolved()).await
     }
@@ -489,14 +508,21 @@ impl UnifiedRuntime {
         // next start and ending the others. Without a drain window this is
         // the drain's own Stop with a zero window; after a drain the mob is
         // already Stopped and this Stop is refused as such, which counts as
-        // stopped.
-        // A refusal stays Err: the gates below (detaching identity authority,
-        // terminal teardown) are conservative on a mob that did not quiesce.
-        // Phases 3 and 4 continue either way. A candidate launch stops
-        // nothing ([`Self::stop_mob_unless_candidate`]).
+        // stopped. A mob that has completed is refused a Stop as well (the
+        // machine stops a running mob alone) and counts as stopped: its
+        // members are archived, and the terminal Shutdown below is admitted
+        // from Completed.
+        // Any other refusal stays Err: the gates below (detaching identity
+        // authority, terminal teardown) are conservative on a mob that did
+        // not quiesce. Phases 3 and 4 continue either way. A candidate launch
+        // stops nothing ([`Self::stop_mob_unless_candidate`]).
+        let stop_started = std::time::Instant::now();
         let mob_stop = self
             .stop_mob_unless_candidate(meerkat_mob::StopOptions::default().leave_runs_running())
             .await;
+        let stop_elapsed = stop_started.elapsed();
+        let stop_cut_while_waiting_on = mob_stop.cut_while_waiting_on;
+        let mob_stop = mob_stop.result;
         // Shutdown is terminal: the delivery owner stops with the mob rather
         // than when the last runtime clone happens to drop. Undelivered rows
         // stay pending in the durable inbox.
@@ -551,6 +577,18 @@ impl UnifiedRuntime {
         } else {
             crate::child_mob_storage::ChildMobStandDownOutcome::NotConfigured
         };
+        // The skip above changes nothing here: it is said once, with what was
+        // observed of the stop.
+        if let Err(stop_error) = &mob_stop {
+            Self::warn_mob_teardown_skipped(
+                &self.default_mob().mob_runtime,
+                stop_error,
+                stop_cut_while_waiting_on,
+                stop_elapsed,
+                &mob_terminal_shutdown,
+                &child_mob_stand_down,
+            );
+        }
 
         // The member teardown above is bounded, so it can end before a stdio
         // close's own bound, and an agent's release of its MCP router is not a
@@ -585,6 +623,12 @@ impl UnifiedRuntime {
         // store writes the last state before the modules stop, within what
         // is left of the drain window.
         let _ = tokio::time::timeout_at(drain_deadline, self.stop_gating_persistence()).await;
+        // The router's close closed the event log's intake, and the log
+        // then writes what it still holds in one last flush. Wait for that
+        // flush here, within what is left of the drain window: a host may
+        // close its store's client as soon as this call returns, and a
+        // flush that ran after it would lose the batch.
+        self.await_event_log_last_flush(drain_deadline).await;
 
         // The runtime owns the console projector. Detach its live source after
         // draining runtime events so closed runtimes cannot retain discovery tasks.
@@ -842,6 +886,7 @@ impl UnifiedRuntime {
     async fn stop_mob(&self) -> Result<(), MobRuntimeError> {
         self.stop_mob_with(meerkat_mob::StopOptions::default())
             .await
+            .result
     }
 
     /// [`Self::stop_mob_with`] for a shutdown's teardown, where a candidate
@@ -850,32 +895,113 @@ impl UnifiedRuntime {
     /// spawns, cancels pending peer deliveries and closes kickoff origins.
     /// A candidate's teardown is its keep Shutdown alone, from Running
     /// ([`crate::MobRuntime::mob_shutdown_options`]); it counts as stopped.
+    ///
+    /// A mob that has completed counts as stopped too. It archived every
+    /// member when it completed, so a Stop has no member work left to
+    /// quiesce, and the mob machine has a Stop from Running alone; its
+    /// terminal Shutdown is admitted from Completed, so the teardown goes on
+    /// as for a mob this stopped. The machine's own refusal of the Stop says
+    /// so, not a phase read before the Stop: a mob that completes between
+    /// such a read and the Stop is refused all the same.
     async fn stop_mob_unless_candidate(
         &self,
         options: meerkat_mob::StopOptions,
-    ) -> Result<(), MobRuntimeError> {
+    ) -> super::mob_stop::StopAttempt {
         if !self.speaks_for_composition() {
             tracing::info!(
                 "candidate launch: the mob is not stopped before its keep shutdown, so no stop \
                  is journaled in the shared mob store"
             );
-            return Ok(());
+            return super::mob_stop::StopAttempt::answered(Ok(()));
         }
-        self.stop_mob_with(options).await
+        let attempt = self.stop_mob_with(options).await;
+        if attempt
+            .result
+            .as_ref()
+            .is_err_and(stop_refused_for_a_completed_mob)
+        {
+            // The machine answered the Stop, so nothing was cut short.
+            return super::mob_stop::StopAttempt::answered(Ok(()));
+        }
+        attempt
     }
 
-    /// [`Self::stop_mob`] with `options` for the mob's Stop.
+    /// [`Self::stop_mob`] with `options` for the mob's Stop: its result, and
+    /// what the stop was waiting on if its budget ran out.
     async fn stop_mob_with(
         &self,
         options: meerkat_mob::StopOptions,
-    ) -> Result<(), MobRuntimeError> {
+    ) -> super::mob_stop::StopAttempt {
         // A stopped mob holds no link to another mob of this process.
         self.close_cross_mob_links();
-        super::mob_stop::settle_flow_runs_then_stop(
+        super::mob_stop::attempt_settle_flow_runs_then_stop(
             &super::mob_stop::HandleStopTarget(&self.mob_handle(), options),
             super::mob_stop::MOB_STOP_FLOW_SETTLE_BUDGET,
         )
         .await
+    }
+
+    /// The one warning of a shutdown that skips the mob's terminal teardown
+    /// because the mob's stop did not complete. It changes nothing: the
+    /// skip, the report and every later phase are as they were.
+    ///
+    /// It says only what was observed, and nothing of the stop error's own
+    /// text: a kind, ids, counts and typed states. The field `stop` says how
+    /// the stop ROUTINE ended ([`super::mob_stop::stop_end`]), which is not
+    /// always an answer to a Stop: the routine also subscribes, lists and
+    /// cancels. Where its bound ran out with nothing recorded, "the mob did
+    /// not answer within the bound", and `stop_was_waiting_on` names the one
+    /// thing it had asked and had no answer to: the line does not say that a
+    /// Stop ran, runs or will finish, and does not call it refused. The
+    /// mob's lifecycle is printed as its handles read it when the line is
+    /// written, without asking the actor: a snapshot of what the actor last
+    /// published, which may change the next instant, and in which "a Stop
+    /// owed" covers a Stop that began and failed as well as one in progress,
+    /// and "nothing owed" covers a Stop that is queued as well as one that
+    /// was refused. `actor_failure_read_now` says whether those handles read
+    /// a failure the actor stopped with (it fail-stopped, or its task ended
+    /// while the mob was live): a mob in that state admits no command, a
+    /// Stop included, until a restart recovers it.
+    ///
+    /// It takes the mob's runtime from its caller and reads no mob of its
+    /// own: the shutdown that calls it is the one that says which mob.
+    pub(crate) fn warn_mob_teardown_skipped(
+        mob_runtime: &crate::mob_handle_runtime::MobRuntime,
+        stop_error: &MobRuntimeError,
+        stop_cut_while_waiting_on: Option<super::mob_stop::StopWaitPoint>,
+        stop_elapsed: Duration,
+        mob_terminal_shutdown: &MobTerminalShutdownOutcome,
+        child_mob_stand_down: &crate::child_mob_storage::ChildMobStandDownOutcome,
+    ) {
+        let end = super::mob_stop::stop_end(stop_error);
+        let stop_was_waiting_on = stop_cut_while_waiting_on.map_or(
+            "not_cut_by_the_bound",
+            super::mob_stop::StopWaitPoint::as_str,
+        );
+        let lifecycle = mob_runtime.handle().lifecycle_observation();
+        tracing::warn!(
+            mob_id = %mob_runtime.mob_id(),
+            stop = %end.kind.as_str(),
+            stop_error_kind = %end.error_kind.as_str(),
+            invalid_transition = %end.invalid_transition_label(),
+            stop_was_waiting_on = %stop_was_waiting_on,
+            stop_bound_ms = u64::try_from(super::mob_stop::MOB_STOP_FLOW_SETTLE_BUDGET.as_millis())
+                .unwrap_or(u64::MAX),
+            stop_elapsed_ms = u64::try_from(stop_elapsed.as_millis()).unwrap_or(u64::MAX),
+            unsettled_flow_runs = end.unsettled_flow_runs,
+            mob_terminal_shutdown = %mob_terminal_shutdown.diagnostic_label(),
+            child_mob_stand_down = ?child_mob_stand_down,
+            identity_authority_attached = mob_runtime.installed_identity_runtime().is_some(),
+            lifecycle_phase_read_now = ?lifecycle.phase,
+            owed_intent_read_now = ?lifecycle.owed_intent,
+            // Whether the mob's actor had stopped with a failure on record
+            // when the line was written: a fact, without the failure's text.
+            actor_failure_read_now = lifecycle.failure.is_some(),
+            "the mob's stop routine did not complete: the mob's terminal teardown is skipped, \
+             and so is the stand-down of child mobs where this runtime owns a child root (the \
+             field child_mob_stand_down says which); shutdown goes on to close the event router \
+             and stop the modules"
+        );
     }
 
     /// Let the mob's in-flight turns finish before a graceful shutdown:
@@ -886,6 +1012,9 @@ impl UnifiedRuntime {
     /// it does without a drain: its terminal Shutdown keeps a durable
     /// member's run and eligible queued input for the member's next start,
     /// and ends every other member's run.
+    ///
+    /// A mob that has completed has archived every member, so no run is in
+    /// flight: its drain reports that it drained, with no member.
     ///
     /// In order it closes cross-mob control inbound, identity foreground
     /// operations (admission closed, bootstrap cancelled, operations
@@ -950,13 +1079,25 @@ impl UnifiedRuntime {
                 meerkat_mob::MobRunDrainReport::default(),
             ));
         }
-        if let Err(error) = self
+        match self
             .stop_mob_with(meerkat_mob::StopOptions::default().leave_runs_running())
             .await
+            .result
         {
-            return report(super::InFlightDrainOutcome::StopFailed {
-                error: error.to_string(),
-            });
+            Ok(()) => {}
+            // A mob that has completed archived every member before it
+            // entered Completed, so no run is in flight to drain: the drain
+            // reports no member, as for a candidate launch above.
+            Err(error) if stop_refused_for_a_completed_mob(&error) => {
+                return report(super::InFlightDrainOutcome::Drained(
+                    meerkat_mob::MobRunDrainReport::default(),
+                ));
+            }
+            Err(error) => {
+                return report(super::InFlightDrainOutcome::StopFailed {
+                    error: error.to_string(),
+                });
+            }
         }
         tracing::info!(
             remaining_ms = u64::try_from(
@@ -1110,7 +1251,9 @@ impl UnifiedRuntime {
         // drains) may still hold the router while it waits for room in an
         // event log whose store does not answer. Closing the log's intake
         // ends that wait, so the router is free to take. This shutdown's own
-        // drains ran before, each within the drain window.
+        // drains ran before, each within the drain window. The close also
+        // starts the log's last flush, which shutdown waits for once the
+        // router is closed.
         if let Some(log) = self.event_log.as_ref() {
             log.close_intake();
         }
@@ -1162,6 +1305,46 @@ impl UnifiedRuntime {
         }
     }
 
+    /// Wait until `deadline`, the end of the shutdown's event drain window,
+    /// for the event log's last flush, which the log runs once
+    /// [`Self::close_event_router`] has closed its intake. A flush still
+    /// running at the deadline is reported, with the number of events the
+    /// log holds that the store has not taken, and left running: it ends
+    /// when its store answers, and those events are lost if the process
+    /// exits first. A log that holds no event is not reported: nothing is
+    /// at risk.
+    ///
+    /// The window began before the mob's own stop and teardown. A shutdown
+    /// that has used it up by now gives the flush no wait: one poll, which
+    /// sees a flush that has already ended.
+    async fn await_event_log_last_flush(&self, deadline: tokio::time::Instant) {
+        let Some(log) = self.event_log.as_ref() else {
+            return;
+        };
+        match log.last_flush(deadline).await {
+            // What the store refused of the last flush, the log reported.
+            LastFlush::Ended => {}
+            LastFlush::TaskFailed => self.report_event_log_flush_task_end(log),
+            LastFlush::StillRunning { unwritten } => {
+                if let Some(error) = not_awaited_line(unwritten) {
+                    self.fire_error(super::types::ErrorEvent::EventLogFlushFailure { error });
+                }
+            }
+        }
+    }
+
+    /// Say, once, that the event log's flush task has ended (its store or
+    /// its filter panicked): the log records nothing more.
+    fn report_event_log_flush_task_end(&self, log: &EventLogHandle) {
+        if log.first_to_see_flush_task_end() {
+            self.fire_error(super::types::ErrorEvent::EventLogFlushFailure {
+                error: "event log flush task ended: the events it had buffered, the \
+                        batch it was writing and every later event are lost"
+                    .to_string(),
+            });
+        }
+    }
+
     /// The router's queue of forwarded member events.
     fn ingress_events(
         ingress: &mut MobEventIngress,
@@ -1185,13 +1368,7 @@ impl UnifiedRuntime {
                 // The log records nothing more. Say so once, and keep
                 // feeding the console and the module events.
                 Err(EventLogIntakeEnded::FlushTaskEnded) => {
-                    if log.first_to_see_flush_task_end() {
-                        self.fire_error(super::types::ErrorEvent::EventLogFlushFailure {
-                            error: "event log flush task ended: the events it had buffered, the \
-                                    batch it was writing and every later event are lost"
-                                .to_string(),
-                        });
-                    }
+                    self.report_event_log_flush_task_end(log);
                     NextEvent::Take(None)
                 }
             }
@@ -1202,6 +1379,26 @@ impl UnifiedRuntime {
             next = room => next,
         }
     }
+}
+
+/// Whether `error` is the mob machine's refusal of a Stop for a mob that has
+/// completed: a transition refused from Completed to Stopped. Both typed
+/// fields are matched and nothing else, so a Stop refused between any other
+/// two phases, or for another reason, is not this refusal.
+///
+/// A shutdown takes this refusal for a mob that needs no stop
+/// (`stop_mob_unless_candidate`), and a drain for a mob that has no run in
+/// flight (`drain_in_flight_turns`). It is the machine's answer to the Stop
+/// that is judged, not a phase read before it: a mob that completes between
+/// such a read and the Stop is refused all the same.
+fn stop_refused_for_a_completed_mob(error: &MobRuntimeError) -> bool {
+    matches!(
+        error,
+        MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+            from: meerkat_mob::MobState::Completed,
+            to: meerkat_mob::MobState::Stopped,
+        })
+    )
 }
 
 /// What a drain finds before it takes its next event.
@@ -1398,6 +1595,55 @@ comms = true
         );
     }
 
+    /// Exactly one refusal of a Stop is the completed mob's: the mob
+    /// machine's refusal of the transition from Completed to Stopped. A Stop
+    /// refused between any other two phases is not, and neither is an error
+    /// of another kind. For each of those the shutdown's gates (the identity
+    /// authority, the mob's terminal teardown, the child mobs' stand-down)
+    /// stay shut and a drain reports a failed stop, as before.
+    #[test]
+    fn only_a_stop_refused_from_completed_to_stopped_is_the_completed_mobs() {
+        use meerkat_mob::MobState;
+
+        // A phase added to the machine does not compile here until it has a
+        // place in the list below.
+        fn place(phase: MobState) -> usize {
+            match phase {
+                MobState::Creating => 0,
+                MobState::Running => 1,
+                MobState::Stopped => 2,
+                MobState::Completed => 3,
+                MobState::Destroyed => 4,
+            }
+        }
+        let phases = [
+            MobState::Creating,
+            MobState::Running,
+            MobState::Stopped,
+            MobState::Completed,
+            MobState::Destroyed,
+        ];
+        for (index, phase) in phases.into_iter().enumerate() {
+            assert_eq!(place(phase), index, "every phase is in the list once");
+        }
+
+        for from in phases {
+            for to in phases {
+                let refusal =
+                    MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition { from, to });
+                assert_eq!(
+                    stop_refused_for_a_completed_mob(&refusal),
+                    from == MobState::Completed && to == MobState::Stopped,
+                    "a Stop refused from {from:?} to {to:?}"
+                );
+            }
+        }
+        assert!(
+            !stop_refused_for_a_completed_mob(&injected_refusal("actor task dropped")),
+            "an error of another kind is not the completed mob's refusal"
+        );
+    }
+
     /// The outcome vocabulary is what callers branch on, and the two
     /// non-failure outcomes must stay TELLABLE APART: teardown may continue
     /// after proceeding without an interrupt, but that is not a clean stop.
@@ -1425,6 +1671,596 @@ comms = true
         let failed = MobStopOutcome::Failed(injected_refusal("actor task dropped"));
         assert!(!failed.teardown_may_proceed());
         assert!(!failed.stopped_cleanly());
+    }
+
+    /// What a `tracing_subscriber::fmt` subscriber writes on the thread that
+    /// holds its guard.
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        /// Capture this thread's log lines until the guard drops.
+        pub(crate) fn begin(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .finish();
+            // A second registered Dispatch keeps callsite interest from being
+            // cached `never` by threads without a subscriber.
+            let anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+            (anchor, tracing::subscriber::set_default(subscriber))
+        }
+
+        pub(crate) fn lines_with(&self, text: &str) -> Vec<String> {
+            String::from_utf8_lossy(
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_string)
+            .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The words of the one warning a shutdown logs when it skips the mob's
+    /// terminal teardown.
+    pub(crate) const TEARDOWN_SKIPPED: &str = "the mob's terminal teardown is skipped";
+
+    /// The value of the field `name` in a line the fmt subscriber wrote, for
+    /// a value that holds no space.
+    pub(crate) fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let start = line.find(&format!(" {name}="))? + name.len() + 2;
+        line[start..].split(' ').next()
+    }
+
+    /// A Stop that gets no answer inside its bound: the shutdown skips the
+    /// terminal teardown as it does today, with the report it gives today,
+    /// and says so in one warning that tells what it observed: the mob did
+    /// not answer within the bound, and the stop routine was waiting on the
+    /// Stop's answer. It does not say the Stop was refused, ran, runs or
+    /// will finish, and it holds nothing of the error's own text. The
+    /// error's text does not speak of flow runs that nobody was settling.
+    #[tokio::test]
+    async fn an_unanswered_stop_is_logged_once_as_unanswered_with_the_report_it_has_today() {
+        let runtime = empty_runtime("stop-unanswered").await;
+        super::super::mob_stop::unanswered_stop_for_test::arm("stop-unanswered");
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        let report = runtime.shutdown().await;
+        drop(logged);
+
+        // The report, value for value, as it is without this change.
+        assert_eq!(
+            format!("{:?}", report.mob_stop),
+            "Err(MobStopFlowRunsUnsettled(MobStopFlowRunsUnsettled { runs: [], last_refusal: \
+             None, budget: 10s }))"
+        );
+        assert_eq!(
+            format!("{:?}", report.mob_terminal_shutdown),
+            "SkippedMobStopFailed"
+        );
+        assert_eq!(
+            format!("{:?}", report.child_mob_stand_down),
+            "NotConfigured"
+        );
+        assert_eq!(
+            report.identity_authority_release,
+            IdentityAuthorityReleaseOutcome::NotConfigured
+        );
+        assert!(!report.cleanup_completed());
+
+        let text = report
+            .mob_stop
+            .as_ref()
+            .expect_err("the stop did not answer")
+            .to_string();
+        assert_eq!(
+            text,
+            "mob stop did not complete within 10s: the mob did not answer in time; no flow run \
+             was being settled and no stop refusal was recorded"
+        );
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert!(line.contains(" WARN "), "{line}");
+        assert_eq!(field(line, "mob_id"), Some("stop-unanswered"), "{line}");
+        assert_eq!(
+            field(line, "stop"),
+            Some("mob_did_not_answer_within_bound"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("bound_ran_out"),
+            "{line}"
+        );
+        assert_eq!(field(line, "invalid_transition"), Some("none"), "{line}");
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("stop_answer"),
+            "{line}"
+        );
+        assert_eq!(field(line, "stop_bound_ms"), Some("10000"), "{line}");
+        let elapsed_ms: u64 = field(line, "stop_elapsed_ms")
+            .and_then(|elapsed| elapsed.parse().ok())
+            .expect("the elapsed time of the stop");
+        assert!(elapsed_ms >= 10_000, "{line}");
+        assert_eq!(field(line, "unsettled_flow_runs"), Some("0"), "{line}");
+        assert_eq!(
+            field(line, "mob_terminal_shutdown"),
+            Some("skipped_mob_stop_failed"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "child_mob_stand_down"),
+            Some("NotConfigured"),
+            "{line}"
+        );
+        // Whether an identity runtime is attached to the mob when the line
+        // is written: the skip leaves what is attached as it is.
+        let attached = runtime
+            .default_mob()
+            .mob_runtime
+            .installed_identity_runtime()
+            .is_some();
+        assert_eq!(
+            field(line, "identity_authority_attached"),
+            Some(if attached { "true" } else { "false" }),
+            "{line}"
+        );
+        // What the mob's handles read of its lifecycle when the line was
+        // written; the stand-in sent no Stop, so nothing is owed.
+        assert_eq!(
+            field(line, "lifecycle_phase_read_now"),
+            Some("Running"),
+            "{line}"
+        );
+        assert_eq!(field(line, "owed_intent_read_now"), Some("None"), "{line}");
+        // The mob's actor is alive: no failure is on record.
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("false"),
+            "{line}"
+        );
+        // A kind, ids and counts: nothing of the error's own text.
+        assert_eq!(field(line, "stop_error"), None, "{line}");
+        for error_text in [text.as_str(), "did not answer in time", "no stop refusal"] {
+            assert!(!line.contains(error_text), "{error_text}: {line}");
+        }
+        for claim in [
+            "refused",
+            "flow runs",
+            "still running",
+            "is executing",
+            "will finish",
+        ] {
+            assert!(!line.contains(claim), "{claim}: {line}");
+        }
+    }
+
+    /// A Stop that ends with an error: the same skip and the same report as
+    /// today, one warning, and neither the warning nor the error's text
+    /// describes the Stop as unanswered. The warning names the error's kind
+    /// and holds nothing of the error's text.
+    ///
+    /// The mob here was destroyed, so its actor has exited and the Stop
+    /// meets a closed channel. A mob that has completed does not come this
+    /// way: its shutdown takes it as a mob that needs no stop.
+    #[tokio::test]
+    async fn a_stop_that_ends_with_an_error_is_logged_once_and_never_as_unanswered() {
+        let runtime = empty_runtime("stop-ended-with-an-error").await;
+        let actor = runtime.mob_handle().actor_task_watch();
+        runtime
+            .mob_handle()
+            .destroy()
+            .await
+            .expect("the mob is destroyed");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !actor.has_ended() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the destroyed mob's actor has exited");
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        let report = runtime.shutdown().await;
+        drop(logged);
+
+        // What a shutdown gives today for a mob that was destroyed: the Stop
+        // meets the closed channel of an actor that has exited, the error is
+        // returned as is, and the report is not complete. The row reads the
+        // warning on that report; it does not say the report should be so.
+        let stop_error = match &report.mob_stop {
+            Err(error @ MobRuntimeError::Mob(meerkat_mob::MobError::ActorCommandChannelClosed)) => {
+                error.to_string()
+            }
+            other => panic!("a destroyed mob's Stop meets a closed channel: {other:?}"),
+        };
+        assert_eq!(
+            format!("{:?}", report.mob_terminal_shutdown),
+            "SkippedMobStopFailed"
+        );
+        assert_eq!(
+            format!("{:?}", report.child_mob_stand_down),
+            "NotConfigured"
+        );
+        assert_eq!(
+            report.identity_authority_release,
+            IdentityAuthorityReleaseOutcome::NotConfigured
+        );
+        assert!(!report.cleanup_completed());
+        for unanswered in ["did not answer", "did not complete within"] {
+            assert!(
+                !stop_error.contains(unanswered),
+                "{unanswered}: {stop_error}"
+            );
+        }
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert!(line.contains(" WARN "), "{line}");
+        assert_eq!(
+            field(line, "mob_id"),
+            Some("stop-ended-with-an-error"),
+            "{line}"
+        );
+        assert_eq!(field(line, "stop"), Some("ended_with_an_error"), "{line}");
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("actor_channel_closed"),
+            "{line}"
+        );
+        assert_eq!(field(line, "invalid_transition"), Some("none"), "{line}");
+        assert_eq!(field(line, "unsettled_flow_runs"), Some("0"), "{line}");
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("not_cut_by_the_bound"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "mob_terminal_shutdown"),
+            Some("skipped_mob_stop_failed"),
+            "{line}"
+        );
+        // A kind and typed states: nothing of the error's own text.
+        assert_eq!(field(line, "stop_error"), None, "{line}");
+        assert!(!line.contains(&stop_error), "the error's own text: {line}");
+        for unanswered in ["did_not_answer", "did not answer"] {
+            assert!(!line.contains(unanswered), "{unanswered}: {line}");
+        }
+    }
+
+    /// The warning of a skipped teardown names the transition a mob
+    /// refused. No Stop that a shutdown sends ends so on a mob a row here
+    /// can make without a flow (a stopped mob and a completed mob both count
+    /// as stopped), so the row hands the warning a refusal of its own
+    /// making: the one a mob gives while its flow runs hold the Stop.
+    #[tokio::test]
+    async fn the_skipped_teardown_warning_names_the_transition_a_mob_refused() {
+        let runtime = empty_runtime("stop-refused").await;
+        let refusal = MobRuntimeError::Mob(meerkat_mob::MobError::InvalidTransition {
+            from: meerkat_mob::MobState::Running,
+            to: meerkat_mob::MobState::Stopped,
+        });
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        UnifiedRuntime::warn_mob_teardown_skipped(
+            &runtime.default_mob().mob_runtime,
+            &refusal,
+            None,
+            Duration::from_millis(3),
+            &MobTerminalShutdownOutcome::SkippedMobStopFailed,
+            &crate::child_mob_storage::ChildMobStandDownOutcome::NotConfigured,
+        );
+        drop(logged);
+        let report = runtime.shutdown().await;
+        assert!(
+            report.cleanup_completed(),
+            "the row's own runtime shuts down clean"
+        );
+
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        let line = lines[0].as_str();
+        assert!(line.contains(" WARN "), "{line}");
+        assert_eq!(field(line, "mob_id"), Some("stop-refused"), "{line}");
+        assert_eq!(field(line, "stop"), Some("ended_with_an_error"), "{line}");
+        assert_eq!(
+            field(line, "stop_error_kind"),
+            Some("invalid_transition"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "invalid_transition"),
+            Some("Running_to_Stopped"),
+            "{line}"
+        );
+        assert_eq!(field(line, "unsettled_flow_runs"), Some("0"), "{line}");
+        assert_eq!(
+            field(line, "stop_was_waiting_on"),
+            Some("not_cut_by_the_bound"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "mob_terminal_shutdown"),
+            Some("skipped_mob_stop_failed"),
+            "{line}"
+        );
+        assert_eq!(
+            field(line, "actor_failure_read_now"),
+            Some("false"),
+            "{line}"
+        );
+        // A kind and typed states: nothing of the refusal's own text.
+        assert_eq!(field(line, "stop_error"), None, "{line}");
+        assert!(
+            !line.contains(&refusal.to_string()),
+            "the refusal's own text: {line}"
+        );
+    }
+
+    /// A shutdown whose Stop is answered logs no skipped teardown, and its
+    /// report is the clean one.
+    #[tokio::test]
+    async fn a_clean_shutdown_logs_no_skipped_teardown() {
+        let runtime = empty_runtime("stop-clean").await;
+        let log = CapturedLog::default();
+        let logged = log.begin();
+        let report = runtime.shutdown().await;
+        drop(logged);
+
+        assert_eq!(format!("{:?}", report.mob_stop), "Ok(())");
+        assert!(
+            matches!(
+                &report.mob_terminal_shutdown,
+                MobTerminalShutdownOutcome::Completed(members) if members.is_clean()
+            ),
+            "{:?}",
+            report.mob_terminal_shutdown
+        );
+        assert_eq!(
+            format!("{:?}", report.child_mob_stand_down),
+            "NotConfigured"
+        );
+        assert!(report.cleanup_completed());
+        let lines = log.lines_with(TEARDOWN_SKIPPED);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// The words a gateway's closing line prints for the phases a shutdown
+    /// did not complete: one fixed word for each of the seven phases that
+    /// complete cleanup requires, in the order the shutdown runs them. A
+    /// phase short of its boundary, in every variant of its outcome, says
+    /// its word and no other; a phase at its boundary, in every variant,
+    /// says nothing; and the list is empty exactly when the report attests
+    /// complete cleanup.
+    #[tokio::test]
+    async fn each_phase_a_shutdown_did_not_complete_is_said_in_one_fixed_word() {
+        use crate::child_mob_storage::ChildMobStandDownOutcome;
+        use crate::{MemberMcpUnsettled, ModuleCleanupPhase};
+
+        type Set = fn(&mut UnifiedRuntimeShutdownReport);
+        // For each phase, in the order the shutdown runs them: its word, the
+        // forms in which it is short of its boundary, and the forms in which
+        // it reached it.
+        let phases: [(&str, &[Set], &[Set]); 7] = [
+            (
+                "event_drain",
+                &[|report| report.drain.timed_out = true],
+                &[|report| report.drain.timed_out = false],
+            ),
+            (
+                "mob_stop",
+                &[|report| {
+                    report.mob_stop = Err(MobRuntimeError::InvalidInput(
+                        "a stand-in for a stop that failed",
+                    ));
+                }],
+                &[|report| report.mob_stop = Ok(())],
+            ),
+            (
+                "identity_authority_release",
+                &[
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::Failed {
+                                error: "the provider's own words".to_string(),
+                            };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::SkippedResetCleanupFailed {
+                                error: "the cleanup's own words".to_string(),
+                            };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::SkippedMobStopFailed;
+                    },
+                ],
+                &[
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::Released { grant_count: 1 };
+                    },
+                    |report| {
+                        report.identity_authority_release =
+                            IdentityAuthorityReleaseOutcome::NotConfigured;
+                    },
+                ],
+            ),
+            (
+                "module_shutdown",
+                &[
+                    |report| report.module_shutdown.orphan_processes = 1,
+                    |report| {
+                        report.module_shutdown.orphan_processes = 0;
+                        report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Pending;
+                    },
+                    |report| {
+                        report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Failed;
+                    },
+                ],
+                &[|report| {
+                    report.module_shutdown.orphan_processes = 0;
+                    report.module_shutdown.physical_cleanup.phase = ModuleCleanupPhase::Settled;
+                }],
+            ),
+            (
+                "retired_supervisor_cleanup",
+                &[
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Incomplete {
+                                joined: 0,
+                                join_failed: 0,
+                                pending: 1,
+                            };
+                    },
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Incomplete {
+                                joined: 1,
+                                join_failed: 1,
+                                pending: 0,
+                            };
+                    },
+                ],
+                &[
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::Joined {
+                                lease_renewal: 1,
+                                continuity_repair: 0,
+                            };
+                    },
+                    |report| {
+                        report.retired_supervisor_cleanup =
+                            RetiredSupervisorCleanupOutcome::NothingPending;
+                    },
+                ],
+            ),
+            (
+                "member_mcp_settlement",
+                &[|report| {
+                    report.member_mcp_settlement =
+                        MemberMcpSettlement::Unsettled(MemberMcpUnsettled {
+                            routers: 1,
+                            deadline: 1,
+                            ..MemberMcpUnsettled::default()
+                        });
+                }],
+                &[
+                    |report| {
+                        report.member_mcp_settlement = MemberMcpSettlement::Settled {
+                            routers: 1,
+                            servers: 1,
+                        };
+                    },
+                    |report| report.member_mcp_settlement = MemberMcpSettlement::NothingOwned,
+                ],
+            ),
+            (
+                "child_mob_stand_down",
+                &[
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+                    },
+                    |report| {
+                        report.child_mob_stand_down = ChildMobStandDownOutcome::Retained {
+                            unsettled: Vec::new(),
+                        };
+                    },
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::SkippedMobStopFailed;
+                    },
+                    |report| report.child_mob_stand_down = ChildMobStandDownOutcome::InProgress,
+                    |report| {
+                        report.child_mob_stand_down = ChildMobStandDownOutcome::EnumerationFailed {
+                            detail: "the listing's own words".to_string(),
+                        };
+                    },
+                ],
+                &[
+                    |report| {
+                        report.child_mob_stand_down =
+                            ChildMobStandDownOutcome::Released { child_mobs: 1 };
+                    },
+                    |report| report.child_mob_stand_down = ChildMobStandDownOutcome::NotConfigured,
+                ],
+            ),
+        ];
+
+        let runtime = empty_runtime("phases-not-completed-words").await;
+        let mut report = runtime.shutdown().await;
+        assert!(report.cleanup_completed(), "{report:?}");
+        assert!(report.phases_not_completed().is_empty(), "{report:?}");
+
+        // One phase at a time, in each of its forms.
+        for (word, short, reached) in phases {
+            for set in short {
+                set(&mut report);
+                assert_eq!(report.phases_not_completed(), [word], "{report:?}");
+                assert!(!report.cleanup_completed(), "{word}: {report:?}");
+            }
+            for set in reached {
+                set(&mut report);
+                assert!(
+                    report.phases_not_completed().is_empty(),
+                    "{word}: {report:?}"
+                );
+                assert!(report.cleanup_completed(), "{word}: {report:?}");
+            }
+        }
+
+        // Every phase short at once, set from the last to the first: the
+        // seven words, in the order the shutdown runs the phases.
+        for (_, short, _) in phases.iter().rev() {
+            short[0](&mut report);
+        }
+        assert_eq!(
+            report.phases_not_completed(),
+            [
+                "event_drain",
+                "mob_stop",
+                "identity_authority_release",
+                "module_shutdown",
+                "retired_supervisor_cleanup",
+                "member_mcp_settlement",
+                "child_mob_stand_down",
+            ]
+        );
+        assert!(!report.cleanup_completed());
     }
 }
 
@@ -1521,6 +2357,11 @@ mod run_failed_crash_error_tests {
 /// ends never cuts a drain off in the middle of an event, and a drain
 /// waiting on a store that never answers keeps neither shutdown nor
 /// `run()`'s shutdown signal from ending.
+///
+/// The last four rows hold the log's end: shutdown returns with the batch
+/// that waited in the log in the store, a flush the store refuses says how
+/// many events it keeps or loses, and a last flush that never answers holds
+/// shutdown only to the end of its drain window.
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -1534,8 +2375,8 @@ mod event_log_intake_tests {
 
     use crate::types::{EventEnvelope, ModuleEvent, UnifiedEvent};
     use crate::unified_runtime::{
-        EventLogConfig, EventLogError, EventLogStore, EventQuery, ForwardedMemberEvent,
-        PersistedEvent,
+        ErrorEvent, ErrorHook, EventLogConfig, EventLogError, EventLogStore, EventQuery,
+        ForwardedMemberEvent, PersistedEvent,
     };
 
     type AppendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), EventLogError>> + Send + 'a>>;
@@ -1576,6 +2417,113 @@ mod event_log_intake_tests {
 
         fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// An event log store that refuses every append.
+    struct RefusingStore;
+
+    impl EventLogStore for RefusingStore {
+        fn append_batch(&self, _events: Vec<PersistedEvent>) -> AppendFuture<'_> {
+            Box::pin(async {
+                Err(
+                    Box::new(std::io::Error::other("the store refused the append"))
+                        as EventLogError,
+                )
+            })
+        }
+
+        fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// An event log store that counts the events it is asked to write and
+    /// never answers.
+    #[derive(Clone, Default)]
+    struct AskedThenStalled(Arc<AtomicUsize>);
+
+    impl AskedThenStalled {
+        fn asked(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl EventLogStore for AskedThenStalled {
+        fn append_batch(&self, events: Vec<PersistedEvent>) -> AppendFuture<'_> {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+
+        fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// An event log store that answers a write only once the row lets it:
+    /// it counts the events it is asked to write at once, and keeps their
+    /// ids when it answers.
+    #[derive(Clone, Default)]
+    struct GatedStore {
+        asked: Arc<AtomicUsize>,
+        answer: Arc<tokio::sync::Notify>,
+        stored: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GatedStore {
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        /// Let the store answer one write.
+        fn let_it_answer(&self) {
+            self.answer.notify_one();
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.stored.lock().expect("stored ids").clone()
+        }
+    }
+
+    impl EventLogStore for GatedStore {
+        fn append_batch(&self, events: Vec<PersistedEvent>) -> AppendFuture<'_> {
+            self.asked.fetch_add(events.len(), Ordering::SeqCst);
+            Box::pin(async move {
+                self.answer.notified().await;
+                self.stored
+                    .lock()
+                    .expect("stored ids")
+                    .extend(events.into_iter().map(|event| event.id));
+                Ok(())
+            })
+        }
+
+        fn query(&self, _query: EventQuery) -> QueryFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// The event log flush failures a runtime told its error hook.
+    #[derive(Clone, Default)]
+    struct FlushFailures(Arc<Mutex<Vec<String>>>);
+
+    impl FlushFailures {
+        /// An error hook that keeps the line of every flush failure.
+        fn hook(&self) -> ErrorHook {
+            let lines = Arc::clone(&self.0);
+            let hook: ErrorHook = Arc::new(move |event| {
+                let lines = Arc::clone(&lines);
+                Box::pin(async move {
+                    if let ErrorEvent::EventLogFlushFailure { error } = event {
+                        lines.lock().expect("flush failure lines").push(error);
+                    }
+                })
+            });
+            hook
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().expect("flush failure lines").clone()
         }
     }
 
@@ -1642,27 +2590,55 @@ mod event_log_intake_tests {
         store: Box<dyn EventLogStore>,
         drain_window: Duration,
     ) -> (UnifiedRuntime, Sender<ForwardedMemberEvent>) {
+        let log = EventLogConfig {
+            store,
+            filter: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(50),
+        };
+        runtime_with_log(mob_id, log, drain_window, None).await
+    }
+
+    /// A runtime whose event log is `log`, with `drain_window` as its
+    /// shutdown drain window and `on_error` as its error hook, and the
+    /// sender of the router its drains read.
+    async fn runtime_with_log(
+        mob_id: &str,
+        log: EventLogConfig,
+        drain_window: Duration,
+        on_error: Option<ErrorHook>,
+    ) -> (UnifiedRuntime, Sender<ForwardedMemberEvent>) {
         let definition = meerkat_mob::MobDefinition::from_toml(&format!(
             "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n"
         ))
         .expect("definition parses");
-        let runtime = UnifiedRuntime::builder()
+        let mut builder = UnifiedRuntime::builder()
             .definition(definition)
             .default_llm_client(Arc::new(meerkat_client::TestClient::for_provider(
                 meerkat_core::Provider::OpenAI,
             )))
-            .event_log(EventLogConfig {
-                store,
-                filter: None,
-                batch_size: 1,
-                flush_interval: Duration::from_millis(50),
-            })
-            .drain_timeout(drain_window)
-            .build()
-            .await
-            .expect("runtime builds");
+            .event_log(log)
+            .drain_timeout(drain_window);
+        if let Some(on_error) = on_error {
+            builder = builder.on_error(on_error);
+        }
+        let runtime = builder.build().await.expect("runtime builds");
         let router = runtime.install_test_event_ingress().await;
         (runtime, router)
+    }
+
+    /// An event log over `store` that writes only when `batch_size` events
+    /// wait or the log ends: an hour lies between its flush ticks.
+    fn written_when_full_or_ended(
+        store: Box<dyn EventLogStore>,
+        batch_size: usize,
+    ) -> EventLogConfig {
+        EventLogConfig {
+            store,
+            filter: None,
+            batch_size,
+            flush_interval: Duration::from_hours(1),
+        }
     }
 
     /// Queue `count` events named `{prefix}-{n}` on the router.
@@ -1978,6 +2954,265 @@ mod event_log_intake_tests {
              router load: {took:?}"
         );
         let _ = runtime.shutdown().await;
+    }
+
+    /// A batch the event log holds when the runtime stops is in the store
+    /// when `shutdown()` returns. Here three events wait in a log that
+    /// writes only when 64 wait or when it ends. The log's last flush used
+    /// to run only when the runtime was dropped, after `shutdown()` had
+    /// returned and a host may have closed its store's client: the store
+    /// held nothing when the call returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_returns_with_the_pending_batch_in_the_store() {
+        let log = RecordingStore::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-stored",
+            written_when_full_or_ended(Box::new(log.clone()), 64),
+            Duration::from_secs(20),
+            None,
+        )
+        .await;
+        queue(&router, "evt-pending", 3).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends");
+        assert_eq!(
+            log.ids(),
+            ["evt-pending-0", "evt-pending-1", "evt-pending-2"],
+            "the batch that waited at the stop is in the store when shutdown returns"
+        );
+        // The report is what it was: the wait for the last flush adds
+        // nothing to it.
+        assert!(
+            !report.drain.timed_out,
+            "the drains did not run out of their window: {:?}",
+            report.drain
+        );
+        assert!(
+            report.cleanup_completed(),
+            "shutdown attests cleanup: {report:?}"
+        );
+    }
+
+    /// A flush the store refuses says how many events it keeps for the
+    /// retry it promises. Here the log writes when three events wait, and
+    /// the store refuses the write. The line used to carry no count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_flush_says_how_many_events_it_keeps_for_retry() {
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-flush-refused",
+            written_when_full_or_ended(Box::new(RefusingStore), 3),
+            Duration::from_secs(20),
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-refused", 3).await;
+        runtime
+            .drain_mob_agent_events()
+            .await
+            .expect("the drain hands the log its three events");
+
+        until("the refused flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the refused flush's line");
+        assert!(
+            line.contains("3 events kept for retry") && line.contains("will retry in"),
+            "the line says how many events wait for the retry it promises: {line}"
+        );
+        let _ = runtime.shutdown().await;
+    }
+
+    /// A store that refuses the log's last flush costs the events of that
+    /// flush, since nothing retries once the log has ended: the line says
+    /// how many events are lost and promises no retry, and shutdown returns
+    /// without waiting out its drain window. The last flush used to run
+    /// after `shutdown()` had returned, and its line promised a retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_last_flush_says_how_many_events_are_lost_and_promises_no_retry() {
+        const DRAIN_WINDOW: Duration = Duration::from_secs(20);
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-refused",
+            written_when_full_or_ended(Box::new(RefusingStore), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-lost", 3).await;
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends over a store that refuses the last flush");
+        let took = started.elapsed();
+        until("the refused last flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the refused last flush's line");
+        assert!(
+            line.contains("3 events lost") && line.contains("no retry"),
+            "the line says how many events are lost and that nothing retries them: {line}"
+        );
+        assert!(
+            !line.contains("will retry"),
+            "the line promises no retry: {line}"
+        );
+        assert!(
+            took < DRAIN_WINDOW,
+            "a refused last flush does not hold shutdown for its drain window: {took:?}"
+        );
+    }
+
+    /// A store that never answers the log's last flush holds shutdown only
+    /// to the end of its event drain window: shutdown stops waiting there,
+    /// says that the flush has not ended and how many events the store has
+    /// not taken, and returns. The store is asked
+    /// for the batch inside the call; it used to be asked only when the
+    /// runtime was dropped. The shutdown report is what it was: the line
+    /// tells of the last flush, the report does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_flush_that_never_answers_holds_shutdown_to_the_end_of_its_drain_window() {
+        const DRAIN_WINDOW: Duration = Duration::from_secs(3);
+        let store = AskedThenStalled::default();
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-stalled",
+            written_when_full_or_ended(Box::new(store.clone()), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-stalled", 3).await;
+
+        let started = std::time::Instant::now();
+        let report = tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends although the store never answers the last flush");
+        let took = started.elapsed();
+        assert_eq!(
+            store.asked(),
+            3,
+            "the store was asked for the batch before shutdown returned"
+        );
+        assert!(
+            took >= DRAIN_WINDOW,
+            "shutdown waited for the last flush to the end of its drain window: {took:?}"
+        );
+        until("the unfinished last flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the unfinished last flush's line");
+        assert!(
+            line.contains("did not end within") && line.contains("3 events not yet in the store"),
+            "the line says the last flush did not end within the drain window, and how many \
+             events the store has not taken: {line}"
+        );
+        // The report is what it was: the line tells of the last flush, the
+        // report does not.
+        assert!(
+            !report.drain.timed_out && report.cleanup_completed(),
+            "the report says nothing of the last flush: {report:?}"
+        );
+    }
+
+    /// A last flush the store answers late, but within the drain window, is
+    /// waited for: shutdown returns once the store has answered, with the
+    /// batch stored and no line. The wait is for the store, however long it
+    /// takes inside the window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_flush_the_store_answers_within_the_window_is_waited_for() {
+        const STORE_ANSWERS_AFTER: Duration = Duration::from_millis(500);
+        const DRAIN_WINDOW: Duration = Duration::from_secs(20);
+        let store = GatedStore::default();
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-slow-store",
+            written_when_full_or_ended(Box::new(store.clone()), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-slow", 3).await;
+
+        let started = std::time::Instant::now();
+        let answering = tokio::spawn({
+            let store = store.clone();
+            async move {
+                tokio::time::sleep(STORE_ANSWERS_AFTER).await;
+                store.let_it_answer();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends once the store has answered the last flush");
+        let took = started.elapsed();
+        assert_eq!(
+            store.ids(),
+            ["evt-slow-0", "evt-slow-1", "evt-slow-2"],
+            "the batch is in the store when shutdown returns"
+        );
+        assert!(
+            took >= STORE_ANSWERS_AFTER && took < DRAIN_WINDOW,
+            "shutdown waited for the store, and not to the end of its window: {took:?}"
+        );
+        answering.await.expect("the answering task joins");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            failures.lines().is_empty(),
+            "a last flush that ended within the window gives no line: {:?}",
+            failures.lines()
+        );
+    }
+
+    /// The bound is on the wait, not on the flush. A last flush the store
+    /// has not answered when the drain window ends is left running: the line
+    /// says how many events are not yet in the store, and they reach the
+    /// store when it answers, as long as the process lives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_flush_left_running_at_the_end_of_the_window_lands_when_the_store_answers() {
+        const DRAIN_WINDOW: Duration = Duration::from_secs(3);
+        let store = GatedStore::default();
+        let failures = FlushFailures::default();
+        let (runtime, router) = runtime_with_log(
+            "event-log-last-flush-left-running",
+            written_when_full_or_ended(Box::new(store.clone()), 64),
+            DRAIN_WINDOW,
+            Some(failures.hook()),
+        )
+        .await;
+        queue(&router, "evt-late", 3).await;
+
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown ends at the end of its drain window");
+        assert_eq!(store.asked(), 3, "the store was asked for the batch");
+        assert!(store.ids().is_empty(), "and has not answered");
+        until("the unfinished last flush is reported", || {
+            !failures.lines().is_empty()
+        })
+        .await;
+        let lines = failures.lines();
+        let line = lines.first().expect("the unfinished last flush's line");
+        assert!(
+            line.contains("3 events not yet in the store"),
+            "the line counts the events the store has not taken: {line}"
+        );
+
+        store.let_it_answer();
+        until("the last flush, left running, reaches the store", || {
+            store.ids().len() == 3
+        })
+        .await;
+        assert_eq!(store.ids(), ["evt-late-0", "evt-late-1", "evt-late-2"]);
     }
 }
 

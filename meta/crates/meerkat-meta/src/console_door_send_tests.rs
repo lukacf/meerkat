@@ -308,6 +308,20 @@ impl Door {
 /// be read.
 type HeldSends = Result<Vec<(String, Option<String>)>, String>;
 
+/// Whether `frame` is a send frame: the `user_input` frame a send wrote when
+/// it was reserved. Not every `user_input` frame of a member is one. Once a
+/// turn of the member committed an accepted send's message, the member's
+/// session history holds it, and a pass over that history stores it as a
+/// `user_input` frame of its own, from the session history, beside the
+/// send's frame. The console runs that pass on its own occasions (a sweep
+/// of the registration, a read of the member's frames once the newest
+/// frame from its history has aged), not at the send: a row that took every
+/// `user_input` frame for a send would count that frame or not by the
+/// moment it read.
+fn is_a_send_frame(frame: &ConsoleFrame) -> bool {
+    frame.kind == "user_input" && frame.source.kind == ConsoleFrameSourceKind::Send
+}
+
 /// The host of the rows: the launch mob and the second mob, each with a
 /// member [`SHARED_NAME`], the console's frame log, the console and the
 /// resolver its router carries.
@@ -403,7 +417,7 @@ impl TwoMobsOfOneName {
             .map(|page| {
                 page.frames
                     .into_iter()
-                    .filter(|frame| frame.kind == "user_input")
+                    .filter(is_a_send_frame)
                     .map(|frame| (frame.id, frame.mob_id.map(|mob| mob.to_string())))
                     .collect()
             })
@@ -475,13 +489,10 @@ impl TwoMobsOfOneName {
     async fn one_send_settled(&self, mob: Option<&str>) -> (Option<String>, String) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let sends: Result<Vec<ConsoleFrame>, String> =
-                self.frames_of(mob).await.map(|frames| {
-                    frames
-                        .into_iter()
-                        .filter(|frame| frame.kind == "user_input")
-                        .collect()
-                });
+            let sends: Result<Vec<ConsoleFrame>, String> = self
+                .frames_of(mob)
+                .await
+                .map(|frames| frames.into_iter().filter(is_a_send_frame).collect());
             let (frame, status) = match sends.as_deref() {
                 Ok([send]) => (Some(send.id.clone()), send.status.as_str().to_string()),
                 Ok(sends) => (None, format!("{} send frames", sends.len())),
@@ -1582,7 +1593,7 @@ async fn a_steer_to_a_hosted_mobs_member_is_delivered_under_that_mob(door: Door)
         .map(|frames| {
             frames
                 .iter()
-                .filter(|held| held.kind == "user_input")
+                .filter(|held| is_a_send_frame(held))
                 .map(|held| (held.id.clone(), held.status.as_str().to_string()))
                 .collect()
         })

@@ -6630,6 +6630,36 @@ impl MobActor {
         }
     }
 
+    /// Whether a respawn's retirement ended before it started: MobMachine
+    /// still binds the identity to the respawn's old runtime, that runtime
+    /// is not retiring, no respawn hold is pending for the identity, and the
+    /// journal holds no start row of this incarnation's retirement. A start
+    /// row that is durable while the live machine has not applied it (its
+    /// commit failed after the append) is a started retirement that only a
+    /// replay applies, and a start-row question that cannot be answered is
+    /// not a "no": neither counts here.
+    async fn respawn_retirement_never_started(
+        &self,
+        entry: &RosterEntry,
+        origin: &RespawnOrigin,
+    ) -> bool {
+        let unmarked = {
+            let state = self.dsl_authority.state();
+            let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+            let runtime = mob_dsl::AgentRuntimeId::from_domain(&origin.old_runtime_id);
+            state.identity_to_runtime.get(&identity) == Some(&runtime)
+                && state.member_state_markers.get(&runtime)
+                    != Some(&mob_dsl::MobMemberState::Retiring)
+                && !state.pending_respawn_topology.contains(&identity)
+        };
+        unmarked
+            && matches!(
+                self.retirement_started_event_exists(&entry.agent_identity, entry.generation)
+                    .await,
+                Ok(false)
+            )
+    }
+
     fn finish_retirement(
         &mut self,
         mut continuation: RetirementContinuation,
@@ -6706,12 +6736,22 @@ impl MobActor {
                             old_runtime_id: snapshot.old_runtime_id,
                             old_fence_token: snapshot.old_fence_token,
                         };
-                        if let Err(abandon_error) = self
-                            .durably_abandon_respawn_topology_if_terminal_exact(
-                                &continuation.entry.agent_identity,
-                                &origin,
-                            )
+                        // A retirement that failed before it started
+                        // preserved nothing: the member stands as it was and
+                        // no respawn hold is pending. MobMachine has no
+                        // abandonment for a bound runtime that is not
+                        // retiring, so there is nothing to abandon and
+                        // nothing to ask it: the respawn answers the
+                        // retirement's own failure.
+                        if !self
+                            .respawn_retirement_never_started(&continuation.entry, &origin)
                             .await
+                            && let Err(abandon_error) = self
+                                .durably_abandon_respawn_topology_if_terminal_exact(
+                                    &continuation.entry.agent_identity,
+                                    &origin,
+                                )
+                                .await
                         {
                             self.durable_uncertainty_fail_stop
                                 .record_unreplied(abandon_error);

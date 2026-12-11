@@ -1209,6 +1209,17 @@ them.
   and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
   this defect.
 
+- A respawn whose retirement fails before it starts no longer stops the mob.
+  A respawn (`MobHandle::respawn`, `mob/respawn`, the `mob_respawn` tool)
+  retires its member first. When that retirement failed before its start was
+  recorded, the mob's actor stopped for cold recovery: the respawn answered
+  `ActorReplyChannelClosed` and the mob took no further command until it was
+  resumed in a new process, although nothing of that retirement had been
+  recorded and there was nothing to recover. The respawn now answers the
+  retirement's own failure, the member keeps its incarnation, and the mob
+  serves on; a later respawn of the member runs as usual. A retirement that
+  fails after its start was recorded is handled as before.
+
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller
   (every write, such as `workgraph_create`, `workgraph_update`,

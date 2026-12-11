@@ -12963,13 +12963,18 @@ fn core_that_does_not_serve_the_member(session: &SessionId) -> Arc<SeatCore> {
 ///
 /// RED when the failed rebuild retires the member and stops there: Core
 /// holds no member, its session is left archived in the store, and the
-/// host was asked for the step's build only.
+/// host was asked for the step's build only. The record the first step
+/// wrote goes with the floor, so the identity records' store lists none:
+/// RED too when a rebuild that took its floor off again leaves the record.
 #[tokio::test]
 async fn a_floor_rebuild_whose_wake_fails_after_its_declaration_seated_the_member_seats_it_again() {
     let alice = identity("personal:alice");
     let session = SessionId::new();
     let core = core_that_does_not_serve_the_member(&session);
     let runtime = runtime_over(None, &core);
+    let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+        Arc::new(crate::runtime::InMemoryMetadataStore::new());
+    runtime.set_identity_records(Arc::clone(&records), FLOOR_RECORDS_MOB.to_string());
     let customizer = Arc::new(ComposesUpTo {
         asked: AtomicUsize::new(0),
         refuses_from: AtomicUsize::new(usize::MAX),
@@ -12992,18 +12997,20 @@ async fn a_floor_rebuild_whose_wake_fails_after_its_declaration_seated_the_membe
         .await
         .expect_err("Core refuses the rebuild's wake");
 
+    let recorded = listed_floor_records(&records).await.len();
     assert_eq!(
         (
             held_on(&core, &alice, &session),
             registry.get(&alice),
             failure.floor_left_on_seat.is_some(),
             customizer.asked.load(Ordering::SeqCst) - asked_before,
+            recorded,
         ),
-        ((true, true), None, false, 2),
+        ((true, true), None, false, 2, 0),
         "((whether Core holds a member, whether it holds it on the session it keeps in its \
          store), the registry's floor, whether the answer says the floor was left, the builds \
          the host was asked for: the first step's and the removal's, which seats the member \
-         after the retire): {failure:?}"
+         after the retire, how many records of the floor the store lists): {failure:?}"
     );
 }
 
@@ -14820,17 +14827,25 @@ enum StandingAfterFailedStep {
 ///   recorded its rotation, which a later re-drive finishes, seating the
 ///   successor with the floor. Nothing can be taken off now: the answer
 ///   says the floor may be on the member's seat, and the registry entry is
-///   kept, for a later call to finish the removal. No step is asked;
+///   kept, for a later call to finish the removal. No step is asked, and
+///   the record the step wrote stays in the identity records' store: its
+///   entry still owes the removal, and a process that follows this one
+///   reads it;
 /// - seated as captured: a typed refusal before the step started. Nothing
-///   was seated: the answer is plain, with no entry, and no step is asked;
+///   was seated: the answer is plain, with no entry, no step is asked, and
+///   the record the step wrote is removed;
 /// - seated at the next generation: the step committed, and the successor
 ///   holds the seat with the floor, as after a failed wake. The step is
-///   asked again with no floor, the answer is plain and no entry stays.
+///   asked again with no floor, the answer is plain, no entry stays and no
+///   record stays.
 ///
 /// RED when every failure of the first step is answered plainly (the
 /// retiring member's answer names no floor and leaves no entry), and when
 /// a successor seated at the next generation is answered like the retiring
-/// one, with the floor left and no step asked.
+/// one, with the floor left and no step asked. RED too when the record of
+/// the retiring member is removed although its entry still owes the
+/// removal, and when a step that was refused before it started leaves its
+/// record in the store.
 #[tokio::test]
 async fn a_floor_rebuild_whose_first_step_fails_settles_by_how_core_holds_the_member() {
     let alice = identity("personal:alice");
@@ -14845,6 +14860,9 @@ async fn a_floor_rebuild_whose_first_step_fails_settles_by_how_core_holds_the_me
             ..SeatCore::default()
         });
         let runtime = runtime_over(None, &core);
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::InMemoryMetadataStore::new());
+        runtime.set_identity_records(Arc::clone(&records), FLOOR_RECORDS_MOB.to_string());
         register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
             .await
             .expect("registered live");
@@ -14879,22 +14897,37 @@ async fn a_floor_rebuild_whose_first_step_fails_settles_by_how_core_holds_the_me
         let removal_asked = lock(&core.successors)
             .iter()
             .any(|(_, _, floor)| *floor == Some(None));
+        let recorded = listed_floor_records(&records).await.len();
         answers.push((
             format!("{standing:?}"),
             failure.floor_left_on_seat.is_some(),
             registry.get(&alice),
             removal_asked,
+            recorded,
         ));
     }
 
     assert_eq!(
         answers,
         [
-            ("Retiring".to_string(), true, Some(rebuild_floor()), false),
-            ("SeatedAsCaptured".to_string(), false, None, false),
-            ("SeatedAtTheNextGeneration".to_string(), false, None, true),
+            (
+                "Retiring".to_string(),
+                true,
+                Some(rebuild_floor()),
+                false,
+                1
+            ),
+            ("SeatedAsCaptured".to_string(), false, None, false, 0),
+            (
+                "SeatedAtTheNextGeneration".to_string(),
+                false,
+                None,
+                true,
+                0
+            ),
         ],
         "(how Core holds the member after the failed step, whether the answer says the floor \
-         may be seated, the registry's floor, whether the step was asked again with no floor)"
+         may be seated, the registry's floor, whether the step was asked again with no floor, \
+         how many records of the floor the store lists)"
     );
 }

@@ -1550,8 +1550,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   member host goes back to an earlier release, retire the placed agents that
   were given the tools while their host can be reached: each host keeps such
   an agent's spec in its stored record, and an earlier release refuses a
-  spec that states the tools. Meerkat's mobs guide ("Work order tools for a
-  placed member") has the steps for both hosts.
+  spec that states the tools. A member host's own declaration is recorded
+  apart from the agents, in its stored binding record: before such a host
+  goes back, start it once on this release without the option, then revoke
+  it and bind it again through the gateway (`meta/mob_hosts/revoke`,
+  `meta/mob_hosts/bind`), so that the record no longer names the
+  declaration. Run with a member host built without this change, which reads
+  that record as 0.9.22 does (by source): started on the record of a host
+  that declared, it ends with "host binding record serde failed: unknown
+  field `member_work_orders`", also after the host was started once without
+  the option and neither revoked nor bound again; after the revoke and the
+  new bind it starts, and the gateway lists it bound and can revoke it.
+  Meerkat's mobs guide ("Work order tools for a placed member") and its CLI
+  reference (`--member-work-orders`) have the steps for both hosts.
 - Rust hosts that launch a candidate (a mob spec with
   `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
   members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,

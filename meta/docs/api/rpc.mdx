@@ -7889,6 +7889,13 @@ gateway is started again, and no later bind of that host by that gateway
 ends either, also after the host is started again without the option. The
 bind ends once the gateway runs this release.
 
+Before a member host that was started with the option goes back to an
+earlier release, retire the placed agents that were given the tools, start
+the host once on this release without the option, then revoke it and bind it
+again (`meta/mob_hosts/revoke`, `meta/mob_hosts/bind`). The host's stored
+binding record names its declaration until a new bind replaces it, and an
+earlier release's `rkat mob host` does not start on a record that names it.
+
 The rules of the four tools (who acts, the key of an accept, what happens
 when the gateway cannot be reached), mixed versions and the steps before a
 host goes back to an earlier release are Meerkat's: see

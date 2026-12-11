@@ -2043,6 +2043,107 @@ async fn console_send_selected_skills_refused_before_reservation_for_external_or
     h.stop().await;
 }
 
+/// A person's plain message to an identity placed on another host is
+/// refused BEFORE the interaction is reserved: no reservation and no frame,
+/// on the first send and on a repeat under the same key. This gateway's
+/// runtime does not serve that identity's member, so the send would
+/// otherwise be answered accepted and fail at its dispatch with nothing
+/// delivered. The refusal is an invalid request (`-32602` on the request
+/// door) whose text says where the agent runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn console_send_to_an_identity_placed_on_another_host_is_refused_before_reservation() {
+    let h = Harness::new(WAIT).await;
+    let mut placed = dormant_spec("placed-target");
+    placed.placement = Some(meerkat_contracts::WireHostRef("remote-host".to_string()));
+    let identity = placed.identity.to_string();
+    h.identity_runtime
+        .register(placed)
+        .await
+        .expect("the identity registers");
+    for attempt in ["the first send", "the repeat under the same key"] {
+        let request = ConsoleSendRequest {
+            identity: identity.clone(),
+            ..h.request("refused-placed-send", HUMAN)
+        };
+        let refusal = match h.send(request).await {
+            Err(refusal) => refusal,
+            Ok(accepted) => panic!("{attempt} was answered accepted: {accepted:?}"),
+        };
+        assert!(
+            matches!(
+                &refusal,
+                crate::console_aggregator::ConsoleSendError::InvalidRequest(text)
+                    if text == super::PLACED_AGENT_SEND_REFUSAL
+            ),
+            "{attempt}: {refusal:?}"
+        );
+        assert_eq!(
+            super::console_send_rpc_code(&refusal),
+            -32602,
+            "{attempt}: the request door's code"
+        );
+        assert_eq!(
+            super::console_send_public_message(&refusal),
+            format!("invalid request: {}", super::PLACED_AGENT_SEND_REFUSAL),
+            "{attempt}: what the caller is told"
+        );
+        let frames = h
+            .aggregator
+            .query_timeline(ConsoleTimelineQuery {
+                identity: Some(identity.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .frames;
+        assert!(
+            frames.is_empty(),
+            "{attempt}: nothing was reserved: {frames:?}"
+        );
+    }
+    h.stop().await;
+}
+
+/// The refusal before the reservation is of a placed identity alone. A
+/// person's plain message to an externally bound identity is not refused at
+/// the door: the send is reserved and answered accepted, and its frame
+/// stands. Its delivery is the external lane's and is not this row's.
+#[tokio::test(flavor = "multi_thread")]
+async fn console_send_to_an_externally_bound_identity_is_not_refused_at_the_door() {
+    let h = Harness::new(WAIT).await;
+    let mut external = dormant_spec("external-target");
+    external.backend = Some(meerkat_mob::MobBackendKind::External);
+    let identity = external.identity.to_string();
+    h.identity_runtime
+        .register(external)
+        .await
+        .expect("the identity registers");
+    let request = ConsoleSendRequest {
+        identity: identity.clone(),
+        ..h.request("external-plain-send", HUMAN)
+    };
+    let accepted = match h.send(request).await {
+        Ok(accepted) => accepted,
+        Err(refusal) => panic!("the door refused the send: {refusal:?}"),
+    };
+    let frames = h
+        .aggregator
+        .query_timeline(ConsoleTimelineQuery {
+            identity: Some(identity.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .frames;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.id == accepted.input_frame_id && frame.kind == "user_input"),
+        "the send's frame stands: {frames:?}"
+    );
+    h.stop().await;
+}
+
 /// On the member-only lane, meerkat's host-human admission is the refusal
 /// point for targets the roster cannot classify cheaply (remote placement,
 /// external backends). A typed admission refusal of a selection-carrying

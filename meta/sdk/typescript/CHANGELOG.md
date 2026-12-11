@@ -92,6 +92,9 @@
     `ContractMismatchError`.
   - `labels` are display data: under `role` the Console lists the member's
     role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
   - The listing is the host's whichever mob is named: the call is on the
     runtime, not on a `MobHandle`.
   - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.

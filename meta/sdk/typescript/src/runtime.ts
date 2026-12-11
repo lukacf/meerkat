@@ -3728,10 +3728,13 @@ export class MetaRuntime {
    * gateway's error (an {@link RpcError}, `-32600`, data `kind`
    * `unauthenticated`).
    *
-   * The listing is a read model: an answer given while the gateway
-   * refreshes it may predate an agent created a moment before. Call it
-   * outside build and tool callbacks, once around a start or a reconcile,
-   * not per member build.
+   * The listing is a read model, and for a moment after a change it can
+   * lag: an answer can predate an agent created a moment before, or hold
+   * only that agent's member record (its name in place of its display name
+   * and of its runtime id, and no `memberId`). A caller that lists right
+   * after a create reads again until the record names its `memberId`. Call
+   * it outside build and tool callbacks, once around a start or a
+   * reconcile, not per member build.
    */
   async listIdentities(): Promise<ConsoleIdentityRecord[]> {
     const raw = await this._consoleRpc("meta/console/list_identities", {});

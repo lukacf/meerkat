@@ -1060,9 +1060,12 @@ and the data `kind` `unauthenticated`. Before the gateway is started the call
 rejects with `NotConnectedError`. An answer that is no JSON-RPC answer is a
 `TransportError`, as is a route that cannot be reached.
 
-The listing is a read model: an answer given while the gateway refreshes it
-can predate an agent created a moment before. Call it once around a start or
-a reconcile, not inside build or tool callbacks.
+The listing is a read model, and for a moment after a change it can lag. An
+answer can predate an agent created a moment before, or hold only that
+agent's member record: its name in place of its display name and of its
+runtime id, and no `memberId`. A caller that lists right after a create
+reads again until the record names its `memberId`. Call the listing once
+around a start or a reconcile, not inside build or tool callbacks.
 
 ## Realm MCP administration
 

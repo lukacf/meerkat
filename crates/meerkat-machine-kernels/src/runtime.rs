@@ -5,9 +5,11 @@ use meerkat_machine_schema::identity::{
     PhaseId, SignalVariantId, TransitionId,
 };
 use meerkat_machine_schema::{
-    EffectEmit, Expr, HelperSchema, MachineSchema, Quantifier, RouteVariantId, TransitionSchema,
-    TriggerMatch, TypePathEnumPayloadAtom, TypePathEnumStructuralVariant, TypePathStructField,
-    TypePathStructFieldAtom, TypeRef, Update,
+    EffectEmit, Expr, HelperSchema, MachineSchema, NamedTypeBinding, Quantifier,
+    ResolvedNamedTypeBinding, RouteVariantId, RustTypeAtom, TransitionSchema, TriggerMatch,
+    TypePathEnumPayloadAtom, TypePathEnumStructuralVariant, TypePathStructField,
+    TypePathStructFieldAtom, TypeRef, TypedMachineSchema, TypedRecordBinding, TypedRecordMetadata,
+    Update,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -37,6 +39,8 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("meerkat_machine_run_contributor_count", 3),
     ("meerkat_machine_run_contributor_limit", 0),
     ("mob_machine_external_peer_identity_absent", 2),
+    ("mob_machine_member_peer_endpoint_peer_id", 1),
+    ("mob_machine_host_id_matches_peer_id", 2),
     ("mob_machine_identity_has_session_binding", 2),
     ("mob_machine_next_respawn_generation", 2),
     ("mob_machine_next_minted_generation", 3),
@@ -125,16 +129,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
     (
         "mob_machine_external_peer_edge_peer_id",
         "peer id projection in the WireExternalPeer and UnwireExternalPeer trust effects",
-    ),
-    (
-        "mob_machine_member_peer_endpoint_peer_id",
-        "peer id projection in the AuthorizeMemberPeerRebind, AuthorizeMemberPeerOverlay and \
-         remote CommitSpawnMembership guards, behind identity checks the audit's projected \
-         pre-state fails first",
-    ),
-    (
-        "mob_machine_host_id_matches_peer_id",
-        "remote CommitSpawnMembership guard; the Mob parity probes place no member",
     ),
     (
         "mob_machine_member_peer_overlay",
@@ -455,7 +449,7 @@ fn option_some(value: KernelValue) -> KernelValue {
 }
 
 fn option_map_matches_inner(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     value: &KernelValue,
     inner_ty: &TypeRef,
 ) -> bool {
@@ -479,7 +473,7 @@ fn named_value_type_is(type_name: &NamedTypeId, expected: &str) -> bool {
     type_name.as_str() == expected
 }
 
-fn tool_provenance_matches(schema: &MachineSchema, value: &KernelValue) -> bool {
+fn tool_provenance_matches(schema: &impl KernelTypeContext, value: &KernelValue) -> bool {
     let Ok(type_name) = NamedTypeId::parse(TOOL_PROVENANCE_TYPE) else {
         return false;
     };
@@ -509,7 +503,7 @@ fn tool_provenance_matches(schema: &MachineSchema, value: &KernelValue) -> bool 
 }
 
 fn type_path_field_presence_set_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &NamedTypeId,
     fields: &[FieldId],
     value: &KernelValue,
@@ -528,7 +522,7 @@ fn type_path_field_presence_set_matches(
 }
 
 fn tool_visibility_witness_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     allowed_fields: &[FieldId],
     value: &KernelValue,
 ) -> bool {
@@ -550,7 +544,7 @@ fn tool_visibility_witness_matches(
 }
 
 fn tool_visibility_witness_identity_len(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     value: &KernelValue,
 ) -> Option<usize> {
     let value = match value {
@@ -657,9 +651,107 @@ pub enum TransitionRefusal {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratedMachineKernel {
+    context: KernelSchemaContext,
+}
+
+impl std::fmt::Debug for GeneratedMachineKernel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("GeneratedMachineKernel");
+        debug.field("schema", &self.context.schema);
+        if let Some(records) = &self.context.typed_records {
+            debug.field("typed_records", records);
+        }
+        debug.finish()
+    }
+}
+
+/// A typed engine never separates the transition components from the record
+/// definitions that give its named values their shape. The materialized schema
+/// is private and is used only for the unchanged transition structure.
+#[derive(Debug, Clone)]
+struct KernelSchemaContext {
     schema: MachineSchema,
+    typed_records: Option<TypedRecordMetadata>,
+}
+
+/// The legacy schema is itself an empty-record context. Keeping this interface
+/// private lets existing oracle helpers use their old inputs without allowing a
+/// typed caller to discard its record definitions.
+trait KernelTypeContext {
+    fn legacy_schema(&self) -> &MachineSchema;
+
+    fn record_binding(&self, name: &NamedTypeId) -> Option<&TypedRecordBinding>;
+}
+
+impl KernelTypeContext for MachineSchema {
+    fn legacy_schema(&self) -> &MachineSchema {
+        self
+    }
+
+    fn record_binding(&self, _name: &NamedTypeId) -> Option<&TypedRecordBinding> {
+        None
+    }
+}
+
+impl KernelTypeContext for KernelSchemaContext {
+    fn legacy_schema(&self) -> &MachineSchema {
+        &self.schema
+    }
+
+    fn record_binding(&self, name: &NamedTypeId) -> Option<&TypedRecordBinding> {
+        self.typed_records.as_ref()?.get(name)
+    }
+}
+
+impl KernelSchemaContext {
+    fn typed(schema: TypedMachineSchema) -> Self {
+        let typed_records = schema.record_metadata().clone();
+        let view = schema.view();
+        let named_types = view
+            .named_types
+            .into_iter()
+            .map(|binding| match binding {
+                ResolvedNamedTypeBinding::Legacy(binding) => binding.clone(),
+                ResolvedNamedTypeBinding::Record { name, binding } => NamedTypeBinding {
+                    name: name.clone(),
+                    // Only a private marker for structural-kind checks. Recursive
+                    // defaults, binding resolution and matching use typed_records.
+                    rust: RustTypeAtom::TypePathStruct {
+                        path: binding.path.clone(),
+                        fields: Vec::new(),
+                    },
+                },
+            })
+            .collect();
+        Self {
+            schema: MachineSchema {
+                machine: view.machine.clone(),
+                version: view.version,
+                rust: view.rust.clone(),
+                state: view.state.clone(),
+                inputs: view.inputs.clone(),
+                surface_only_inputs: view.surface_only_inputs.clone(),
+                runtime_internal_inputs: view.runtime_internal_inputs.clone(),
+                tlc_representative_inputs: view.tlc_representative_inputs.clone(),
+                signals: view.signals.clone(),
+                effects: view.effects.clone(),
+                helpers: view.helpers.clone(),
+                derived: view.derived.clone(),
+                command_plans: view.command_plans.clone(),
+                invariants: view.invariants.clone(),
+                transitions: view.transitions.clone(),
+                effect_dispositions: view.effect_dispositions.clone(),
+                named_types,
+                ci_step_limit: view.ci_step_limit,
+                tlc_model: view.tlc_model.clone(),
+                deep_domain_overrides: view.deep_domain_overrides.clone(),
+                input_field_domains: view.input_field_domains.clone(),
+            },
+            typed_records: Some(typed_records),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -680,7 +772,24 @@ pub(crate) type RawRefusal = TransitionRefusal;
 impl GeneratedMachineKernel {
     #[must_use]
     pub fn new(schema: MachineSchema) -> Self {
-        Self { schema }
+        Self {
+            context: KernelSchemaContext {
+                schema,
+                typed_records: None,
+            },
+        }
+    }
+
+    /// Build the opt-in oracle from an already validated typed schema.
+    ///
+    /// Record metadata is retained for every recursive type operation. The
+    /// legacy [`Self::new`] constructor keeps its original value comparisons
+    /// and string-shaped bindings.
+    #[must_use]
+    pub fn new_typed(schema: TypedMachineSchema) -> Self {
+        Self {
+            context: KernelSchemaContext::typed(schema),
+        }
     }
 
     /// The typed default this kernel gives `ty`: what [`Self::initial_state`]
@@ -695,8 +804,9 @@ impl GeneratedMachineKernel {
     pub fn initial_state(&self) -> Result<KernelState, TransitionRefusal> {
         let helper_transition = helper_transition_id();
         let mut state = KernelState {
-            phase: self.schema.state.init.phase.clone(),
+            phase: self.context.schema.state.init.phase.clone(),
             fields: self
+                .context
                 .schema
                 .state
                 .fields
@@ -705,7 +815,7 @@ impl GeneratedMachineKernel {
                 .collect(),
         };
 
-        for init in &self.schema.state.init.fields {
+        for init in &self.context.schema.state.init.fields {
             let value = self.eval_expr(&state, &BTreeMap::new(), &init.expr, &helper_transition)?;
             state.fields.insert(init.field.clone(), value);
         }
@@ -740,19 +850,21 @@ impl GeneratedMachineKernel {
     ) -> Result<TransitionOutcome, TransitionRefusal> {
         let trigger_variant = match trigger {
             RouteVariantId::Input(variant) => self
+                .context
                 .schema
                 .inputs
                 .variant_named(variant.as_str())
                 .map_err(|_| TransitionRefusal::UnknownInputVariant {
-                    machine: self.schema.machine.clone(),
+                    machine: self.context.schema.machine.clone(),
                     variant: variant.clone(),
                 })?,
             RouteVariantId::Signal(variant) => self
+                .context
                 .schema
                 .signals
                 .variant_named(variant.as_str())
                 .map_err(|_| TransitionRefusal::UnknownSignalVariant {
-                    machine: self.schema.machine.clone(),
+                    machine: self.context.schema.machine.clone(),
                     variant: variant.clone(),
                 })?,
         };
@@ -774,7 +886,7 @@ impl GeneratedMachineKernel {
         self.validate_state_fields(state, &helper_transition_id())?;
 
         let mut matches = Vec::new();
-        for transition in &self.schema.transitions {
+        for transition in &self.context.schema.transitions {
             if !transition.from.iter().any(|phase| phase == &state.phase) {
                 continue;
             }
@@ -807,7 +919,7 @@ impl GeneratedMachineKernel {
                     value
                         .as_bool()
                         .map_err(|reason| TransitionRefusal::EvaluationError {
-                            machine: self.schema.machine.clone(),
+                            machine: self.context.schema.machine.clone(),
                             transition: transition.name.clone(),
                             reason: format!("guard `{}` {reason}", guard.name),
                         })?;
@@ -821,14 +933,14 @@ impl GeneratedMachineKernel {
 
         match matches.len() {
             0 => Err(TransitionRefusal::NoMatchingTransition {
-                machine: self.schema.machine.clone(),
+                machine: self.context.schema.machine.clone(),
                 phase: state.phase.clone(),
                 trigger: trigger.clone(),
             }),
             1 => {
                 let Some((transition, bindings)) = matches.pop() else {
                     return Err(TransitionRefusal::NoMatchingTransition {
-                        machine: self.schema.machine.clone(),
+                        machine: self.context.schema.machine.clone(),
                         phase: state.phase.clone(),
                         trigger: trigger.clone(),
                     });
@@ -836,7 +948,7 @@ impl GeneratedMachineKernel {
                 self.apply_transition(state, transition, &bindings)
             }
             _ => Err(TransitionRefusal::AmbiguousTransition {
-                machine: self.schema.machine.clone(),
+                machine: self.context.schema.machine.clone(),
                 phase: state.phase.clone(),
                 trigger: trigger.clone(),
                 transitions: matches
@@ -850,12 +962,12 @@ impl GeneratedMachineKernel {
     fn payload_refusal(&self, trigger: &RouteVariantId, reason: String) -> TransitionRefusal {
         match trigger {
             RouteVariantId::Input(variant) => TransitionRefusal::InvalidInputPayload {
-                machine: self.schema.machine.clone(),
+                machine: self.context.schema.machine.clone(),
                 variant: variant.clone(),
                 reason,
             },
             RouteVariantId::Signal(variant) => TransitionRefusal::InvalidSignalPayload {
-                machine: self.schema.machine.clone(),
+                machine: self.context.schema.machine.clone(),
                 variant: variant.clone(),
                 reason,
             },
@@ -895,13 +1007,14 @@ impl GeneratedMachineKernel {
     ) -> Result<KernelValue, TransitionRefusal> {
         let helper_transition = helper_transition_id();
         let helper = self
+            .context
             .schema
             .helpers
             .iter()
-            .chain(self.schema.derived.iter())
+            .chain(self.context.schema.derived.iter())
             .find(|candidate| candidate.name == helper_name)
             .ok_or_else(|| TransitionRefusal::EvaluationError {
-                machine: self.schema.machine.clone(),
+                machine: self.context.schema.machine.clone(),
                 transition: helper_transition.clone(),
                 reason: format!("unknown helper `{helper_name}`"),
             })?;
@@ -910,14 +1023,14 @@ impl GeneratedMachineKernel {
         for param in &helper.params {
             let Some(value) = args.get(&param.name) else {
                 return Err(TransitionRefusal::EvaluationError {
-                    machine: self.schema.machine.clone(),
+                    machine: self.context.schema.machine.clone(),
                     transition: helper_transition.clone(),
                     reason: format!("missing helper arg `{}`", param.name),
                 });
             };
             if !self.value_matches_type(value, &param.ty) {
                 return Err(TransitionRefusal::EvaluationError {
-                    machine: self.schema.machine.clone(),
+                    machine: self.context.schema.machine.clone(),
                     transition: helper_transition.clone(),
                     reason: format!("helper arg `{}` does not match declared type", param.name),
                 });
@@ -1195,6 +1308,27 @@ impl GeneratedMachineKernel {
         Ok(())
     }
 
+    // The explicit typed oracle models ToolName's symmetric PartialEq with
+    // str/String. The legacy oracle keeps structural equality. Neither path
+    // erases nominal collection keys or widens other named domains.
+    fn expression_values_equal(&self, left: &KernelValue, right: &KernelValue) -> bool {
+        match (left, right) {
+            (KernelValue::Named { type_name, value }, KernelValue::String(text))
+            | (KernelValue::String(text), KernelValue::Named { type_name, value })
+                if self.context.typed_records.is_some()
+                    && type_name.as_str() == "ToolName"
+                    && matches!(
+                        named_type_atom(&self.context, type_name),
+                        Some(meerkat_machine_schema::RustTypeAtom::TypePath(path))
+                            if path == "meerkat_core::types::ToolName"
+                    ) =>
+            {
+                matches!(value.as_ref(), KernelValue::String(name) if name == text)
+            }
+            _ => left == right,
+        }
+    }
+
     fn eval_expr(
         &self,
         state: &KernelState,
@@ -1314,14 +1448,20 @@ impl GeneratedMachineKernel {
                 }
                 Ok(KernelValue::Bool(false))
             }
-            Expr::Eq(left, right) => Ok(KernelValue::Bool(
-                self.eval_expr(state, bindings, left, transition_name)?
-                    == self.eval_expr(state, bindings, right, transition_name)?,
-            )),
-            Expr::Neq(left, right) => Ok(KernelValue::Bool(
-                self.eval_expr(state, bindings, left, transition_name)?
-                    != self.eval_expr(state, bindings, right, transition_name)?,
-            )),
+            Expr::Eq(left, right) => {
+                let left = self.eval_expr(state, bindings, left, transition_name)?;
+                let right = self.eval_expr(state, bindings, right, transition_name)?;
+                Ok(KernelValue::Bool(
+                    self.expression_values_equal(&left, &right),
+                ))
+            }
+            Expr::Neq(left, right) => {
+                let left = self.eval_expr(state, bindings, left, transition_name)?;
+                let right = self.eval_expr(state, bindings, right, transition_name)?;
+                Ok(KernelValue::Bool(
+                    !self.expression_values_equal(&left, &right),
+                ))
+            }
             Expr::Add(left, right) => Ok(KernelValue::U64(
                 self.eval_expr(state, bindings, left, transition_name)?
                     .as_u64()
@@ -1423,7 +1563,7 @@ impl GeneratedMachineKernel {
                     KernelValue::Named { type_name, value }
                         if named_value_type_is(&type_name, TOOL_VISIBILITY_WITNESS_TYPE) =>
                     {
-                        tool_visibility_witness_identity_len(&self.schema, value.as_ref())
+                        tool_visibility_witness_identity_len(&self.context, value.as_ref())
                             .ok_or_else(|| {
                                 self.eval_error(
                                     transition_name,
@@ -1544,10 +1684,11 @@ impl GeneratedMachineKernel {
             )?)),
             Expr::Call { helper, args } => {
                 let Some(helper_schema) = self
+                    .context
                     .schema
                     .helpers
                     .iter()
-                    .chain(self.schema.derived.iter())
+                    .chain(self.context.schema.derived.iter())
                     .find(|candidate| candidate.name == *helper)
                 else {
                     let evaluated_args = args
@@ -1690,6 +1831,12 @@ impl GeneratedMachineKernel {
             }
             "mob_machine_external_peer_identity_absent" => {
                 self.eval_mob_machine_external_peer_identity_absent(args, transition_name)
+            }
+            "mob_machine_member_peer_endpoint_peer_id" => {
+                self.eval_mob_machine_member_peer_endpoint_peer_id(args, transition_name)
+            }
+            "mob_machine_host_id_matches_peer_id" => {
+                self.eval_mob_machine_host_id_matches_peer_id(args, transition_name)
             }
             "mob_machine_identity_has_session_binding" => {
                 let [KernelValue::Map(bindings), identity] = args.as_slice() else {
@@ -2760,6 +2907,75 @@ impl GeneratedMachineKernel {
         })
     }
 
+    /// Project the peer identity held by the complete member endpoint. This
+    /// preserves the field's representation, just as production clones it.
+    fn eval_mob_machine_member_peer_endpoint_peer_id(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [endpoint]: [KernelValue; 1] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_member_peer_endpoint_peer_id expects one arg",
+            )
+        })?;
+        let endpoint_type = NamedTypeId::parse("MemberPeerEndpoint")
+            .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+        if !self.value_matches_type(&endpoint, &TypeRef::Named(endpoint_type)) {
+            return Err(self.eval_error(
+                transition_name,
+                "mob_machine_member_peer_endpoint_peer_id expected MemberPeerEndpoint",
+            ));
+        }
+        type_path_field(&endpoint, "peer_id")
+            .cloned()
+            .ok_or_else(|| {
+                self.eval_error(
+                    transition_name,
+                    "mob_machine_member_peer_endpoint_peer_id expected a peer_id field",
+                )
+            })
+    }
+
+    /// Host and peer ids are distinct nominal types, but this production
+    /// predicate compares their underlying text to prevent routing collisions.
+    fn eval_mob_machine_host_id_matches_peer_id(
+        &self,
+        args: Vec<KernelValue>,
+        transition_name: &TransitionId,
+    ) -> Result<KernelValue, TransitionRefusal> {
+        let [host_id, peer_id]: [KernelValue; 2] = args.try_into().map_err(|_| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expects two args",
+            )
+        })?;
+        for (value, type_name) in [(&host_id, "HostId"), (&peer_id, "PeerId")] {
+            let named_type = NamedTypeId::parse(type_name)
+                .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+            if !self.value_matches_type(value, &TypeRef::Named(named_type)) {
+                return Err(self.eval_error(
+                    transition_name,
+                    format!("mob_machine_host_id_matches_peer_id expected {type_name}"),
+                ));
+            }
+        }
+        let host_id = named_or_bare_string_leaf(&host_id, "HostId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expected HostId text",
+            )
+        })?;
+        let peer_id = named_or_bare_string_leaf(&peer_id, "PeerId").ok_or_else(|| {
+            self.eval_error(
+                transition_name,
+                "mob_machine_host_id_matches_peer_id expected PeerId text",
+            )
+        })?;
+        Ok(KernelValue::Bool(host_id == peer_id))
+    }
+
     fn eval_mob_machine_external_peer_identity_absent(
         &self,
         args: Vec<KernelValue>,
@@ -2827,18 +3043,18 @@ impl GeneratedMachineKernel {
         reason: impl Into<String>,
     ) -> TransitionRefusal {
         TransitionRefusal::EvaluationError {
-            machine: self.schema.machine.clone(),
+            machine: self.context.schema.machine.clone(),
             transition: transition_name.clone(),
             reason: reason.into(),
         }
     }
 
     fn default_value_for_type(&self, ty: &TypeRef) -> KernelValue {
-        default_value_for_type(&self.schema, ty)
+        default_value_for_type(&self.context, ty)
     }
 
     fn value_matches_type(&self, value: &KernelValue, ty: &TypeRef) -> bool {
-        value_matches_type(&self.schema, value, ty)
+        value_matches_type(&self.context, value, ty)
     }
 
     fn validate_state_fields(
@@ -2846,7 +3062,7 @@ impl GeneratedMachineKernel {
         state: &KernelState,
         transition_name: &TransitionId,
     ) -> Result<(), TransitionRefusal> {
-        for field in &self.schema.state.fields {
+        for field in &self.context.schema.state.fields {
             if !self.type_contains_constrained_string_enum(&field.ty) {
                 continue;
             }
@@ -2872,6 +3088,7 @@ impl GeneratedMachineKernel {
         transition_name: &TransitionId,
     ) -> Result<(), TransitionRefusal> {
         let variant = self
+            .context
             .schema
             .effects
             .variant_named(effect.variant.as_str())
@@ -2910,7 +3127,7 @@ impl GeneratedMachineKernel {
     fn type_contains_constrained_string_enum(&self, ty: &TypeRef) -> bool {
         match ty {
             TypeRef::Named(name) => matches!(
-                named_type_atom(&self.schema, name),
+                named_type_atom(&self.context, name),
                 Some(
                     meerkat_machine_schema::RustTypeAtom::StringEnum { .. }
                         | meerkat_machine_schema::RustTypeAtom::TypePathEnum { .. }
@@ -3150,7 +3367,7 @@ impl KernelValue {
     }
 }
 
-fn default_value_for_type(schema: &MachineSchema, ty: &TypeRef) -> KernelValue {
+fn default_value_for_type(schema: &impl KernelTypeContext, ty: &TypeRef) -> KernelValue {
     match ty {
         TypeRef::Bool => KernelValue::Bool(false),
         TypeRef::U32 | TypeRef::U64 => KernelValue::U64(0),
@@ -3170,7 +3387,7 @@ fn default_value_for_type(schema: &MachineSchema, ty: &TypeRef) -> KernelValue {
     }
 }
 
-fn value_matches_type(schema: &MachineSchema, value: &KernelValue, ty: &TypeRef) -> bool {
+fn value_matches_type(schema: &impl KernelTypeContext, value: &KernelValue, ty: &TypeRef) -> bool {
     if !type_has_resolved_named_bindings(schema, ty) {
         return false;
     }
@@ -3224,13 +3441,13 @@ fn value_matches_type(schema: &MachineSchema, value: &KernelValue, ty: &TypeRef)
     }
 }
 
-fn type_has_resolved_named_bindings(schema: &MachineSchema, ty: &TypeRef) -> bool {
+fn type_has_resolved_named_bindings(schema: &impl KernelTypeContext, ty: &TypeRef) -> bool {
     let mut visiting = BTreeSet::new();
     type_has_resolved_named_bindings_inner(schema, ty, &mut visiting)
 }
 
 fn type_has_resolved_named_bindings_inner(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     ty: &TypeRef,
     visiting: &mut BTreeSet<String>,
 ) -> bool {
@@ -3257,31 +3474,55 @@ fn type_has_resolved_named_bindings_inner(
 }
 
 fn named_type_has_resolved_named_bindings(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &NamedTypeId,
     visiting: &mut BTreeSet<String>,
 ) -> bool {
     if !visiting.insert(name.as_str().to_owned()) {
         return false;
     }
-    let resolved = match named_type_atom(schema, name) {
-        Some(meerkat_machine_schema::RustTypeAtom::TypePathStruct { fields, .. }) => {
-            fields.iter().all(|field| match &field.atom {
-                TypePathStructFieldAtom::String => true,
-                TypePathStructFieldAtom::Named(name)
-                | TypePathStructFieldAtom::OptionalNamed(name) => {
-                    named_type_has_resolved_named_bindings(schema, name, visiting)
-                }
-            })
+    let resolved = if let Some(record) = schema.record_binding(name) {
+        record
+            .fields
+            .iter()
+            .all(|field| type_has_resolved_named_bindings_inner(schema, &field.ty, visiting))
+    } else {
+        match named_type_atom(schema, name) {
+            Some(meerkat_machine_schema::RustTypeAtom::TypePathStruct { fields, .. }) => {
+                fields.iter().all(|field| match &field.atom {
+                    TypePathStructFieldAtom::String => true,
+                    TypePathStructFieldAtom::Named(name)
+                    | TypePathStructFieldAtom::OptionalNamed(name) => {
+                        named_type_has_resolved_named_bindings(schema, name, visiting)
+                    }
+                })
+            }
+            Some(_) => true,
+            None => false,
         }
-        Some(_) => true,
-        None => false,
     };
     visiting.remove(name.as_str());
     resolved
 }
 
-fn default_value_for_named_type(schema: &MachineSchema, name: &NamedTypeId) -> KernelValue {
+fn default_value_for_named_type(
+    schema: &impl KernelTypeContext,
+    name: &NamedTypeId,
+) -> KernelValue {
+    if let Some(record) = schema.record_binding(name) {
+        return KernelValue::Map(
+            record
+                .fields
+                .iter()
+                .map(|field| {
+                    (
+                        string_key(field.name.as_str()),
+                        default_value_for_type(schema, &field.ty),
+                    )
+                })
+                .collect(),
+        );
+    }
     match named_type_atom(schema, name) {
         Some(meerkat_machine_schema::RustTypeAtom::Bool) => KernelValue::Bool(false),
         Some(
@@ -3325,7 +3566,7 @@ fn default_value_for_named_type(schema: &MachineSchema, name: &NamedTypeId) -> K
 }
 
 fn default_value_for_type_path_struct_field(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     field: &TypePathStructField,
 ) -> KernelValue {
     match &field.atom {
@@ -3339,7 +3580,7 @@ fn default_value_for_type_path_struct_field(
 }
 
 fn default_variant_for_enum_type(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &EnumTypeId,
 ) -> Option<EnumVariantId> {
     let named_type_name = NamedTypeId::parse(name.as_str()).ok()?;
@@ -3357,10 +3598,21 @@ fn unset_enum_variant() -> EnumVariantId {
 }
 
 fn named_type_inner_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &NamedTypeId,
     value: &KernelValue,
 ) -> bool {
+    if let Some(record) = schema.record_binding(name) {
+        let KernelValue::Map(fields) = value else {
+            return false;
+        };
+        return fields.len() == record.fields.len()
+            && record.fields.iter().all(|field| {
+                fields
+                    .get(&string_key(field.name.as_str()))
+                    .is_some_and(|value| value_matches_type(schema, value, &field.ty))
+            });
+    }
     match named_type_atom(schema, name) {
         Some(meerkat_machine_schema::RustTypeAtom::Bool) => matches!(value, KernelValue::Bool(_)),
         // dogma #172 (runtime half, named-atom leg): U8/U16/U32/U64 named-type
@@ -3403,7 +3655,7 @@ fn named_type_inner_matches(
 }
 
 fn type_path_struct_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     expected_fields: &[TypePathStructField],
     value: &KernelValue,
 ) -> bool {
@@ -3433,7 +3685,7 @@ fn type_path_struct_matches(
 }
 
 fn type_path_enum_structural_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     structural_variants: &[TypePathEnumStructuralVariant],
     value: &KernelValue,
 ) -> bool {
@@ -3488,7 +3740,7 @@ fn type_path_enum_structural_matches(
 /// shape (mirroring [`named_type_inner_matches`] leniency for string-shaped
 /// atoms used by shell constructors).
 fn named_domain_value_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     type_name: &NamedTypeId,
     value: &KernelValue,
 ) -> bool {
@@ -3513,7 +3765,7 @@ fn type_path_enum_unit_matches(
 }
 
 fn named_type_variant_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &NamedTypeId,
     variant: &EnumVariantId,
 ) -> bool {
@@ -3529,14 +3781,17 @@ fn named_type_variant_matches(
 }
 
 fn named_type_atom<'a>(
-    schema: &'a MachineSchema,
+    schema: &'a impl KernelTypeContext,
     name: &NamedTypeId,
 ) -> Option<&'a meerkat_machine_schema::RustTypeAtom> {
-    schema.named_type_binding(name).map(|binding| &binding.rust)
+    schema
+        .legacy_schema()
+        .named_type_binding(name)
+        .map(|binding| &binding.rust)
 }
 
 fn enum_variant_matches(
-    schema: &MachineSchema,
+    schema: &impl KernelTypeContext,
     name: &EnumTypeId,
     variant: &EnumVariantId,
 ) -> bool {
@@ -3556,19 +3811,20 @@ fn enum_variant_matches(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use meerkat_machine_schema::canonical_machine_schemas;
     use meerkat_machine_schema::catalog::dsl::{
         dsl_meerkat_machine as meerkat_machine, dsl_mob_machine as mob_machine,
+        dsl_typed_meerkat_machine as typed_meerkat_machine,
     };
     use meerkat_machine_schema::identity::{
         EffectVariantId, EnumTypeId, EnumVariantId, FieldId, InputVariantId, NamedTypeId, PhaseId,
         SignalVariantId, TransitionId,
     };
+    use meerkat_machine_schema::{TypeRef, canonical_machine_schemas};
 
     use super::{
         GeneratedMachineKernel, KERNEL_NATIVE_HELPERS, KERNEL_UNIMPLEMENTED_NATIVE_HELPERS,
         KernelInput, KernelSignal, KernelValue, TransitionRefusal, default_value_for_type,
-        option_some, value_matches_type,
+        option_some, string_key, value_matches_type,
     };
 
     fn input_id(slug: &str) -> InputVariantId {
@@ -3680,13 +3936,542 @@ mod tests {
     }
 
     fn capability_surface(image_tool_results: bool) -> KernelValue {
+        let mut fields: BTreeMap<_, _> = [
+            "supports_temperature",
+            "supports_thinking",
+            "supports_reasoning",
+            "inline_video",
+            "vision",
+            "image_input",
+            "image_tool_results",
+            "supports_web_search",
+            "image_generation",
+            "realtime",
+        ]
+        .into_iter()
+        .map(|name| (string_key(name), KernelValue::Bool(false)))
+        .collect();
+        fields.insert(
+            string_key("image_tool_results"),
+            KernelValue::Bool(image_tool_results),
+        );
+        fields.insert(string_key("call_timeout_secs"), KernelValue::None);
         KernelValue::Named {
             type_name: named_type_id("SessionLlmCapabilitySurface"),
-            value: Box::new(KernelValue::Map(BTreeMap::from([(
-                KernelValue::String("image_tool_results".to_string()),
-                KernelValue::Bool(image_tool_results),
-            )]))),
+            value: Box::new(KernelValue::Map(fields)),
         }
+    }
+
+    fn llm_identity() -> KernelValue {
+        KernelValue::Named {
+            type_name: named_type_id("SessionLlmIdentity"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (string_key("model"), KernelValue::String("gpt-test".into())),
+                (string_key("provider"), named_string("Provider", "OpenAI")),
+                (string_key("self_hosted_server_id"), KernelValue::None),
+                (string_key("provider_params_repr"), KernelValue::None),
+                (string_key("auth_binding"), KernelValue::None),
+            ]))),
+        }
+    }
+
+    #[test]
+    fn session_llm_structural_values_reject_old_partial_shapes() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let schema = &kernel.context;
+        let valid = [
+            ("SessionLlmCapabilitySurface", capability_surface(true)),
+            ("SessionLlmIdentity", llm_identity()),
+            (
+                "SessionToolVisibilityState",
+                visibility_state(tool_filter_all(), 1, 1),
+            ),
+            (
+                "SessionToolVisibilityDelta",
+                visibility_delta(tool_filter_all(), tool_filter_all(), false, false),
+            ),
+        ];
+        for (name, value) in valid {
+            assert!(
+                value_matches_type(schema, &value, &TypeRef::Named(named_type_id(name))),
+                "{name}"
+            );
+        }
+        let partial = KernelValue::Named {
+            type_name: named_type_id("SessionLlmCapabilitySurface"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([(
+                string_key("image_tool_results"),
+                KernelValue::Bool(true),
+            )]))),
+        };
+        assert!(!value_matches_type(
+            schema,
+            &partial,
+            &TypeRef::Named(named_type_id("SessionLlmCapabilitySurface"))
+        ));
+        assert!(!value_matches_type(
+            schema,
+            &named_string("SessionLlmIdentity", "openai:gpt-test"),
+            &TypeRef::Named(named_type_id("SessionLlmIdentity"))
+        ));
+        for (name, mut bad, field) in [
+            (
+                "SessionLlmCapabilitySurface",
+                capability_surface(true),
+                "image_tool_results",
+            ),
+            (
+                "SessionToolVisibilityState",
+                visibility_state(tool_filter_all(), 1, 1),
+                "active_revision",
+            ),
+        ] {
+            let KernelValue::Named { value, .. } = &mut bad else {
+                panic!("named fixture");
+            };
+            let KernelValue::Map(fields) = value.as_mut() else {
+                panic!("record fixture");
+            };
+            fields.insert(string_key(field), KernelValue::String("invalid".into()));
+            assert!(!value_matches_type(
+                schema,
+                &bad,
+                &TypeRef::Named(named_type_id(name))
+            ));
+        }
+    }
+
+    #[test]
+    fn typed_record_matching_and_helper_arguments_reject_extra_fields() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let state = kernel.initial_state().expect("typed oracle state");
+        let ty = TypeRef::Named(named_type_id("SessionLlmCapabilitySurface"));
+        let capability = capability_surface(true);
+        let args = |surface| {
+            BTreeMap::from([
+                (field_id("target_capability_surface"), surface),
+                (field_id("next_capability_base_filter"), tool_filter_all()),
+            ])
+        };
+        assert!(kernel.value_matches_type(&capability, &ty));
+        assert_eq!(
+            kernel
+                .evaluate_helper(
+                    &state,
+                    "meerkat_session_llm_capability_base_filter_matches",
+                    &args(capability.clone()),
+                )
+                .expect("complete capability record"),
+            KernelValue::Bool(true),
+        );
+
+        let mut extra = capability;
+        let KernelValue::Named { value, .. } = &mut extra else {
+            panic!("named capability fixture");
+        };
+        let KernelValue::Map(fields) = value.as_mut() else {
+            panic!("capability record fixture");
+        };
+        // This runtime-only field is absent from the typed capability record.
+        assert_eq!(
+            fields.insert(
+                string_key("supports_mid_conversation_system_messages"),
+                KernelValue::Bool(true),
+            ),
+            None,
+        );
+        assert!(!kernel.value_matches_type(&extra, &ty));
+        assert!(matches!(
+            kernel.evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(extra),
+            ),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_record_defaults_and_matching_retain_recursive_field_domains() {
+        use meerkat_machine_schema::{
+            NamedTypeBinding, TypedMachineSchema, TypedRecordBinding, TypedRecordField,
+        };
+
+        let mut schema = meerkat_machine();
+        schema.named_types.extend([
+            NamedTypeBinding::string("OracleLeafRecord"),
+            NamedTypeBinding::string("OracleNestedRecord"),
+        ]);
+        let leaf_ty = TypeRef::Named(named_type_id("OracleLeafRecord"));
+        let nested_ty = TypeRef::Named(named_type_id("OracleNestedRecord"));
+        let mut records = typed_meerkat_machine().record_metadata().clone();
+        records.insert(
+            named_type_id("OracleLeafRecord"),
+            TypedRecordBinding::new(
+                "oracle_fixture::Leaf",
+                vec![
+                    TypedRecordField::new("enabled", TypeRef::Bool),
+                    TypedRecordField::new("width", TypeRef::U32),
+                    TypedRecordField::new("name", TypeRef::String),
+                    TypedRecordField::new("session", TypeRef::Named(named_type_id("SessionId"))),
+                    TypedRecordField::new("status", TypeRef::Enum(enum_type_id("OperationStatus"))),
+                ],
+            ),
+        );
+        records.insert(
+            named_type_id("OracleNestedRecord"),
+            TypedRecordBinding::new(
+                "oracle_fixture::Nested",
+                vec![
+                    TypedRecordField::new("count", TypeRef::U64),
+                    TypedRecordField::new("items", TypeRef::Seq(Box::new(leaf_ty.clone()))),
+                    TypedRecordField::new("optional", TypeRef::Option(Box::new(leaf_ty.clone()))),
+                    TypedRecordField::new("labels", TypeRef::Set(Box::new(TypeRef::String))),
+                    TypedRecordField::new(
+                        "index",
+                        TypeRef::Map(
+                            Box::new(TypeRef::String),
+                            Box::new(TypeRef::Option(Box::new(leaf_ty.clone()))),
+                        ),
+                    ),
+                ],
+            ),
+        );
+        let kernel = GeneratedMachineKernel::new_typed(
+            TypedMachineSchema::try_new(schema, records)
+                .expect("recursive record fixture is valid"),
+        );
+        let leaf = kernel.default_value(&leaf_ty);
+        assert!(kernel.value_matches_type(&leaf, &leaf_ty));
+        let nested = kernel.default_value(&nested_ty);
+        assert!(kernel.value_matches_type(&nested, &nested_ty));
+        let KernelValue::Named { value, .. } = &leaf else {
+            panic!("named leaf")
+        };
+        let KernelValue::Map(fields) = value.as_ref() else {
+            panic!("leaf fields")
+        };
+        assert_eq!(fields.len(), 5);
+        assert_eq!(
+            fields.get(&string_key("enabled")),
+            Some(&KernelValue::Bool(false))
+        );
+        assert_eq!(fields.get(&string_key("width")), Some(&KernelValue::U64(0)));
+        assert_eq!(
+            fields.get(&string_key("name")),
+            Some(&KernelValue::String(String::new()))
+        );
+        assert!(matches!(
+            fields.get(&string_key("session")),
+            Some(KernelValue::Named { .. })
+        ));
+        assert!(matches!(
+            fields.get(&string_key("status")),
+            Some(KernelValue::NamedVariant { .. })
+        ));
+        let populated = KernelValue::Named {
+            type_name: named_type_id("OracleNestedRecord"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (string_key("count"), KernelValue::U64(u64::MAX)),
+                (string_key("items"), KernelValue::Seq(vec![leaf.clone()])),
+                (string_key("optional"), super::option_some(leaf.clone())),
+                (
+                    string_key("labels"),
+                    KernelValue::Set(BTreeSet::from([string_key("label")])),
+                ),
+                (
+                    string_key("index"),
+                    KernelValue::Map(BTreeMap::from([(
+                        string_key("entry"),
+                        super::option_some(leaf.clone()),
+                    )])),
+                ),
+            ]))),
+        };
+        assert!(kernel.value_matches_type(&populated, &nested_ty));
+        let mut too_wide = leaf;
+        let KernelValue::Named { value, .. } = &mut too_wide else {
+            panic!("named leaf")
+        };
+        let KernelValue::Map(fields) = value.as_mut() else {
+            panic!("leaf fields")
+        };
+        fields.insert(
+            string_key("width"),
+            KernelValue::U64(u64::from(u32::MAX) + 1),
+        );
+        let mut bad = populated;
+        let KernelValue::Named { value, .. } = &mut bad else {
+            panic!("named nested")
+        };
+        let KernelValue::Map(fields) = value.as_mut() else {
+            panic!("nested fields")
+        };
+        fields.insert(
+            string_key("index"),
+            KernelValue::Map(BTreeMap::from([(
+                string_key("entry"),
+                super::option_some(too_wide),
+            )])),
+        );
+        assert!(
+            !kernel.value_matches_type(&bad, &nested_ty),
+            "nested U32 width must not be erased"
+        );
+        assert!(
+            !kernel.value_matches_type(&named_string("OracleNestedRecord", "opaque"), &nested_ty),
+            "typed records must not fall through to legacy strings"
+        );
+    }
+
+    // This is a canonical-factory qualification, not a validity requirement for
+    // generic TypedMachineSchema values. Expectations are independent of the
+    // factory metadata so removing an overlay cannot erase the expected shape.
+    fn qualify_canonical_session_record_defaults(
+        schema: &meerkat_machine_schema::TypedMachineSchema,
+    ) -> Result<(), String> {
+        use meerkat_machine_schema::TypedRecordField;
+
+        let named = |name| TypeRef::Named(named_type_id(name));
+        let expected = [
+            (
+                "SessionLlmIdentity",
+                vec![
+                    ("model", TypeRef::String),
+                    ("provider", named("Provider")),
+                    (
+                        "self_hosted_server_id",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    (
+                        "provider_params_repr",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    (
+                        "auth_binding",
+                        TypeRef::Option(Box::new(named("AuthBindingRef"))),
+                    ),
+                ],
+            ),
+            (
+                "SessionLlmCapabilitySurface",
+                vec![
+                    ("supports_temperature", TypeRef::Bool),
+                    ("supports_thinking", TypeRef::Bool),
+                    ("supports_reasoning", TypeRef::Bool),
+                    ("inline_video", TypeRef::Bool),
+                    ("vision", TypeRef::Bool),
+                    ("image_input", TypeRef::Bool),
+                    ("image_tool_results", TypeRef::Bool),
+                    ("supports_web_search", TypeRef::Bool),
+                    ("image_generation", TypeRef::Bool),
+                    ("realtime", TypeRef::Bool),
+                    ("call_timeout_secs", TypeRef::Option(Box::new(TypeRef::U64))),
+                ],
+            ),
+            (
+                "SessionToolVisibilityState",
+                vec![
+                    ("capability_base_filter", named("ToolFilter")),
+                    ("inherited_base_filter", named("ToolFilter")),
+                    ("policy_base_filter", named("ToolFilter")),
+                    ("active_filter", named("ToolFilter")),
+                    ("staged_filter", named("ToolFilter")),
+                    (
+                        "active_requested_deferred_names",
+                        TypeRef::Set(Box::new(named("ToolName"))),
+                    ),
+                    (
+                        "staged_requested_deferred_names",
+                        TypeRef::Set(Box::new(named("ToolName"))),
+                    ),
+                    ("active_revision", TypeRef::U64),
+                    ("staged_revision", TypeRef::U64),
+                    (
+                        "requested_witnesses",
+                        TypeRef::Map(
+                            Box::new(named("ToolName")),
+                            Box::new(named("ToolVisibilityWitness")),
+                        ),
+                    ),
+                    (
+                        "filter_witnesses",
+                        TypeRef::Map(
+                            Box::new(named("ToolName")),
+                            Box::new(named("ToolVisibilityWitness")),
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "SessionToolVisibilityDelta",
+                vec![
+                    ("previous_capability_base_filter", named("ToolFilter")),
+                    ("current_capability_base_filter", named("ToolFilter")),
+                    ("committed_visible_set_changed", TypeRef::Bool),
+                    ("revision_bumped", TypeRef::Bool),
+                ],
+            ),
+        ];
+        let kernel = GeneratedMachineKernel::new_typed(schema.clone());
+        for (name, expected_fields) in expected {
+            let id = named_type_id(name);
+            let binding = schema
+                .record_metadata()
+                .get(&id)
+                .ok_or_else(|| format!("missing canonical record: {name}"))?;
+            let declared_fields: Vec<_> = expected_fields
+                .iter()
+                .map(|(field, ty)| TypedRecordField::new(field, ty.clone()))
+                .collect();
+            if binding.fields != declared_fields {
+                return Err(format!("canonical field domains differ: {name}"));
+            }
+            let ty = TypeRef::Named(id.clone());
+            let default = kernel.default_value(&ty);
+            let KernelValue::Named { type_name, value } = &default else {
+                return Err(format!("canonical default is not nominal: {name}"));
+            };
+            let KernelValue::Map(fields) = value.as_ref() else {
+                return Err(format!("canonical default is not a record: {name}"));
+            };
+            if type_name != &id
+                || fields.len() != expected_fields.len()
+                || !kernel.value_matches_type(&default, &ty)
+            {
+                return Err(format!("canonical record default is incomplete: {name}"));
+            }
+            for (field, field_ty) in expected_fields {
+                if fields.get(&string_key(field)) != Some(&kernel.default_value(&field_ty)) {
+                    return Err(format!("canonical field default differs: {name}.{field}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_typed_factory_defaults_preserve_all_four_record_shapes() {
+        qualify_canonical_session_record_defaults(&typed_meerkat_machine())
+            .expect("all four canonical record defaults retain their complete field domains");
+    }
+
+    #[test]
+    fn canonical_record_qualification_rejects_each_missing_overlay_without_injection() {
+        let canonical = typed_meerkat_machine();
+        for name in [
+            "SessionLlmIdentity",
+            "SessionLlmCapabilitySurface",
+            "SessionToolVisibilityState",
+            "SessionToolVisibilityDelta",
+        ] {
+            let mut records = canonical.record_metadata().clone();
+            assert!(records.remove(&named_type_id(name)).is_some());
+            // Partial overlays remain valid generic descriptors. They are not
+            // silently repaired based on the machine or named type's name.
+            let partial =
+                meerkat_machine_schema::TypedMachineSchema::try_new(meerkat_machine(), records)
+                    .expect("generic partial record overlays remain valid");
+            assert_eq!(
+                qualify_canonical_session_record_defaults(&partial),
+                Err(format!("missing canonical record: {name}"))
+            );
+            assert_eq!(
+                GeneratedMachineKernel::new_typed(partial)
+                    .default_value(&TypeRef::Named(named_type_id(name))),
+                named_string(name, "")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_session_records_keep_string_defaults_and_matching() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        for name in [
+            "SessionLlmIdentity",
+            "SessionLlmCapabilitySurface",
+            "SessionToolVisibilityState",
+            "SessionToolVisibilityDelta",
+        ] {
+            let ty = TypeRef::Named(named_type_id(name));
+            assert_eq!(kernel.default_value(&ty), named_string(name, ""));
+            assert!(kernel.value_matches_type(&named_string(name, "legacy"), &ty));
+        }
+        assert!(!kernel.value_matches_type(
+            &capability_surface(true),
+            &TypeRef::Named(named_type_id("SessionLlmCapabilitySurface"))
+        ));
+    }
+
+    #[test]
+    fn legacy_constructor_preserves_compact_and_pretty_debug_shape() {
+        // The released field layout, using a borrow only to share this fixture.
+        #[derive(Debug)]
+        struct GeneratedMachineKernel<'a> {
+            schema: &'a meerkat_machine_schema::MachineSchema,
+        }
+        let schema = meerkat_machine();
+        let expected = GeneratedMachineKernel { schema: &schema };
+        let actual = super::GeneratedMachineKernel::new(expected.schema.clone());
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(format!("{actual:#?}"), format!("{expected:#?}"));
+    }
+
+    #[test]
+    fn legacy_and_typed_oracles_agree_on_shared_transition_and_refusal_rows() {
+        let legacy = GeneratedMachineKernel::new(meerkat_machine());
+        let typed = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let legacy_initial = legacy.initial_state().expect("legacy initial state");
+        let typed_initial = typed.initial_state().expect("typed initial state");
+        assert_eq!(legacy_initial, typed_initial);
+        let initialize = KernelSignal {
+            variant: signal_id("Initialize"),
+            fields: BTreeMap::new(),
+        };
+        let legacy_initialized = legacy
+            .transition_signal(&legacy_initial, &initialize)
+            .expect("legacy initialization");
+        let typed_initialized = typed
+            .transition_signal(&typed_initial, &initialize)
+            .expect("typed initialization");
+        assert_eq!(legacy_initialized, typed_initialized);
+        let register = KernelInput {
+            variant: input_id("RegisterSession"),
+            fields: BTreeMap::from([
+                (
+                    field_id("session_id"),
+                    named_string("SessionId", "shared-session"),
+                ),
+                (field_id("runtime_epoch_id"), KernelValue::None),
+                (
+                    field_id("initial_run_start_holds"),
+                    KernelValue::Set(BTreeSet::new()),
+                ),
+            ]),
+        };
+        let legacy_registered = legacy
+            .transition(&legacy_initialized.next_state, &register)
+            .expect("legacy registration");
+        let typed_registered = typed
+            .transition(&typed_initialized.next_state, &register)
+            .expect("typed registration");
+        assert_eq!(legacy_registered, typed_registered);
+        let mut malformed = register;
+        malformed
+            .fields
+            .insert(field_id("session_id"), KernelValue::U64(7));
+        let legacy_refusal = legacy
+            .transition(&legacy_initialized.next_state, &malformed)
+            .expect_err("legacy malformed payload refusal");
+        let typed_refusal = typed
+            .transition(&typed_initialized.next_state, &malformed)
+            .expect_err("typed malformed payload refusal");
+        assert_eq!(legacy_refusal, typed_refusal);
+        assert!(matches!(
+            legacy_refusal,
+            TransitionRefusal::InvalidInputPayload { .. }
+        ));
+        assert_eq!(legacy_initialized.next_state, typed_initialized.next_state);
     }
 
     fn capability_surface_status(variant: &str) -> KernelValue {
@@ -3788,10 +4573,11 @@ mod tests {
     ) -> bool {
         let state = kernel.initial_state().expect("initial state");
         let helper_schema = kernel
+            .context
             .schema
             .helpers
             .iter()
-            .chain(kernel.schema.derived.iter())
+            .chain(kernel.context.schema.derived.iter())
             .find(|candidate| candidate.name == helper)
             .expect("schema helper should exist");
         let bindings = helper_schema
@@ -3836,6 +4622,406 @@ mod tests {
                     ]))),
                 },
             )]))),
+        }
+    }
+
+    fn assert_tool_name_expr_equality(
+        kernel: &GeneratedMachineKernel,
+        left: &KernelValue,
+        right: &KernelValue,
+        expected: bool,
+    ) {
+        use meerkat_machine_schema::Expr;
+
+        // Negative controls deliberately alter the kernel's ToolName binding.
+        // These expressions read only bindings; seed their unused state canonically.
+        let state = GeneratedMachineKernel::new(meerkat_machine())
+            .initial_state()
+            .expect("canonical initial state");
+        for (left, right) in [(left, right), (right, left)] {
+            let bindings = BTreeMap::from([
+                ("left".to_string(), left.clone()),
+                ("right".to_string(), right.clone()),
+            ]);
+            let a = Box::new(Expr::Binding("left".into()));
+            let b = Box::new(Expr::Binding("right".into()));
+            for (expr, expected) in [
+                (Expr::Eq(a.clone(), b.clone()), expected),
+                (Expr::Neq(a, b), !expected),
+            ] {
+                assert_eq!(
+                    kernel
+                        .eval_expr(&state, &bindings, &expr, &transition_id("ToolNameProbe"))
+                        .expect("comparison evaluates"),
+                    KernelValue::Bool(expected),
+                    "{expr:?}: {left:?} versus {right:?}"
+                );
+            }
+        }
+    }
+
+    fn typed_tool_name_filter(variant: &str, names: &[&str]) -> KernelValue {
+        KernelValue::Named {
+            type_name: named_type_id("ToolFilter"),
+            value: Box::new(KernelValue::Map(BTreeMap::from([
+                (string_key("tag"), KernelValue::String(variant.into())),
+                (
+                    string_key("names"),
+                    KernelValue::Set(
+                        names
+                            .iter()
+                            .map(|name| named_string("ToolName", name))
+                            .collect(),
+                    ),
+                ),
+            ]))),
+        }
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_matches_canonical_rust_equality() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        for name in ["view_image", "other", ""] {
+            for text in ["view_image", "other", ""] {
+                let typed = meerkat_core::types::ToolName::new(name);
+                let expected = typed == text;
+                assert_eq!(expected, text == typed);
+                assert_tool_name_expr_equality(
+                    &kernel,
+                    &named_string("ToolName", name),
+                    &KernelValue::String(text.into()),
+                    expected,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_rejects_noncanonical_shapes_and_bindings() {
+        use meerkat_machine_schema::RustTypeAtom;
+
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let text = KernelValue::String("view_image".into());
+        for value in [
+            named_string("SessionId", "view_image"),
+            KernelValue::Named {
+                type_name: named_type_id("ToolName"),
+                value: Box::new(KernelValue::U64(1)),
+            },
+            KernelValue::Named {
+                type_name: named_type_id("ToolName"),
+                value: Box::new(named_string("SessionId", "view_image")),
+            },
+        ] {
+            assert_tool_name_expr_equality(&kernel, &value, &text, false);
+        }
+        for replacement in [
+            None,
+            Some(RustTypeAtom::TypePath("other_crate::ToolName".into())),
+            Some(RustTypeAtom::String),
+        ] {
+            // Tamper only with this private test context to pin the equality
+            // guard itself. Public typed construction validates its inputs.
+            let mut changed = kernel.clone();
+            if let Some(atom) = replacement {
+                changed
+                    .context
+                    .schema
+                    .named_types
+                    .iter_mut()
+                    .find(|binding| binding.name.as_str() == "ToolName")
+                    .expect("canonical ToolName binding")
+                    .rust = atom;
+            } else {
+                changed
+                    .context
+                    .schema
+                    .named_types
+                    .retain(|binding| binding.name.as_str() != "ToolName");
+            }
+            assert_tool_name_expr_equality(
+                &changed,
+                &named_string("ToolName", "view_image"),
+                &text,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn public_typed_helper_equality_preserves_same_path_nominal_aliases() {
+        use meerkat_machine_schema::{
+            Expr, FieldDisclosure, FieldSchema, HelperSchema, NamedTypeBinding, TypedMachineSchema,
+            TypedRecordMetadata,
+        };
+
+        for (type_name, equal) in [("ToolName", true), ("OtherToolName", false)] {
+            let mut schema = meerkat_machine();
+            schema.named_types.push(NamedTypeBinding::type_path(
+                "OtherToolName",
+                "meerkat_core::types::ToolName",
+            ));
+            let comparisons = [
+                ("typed_alias_eq", false, false),
+                ("typed_alias_neq", false, true),
+                ("typed_alias_reverse_eq", true, false),
+                ("typed_alias_reverse_neq", true, true),
+            ];
+            for (helper_name, reverse, negate) in comparisons {
+                let named = Box::new(Expr::Binding("value".into()));
+                let text = Box::new(Expr::String("view_image".into()));
+                let (left, right) = if reverse {
+                    (text, named)
+                } else {
+                    (named, text)
+                };
+                schema.helpers.push(HelperSchema {
+                    name: helper_name.into(),
+                    params: vec![FieldSchema {
+                        name: field_id("value"),
+                        ty: TypeRef::Named(named_type_id(type_name)),
+                        disclosure: FieldDisclosure::Visible,
+                    }],
+                    returns: TypeRef::Bool,
+                    body: if negate {
+                        Expr::Neq(left, right)
+                    } else {
+                        Expr::Eq(left, right)
+                    },
+                });
+            }
+            // Public typed construction accepts consistent noncanonical descriptors.
+            let typed = TypedMachineSchema::try_new(schema, TypedRecordMetadata::new())
+                .expect("same Rust path with distinct nominal names is a valid typed descriptor");
+            let kernel = GeneratedMachineKernel::new_typed(typed);
+            let state = kernel.initial_state().expect("typed oracle state");
+            let args = BTreeMap::from([(field_id("value"), named_string(type_name, "view_image"))]);
+            for (helper_name, _, negate) in comparisons {
+                assert_eq!(
+                    kernel
+                        .evaluate_helper(&state, helper_name, &args)
+                        .expect("declared named argument and Bool helper result"),
+                    KernelValue::Bool(equal != negate),
+                    "{type_name}: {helper_name}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_expression_equality_preserves_nominal_and_recursive_values() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let named = named_string("ToolName", "view_image");
+        let plain = KernelValue::String("view_image".into());
+        let nested = KernelValue::Map(BTreeMap::from([(
+            string_key("items"),
+            KernelValue::Seq(vec![super::option_some(named.clone())]),
+        )]));
+        let nested_plain = KernelValue::Map(BTreeMap::from([(
+            string_key("items"),
+            KernelValue::Seq(vec![super::option_some(plain.clone())]),
+        )]));
+        for (left, right, expected) in [
+            (named.clone(), named.clone(), true),
+            (named.clone(), named_string("ToolName", "other"), false),
+            (
+                named.clone(),
+                named_string("SessionId", "view_image"),
+                false,
+            ),
+            (named.clone(), plain.clone(), false),
+            (plain.clone(), plain.clone(), true),
+            (plain.clone(), KernelValue::String("other".into()), false),
+            (nested.clone(), nested, true),
+            (
+                KernelValue::Map(BTreeMap::from([(
+                    string_key("items"),
+                    KernelValue::Seq(vec![super::option_some(named.clone())]),
+                )])),
+                nested_plain,
+                false,
+            ),
+            (
+                KernelValue::Set(BTreeSet::from([named.clone()])),
+                KernelValue::Set(BTreeSet::from([plain.clone()])),
+                false,
+            ),
+            (
+                KernelValue::Map(BTreeMap::from([(named, KernelValue::Bool(true))])),
+                KernelValue::Map(BTreeMap::from([(plain, KernelValue::Bool(true))])),
+                false,
+            ),
+        ] {
+            assert_tool_name_expr_equality(&kernel, &left, &right, expected);
+        }
+    }
+
+    #[test]
+    fn legacy_tool_name_allow_deny_helpers_keep_their_original_comparison() {
+        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        for (variant, expected_allows) in [("Allow", false), ("Deny", true)] {
+            let filter = typed_tool_name_filter(variant, &["view_image"]);
+            assert!(!schema_helper_bool(
+                &kernel,
+                "meerkat_session_llm_filter_has_view_image_only",
+                vec![filter.clone()]
+            ));
+            assert_eq!(
+                schema_helper_bool(
+                    &kernel,
+                    "meerkat_session_llm_filter_allows_view_image",
+                    vec![filter]
+                ),
+                expected_allows
+            );
+        }
+    }
+
+    #[test]
+    fn generic_typed_constructor_with_no_record_overlays_explicitly_opts_in() {
+        let typed =
+            meerkat_machine_schema::TypedMachineSchema::try_new(meerkat_machine(), BTreeMap::new())
+                .expect(
+                    "legacy components with no record overlays are a valid explicit typed input",
+                );
+        // Valid generic opt-in does not qualify as the complete canonical factory.
+        assert!(qualify_canonical_session_record_defaults(&typed).is_err());
+        let kernel = GeneratedMachineKernel::new_typed(typed);
+        assert_tool_name_expr_equality(
+            &kernel,
+            &named_string("ToolName", "view_image"),
+            &KernelValue::String("view_image".into()),
+            true,
+        );
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_preserves_nominal_collection_identity() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let named = named_string("ToolName", "view_image");
+        let text = KernelValue::String("view_image".into());
+        assert_ne!(named, text);
+        assert_ne!(named.cmp(&text), std::cmp::Ordering::Equal);
+        let set = BTreeSet::from([named.clone()]);
+        assert!(!set.contains(&text));
+        assert_eq!(BTreeSet::from([named.clone(), text.clone()]).len(), 2);
+        let map = BTreeMap::from([(named.clone(), KernelValue::Bool(true))]);
+        assert_eq!(map.get(&named), Some(&KernelValue::Bool(true)));
+        assert_eq!(map.get(&text), None);
+        assert_tool_name_expr_equality(
+            &kernel,
+            &KernelValue::Set(set),
+            &KernelValue::Set(BTreeSet::from([text.clone()])),
+            false,
+        );
+        assert_tool_name_expr_equality(
+            &kernel,
+            &KernelValue::Map(map),
+            &KernelValue::Map(BTreeMap::from([(text, KernelValue::Bool(true))])),
+            false,
+        );
+        assert_tool_name_expr_equality(&kernel, &named, &named, true);
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_drives_capability_and_visibility_helpers() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        for (filter, permits_image, is_image_only_deny) in [
+            (tool_filter_all(), true, false),
+            (
+                typed_tool_name_filter("Allow", &["view_image"]),
+                true,
+                false,
+            ),
+            (typed_tool_name_filter("Allow", &["other"]), false, false),
+            (typed_tool_name_filter("Deny", &["view_image"]), false, true),
+            (typed_tool_name_filter("Deny", &["other"]), true, false),
+            (
+                typed_tool_name_filter("Deny", &["view_image", "other"]),
+                false,
+                false,
+            ),
+        ] {
+            assert!(value_matches_type(
+                &kernel.context,
+                &filter,
+                &TypeRef::Named(named_type_id("ToolFilter")),
+            ));
+            assert_eq!(
+                schema_helper_bool(
+                    &kernel,
+                    "meerkat_session_llm_capability_base_filter_matches",
+                    vec![capability_surface(false), filter.clone()],
+                ),
+                is_image_only_deny,
+            );
+            assert_eq!(
+                schema_helper_bool(
+                    &kernel,
+                    "meerkat_session_llm_filter_allows_view_image",
+                    vec![filter.clone()],
+                ),
+                permits_image,
+            );
+            for available in [false, true] {
+                assert_eq!(
+                    schema_helper_bool(
+                        &kernel,
+                        "meerkat_session_llm_visibility_state_allows_view_image",
+                        vec![
+                            KernelValue::Bool(available),
+                            visibility_state(filter.clone(), 1, 2)
+                        ],
+                    ),
+                    available && permits_image,
+                );
+            }
+        }
+        assert!(schema_helper_bool(
+            &kernel,
+            "meerkat_session_llm_capability_base_filter_matches",
+            vec![capability_surface(true), tool_filter_all()],
+        ));
+        assert!(!schema_helper_bool(
+            &kernel,
+            "meerkat_session_llm_capability_base_filter_matches",
+            vec![
+                capability_surface(true),
+                typed_tool_name_filter("Deny", &["view_image"])
+            ],
+        ));
+    }
+
+    #[test]
+    fn tool_name_string_expression_comparison_preserves_typed_catalog_witness_joins() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let name = named_string("ToolName", "view_image");
+        let witness = visibility_witness("owner-a");
+        let witnesses = KernelValue::Map(BTreeMap::from([(name.clone(), witness.clone())]));
+        let filter = typed_tool_name_filter("Deny", &["view_image"]);
+        assert!(value_matches_type(
+            &kernel.context,
+            &witnesses,
+            &TypeRef::Map(
+                Box::new(TypeRef::Named(named_type_id("ToolName"))),
+                Box::new(TypeRef::Named(named_type_id("ToolVisibilityWitness"))),
+            ),
+        ));
+        assert!(schema_helper_bool(
+            &kernel,
+            "meerkat_tool_visibility_filter_has_catalog_witnesses",
+            vec![filter.clone(), witnesses.clone(), witnesses.clone()],
+        ));
+        for bad_catalog in [
+            KernelValue::Map(BTreeMap::new()),
+            KernelValue::Map(BTreeMap::from([(string_key("view_image"), witness)])),
+            KernelValue::Map(BTreeMap::from([(name, visibility_witness("owner-b"))])),
+        ] {
+            assert!(!schema_helper_bool(
+                &kernel,
+                "meerkat_tool_visibility_filter_has_catalog_witnesses",
+                vec![filter.clone(), witnesses.clone(), bad_catalog],
+            ));
         }
     }
 
@@ -4882,7 +6068,7 @@ mod tests {
     #[allow(clippy::expect_used)]
     #[test]
     fn meerkat_visibility_replacement_kernel_helper_rejects_missing_filter_witness() {
-        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
         let state = kernel.initial_state().expect("initial state");
         let initialized = kernel
             .transition_signal(
@@ -4966,7 +6152,7 @@ mod tests {
     #[allow(clippy::expect_used)]
     #[test]
     fn meerkat_visibility_replacement_requires_generated_capability_surface_authority() {
-        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
         let deny_view_image = tool_filter_deny(&["view_image"]);
 
         assert!(schema_helper_bool(
@@ -5030,7 +6216,7 @@ mod tests {
     #[allow(clippy::expect_used)]
     #[test]
     fn meerkat_llm_reconfigure_kernel_helpers_reject_bad_visibility_plan() {
-        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
         let all_filter = tool_filter_all();
         let deny_view_image = tool_filter_deny(&["view_image"]);
 
@@ -5368,7 +6554,7 @@ mod tests {
     #[allow(clippy::expect_used)]
     #[test]
     fn meerkat_live_open_transition_matches_only_the_registered_typed_session() {
-        let kernel = GeneratedMachineKernel::new(meerkat_machine());
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
         let state = kernel.initial_state().expect("initial state");
         let initialized = kernel
             .transition_signal(
@@ -5409,10 +6595,7 @@ mod tests {
                     field_id("channel_id"),
                     KernelValue::String(channel_id.to_string()),
                 ),
-                (
-                    field_id("llm_identity"),
-                    named_string("SessionLlmIdentity", "openai:gpt-test"),
-                ),
+                (field_id("llm_identity"), llm_identity()),
                 (field_id("member_turn_reasoning"), KernelValue::None),
             ]),
         };
@@ -6391,6 +7574,145 @@ mod tests {
             refusal,
             TransitionRefusal::EvaluationError { reason, .. }
                 if reason == "mob_machine_placed_kickoff_custody_absent_for_host expected HostId"
+        ));
+    }
+
+    // Call these helpers directly: transition_signal rejects malformed payloads
+    // before native-helper dispatch, so those public rows cannot cover this seam.
+    #[test]
+    fn mob_member_peer_endpoint_native_helper_rejects_incomplete_record() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("member_endpoint_type_probe");
+        let evaluate = |fields: BTreeMap<KernelValue, KernelValue>| {
+            kernel.eval_native_helper(
+                "mob_machine_member_peer_endpoint_peer_id",
+                vec![KernelValue::Named {
+                    type_name: named_type_id("MemberPeerEndpoint"),
+                    value: Box::new(KernelValue::Map(fields)),
+                }],
+                &transition,
+            )
+        };
+        let mut fields = BTreeMap::from([
+            (
+                KernelValue::String("name".into()),
+                named_string("PeerName", "mob/worker/peer-a"),
+            ),
+            (
+                KernelValue::String("peer_id".into()),
+                named_string("PeerId", "peer-a"),
+            ),
+            (
+                KernelValue::String("address".into()),
+                named_string("PeerAddress", "tcp://member.test:4200"),
+            ),
+            (
+                KernelValue::String("signing_key".into()),
+                named_string("PeerSigningKey", "member-key"),
+            ),
+            (
+                KernelValue::String("transport".into()),
+                named_string("PeerTransportKind", "Tcp"),
+            ),
+        ]);
+        assert_eq!(
+            evaluate(fields.clone()).expect("a complete endpoint projects its peer identity"),
+            named_string("PeerId", "peer-a")
+        );
+
+        fields
+            .remove(&KernelValue::String("transport".into()))
+            .expect("the control removes only the transport field");
+        assert_eq!(
+            fields.get(&KernelValue::String("peer_id".into())),
+            Some(&named_string("PeerId", "peer-a"))
+        );
+        let refusal = evaluate(fields)
+            .expect_err("a readable peer_id does not make an incomplete endpoint valid");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_member_peer_endpoint_peer_id expected MemberPeerEndpoint"
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_peer_id_in_host_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_host_type_probe");
+        let evaluate = |host| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![host, named_string("PeerId", "same-id")],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("HostId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("HostId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("PeerId", "same-id"))
+            .expect_err("equal text does not make a PeerId a HostId");
+        // Either declared-type validation or strict leaf extraction can enforce
+        // this contract. The two independent refusal layers are both legitimate.
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected HostId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected HostId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("HostId"),
+                value: Box::new(named_string("PeerId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_host_id_in_peer_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_peer_type_probe");
+        let evaluate = |peer| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![named_string("HostId", "same-id"), peer],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("PeerId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("PeerId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("HostId", "same-id"))
+            .expect_err("equal text does not make a HostId a PeerId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected PeerId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected PeerId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("PeerId"),
+                value: Box::new(named_string("HostId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
         ));
     }
 

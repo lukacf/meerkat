@@ -471,6 +471,55 @@ pub(crate) async fn broken_member_facts_of(handle: &MobHandle) -> Vec<BrokenMemb
         .collect()
 }
 
+/// A member whose last wake ended with a retryable failure and that has not
+/// come up since, as the gateway's init result and `meta/status` name it:
+/// the member is not broken and serves nothing yet, and Core wakes it again
+/// itself. `kind` is MobMachine's kind of that failure, never its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetryingMember {
+    pub(crate) member: meerkat_mob::AgentIdentity,
+    pub(crate) kind: meerkat_mob::MemberWakeRetryableKind,
+}
+
+/// The agents of `handle`'s mob whose last wake ended retryable and that
+/// have not come up since ([`meerkat_mob::IdentityEntryView::wake_retrying`]),
+/// in identity order.
+///
+/// Read from the machine state the mob's actor last published, a page of
+/// Core's identity entries at a time: the read builds no member, wakes none,
+/// reads no store and never waits on the mob actor. A member that is no
+/// identity entry (a worker) is not named.
+///
+/// # Errors
+/// Core's refusal of a page of its entries. The list is then not known: it
+/// is never read as empty or as far as it got.
+pub(crate) fn retrying_members_of(handle: &MobHandle) -> Result<Vec<RetryingMember>, MobError> {
+    let mut members = Vec::new();
+    let mut after: Option<meerkat_mob::AgentIdentity> = None;
+    loop {
+        let page = handle.identity_entries(after.as_ref(), meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)?;
+        members.extend(page.entries.into_iter().filter_map(|entry| {
+            entry.wake_retrying.map(|kind| RetryingMember {
+                member: entry.identity,
+                kind,
+            })
+        }));
+        match page.next {
+            None => return Ok(members),
+            Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
+                after = Some(next);
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity entries of mob '{}' returned a cursor that does not advance \
+                     while the members whose wake is being retried were read",
+                    handle.mob_id()
+                )));
+            }
+        }
+    }
+}
+
 /// An agent whose record this build cannot read, as the gateway's init
 /// result and `meta/status` name it. Core holds the name reserved: no new
 /// agent takes it, and nothing is spawned or seated under it. An agent that
@@ -5411,6 +5460,13 @@ macro_rules! delegate_mob_session_service {
                 self.inner.read_no_action_record(id).await
             }
 
+            async fn read_mob_member_binding(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+                self.inner.read_mob_member_binding(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -7104,6 +7160,13 @@ impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -10003,17 +10066,48 @@ impl MobBootstrapSpec {
         // record keeps the creator's private owner, which the members
         // seated in the mob take
         // ([`crate::private_owners::PrivateOwners::before_create_hook`]).
+        //
+        // A candidate launch certifies a composition without acting for it,
+        // and a create is acting whoever asks: its mob tools refuse every
+        // create before the host's own admission, any release and the
+        // record ([`candidate_launch_create_admission`]).
         if let Some(state) = &self.agent_mob_mcp_state {
-            #[cfg(feature = "extension-state")]
-            let host_hook = self.before_create.clone();
-            #[cfg(not(feature = "extension-state"))]
-            let host_hook = None;
+            let admission = if self.composition_authority.speaks_for_composition() {
+                #[cfg(feature = "extension-state")]
+                let host_hook = self.before_create.clone();
+                #[cfg(not(feature = "extension-state"))]
+                let host_hook = None;
+                self.private_owners
+                    .before_create_hook(Arc::downgrade(state), host_hook)
+            } else {
+                candidate_launch_create_admission()
+            };
             state
-                .set_before_create(
-                    self.private_owners
-                        .before_create_hook(Arc::downgrade(state), host_hook),
-                )
+                .set_before_create(admission)
                 .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
+            // The mob tools run the passes that take up what a process that
+            // ended left in the stores only for a launch that speaks. A
+            // candidate launch says that it does not, before the state's
+            // first verb: that verb schedules the passes that would seal a
+            // council, deliver a council's or a fork's outcome, sweep a
+            // forked-participant capability, and sweep or tear down a
+            // dormant mob store, and the set would build a mob that a
+            // member's session created as the mob of a launch that speaks.
+            if !self.composition_authority.speaks_for_composition() {
+                state
+                    .set_composition_authority(
+                        meerkat_mob::MobCompositionAuthority::NonAuthoritative,
+                    )
+                    .map_err(|error| MobRuntimeError::InvalidConfig(error.to_string()))?;
+                tracing::warn!(
+                    "candidate launch census: the mob tools run none of the passes that take \
+                     up what a process that ended left in the stores (no council is sealed, \
+                     no council's or fork's outcome is delivered, no forked-participant \
+                     capability is swept, no dormant mob store is swept or torn down), and a \
+                     mob they build is built as a candidate's; the authoritative launch takes \
+                     it up"
+                );
+            }
             self.private_owners.bind_child_mobs(state);
             // Before a mob is created under an id, the admission asks for
             // the release of the schedules the launch keeps under that id
@@ -10204,8 +10298,11 @@ impl MobBootstrapSpec {
         let restore = AgentMobRestore::of(self.member_restore);
         // A launch over a declared store declares its mob to the state built
         // here, so that state is always built: the one the tools were
-        // installed with declared nothing.
+        // installed with declared nothing. So is the state of a candidate
+        // launch: the tools were installed before the launch said that it
+        // does not speak, over a council store that takes writes.
         if self.declared_store.is_none()
+            && self.composition_authority.speaks_for_composition()
             && child_policy.is_empty()
             && same_store
             && same_child_root
@@ -10236,6 +10333,18 @@ impl MobBootstrapSpec {
         let council_store = match &durable {
             Some(durable) => Some(Arc::clone(&durable.council_store)),
             None => install.council_store.clone(),
+        };
+        // A candidate launch records no temporary council: its council store
+        // answers every read and refuses every write, so no council is
+        // admitted and none a process left is changed
+        // ([`crate::council_wiring::CandidateCouncilStore`]).
+        let council_store = if self.composition_authority.speaks_for_composition() {
+            council_store
+        } else {
+            council_store.map(|store| {
+                Arc::new(crate::council_wiring::CandidateCouncilStore(store))
+                    as Arc<dyn meerkat_mob::store::TemporaryCouncilStore>
+            })
         };
         let mut state = new_agent_mob_state(
             install.session_service,
@@ -12424,6 +12533,81 @@ impl std::fmt::Display for MobRuntimeError {
     }
 }
 
+/// The `kind` in the structured data of a candidate launch's refusal below
+/// the RPC surface: the word the RPC surface answers with too.
+pub(crate) const CANDIDATE_LAUNCH_REFUSED_KIND: &str = "candidate_launch";
+
+/// The reason a candidate launch refuses every mob create with, whoever
+/// asks: the host, a member's `mob_create`, the implicit mob of a delegation
+/// or a temporary council's create of its mob. The refusal is the mob tools'
+/// typed create refusal, not [`MobRuntimeError::is_candidate_launch_refusal`]'s.
+pub(crate) const CANDIDATE_LAUNCH_CREATES_NO_MOB: &str = "a candidate launch creates no mob: it \
+    certifies a composition without acting for it, and the authoritative launch creates the mobs \
+    of this installation";
+
+/// The reason a candidate launch refuses a member spawn with.
+pub(crate) const CANDIDATE_LAUNCH_SPAWNS_NO_MEMBER: &str = "a candidate launch spawns no member: \
+    it certifies a composition without acting for it, and the authoritative launch spawns the \
+    members of this installation";
+
+/// The reason a candidate launch refuses a rediscover with.
+pub(crate) const CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB: &str = "a candidate launch resets and \
+    rediscovers no mob: it certifies a composition without acting for it, and the authoritative \
+    launch resets the mob and spawns what its discovery names";
+
+/// The reason a candidate launch refuses a whole-mob reconcile with.
+pub(crate) const CANDIDATE_LAUNCH_RECONCILES_NO_MOB: &str = "a candidate launch reconciles no \
+    mob: it certifies a composition without acting for it, and the authoritative launch spawns \
+    and retires the members of this installation";
+
+/// The reason a candidate launch refuses a member fork with.
+pub(crate) const CANDIDATE_LAUNCH_FORKS_NO_MEMBER: &str = "a candidate launch forks no member: \
+    it certifies a composition without acting for it, and the authoritative launch forks the \
+    members of this installation";
+
+/// The mob error a candidate launch's refusal carries: a session failure
+/// whose structured data names the kind `"candidate_launch"`, the carrier of
+/// a refused create with another kind.
+pub(crate) fn candidate_launch_refusal_error(reason: &str) -> MobError {
+    MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+        message: reason.to_string(),
+        data: serde_json::json!({ "kind": CANDIDATE_LAUNCH_REFUSED_KIND }),
+    })
+}
+
+/// Whether `error` is the mob error of a candidate launch's refusal
+/// ([`candidate_launch_refusal_error`]).
+pub(crate) fn is_candidate_launch_refusal_error(error: &MobError) -> bool {
+    matches!(
+        error,
+        MobError::SessionError(meerkat_core::service::SessionError::FailedWithData {
+            data,
+            ..
+        }) if data.get("kind").and_then(serde_json::Value::as_str)
+            == Some(CANDIDATE_LAUNCH_REFUSED_KIND)
+    )
+}
+
+impl MobRuntimeError {
+    /// A candidate launch's refusal of an act it leaves to the authoritative
+    /// launch, in `reason`. The carrier is the one the mob tools use for a
+    /// refused create, a session failure with structured data, here with
+    /// `kind` `"candidate_launch"`, so no error type gains a variant.
+    /// [`Self::is_candidate_launch_refusal`] recognizes it.
+    pub(crate) fn candidate_launch_refusal(reason: &str) -> Self {
+        Self::Mob(candidate_launch_refusal_error(reason))
+    }
+
+    /// Whether this error is a candidate launch's refusal: the launch does
+    /// not speak for the composition of its mob storage, and refused the act
+    /// before anything of it existed. The refusal is a session failure whose
+    /// structured data carries `kind` `"candidate_launch"`.
+    #[must_use]
+    pub fn is_candidate_launch_refusal(&self) -> bool {
+        matches!(self, Self::Mob(error) if is_candidate_launch_refusal_error(error))
+    }
+}
+
 impl std::error::Error for MobRuntimeError {}
 
 impl From<MobError> for MobRuntimeError {
@@ -13266,6 +13450,17 @@ impl PendingMobActivation {
     pub(crate) fn inject_resume_outcomes_for_test(&mut self, outcomes: Vec<MobError>) {
         self.injected_resume_outcomes.extend(outcomes);
     }
+}
+
+/// The create admission of a candidate launch's mob tools: every create is
+/// refused before anything of the mob exists (its storage, its actor, its
+/// managed entry), with [`CANDIDATE_LAUNCH_CREATES_NO_MOB`]. The refusal is
+/// the mob tools' own typed create refusal
+/// ([`meerkat_mob_mcp::MobMcpState::is_create_refusal`]).
+fn candidate_launch_create_admission() -> meerkat_mob_mcp::MobBeforeCreate {
+    Arc::new(|_request: meerkat_mob_mcp::MobCreateRequest| {
+        Box::pin(async { Err::<(), String>(CANDIDATE_LAUNCH_CREATES_NO_MOB.to_string()) })
+    })
 }
 
 /// Stage a `ToolsNotPublished` run-start hold for the next registration of
@@ -16526,9 +16721,10 @@ pub(crate) enum ResolvedToolsSource {
         published_at_ms: u64,
     },
     /// `no_build_recorded`: the member is not materialized in this process,
-    /// and no build of it on this session is recorded yet (it has not been
-    /// built since the release that records builds). `tools` is empty, and
-    /// the read woke nothing.
+    /// and no build of it on this session is recorded: it has not been built
+    /// since the release that records builds, or it keeps no tool record (a
+    /// member that is no registered identity, such as one spawned at
+    /// runtime). `tools` is empty, and the read woke nothing.
     NoBuildRecorded,
 }
 
@@ -16718,9 +16914,11 @@ pub enum RoutingStatusUnavailable {
     /// `member_status`, not of routing status, and is deliberately not papered
     /// over here.
     NoCurrentSession,
-    /// The mob could not resolve the member at all. This is a ROSTER failure,
-    /// not a statement about any session: keeping it separate stops an unknown
-    /// member from being reported as if meerkat had lost a session it held.
+    /// The mob could not resolve the member at all: it refused the lookup
+    /// (its actor has ended, or the handle may not list its members, for
+    /// example). This is a ROSTER failure, not a statement about any
+    /// session: keeping it separate stops a refused lookup from being
+    /// reported as if meerkat had lost a session it held.
     MemberLookupFailed(String),
     /// A session was resolved AND meerkat answered `RuntimeDriverError::NotFound`
     /// for it. Only this exact pairing earns this verdict. Unlike the absences
@@ -16851,8 +17049,93 @@ pub async fn model_routing_status_for_session(
     })
 }
 
-/// Resolve an identity to its current session through the mob handle, then
-/// read that session's routing status. Mirrors `resolved_tools_for_member`.
+/// UNIX wall-clock milliseconds, read once for one control decision. A clock
+/// before the epoch reads as the far future, so every finite grant expiry
+/// reads as passed: a broken clock refuses, it never revives a grant.
+fn control_decision_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Core's admission of a member status read through `handle`, decided
+/// without a command to the mob's actor, for the reads of a member that is
+/// not materialized ([`member_session_for_read`]). The reads of such a
+/// member's tools, of its model routing status and of its guidance status
+/// once asked Core for the member's status only to learn its session; they
+/// answer where that status read was admitted, and nowhere else.
+///
+/// - An actor that has ended takes no command: the read is refused as the
+///   closed command channel refused it.
+/// - A handle bound to a principal needs the `list` scope, resolved by
+///   Core's resolver for the reads that send no command, against the machine
+///   state the actor last published: a grant given or revoked in that
+///   instant is seen one publication later than the actor itself sees it.
+/// - The agent lane's own gates ran before its handle was minted, and a
+///   status read addresses no member the lane's rules name: admitted.
+/// - An internal handle presents no principal: refused, as Core's gate
+///   refuses an internal send of a command of this class. Only Core mints
+///   such a handle.
+fn member_status_read_admission(handle: &MobHandle) -> Result<(), MobError> {
+    if handle.machine_state_changes().is_closed() || handle.actor_task_watch().has_ended() {
+        return Err(MobError::ActorCommandChannelClosed);
+    }
+    let required = meerkat_mob::ControlScope::List;
+    match handle.command_authority_kind() {
+        meerkat_mob::CommandAuthorityKind::AgentLane => Ok(()),
+        meerkat_mob::CommandAuthorityKind::Internal => Err(MobError::ScopeDenied(
+            meerkat_mob::control_policy::ScopeDenial {
+                required,
+                presented: std::collections::BTreeSet::new(),
+            },
+        )),
+        meerkat_mob::CommandAuthorityKind::Principal => handle
+            .resolve_control_policy(control_decision_now_ms())?
+            .require(required)
+            .map_err(MobError::ScopeDenied),
+    }
+}
+
+/// The current session of the member `member_id`, for a read that needs
+/// nothing else of the member.
+///
+/// A member Core holds seated and not materialized in this process (Dormant,
+/// or Waking until its wake ends) is answered from the machine state the
+/// mob's actor last published: the session Core binds the member to, read
+/// under Core's admission of a member status read
+/// ([`member_status_read_admission`]) with no command to the actor. A status
+/// read of such a member reads its committed session from the store, and
+/// these reads used that answer for the session id alone. Every other
+/// member, and a name the mob does not hold, is asked through the member
+/// status read, as before: its answer is `None` for such a name and for a
+/// member that holds no session.
+///
+/// `roster_member_id_for_supplied_id`, NOT `mob_member_id`. Since the
+/// stable-identity lowering the roster is keyed by the encoded DURABLE
+/// identity, so a CURRENT runtime alias (`rt:{identity}:{generation}`)
+/// handed straight to `mob_member_id` builds a roster key nobody owns. That
+/// does not fail loudly: `member_status` answers with a well-formed
+/// "unknown" status carrying no session, and a read would report no current
+/// session for a perfectly healthy addressed member. The normalizer's own
+/// doc names this exact trap. A stale alias is refused by the surfaces
+/// before this lookup.
+async fn member_session_for_read(
+    handle: &MobHandle,
+    member_id: &str,
+) -> Result<Option<meerkat_core::types::SessionId>, MobError> {
+    let mid = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
+    if !handle.member_unmaterialized(&mid) {
+        return Ok(handle.member_status(&mid).await?.current_session_id);
+    }
+    member_status_read_admission(handle)?;
+    Ok(handle.resolve_bridge_session_id(&mid).await)
+}
+
+/// Resolve an identity to its current session (`member_session_for_read`),
+/// then read that session's routing status. Mirrors
+/// `resolved_tools_for_member`.
 pub async fn model_routing_status_for_member(
     handle: &MobHandle,
     session_service: Option<&Arc<dyn MobSessionService>>,
@@ -16863,37 +17146,27 @@ pub async fn model_routing_status_for_member(
             "identity must not be empty",
         ));
     }
-    // `roster_member_id_for_supplied_id`, NOT `mob_member_id`. Since the
-    // stable-identity lowering the roster is keyed by the encoded DURABLE
-    // identity, so a CURRENT runtime alias (`rt:{identity}:{generation}`)
-    // handed straight to `mob_member_id` builds a roster key nobody owns. That
-    // does not fail loudly: `member_status` answers with a well-formed
-    // "unknown" status carrying no session, and this method would report
-    // `no_current_session` for a perfectly healthy addressed member. The
-    // normalizer's own doc names this exact trap, and both sibling surfaces
-    // (`http_console.rs` member_status, `rpc/mob_methods.rs`) already route
-    // through it.
-    //
     // Lookup is normalized; the SUPPLIED identity is what gets echoed in the
     // snapshot below, so a caller still sees the spelling it asked with.
-    let mid = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
-    // A member the mob does not know is not the same as a member with no
-    // session, and neither is a session meerkat lost. Three distinct facts,
-    // three distinct reasons: flattening any pair of them hands a fleet sweep
-    // a verdict it cannot act on.
-    let status = handle
-        .member_status(&mid)
+    //
+    // A lookup the mob refuses is not the same as a member with no session,
+    // and neither is a session meerkat lost. Three distinct facts, three
+    // distinct reasons: flattening any pair of them hands a fleet sweep a
+    // verdict it cannot act on.
+    let session_id = member_session_for_read(handle, member_id)
         .await
         .map_err(|err| RoutingStatusUnavailable::MemberLookupFailed(err.to_string()))?;
-    let Some(session_id) = status.current_session_id else {
+    let Some(session_id) = session_id else {
         return Err(RoutingStatusUnavailable::NoCurrentSession);
     };
     model_routing_status_for_session(session_service, member_id, session_id).await
 }
 
-/// Resolve a supplied member id to its current session through the mob
-/// handle, then read that session's visible tools. Mirrors
-/// `model_routing_status_for_member`.
+/// Resolve a supplied member id to its current session
+/// (`member_session_for_read`), then read that session's visible tools: a
+/// live read, refused for a session that is not live in this process.
+/// Mirrors `model_routing_status_for_member`. The SUPPLIED identity is what
+/// the snapshot echoes.
 pub async fn resolved_tools_for_member(
     handle: &MobHandle,
     session_service: Option<&Arc<dyn MobSessionService>>,
@@ -16902,21 +17175,48 @@ pub async fn resolved_tools_for_member(
     if member_id.trim().is_empty() {
         return Err(MobRuntimeError::InvalidInput("identity must not be empty"));
     }
-    // `roster_member_id_for_supplied_id`, NOT `mob_member_id`, for the same
-    // reason as the routing-status lookup (#366): the roster is keyed by the
-    // encoded DURABLE identity, so a current runtime alias
-    // (`rt:{identity}:{generation}`) handed straight to `mob_member_id` names
-    // a roster row nobody owns, and a healthy member reads as having no
-    // session. The SUPPLIED identity is still what the snapshot echoes. A
-    // stale alias is refused by the surfaces before this lookup.
-    let mid = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
-    let status = handle.member_status(&mid).await?;
-    let Some(session_id) = status.current_session_id else {
+    let Some(session_id) = member_session_for_read(handle, member_id).await? else {
         return Err(MobRuntimeError::InvalidInput(
             "identity has no current session",
         ));
     };
     resolved_tools_for_session(session_service, member_id, session_id).await
+}
+
+/// The `meta/identity/resolved_tools` answer for a member that is no
+/// registered identity, such as one spawned at runtime (`member_id` is the
+/// id the caller used, which the answer echoes). A member live in this
+/// process answers its live session's tools. Such a member keeps no tool
+/// record, so one that is not live answers the typed `no_build_recorded`,
+/// with its session and no tools. A member that is not materialized is
+/// asked for no member status ([`member_session_for_read`]), and the read
+/// wakes nothing.
+pub(crate) async fn resolved_tools_answer_for_member(
+    handle: &MobHandle,
+    session_service: Option<&Arc<dyn MobSessionService>>,
+    member_id: &str,
+) -> Result<serde_json::Value, MobRuntimeError> {
+    if member_id.trim().is_empty() {
+        return Err(MobRuntimeError::InvalidInput("identity must not be empty"));
+    }
+    let Some(session_id) = member_session_for_read(handle, member_id).await? else {
+        return Err(MobRuntimeError::InvalidInput(
+            "identity has no current session",
+        ));
+    };
+    let live =
+        live_resolved_tools_for_session(session_service, member_id, session_id.clone()).await?;
+    Ok(match live {
+        Some(snapshot) => resolved_tools_answer(&snapshot, ResolvedToolsSource::Live),
+        None => resolved_tools_answer(
+            &ResolvedToolsSnapshot {
+                identity: member_id.to_string(),
+                session_id: session_id.to_string(),
+                tools: Vec::new(),
+            },
+            ResolvedToolsSource::NoBuildRecorded,
+        ),
+    })
 }
 
 /// The answer of `meta/identity/guidance_status`: where the current session
@@ -17075,12 +17375,10 @@ pub async fn guidance_status_for_member(
             "identity must not be empty",
         ));
     }
-    let mid = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
-    let status = handle
-        .member_status(&mid)
+    let session_id = member_session_for_read(handle, member_id)
         .await
         .map_err(|err| GuidanceStatusUnavailable::MemberLookupFailed(err.to_string()))?;
-    let Some(session_id) = status.current_session_id else {
+    let Some(session_id) = session_id else {
         return Err(GuidanceStatusUnavailable::NoCurrentSession);
     };
     guidance_status_for_session(session_service, member_id, session_id).await
@@ -24202,6 +24500,18 @@ comms = true
             Ok(None)
         }
 
+        async fn read_mob_member_binding(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+            self.record("read_mob_member_binding");
+            Ok(Some(meerkat_core::MobMemberBinding {
+                mob_id: "probe-mob".to_string(),
+                role: "probe-role".to_string(),
+                member: "probe-member".to_string(),
+            }))
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -25700,6 +26010,37 @@ comms = true
             assert_eq!(
                 probe.calls(),
                 vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
+            );
+        }
+    }
+
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward the read of the mob member a session was built as to
+    /// the service they wrap. Without the forward the trait default answers
+    /// that the read is unavailable, and the preparation of a member's turn
+    /// under a WorkGraph attention binding would fail on a Meta-hosted
+    /// session service.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_member_binding_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_mob_member_binding(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert_eq!(
+                read.map(|binding| binding.member),
+                Some("probe-member".to_string()),
+                "{shape}: the inner service's answer comes back"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_mob_member_binding"],
                 "{shape}: the inner service is asked once"
             );
         }

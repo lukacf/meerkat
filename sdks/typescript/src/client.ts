@@ -481,7 +481,7 @@ import {
   type SessionInstructionWriteResult,
 } from "./instructions.js";
 import { EventStream, AsyncQueue } from "./streaming.js";
-import { parseUsage } from "./events.js";
+import { parseSkillResolutionFailure, parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
 import { parseMemberInbox } from "./member-inbox.js";
 import { parseNoActionRecord } from "./no-action.js";
@@ -621,9 +621,73 @@ import {
   type WorkWaitStatusPage,
   type WorkWaitStatusRequest,
 } from "./generated/types.js";
+import type {
+  SystemNoticeBlock,
+  SystemNoticeDirection,
+  SystemNoticeKind,
+  TranscriptUserRole,
+  WireStopReason,
+  WireTranscriptSource,
+} from "./generated/types.js";
 
 // Runtime domains mirror the generated unions, which are erased by TypeScript.
 // Exhaustive tables make canonical additions a compile-time integration check.
+const SYSTEM_NOTICE_KINDS = {
+  generic: true,
+  comms: true,
+  external_event: true,
+  mcp_pending: true,
+  mcp: true,
+  background_job: true,
+  tool_scope: true,
+  tool_scope_warning: true,
+  auth_reauth_required: true,
+  tool_process_recovery: true,
+} as const satisfies Record<SystemNoticeKind, true>;
+
+const SYSTEM_NOTICE_BLOCK_TYPES = {
+  comms: true,
+  external_event: true,
+  tool_config: true,
+  mcp: true,
+  background_job: true,
+  auth: true,
+  runtime_notice: true,
+  tool_process_interrupted: true,
+  fork_boundary: true,
+  unknown: true,
+} as const satisfies Record<SystemNoticeBlock["type"], true>;
+
+const SYSTEM_NOTICE_DIRECTIONS = {
+  incoming: true,
+  outgoing: true,
+  internal: true,
+} as const satisfies Record<SystemNoticeDirection, true>;
+
+const TRANSCRIPT_SOURCE_KINDS = {
+  spoken: true,
+  spoken_unmeasured: true,
+  unknown: true,
+} as const satisfies Record<WireTranscriptSource["kind"], true>;
+
+const WIRE_STOP_REASONS = {
+  end_turn: true,
+  tool_use: true,
+  max_tokens: true,
+  stop_sequence: true,
+  content_filter: true,
+  cancelled: true,
+  refusal: true,
+  pause_turn: true,
+  context_window_exceeded: true,
+} as const satisfies Record<WireStopReason, true>;
+
+const TRANSCRIPT_USER_ROLES = {
+  conversational: true,
+  compaction_summary: true,
+  injected_context: true,
+} as const satisfies Record<TranscriptUserRole, true>;
+
 const SETTLEMENT_ADMISSION_SOURCES = {
   configured_gate: true,
   context_gate: true,
@@ -1101,6 +1165,7 @@ function mobSpawnPayload(mobId: string, spec: SpawnSpec): RpcMobSpawnParams {
   setIfDefined(payload, "override_profile", spec.overrideProfile);
   setIfDefined(payload, "model_override", spec.modelOverride);
   setIfDefined(payload, "auth_binding", spec.authBinding);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -1118,6 +1183,7 @@ function mobSpawnManySpecPayload(spec: SpawnManySpec): MobSpawnSpecParams {
   setIfDefined(payload, "placement", spec.placement);
   setIfDefined(payload, "auth_binding", spec.authBinding);
   setIfDefined(payload, "model_override", spec.modelOverride);
+  setIfDefined(payload, "kickoff_notices", spec.kickoffNotices);
   return payload;
 }
 
@@ -7187,16 +7253,7 @@ export class MeerkatClient {
     const type = MeerkatClient.requireClosedStringField(
       raw,
       "type",
-      [
-        "comms",
-        "external_event",
-        "tool_config",
-        "mcp",
-        "background_job",
-        "auth",
-        "runtime_notice",
-        "unknown",
-      ],
+      Object.keys(SYSTEM_NOTICE_BLOCK_TYPES),
       context,
     );
     const validateContent = (): void => {
@@ -7215,7 +7272,7 @@ export class MeerkatClient {
       MeerkatClient.requireClosedStringField(
         raw,
         "direction",
-        ["incoming", "outgoing", "internal"],
+        Object.keys(SYSTEM_NOTICE_DIRECTIONS),
         context,
       );
       MeerkatClient.requirePresentStringField(raw, "kind", context);
@@ -7290,6 +7347,27 @@ export class MeerkatClient {
       MeerkatClient.requirePresentStringField(raw, "category", context);
       MeerkatClient.validateOptionalStringField(raw, "detail", context);
       validateContent();
+    } else if (type === "tool_process_interrupted") {
+      MeerkatClient.requireStringField(raw, "run_id", context);
+      if (raw.tool_call_id !== null) {
+        MeerkatClient.validateOptionalStringField(raw, "tool_call_id", context);
+      }
+      // Core decodes a variant it does not know as unknown, so only the tag
+      // is required here: a newer kind is not a malformed row.
+      for (const field of ["spawner", "cessation", "disposition"] as const) {
+        const tagged = MeerkatClient.requireRecord(raw[field], field, context);
+        MeerkatClient.requireStringField(tagged, "kind", `${context}: ${field}`);
+      }
+    } else if (type === "fork_boundary") {
+      for (const field of ["child_session_id", "summary"] as const) {
+        MeerkatClient.requirePresentStringField(raw, field, context);
+      }
+      for (const field of ["fork", "source_system_prompt"] as const) {
+        MeerkatClient.requireStringField(raw, field, context);
+      }
+      MeerkatClient.requireRecord(raw.source, "source", context);
+      const tools = MeerkatClient.requireRecord(raw.tools, "tools", context);
+      MeerkatClient.requireStringField(tools, "comparison", `${context}: tools`);
     } else {
       MeerkatClient.validateOptionalStringField(raw, "summary", context);
     }
@@ -7325,7 +7403,7 @@ export class MeerkatClient {
       const sourceKind = MeerkatClient.requireClosedStringField(
         source,
         "kind",
-        ["spoken", "unknown"],
+        Object.keys(TRANSCRIPT_SOURCE_KINDS),
         `${context}: data.source`,
       );
       if (sourceKind === "unknown") {
@@ -7457,19 +7535,7 @@ export class MeerkatClient {
     }
     if (role === "system_notice") {
       const kind = MeerkatClient.requireStringField(raw, "kind", context);
-      if (
-        ![
-          "generic",
-          "comms",
-          "external_event",
-          "mcp_pending",
-          "mcp",
-          "background_job",
-          "tool_scope",
-          "tool_scope_warning",
-          "auth_reauth_required",
-        ].includes(kind)
-      ) {
+      if (!Object.prototype.hasOwnProperty.call(SYSTEM_NOTICE_KINDS, kind)) {
         throw new MeerkatError(
           "INVALID_RESPONSE",
           `${context}: unsupported kind ${JSON.stringify(kind)}`,
@@ -7505,7 +7571,7 @@ export class MeerkatClient {
         MeerkatClient.requireClosedStringField(
           raw,
           "transcript_role",
-          ["conversational", "compaction_summary", "injected_context"],
+          Object.keys(TRANSCRIPT_USER_ROLES),
           context,
         );
       }
@@ -7521,20 +7587,11 @@ export class MeerkatClient {
             `${context}: blocks[${index}]`,
           ),
       );
+      // A nonterminal snapshot (a voice turn still speaking) carries no stop
+      // reason; the wire type has it optional.
+      if (raw.stop_reason == null) return;
       const stopReason = MeerkatClient.requireStringField(raw, "stop_reason", context);
-      if (
-        ![
-          "end_turn",
-          "tool_use",
-          "max_tokens",
-          "stop_sequence",
-          "content_filter",
-          "cancelled",
-          "refusal",
-          "pause_turn",
-          "context_window_exceeded",
-        ].includes(stopReason)
-      ) {
+      if (!Object.prototype.hasOwnProperty.call(WIRE_STOP_REASONS, stopReason)) {
         throw new MeerkatError(
           "INVALID_RESPONSE",
           `${context}: unsupported stop_reason ${JSON.stringify(stopReason)}`,
@@ -8410,6 +8467,14 @@ export class MeerkatClient {
             ),
           };
         })();
+    // The skills the session's build left out. The answer names them beside
+    // the run result on a call that did not take the turn's events; an
+    // answer with no such member reported nothing.
+    const skillResolutionFailures = data.skill_resolution_failures == null
+      ? []
+      : MeerkatClient.requireRecordArray(data.skill_resolution_failures, context).map((row) =>
+          parseSkillResolutionFailure(row),
+        );
 
     return {
       sessionId: MeerkatClient.requireStringField(data, "session_id", context),
@@ -8429,6 +8494,7 @@ export class MeerkatClient {
       extractionError,
       schemaWarnings,
       skillDiagnostics: MeerkatClient.parseSkillDiagnostics(data.skill_diagnostics),
+      ...(skillResolutionFailures.length > 0 ? { skillResolutionFailures } : {}),
     };
   }
 

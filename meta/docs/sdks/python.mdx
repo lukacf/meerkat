@@ -272,7 +272,8 @@ agent (`tools.tool_timeouts.<tool>`, or `tools.default_timeout`, in the host
 configuration the gateway was given) ends a call sooner when it is shorter.
 It never extends the limit. So every call names what it has left, and a
 handler that declares a `call` parameter receives it (`HostToolCall`: `tool`,
-`time_limit_ms`, `cut`):
+`time_limit_ms`, `cut`, and `dedupe_key`, which
+[A tool call that is sent again](#a-tool-call-that-is-sent-again) describes):
 
 ```python
 async def verify(args, call=None):
@@ -328,6 +329,68 @@ handler without a `call` parameter is cancelled the same way. A cut is
 pre-commit, like every cancellation: do not commit an effect after it. Work
 that must outlast the limit is a
 [detached tool](#durable-detached-tools).
+
+## A tool call that is sent again
+
+Delivery of a tool call is at least once. When a run is interrupted in the
+middle of a tool round, for one because the gateway crashed or was killed,
+the run is resumed and the round's calls are sent to the host again: each as
+a new `callback/call_tool` request, for which the handler runs again (see
+[Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
+in Meerkat's durable runs guide). The handler of the first request may have
+finished its effect, may still be at work, or may never have started.
+
+So that a tool can tell, every call an agent's run makes in a tool round
+carries a dedupe key, and a call that is sent again carries the same key as
+the first time. A handler that declares a `call` parameter reads it as
+`call.dedupe_key`, a `ToolCallDedupeKey`:
+
+| Field | Meaning |
+|-------|---------|
+| `run_id` | The run the call belongs to |
+| `round` | The zero-based index of the tool round within the run |
+| `call_id` | The call's id, as the model gave it |
+| `call_digest` | Lowercase hex SHA-256 of the tool's name and the call's arguments in canonical JSON |
+
+A tool whose effect must not happen twice deduplicates on all four fields:
+it records the key and the call's result with the effect, and answers a call
+whose key it has recorded with that result. Record the result, not only the
+key: the model is given whatever the repeated call answers, so a repeat that
+only reports what it finds now can mislead it. A tool that sent an approved
+message, for one, would find the approval used up, answer that it is waiting
+for approval, and so have the person asked a second time. Two keys of one
+call are equal and hash alike, so the key can index the host's own record:
+
+```python
+async def charge(args, call=None):
+    key = call.dedupe_key if call is not None else None
+    if key is not None:
+        receipt = await receipts.find(key)
+        if receipt is not None:
+            return receipt  # this call, sent again
+    # Charge and record the receipt under the key in one transaction, or
+    # pass the key on as the payment provider's idempotency key.
+    return await charge_and_record(args, key)
+
+options.register_tool("charge", charge)
+```
+
+Nothing else in a request says whether it is the first sending of its call
+or a later one. The `id` of the `callback/call_tool` request does not: it is
+the gateway's own counter, starts again with each gateway process and may
+repeat. The dedupe key is what identifies a resend: it is the same in both
+sendings, and the host's own record tells them apart. The key does not
+withhold the second request: Meerkat still delivers at least once, and a
+tool whose effect must not happen twice deduplicates on the key.
+
+`call.dedupe_key` is `None` when the call has no key: a call made outside a
+run's tool round, and every call of a gateway that sends none (the gateway
+sends the key from Meta 0.9.23 on). A key that is not complete reads as
+`None` too: the key never fails a call. A host that never reads the key is
+unaffected, and a handler without a `call` parameter is called as before. A
+[detached tool](#durable-detached-tools) gets no key: the gateway
+deduplicates its submission in the job store, so a call that is sent again
+finds the job it already admitted.
 
 ## Who a tool call serves
 
@@ -722,8 +785,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override)` | outcome |
-| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
 | `withdraw(*, request_id=None, operation_id=None)` | exactly one of the two | `IdentityWithdrawn` |
@@ -793,6 +856,31 @@ would answer.
 `internal_only`) and `runtime_mode_override` (`autonomous_host`,
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `None` when it is the default.
+
+`AgentSpec(display_group=...)` names the agent's display group, the section
+the Console lists it in, and `AgentRecord.display_group` reads it back
+(`None` where the agent has none). On an update,
+`AgentSet(display_group=...)` sets it and
+`AgentSet(clear_display_group=True)` takes it off. `display_group` writes
+the label `group`: a host whose access rules select agents by that label
+reads a display group as an access attribute too. Apart from that it is
+display only. It is a label change: the change class `descriptive` of your
+policy, unless the policy reserves `group`. A policy that only reserves the
+key refuses the write `reserved_key`; one that names `group` an authority
+field takes the write as an `authority` change, which sets a value the
+policy lists and only under a human decision. A `console_group` that the
+host's declaration gives an agent wins in the Console.
+
+The SDK trims a display group at its ends (space, tab, line feed, carriage
+return, vertical tab, form feed) and raises `ValueError`, before anything is
+sent, for a value that is not a text, that is empty then, or that holds a
+control character. It raises the same for the member beside a
+`labels["group"]` that names another group (the same group twice is fine),
+for a set together with a clear, and for a set or a clear that `labels` or
+`labels_remove` contradicts. Written as a label, `group` is sent as it is
+given: the raw label still takes an empty value, and the Console reads a
+`group` that is empty after trimming as no display group, as
+`AgentRecord.display_group` does.
 
 A create of an agent of a profile whose preparation the policy names
 `required` returns `IdentityPendingPreparation`: prepare what the agent
@@ -1155,6 +1243,43 @@ async for event in handle.subscribe_agent("agent-1"):
 The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
+
+### Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member arrive as typed
+classes that are subclasses of `UnknownEvent`, with the common base
+`ModelFallbackEvent`:
+
+| Class | Fields |
+|-------|--------|
+| `ModelFallbackSkipped` | `target`, `reason`, `context`, `attempt` |
+| `ModelFallbackStaged` | `previous`, `target`, `attempt` |
+| `ModelFallbackCommitted` | `previous`, `target`, `attempt` |
+| `ModelFallbackTargetFailed` | `previous`, `target`, `error` (the failure's message), `error_class` |
+
+`previous` and `target` are `ModelFallbackModel` values (`provider`,
+`model`). `attempt` is the number of the failed attempt the step belongs to;
+it is `None` on `ModelFallbackTargetFailed`, which carries no retry.
+`reason` is one of `MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a
+reason this SDK version does not list; `context` is the context estimate of
+a `context_fit` skip. What the events and the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
+Code written against `UnknownEvent` reads these events unchanged:
+`isinstance(event, UnknownEvent)` holds, `type` and `data` are what they
+were, and a payload the SDK cannot type arrives as the plain `UnknownEvent`,
+as before.
+
+```python
+from meerkat_meta import ModelFallbackCommitted, ModelFallbackSkipped
+
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case ModelFallbackSkipped(target=target, reason=reason):
+            print(f"skipped {target.provider}:{target.model}: {reason}")
+        case ModelFallbackCommitted(previous=previous, target=target):
+            print(f"now on {target.model} (was {previous.model})")
+```
 
 ### Structural mob events — durable observability
 
@@ -1796,7 +1921,7 @@ rt = await (
 | `.meerkat_config(path)` | Meerkat host `config.toml` forwarded as `runtime_options.meerkat_config_path`, the only door for the `[self_hosted]` and `[realm]` tables Meerkat keeps out of `mob.toml` (a host-config `[models]` table reaches the factory too, but a profile's `model` must be catalogued, provider-annotated or defined under `mob.toml`'s own `[models.<id>]` to pass the init model check); a missing, malformed or non-validating file refuses init rather than building agents from the default config, and a top-level `[self_hosted]` or `[realm]` table inside `mob.toml` is refused at init with a message naming this option. TypeScript twin `meerkatConfig(path)`. See [Self-hosted models and the Meerkat host config](/reference/configuration#self-hosted-models-and-the-meerkat-host-config) |
 | `.member_comms_tcp(address="127.0.0.1:0")` | From 0.9.15. Signed TCP comms endpoints for the locally hosted mob members, forwarded as `runtime_options.member_comms_address`: each member binds a port on `address` (port `0`: one the system picks), and `MobHandle.peer_info` reports it as `dialable_address`. Needed on both gateways before `wire_cross_mob` can wire members of two gateways, which are two processes; pass a concrete externally reachable interface address for peers on another host. An empty address is a `ValueError`. TypeScript twin `memberCommsTcp(address)`. See [Cross-mob peering](#cross-mob-peering-two-gateways) |
 | `.provider_credentials_root(path)` | Provider credentials directory forwarded as `runtime_options.provider_credentials_root`: every agent the gateway builds resolves and persists provider logins and tokens there instead of the process default `<config dir>/meerkat/credentials`, which every process of the OS user shares. Absolute: the gateway opens it once at init, creating it when missing, and a relative path or a root it cannot open refuses init, never falling back to the default. Give each user their own root, and pass the same root on every reopen of that user's state; a host moving off a per-process `XDG_CONFIG_HOME=<C>` passes `<C>/meerkat/credentials` to keep existing logins. See [Provider credentials](/reference/configuration#provider-credentials) |
-| `.session_identity_config_root(path)` | After Meta 0.9.22. The root of the members' comms key pairs, forwarded as `runtime_options.session_identity_config_root`. A member on in-process comms (the default) has a key pair of its own, one directory per session: with this root the gateway keeps them under `<path>/.rkat/session_comms_identity` and looks nowhere else, and without it they are under the per-user default of the account that runs the gateway (`$XDG_STATE_HOME/meerkat/session_comms_identity`, else `~/.local/state/meerkat/session_comms_identity`, on Linux; `~/Library/Application Support/meerkat/session_comms_identity` on macOS). A restored member's comms endpoint must match the one its state recorded, so a start that does not find the key pairs brings every restored member up broken: keep the root on storage that survives a restart and moves with the state directory, and pass the same root on every reopen. Turning the root on, or changing it, for members whose key pairs are elsewhere marks each of them broken at the next start; copy their per-session directories into `<path>/.rkat/session_comms_identity` first. Pass an absolute path: the gateway takes the path as it is given and does not check that the directory exists. An empty path is a `ValueError`. Before this setter the Python SDK could not send the key: it reached a gateway only from a hand-built `meta/init` payload. TypeScript twin `sessionIdentityConfigRoot(path)`. See [SDK and Gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options) |
+| `.session_identity_config_root(path)` | After Meta 0.9.22. The root of the members' comms key pairs, forwarded as `runtime_options.session_identity_config_root`. A member on in-process comms (the default) has a key pair of its own, one directory per session: with this root the gateway keeps them under `<path>/.rkat/session_comms_identity` and looks nowhere else, and without it they are under the per-user default of the account that runs the gateway (`$XDG_STATE_HOME/meerkat/session_comms_identity`, else `~/.local/state/meerkat/session_comms_identity`, on Linux; `~/Library/Application Support/meerkat/session_comms_identity` on macOS). A restored member's comms endpoint must match the one its state recorded, so a start that does not find the key pairs brings every restored member up broken: keep the root on storage that survives a restart and moves with the state directory, and pass the same root on every reopen. Turning the root on, or changing it, for members whose key pairs are elsewhere marks each of them broken at the next start; copy their per-session directories into `<path>/.rkat/session_comms_identity` first. The same root is the user-global convention root of the agents the gateway builds, which Meerkat consults when it resolves skill repositories. Pass an absolute path: the gateway takes the path as it is given and does not check that the directory exists. A relative path is not refused: it resolves against the working directory of the gateway process, which is the host's own when the SDK starts the gateway, so a host started from another directory looks for the key pairs in another place. An empty path is a `ValueError`. Before this setter the Python SDK could not send the key: it reached a gateway only from a hand-built `meta/init` payload. TypeScript twin `sessionIdentityConfigRoot(path)`. See [SDK and Gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options) |
 | `.native_realm(realm_id, *, context_root, state_root, user_config_root)` | A native realm's effective configuration as every agent's configuration, forwarded as `runtime_options.native_realm`: the gateway reads it once at init with Meerkat's own native reader, copying and writing nothing, in place of `.meerkat_config(path)` (the two are refused together). Each root is an absolute path; a realm the state root does not hold, or a configuration that cannot be read or does not validate, refuses init, never falling back to the default configuration. The realm's whole configuration applies to every member. Requires `.member_auth_binding(...)`. TypeScript twin `nativeRealm({...})`. See [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding) |
 | `.member_auth_binding(binding)` | The `AuthBindingRef(realm, binding, profile=None, origin=None)` every member is built with, forwarded as `runtime_options.member_auth_binding`; `origin` is `None` or `"configured"`. The gateway refuses at init a binding the members' configuration does not define, a definition profile the binding does not serve, and an automatic spawn policy, a model fallback target off the binding, image generation or the agent memory engines, in the definition, a realm profile it references or a stored child mob, and an identity declaration an earlier launch adopted that was sealed with no binding or another one; every member it builds then uses exactly this binding, or its build is refused (roster members, helpers and forks, later spawns, respawns and resets, members rebuilt after a restart, child mobs' members), never a default one; a member Meerkat rebuilds from its own records (a fork seated before the launch named the binding) that recorded another binding or none is refused at its rebuild and must be re-created; and a spawn that names another binding, an agent's child mob that would leave it, identity adoption, and an attach of a session whose live actor runs another binding are refused. A running gateway is never rebound. TypeScript twin `memberAuthBinding({...})`. See [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding) |
 | `.persistent_state(path)` | Enable persistent state at path |
@@ -2046,6 +2171,14 @@ Earlier SDKs had no setter and hosts overrode
 `MetaRuntime._build_init_params` to inject `console_require_app_auth` or
 `console_config_path`; both now have builder methods and the override is no
 longer needed.
+
+`runtime.list_identities()` reads the roster over the console's HTTP route
+and carries no token, so only a console opened this way answers it. A
+console that requires a signed-in caller refuses the call, and the SDK
+raises `TransportError`: its text names the status 401 and holds the
+gateway's answer, whose `kind` is `unauthenticated`. The TypeScript SDK's
+`listIdentities()` reports the same refusal another way: it throws the
+gateway's error itself, an `RpcError` with that `kind`.
 
 The gateway binds `127.0.0.1` on an ephemeral port by default. To publish it
 from another container, `.http_listen("0.0.0.0:8080")` together with either
@@ -2353,13 +2486,19 @@ The gateway pre-fills `SessionBuildOptions` before it calls you:
 
 | Field | Pre-filled with |
 |-------|-----------------|
-| `profile_name` | The spawn's role, taken from the member's `profile_name` (else `role`) label that meerkat stamps from the mob-member binding |
-| `labels` | The member's peer labels merged with the request labels |
+| `profile_name` | The member's role, from the typed member binding a mob gives its member's build; `None` for a build that is no mob member's |
+| `labels` | The session's labels: those of its peer metadata, with the request's labels over them. The five labels a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id`, `agent_identity`) are present on a member's build alone, as its mob stamped them |
 | `app_context` | The host context attached to the spawn, if any |
-| `session_id` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `session_id` | The id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it; `None` where the build carries no session |
 | `resume_session_id` | The resumed session's id on a resume; `None` on a mint |
 | `fork_source` | On a fork child's builds (meerkat 0.8.45+), a `ForkBuildSource`: the source member (`source_member.mob_id`, `.role`, and `.member`, Meta's encoded roster id) and the source session it was forked from (`source_session_id`); `None` otherwise |
 | `fork_source_identity` | On a fork child's builds, the source's durable identity (for example `domain:calendar`), the key to resolve the source's grants by; `None` otherwise |
+
+`profile_name`, `session_id`, `resume_session_id` and those five labels are
+the gateway's own statements about the build: the member binding's role, the
+build's session id, and the labels the mob stamps. Every other label is the
+session creator's and arrives as written; a label named like one of those
+options does not set it.
 
 To tell a resume from a new session, read `resume_session_id`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a
@@ -3122,6 +3261,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 |--------|-------------|-------------|
 | `spawn(spec: DiscoverySpec)` | `SpawnResult` | Spawn a member from a discovery spec |
 | `spawn_member(module_id)` | `SpawnResult` | Spawn a member by module ID |
+| `spawn_profile_member(profile, meerkat_id, *, initial_message=None, kickoff_notices=None)` | `ProfileMemberSpawnResult` | Spawn a member from a profile of the mob's definition: the member form of [`meta/spawn_member`](/api/rpc#meta%2Fspawn_member). `kickoff_notices="off"` tells the member's wired peers nothing of its kickoff, and its own status (`member_status(...).kickoff`) still holds the phase; see below |
 | `capabilities()` | `CapabilitiesResult` | List available RPC methods |
 | `schedule_tools()` | `ScheduleToolsResult` | Meerkat's durable schedule tool definitions ([`meta/schedule/tools`](/api/rpc#meta%2Fschedule%2Ftools)) |
 | `subscribe_events(scope, ...)` | `SubscribeResult` | Low-level event subscription |
@@ -3154,6 +3294,32 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | In 0.9.22. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
+
+`spawn_profile_member()` spawns a member that no roster row declares, with
+its first message when one is given:
+
+```python
+spawned = await handle.spawn_profile_member(
+    "worker",
+    "worker-7",
+    initial_message="Index the changed files and report.",
+    kickoff_notices="off",
+)
+status = await handle.member_status(spawned.meerkat_id)
+phase = (status.kickoff or {}).get("phase")
+```
+
+`kickoff_notices` is `"wired_peers"` or `"off"`: whether the phases of the
+member's kickoff are told to its wired peers. Left out, the spawn states
+nothing and the peers are told. With `"off"` they are told nothing, and
+nothing else changes: the first message is recorded and run as before, and
+`member_status(...).kickoff` holds the kickoff's state (`phase`, and `error`
+when it failed), which is where a host that turned the notices off reads the
+outcome. A value outside the two raises `ValueError` before anything is sent.
+The option is per spawn and exists on this method only: a long-term agent's
+kickoff notices are sent as before, and so are those of a member
+`ensure_member()` spawns. A gateway of 0.9.22 or earlier does not read the
+option: the request is served and the notices are sent.
 
 `gating_decide()` preserves the owner's recorded `approver_id`, `outcome`,
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
@@ -3477,6 +3643,7 @@ from meerkat_meta import (
     StatusResult, CapabilitiesResult, ReconcileResult,
     StorageSummary, StorageSlotSummary,
     SpawnResult, SpawnMemberResult,
+    ProfileMemberSpawnResult, KickoffNotices, KICKOFF_NOTICES,
     SendMessageResult, SubscribeResult,
     KeepAliveConfig, EventEnvelope,
     RoutingResolution, DeliveryResult,

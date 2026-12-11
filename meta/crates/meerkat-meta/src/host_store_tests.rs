@@ -3536,8 +3536,8 @@ async fn a_failover_build_never_reads_the_held_completion_marks_the_realm_keeps(
 /// A host store realm refuses every setting that would keep part of its
 /// authority elsewhere, typed, before anything runs: the state directory
 /// seams, a mob storage, the continuity pair, mob announcements, the
-/// persistent memory stack without a provider memory, and the topology
-/// control plane.
+/// persistent memory stack without a provider memory, the topology control
+/// plane, and a supplied mob spec of either composition authority.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere() {
     let scratch = tempfile::tempdir().expect("scratch");
@@ -3612,6 +3612,35 @@ async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere()
         refused.contains("topology_control() with mode Editable"),
         "{refused}"
     );
+
+    // A supplied mob spec owns its mob storage and its session services.
+    // Only a launch that supplies one can be a candidate, so a candidate
+    // launch never reaches the stores of a host store realm.
+    for (case, authority) in [
+        (
+            "candidate-spec",
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+        ),
+        (
+            "authoritative-spec",
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+        ),
+    ] {
+        let supplied = crate::mob_handle_runtime::MobBootstrapSpec::ephemeral(
+            definition(&unique_mob_id(case)),
+            meerkat_mob::MobStorage::in_memory(),
+            scratch.path().join(format!("{case}-store")),
+            4,
+            None,
+        )
+        .expect("a supplied mob spec")
+        .with_composition_authority(authority);
+        let refused = refused_configuration(fresh(case).await.mob_spec(supplied)).await;
+        assert!(
+            refused.contains("would put part of that elsewhere") && refused.contains("mob_spec()"),
+            "{case}: {refused}"
+        );
+    }
 }
 
 /// A build over a host store realm composes mob announcements, which keep

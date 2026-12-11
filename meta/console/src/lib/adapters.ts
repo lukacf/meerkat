@@ -39,8 +39,10 @@ import type {
 } from "@console-core";
 import {
   decodeMemberAlias,
+  MEMBER_KICKOFF_FRAME_KIND,
   memberKickoffNotice,
   memberKickoffPhaseLabel,
+  memberKickoffRecord,
   describeConversationEntrySource,
   entryOriginFromFrameData,
   groupConversationTimelineEntries,
@@ -6299,6 +6301,29 @@ function createTimelineFold(
             ? (frame.data as Record<string, unknown>)
             : {},
         ),
+      });
+      return;
+    }
+
+    // A member's own kickoff record renders as the kickoff's typed status,
+    // as a peer's notice of it does. A record of a phase this console does
+    // not name is a runtime event like any other.
+    const kickoffRecord = frame.event === MEMBER_KICKOFF_FRAME_KIND ? memberKickoffRecord(frame.data) : null;
+    if (kickoffRecord) {
+      const member = decodeMemberAlias(peerLastSegment(frame.identity?.trim() || agent?.agent_id || "member"));
+      entries.push({
+        kind: "message",
+        id: entryId,
+        identity: COMMS_IDENTITY,
+        variant: "rich",
+        createdAt: isoFromTimestampMs(frame.timestampMs),
+        blocks: [{
+          type: "member-kickoff",
+          phase: kickoffRecord.phase,
+          member,
+          ...(kickoffRecord.role ? { role: kickoffRecord.role } : {}),
+          copyText: `Kickoff ${memberKickoffPhaseLabel(kickoffRecord.phase).toLowerCase()}: ${member}`,
+        }],
       });
       return;
     }

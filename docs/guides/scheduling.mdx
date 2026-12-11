@@ -355,7 +355,109 @@ can still read, pause and delete such a schedule. A host that wants its
 agents to schedule fresh sessions sets
 `agent_schedules_may_create_sessions = true` under `[tools]` in its
 configuration; the key is read when the host starts and is off by default.
-A schedule of this form stored earlier is not changed and fires as before.
+A schedule of this form stored earlier is not changed by this rule about
+its writer. What the host builds when it fires is held to the rule below.
+
+The create spec of such a target (`create`) is held to what its writer may
+decide: the host names and places the session it creates. The session a
+schedule creates stands in the schedule's own realm, which is the realm of
+the host that fires it: in every door, a spec names that realm or none. The
+host reserves some keys for facts it owns: among `labels` and among the
+labels of `peer_meta`, the keys `mob_id`, `role`, `profile_name`,
+`meerkat_id` and `agent_identity` (the labels a mob states for its member)
+and any key that is `meerkat` or begins with `meerkat.`,
+in any letter case; and in `app_context`, a top-level key that is `meerkat`
+or begins with `meerkat.`. A host can keep further label keys for itself
+(`ScheduleService::reserve_session_label`).
+
+- Written through an agent's schedule tools, the spec carries no
+  `comms_name`, no `instance_id`, no `backend`, no `config_generation`, no
+  reserved key, no label the host keeps for itself, and a `realm_id` only
+  when it names the realm the agent's own session was built in and that
+  realm is the schedule's own: the host names and places the session and
+  pins its configuration. `keep_alive` stays the agent's to write. Such a
+  write is refused as a policy denial with the code
+  `schedule_session_spec_not_allowed`: the tool call's error carries the
+  code and a message that names the member, and nothing is stored.
+- Written by the host through any other door (RPC, REST, the MCP server's
+  schedule tools, a tool call the host makes itself, the schedule service),
+  the spec keeps its `comms_name`, `instance_id`, `backend` and
+  `config_generation`. It is refused as an invalid schedule
+  when it carries a reserved key, a label the host keeps for itself, a
+  `comms_name` of a mob member's form (`<mob>/<role>/<member>`, which a mob
+  gives its members), or a `realm_id` that names a realm other than the
+  schedule's own: invalid params (`-32602`) on RPC, `400` on REST, invalid
+  arguments from the schedule tools, `ScheduleDomainError::InvalidSchedule`
+  in Rust. The message names the member.
+
+When the schedule fires, the host judges the stored spec again before it
+builds anything, whoever wrote the spec and whenever, so a schedule stored
+by an earlier release is held to the same rule. A spec that carries a
+reserved key, a label the host keeps for itself, a `comms_name` of a mob
+member's form, or a `realm_id` that names a realm other than the schedule's
+own builds no session: the occurrence ends `delivery_failed` with failure
+class `target_materialization_failed` and a detail that names the member.
+The schedule is not changed, paused or deleted: it stays active, its later
+occurrences end the same way, and it is read, paused and deleted as before.
+To repair such a schedule, read its occurrences (`schedule/occurrences`,
+`GET /schedules/{id}/occurrences` or `meerkat_schedule_occurrences`) for
+the member the detail names, and write the schedule's `target` again
+without it; the occurrences planned from the new target build their
+session. What only an agent's schedule tools refuse (a `comms_name` of
+another form, an `instance_id`, a `backend`, a `config_generation`) is not
+judged at the fire, since a stored spec does not say who wrote it. A spec
+that names no realm is built as before: the host places the session. A
+target that an earlier fire already bound to a session is
+delivered to that session as before. An embedding that builds its own
+`ScheduleService` states the realm with `ScheduleService::stand_in_realm`;
+until it does, a spec that names no realm is taken and built, and a spec
+that names any realm is refused.
+
+To find the stored schedules this rule concerns, read the schedule store
+with one read-only statement. It lists every schedule that creates a
+session and whose create spec carries a `comms_name`, a `realm_id`, an
+`instance_id`, a `backend`, a `config_generation`, a label, a
+peer-metadata label or an app-context key:
+
+```sql
+SELECT schedule_id, phase, comms_name, realm_id, instance_id, backend,
+       config_generation, labels, peer_meta_labels, app_context_keys,
+       bound_session_id
+FROM (
+  SELECT s.schedule_id, s.phase,
+    json_extract(s.j, '$.target.create.comms_name') AS comms_name,
+    json_extract(s.j, '$.target.create.realm_id') AS realm_id,
+    json_extract(s.j, '$.target.create.instance_id') AS instance_id,
+    json_extract(s.j, '$.target.create.backend') AS backend,
+    json_extract(s.j, '$.target.create.config_generation') AS config_generation,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.labels') k) AS labels,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.peer_meta.labels') k) AS peer_meta_labels,
+    (SELECT group_concat(k.key, ', ')
+       FROM json_each(s.j, '$.target.create.app_context') k) AS app_context_keys,
+    json_extract(s.j, '$.target.bound_session_id') AS bound_session_id
+  FROM (SELECT schedule_id, phase, CAST(schedule_json AS TEXT) AS j
+          FROM schedule_schedules) s
+  WHERE json_extract(s.j, '$.target.type') = 'materialize_on_demand_session'
+    AND s.phase <> 'deleted'
+)
+WHERE comms_name IS NOT NULL OR realm_id IS NOT NULL OR instance_id IS NOT NULL
+   OR backend IS NOT NULL OR config_generation IS NOT NULL OR labels IS NOT NULL
+   OR peer_meta_labels IS NOT NULL OR app_context_keys IS NOT NULL
+ORDER BY schedule_id;
+```
+
+Run it with `sqlite3 -readonly <store>`. The store is `sessions.sqlite3` in
+the realm's directory under the state root, for a realm on the SQLite
+backend (a JSONL realm has no schedule store, and a memory realm keeps none
+on disk), and `schedule.sqlite` in a Meta gateway's state directory. A
+reserved key among `labels`, `peer_meta_labels` or `app_context_keys`, a
+`comms_name` of a mob member's form and a `realm_id` other than the host's
+own are what builds no session when the schedule fires. An `instance_id`, a
+`backend`, a `config_generation` and a `comms_name` of another form are what
+only an agent's schedule tools refuse. `bound_session_id` is set where an
+earlier fire already bound the target to a session.
 
 A session target that names another session by id (`exact_session` or
 `resumable_session` with a `session_id` that is not the writer's own) has the
@@ -594,6 +696,16 @@ What happens when the next occurrence fires while previous work is still active:
 
 - `skip_if_running` (recommended)
 - `allow_concurrent`
+
+Under `skip_if_running` every stock host (the CLI, REST, JSON-RPC and the MCP
+server) skips an occurrence whose session target is in a turn that the host's
+own process runs, whatever started that turn: the occurrence ends `skipped`
+with failure class `target_busy`, nothing is delivered, and a skipped
+occurrence is not delivered later. A session whose turn another process runs
+does not count as busy. Neither does a mob member target or an identity
+target: no host skips an occurrence for one. A schedule that is to reach its
+session behind a running turn names `allow_concurrent`: its occurrence is
+delivered while the turn runs.
 
 ### Missing target policy
 

@@ -219,18 +219,32 @@ async def _the_mob_as_it_stands(runtime) -> tuple:
 
 
 def _closed_loopback_address() -> str:
-    """A loopback address nothing listens on: a port the kernel just gave
-    out and this process closed again."""
+    """A loopback address for a member host to listen on: a port the kernel
+    just gave out and this process closed again. Nothing holds the port
+    between that close and the host's own bind. A row that needs an address
+    that refuses a dial takes ``refusing_address``, which holds its port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     return f"tcp://127.0.0.1:{port}"
 
 
-def _descriptor_of_no_host() -> dict:
+@pytest.fixture
+def refusing_address():
+    """A loopback address that refuses every dial for the row's life: a
+    socket of this process bound to a port of the kernel's choosing, which
+    does not listen. While the row holds it, a connection there is refused
+    and no other process can bind the port and answer in its place."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        yield f"tcp://127.0.0.1:{held.getsockname()[1]}"
+
+
+def _descriptor_of_no_host(address: str) -> dict:
+    """A host's descriptor with ``address``, an address no host answers at."""
     return {
         "kind": "host",
-        "address": _closed_loopback_address(),
+        "address": address,
         "identity": {"kind": "ed25519_public_key", "public_key": _NO_HOSTS_KEY},
         "bootstrap_token": _TOKEN,
     }
@@ -274,14 +288,14 @@ async def test_a_mob_without_hosts_lists_none(scratch):
 
 
 async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears(
-    scratch, caplog
+    scratch, caplog, refusing_address
 ):
     caplog.set_level(logging.DEBUG)
     async with gateway(scratch) as runtime:
         mob = runtime.mob_handle()
         before = await _the_mob_as_it_stands(runtime)
 
-        descriptor = _descriptor_of_no_host()
+        descriptor = _descriptor_of_no_host(refusing_address)
         with pytest.raises(RpcError) as raised:
             await mob.bind_host(descriptor)
         refused = raised.value
@@ -325,7 +339,7 @@ async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke
     _no_record_holds(caplog, _TOKEN)
 
 
-async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scratch):
+async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scratch, refusing_address):
     """The calls reach the mob the handle names and no other: a handle for a
     mob the gateway does not serve is refused typed, and the launch's own
     mob is bound to nothing."""
@@ -333,7 +347,7 @@ async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scra
         elsewhere = runtime.mob("a-mob-this-gateway-does-not-serve")
         for call in (
             elsewhere.hosts(),
-            elsewhere.bind_host(_descriptor_of_no_host()),
+            elsewhere.bind_host(_descriptor_of_no_host(refusing_address)),
             elsewhere.revoke_host("a-host"),
         ):
             with pytest.raises(RpcError) as raised:
@@ -855,7 +869,9 @@ async def test_a_revoke_of_a_host_that_is_down_is_refused_and_the_host_stays_bou
 
 
 @needs_a_member_host
-async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descriptor_then_binds(scratch):
+async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descriptor_then_binds(
+    scratch, refusing_address
+):
     """A real host's descriptor with an address nothing listens on: the bind
     reaches no host, and the mob says so and keeps running. The refused bind
     leaves nothing unfinished: a gateway started again lists no host. It
@@ -863,7 +879,7 @@ async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descripto
     it binds, in the process that was just refused."""
     with member_host(scratch / "member-host") as host:
         descriptor = await host.descriptor()
-        wrong = dict(descriptor, address=_closed_loopback_address())
+        wrong = dict(descriptor, address=refusing_address)
         async with gateway(scratch) as runtime:
             mob = runtime.mob_handle()
             with pytest.raises(RpcError) as raised:

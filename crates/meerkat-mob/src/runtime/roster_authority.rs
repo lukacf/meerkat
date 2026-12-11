@@ -150,6 +150,13 @@ impl RosterAuthority {
         self.roster.owed_kickoff_prompt(identity)
     }
 
+    /// Whether the kickoff phases of the current incarnation of `identity`
+    /// are told to its wired peers, from its spawn row
+    /// ([`Roster::kickoff_notices`]).
+    pub(crate) fn kickoff_notices(&self, identity: &AgentIdentity) -> crate::KickoffNotices {
+        self.roster.kickoff_notices(identity)
+    }
+
     /// What the next build of `identity`'s current incarnation sets on its
     /// request ([`Roster::next_build`]).
     pub(crate) fn next_build(
@@ -195,6 +202,21 @@ impl RosterAuthority {
         labels: &std::collections::BTreeMap<String, String>,
     ) -> bool {
         let changed = self.roster.set_store_owned_seat_labels(identity, labels);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Set the labels `identity`'s host declares for it on its entry
+    /// ([`Roster::follow_declared_labels`]). Counted as a mutation when the
+    /// entry changed, which the answer says.
+    pub(crate) fn follow_declared_labels(
+        &mut self,
+        identity: &AgentIdentity,
+        declared: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        let changed = self.roster.follow_declared_labels(identity, declared);
         if changed {
             self.bump();
         }

@@ -444,7 +444,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 57 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 65 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'
@@ -490,7 +490,15 @@ jobs:
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the three legs took 61, 65 and 80 minutes; the longest
+    # spent 31 minutes before Meta's own crate and 48 on its part of the
+    # harness. A version bump's pull request is the same build. The limit is
+    # the 150 minutes of the two lib jobs, which build the same way
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1350,7 +1358,15 @@ jobs:
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the three legs took 83, 84 and 85 minutes; the second
+    # spent 35 minutes before Meta's own crate and 49 on its part of the
+    # harness. A version bump's pull request is the same build. The limit is
+    # 150 minutes, as for rust-voice-lib and rust-unit-build
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1782,7 +1798,17 @@ jobs:
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the second leg took 87 minutes, 35 before Meta's own
+    # crate and 51 on its part of the harness, and the first and the third
+    # were cut at the 90 minutes this limit was, each with its part of the
+    # harness still compiling after 54 minutes. A version bump's pull
+    # request is the same build. 150 minutes leave room for a part of the
+    # harness that takes twice the 51 minutes measured
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.

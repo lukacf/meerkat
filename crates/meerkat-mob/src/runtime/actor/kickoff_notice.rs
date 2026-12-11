@@ -579,6 +579,72 @@ pub(super) fn kickoff_notice_preparation_fault_for_test(
     Ok(())
 }
 
+/// Test seam: what MobMachine emitted for each member's kickoff, per mob, in
+/// the order the actor took it: the effects of every kickoff input it
+/// committed (by shape, [`kickoff_effect_shape_for_test`]) and every kickoff
+/// notice it was handed to realize. Recorded before anything decides whether
+/// a notice is sent, so a row can compare a member that tells its peers with
+/// one that does not.
+#[cfg(test)]
+static KICKOFF_MACHINE_EFFECTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The shape of one MobMachine effect of a kickoff input: its name, and for
+/// the effects that carry a kickoff phase, that phase. Member ids and
+/// objective ids, which differ from member to member, are left out.
+#[cfg(test)]
+pub(super) fn kickoff_effect_shape_for_test(
+    effect: &crate::machines::mob_machine::MobMachineEffect,
+) -> String {
+    use crate::machines::mob_machine::MobMachineEffect;
+    match effect {
+        MobMachineEffect::EmitKickoffLifecycleNotice { intent, .. } => {
+            format!("EmitKickoffLifecycleNotice:{intent}")
+        }
+        MobMachineEffect::PersistKickoffUpdate { phase, .. } => {
+            format!("PersistKickoffUpdate:{phase:?}")
+        }
+        MobMachineEffect::PersistKickoffFailureUpdate { phase, .. } => {
+            format!("PersistKickoffFailureUpdate:{phase:?}")
+        }
+        other => format!("{other:?}")
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+/// Record one thing MobMachine emitted for `member`'s kickoff in `mob_id`.
+#[cfg(test)]
+pub(super) fn record_kickoff_machine_effect_for_test(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+    emitted: String,
+) {
+    KICKOFF_MACHINE_EFFECTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), member.clone(), emitted));
+}
+
+/// What MobMachine emitted for `member`'s kickoff in `mob_id`, in order.
+#[cfg(test)]
+pub(in crate::runtime) fn kickoff_machine_effects_for_test(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+) -> Vec<String> {
+    KICKOFF_MACHINE_EFFECTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(recorded_mob, recorded_member, _)| {
+            recorded_mob == mob_id && recorded_member == member
+        })
+        .map(|(_, _, emitted)| emitted.clone())
+        .collect()
+}
+
 /// Test seam: the members whose spawn fails where it prepares its kickoff
 /// input, after its starting notice was handed to the lane.
 #[cfg(test)]

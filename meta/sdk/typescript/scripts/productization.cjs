@@ -65,6 +65,10 @@ function runGatewayCases() {
       "tests/identities-real-gateway.test.ts",
       "tests/mob-announcements.test.ts",
       "tests/schedule-fire-real-gateway.test.ts",
+      // Three rows that each wait out the minute between two occurrences of
+      // a stored schedule (tests/stored-occurrence.ts).
+      "tests/schedule-fire-restart-real-gateway.test.ts",
+      "tests/schedule-fire-gated-real-gateway.test.ts",
       "tests/session-identity-config-root-real-gateway.test.ts",
       // Three of this file's rows. Its other sixteen need an rkat built from
       // the tree, which this check does not name, and are skipped here.
@@ -114,8 +118,10 @@ function runGatewayCases() {
     "leaves every call without usage when the model reports none",
     "aborts the signal of a session builder's tool with a typed cut at the operator's tool timeout",
     "names the time limit of an answered call of a session builder's tool and aborts nothing",
+    "hands the dedupe key of a run's call to a session builder's tool",
     "aborts the signal of an agent customizer's tool with a typed cut at the operator's tool timeout",
     "names the time limit of an answered call of an agent customizer's tool and aborts nothing",
+    "hands the dedupe key of a run's call to an agent customizer's tool",
     "is handed a real gateway's phases, storage first and serve last",
     "list names every agent the same way",
     "an agent without a display name has none",
@@ -124,6 +130,8 @@ function runGatewayCases() {
     "operation reads a change by either name",
     "create commits a dormant agent",
     "update changes an agent and says when instructions apply",
+    "a display group is the label group wherever the agent is read",
+    "the Console's listing names every agent as its status does",
     "archive and unarchive keep the agent",
     "remove retires the name for good",
     "changesHold refuses every change until released",
@@ -137,6 +145,7 @@ function runGatewayCases() {
     "a held change of an agent is one of its open operations",
     "a status says when the roster lists an agent served from its record",
     "get, list, the directory and a plan say when the roster lists an agent",
+    "a declared agent's changed labels are read the same everywhere after a restart",
     "directory lists what a change may name",
     "plan answers the outcome and writes nothing",
     "a policy the gateway cannot read refuses the launch",
@@ -147,6 +156,9 @@ function runGatewayCases() {
     "announcement_sources_round_trip",
     "records a declared runnable with no handler as delivery_failed/runtime_rejected",
     "records an undeclared runnable as misfired/target_missing without an SDK callback",
+    "handles an existing schedule due while down after a fresh-process build with registered handlers",
+    "records delivery_failed before runtime-only registration can occur",
+    "completes with builder registration while the SDK init return is gated",
     "keeps the agent's key pair under the root the builder names",
     "a mob without hosts lists none",
     "a bind that reaches no host leaves a requested host that a revoke clears",

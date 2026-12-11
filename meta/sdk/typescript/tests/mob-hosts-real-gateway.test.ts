@@ -226,7 +226,9 @@ async function theMobAsItStands(runtime: MetaRuntime): Promise<unknown> {
 
 /**
  * A loopback address nothing listens on: a port the kernel just gave out and
- * this process closed again.
+ * this process closed again. Nothing holds the port after that close: node's
+ * net has no socket that is bound and does not listen, which is what the
+ * Python rows hold for an address that refuses a dial.
  */
 async function closedLoopbackAddress(): Promise<string> {
   const server = createServer();

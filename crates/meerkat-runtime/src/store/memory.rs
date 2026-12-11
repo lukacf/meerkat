@@ -844,9 +844,10 @@ pub struct InMemoryRuntimeStore {
     #[cfg(test)]
     atomic_input_persist_ack_loss: Arc<std::sync::atomic::AtomicBool>,
     /// What the next atomic input persists answer, one each in order, before
-    /// they write anything.
+    /// they write anything, and how long each waits before it answers.
     #[cfg(test)]
-    atomic_input_persist_refusals: Arc<StdMutex<std::collections::VecDeque<RuntimeStoreError>>>,
+    atomic_input_persist_refusals:
+        Arc<StdMutex<std::collections::VecDeque<(std::time::Duration, RuntimeStoreError)>>>,
     /// How many atomic input persists this store was asked for.
     #[cfg(test)]
     atomic_input_persist_attempts: Arc<AtomicUsize>,
@@ -1141,7 +1142,26 @@ impl InMemoryRuntimeStore {
         self.atomic_input_persist_refusals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(refusals);
+            .extend(
+                refusals
+                    .into_iter()
+                    .map(|refusal| (std::time::Duration::ZERO, refusal)),
+            );
+    }
+
+    /// Make the atomic input persist after the scripted ones answer `refusal`
+    /// only when `wait` has passed, and write nothing: a store that waits out
+    /// a busy database before it says that the write did not begin.
+    #[cfg(test)]
+    pub(crate) fn refuse_next_atomic_input_persist_after(
+        &self,
+        wait: std::time::Duration,
+        refusal: RuntimeStoreError,
+    ) {
+        self.atomic_input_persist_refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((wait, refusal));
     }
 
     /// Drop the scripted refusals that no atomic input persist has taken.
@@ -4344,7 +4364,10 @@ impl RuntimeStore for InMemoryRuntimeStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front();
-            if let Some(refusal) = refusal {
+            if let Some((wait, refusal)) = refusal {
+                if !wait.is_zero() {
+                    crate::tokio::time::sleep(wait).await;
+                }
                 return Err(refusal);
             }
         }

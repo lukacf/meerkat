@@ -418,9 +418,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # invariant, the generated keep_unregister_only_without_live_input among them.
 # live_delegation_worker_start_after_close_audit.sh requires its two goals to
 # be reported violated.
-# live_delegation_admitted_start_after_close_audit.sh requires its fourteen
+# live_delegation_admitted_start_after_close_audit.sh requires its fifteen
 # goals violated, and with --mutants its nine unreachable-goal mutants' runs
-# to end without an error (the success line above) and its five other
+# to end without an error (the success line above) and its six other
 # mutants' invariants violated.
 # live_context_result_barrier_audit.sh requires its four goals violated (a
 # result delivered with a replay still queued, a result delivered behind a
@@ -801,6 +801,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditNeverAuthorizedAfterClose is violated."' \
   'echo "Error: Invariant AuditNeverConsequentialAfterClose is violated."' \
   'echo "Error: Invariant AuditNeverRequeuedAfterClose is violated."' \
+  'echo "Error: Invariant AuditNeverAbandonedQueuedAfterClose is violated."' \
+  'echo "Error: Invariant AuditAbandonedQueuedNeverStarts is violated."' \
   'echo "Error: Invariant AuditStaleBindingNeverServes is violated."' \
   'echo "Error: Invariant AuditClosedChannelHoldsNoWorkerCount is violated."' \
   'echo "Error: Invariant AuditNeverSteerSettledAfterClose is violated."' \

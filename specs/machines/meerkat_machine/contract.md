@@ -18790,6 +18790,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`
@@ -18806,6 +18807,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`
@@ -18822,6 +18824,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`

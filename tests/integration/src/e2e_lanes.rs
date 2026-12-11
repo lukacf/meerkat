@@ -1812,7 +1812,11 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
     ),
     (
         "meerkat-machine-kernels",
-        &["test-oracle", "transition-exclusivity-checks"],
+        &[
+            "test-oracle",
+            "transition-exclusivity-checks",
+            "typed-records",
+        ],
     ),
     ("meerkat-machine-schema", &["transition-exclusivity-checks"]),
     ("meerkat-mcp", &["workspace-tests"]),

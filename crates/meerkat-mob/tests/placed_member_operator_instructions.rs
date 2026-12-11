@@ -785,6 +785,11 @@ async fn a_placed_member_is_born_with_its_snapshot_and_its_first_turn_has_it() {
         }
     );
     assert_eq!(born.target_generation(), written.generation);
+    assert_eq!(
+        create.session_build_intent,
+        Some(meerkat_core::SessionBuildIntent::Mint),
+        "the build mints the session that is born with the snapshot: {create:#?}"
+    );
 
     wait_until("b2's first turn reaches its model", || async {
         !requests

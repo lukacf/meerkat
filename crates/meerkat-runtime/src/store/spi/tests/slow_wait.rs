@@ -1337,6 +1337,46 @@ async fn a_call_that_waits_for_a_share_of_the_gate_says_which_call_it_is() {
     );
 }
 
+// A mob host call takes its share of the store's gate under its own method's
+// name, as a session's call does: what the line says it waits behind ends
+// with that method, and the wait's step follows it.
+#[tokio::test(start_paused = true)]
+async fn a_mob_host_call_that_waits_for_a_share_of_the_gate_says_which_call_it_is() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+
+    let whole = store.hold_whole_gate_for_test().await;
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.load_mob_host_binding("kept-out").await })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("the gate, held whole by hold_whole_gate_for_test for ")
+                && line.contains(
+                    " ms, waited for by load_mob_host_binding \
+                     step=\"host store: wait for a share of the runtime store's gate\"",
+                )
+        }),
+        "no line ends what the mob host call waits behind with that call's name: {reported:?}"
+    );
+
+    drop(whole);
+    assert_eq!(
+        reader.await.unwrap().expect("the read answers"),
+        None,
+        "a mob without a binding has one"
+    );
+}
+
 // A cross-scope read that waits for the store's gate whole says which call
 // it is. The line that ends the wait names the gate alone, as before.
 #[tokio::test(start_paused = true)]

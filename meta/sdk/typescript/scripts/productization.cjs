@@ -111,6 +111,8 @@ function runGatewayCases() {
     "a colleague offers work to a member by the key of its name",
     "a member offered work by its member id is the member its name names",
     "an offer to a name no member holds is refused and writes nothing",
+    "a declaration by a member's name holds the member until an apply reaches its seat",
+    "a declaration by the member id holds the member until an apply reaches its seat",
     "a presentation given as a record is recorded by the gateway",
     "a typed presentation built from the rendering is recorded by the gateway",
     "a typed presentation that shows nothing is refused incomplete by the gateway",

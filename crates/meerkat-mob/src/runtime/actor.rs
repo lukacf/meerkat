@@ -21,6 +21,8 @@ mod dormant_seat;
 mod dormant_wiring;
 pub(super) mod explicit_resume;
 #[cfg(feature = "runtime-adapter")]
+mod held_build_gate;
+#[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
 mod identity_entry_admission;
@@ -9209,6 +9211,32 @@ pub(super) struct RestoreWiringPlan {
 pub(super) struct RespawnOrigin {
     old_runtime_id: AgentRuntimeId,
     old_fence_token: crate::ids::FenceToken,
+}
+
+/// How the append of a retirement's start row failed.
+enum RetirementStartAppendError {
+    /// As far as this process can tell the journal does not hold the row:
+    /// the append never ran, or it failed and the journal, read back, does
+    /// not hold it.
+    NotWritten(MobError),
+    /// The append failed and the journal could not be read back: the row
+    /// may be durable.
+    Unreconciled(MobError),
+}
+
+impl From<MobError> for RetirementStartAppendError {
+    fn from(error: MobError) -> Self {
+        Self::NotWritten(error)
+    }
+}
+
+impl From<RetirementStartAppendError> for MobError {
+    fn from(error: RetirementStartAppendError) -> Self {
+        match error {
+            RetirementStartAppendError::NotWritten(error)
+            | RetirementStartAppendError::Unreconciled(error) => error,
+        }
+    }
 }
 
 enum SpawnEnqueueOrigin {
@@ -34882,11 +34910,27 @@ impl MobActor {
                     reason,
                     reply_tx,
                 } => {
-                    let result = self
-                        .release_member_run_start_hold(&agent_identity, reason)
-                        .await;
+                    // A build held for unpublished tools left the tool names
+                    // of its own grant gate to this release: they are judged
+                    // before the hold is released, and a refused gate keeps
+                    // the hold (`held_build_gate`).
+                    #[cfg(feature = "runtime-adapter")]
+                    let refused =
+                        Box::pin(self.judge_held_build_gate_at_release(&agent_identity, reason))
+                            .await;
+                    #[cfg(not(feature = "runtime-adapter"))]
+                    let refused: Option<MobError> = None;
+                    let result = match refused {
+                        Some(refused) => Err(refused),
+                        None => {
+                            self.release_member_run_start_hold(&agent_identity, reason)
+                                .await
+                        }
+                    };
                     #[cfg(feature = "runtime-adapter")]
                     if result.is_ok() {
+                        self.forget_held_build_gate_after_release(&agent_identity, reason)
+                            .await;
                         Box::pin(self.rearm_kept_kickoff_after_release(&agent_identity)).await;
                     }
                     let _ = reply_tx.send(result);
@@ -56430,9 +56474,7 @@ impl MobActor {
         self.reattempt_deferred_member_custody(&agent_identity)
             .await
             .map_err(MobRespawnError::from)?;
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&agent_identity, &snapshot)?;
-        }
+        self.admit_respawn(&agent_identity, &snapshot)?;
         // The successor's profile is checked before anything is retired, so
         // a refusal keeps the member as it is. The placed lane checks it
         // again when the successor spawns.
@@ -56740,6 +56782,30 @@ impl MobActor {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// The admission of a respawn that retires the incarnation `snapshot`
+    /// names. A fresh-life respawn is MobMachine's to admit
+    /// ([`Self::admit_fresh_life_respawn`]). A respawn of a member that is
+    /// already retiring finishes that retirement, and MobMachine has no
+    /// respawn admission for it. It is admitted where MobMachine admits its
+    /// replacement ([`Self::require_member_operation_eligible`]: the mob
+    /// runs, is not being destroyed, and no lifecycle step has closed it to
+    /// member operations). Elsewhere it cannot end well: MobMachine stages
+    /// no replacement there, and the abandonment a failed respawn ends in
+    /// has no arm in a stopped or completed mob. It is refused before
+    /// anything is driven, with that question's answer.
+    #[allow(clippy::result_large_err)] // the respawn's typed refusal is its answer
+    fn admit_respawn(
+        &self,
+        agent_identity: &AgentIdentity,
+        snapshot: &RespawnSnapshot,
+    ) -> Result<(), super::handle::MobRespawnError> {
+        if !snapshot.cleanup_retry {
+            return self.admit_fresh_life_respawn(agent_identity, snapshot);
+        }
+        self.require_member_operation_eligible()
+            .map_err(super::handle::MobRespawnError::from)
     }
 
     async fn handle_respawn(
@@ -57170,9 +57236,7 @@ impl MobActor {
             )));
         }
 
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&original_identity, &snapshot)?;
-        }
+        self.admit_respawn(&original_identity, &snapshot)?;
         Ok(self
             .start_respawn_retirement(original_identity, replacement_spec, snapshot)
             .await)
@@ -70683,6 +70747,12 @@ impl MobActor {
             .contains(&key)
     }
 
+    /// Append the retirement's start row. An append that fails is read back
+    /// from the journal: a row that is there after all counts as written,
+    /// one that is not answers [`RetirementStartAppendError::NotWritten`],
+    /// and when the journal cannot be read back the row may be durable and
+    /// the answer is [`RetirementStartAppendError::Unreconciled`]. Neither
+    /// failure puts the row into the start-row index.
     async fn append_retirement_started_event_for_entry(
         &self,
         entry: &RosterEntry,
@@ -70690,7 +70760,7 @@ impl MobActor {
         session_id: Option<mob_dsl::SessionId>,
         preserve_machine_topology: bool,
         rotation: Option<super::MemberRotationRecord>,
-    ) -> Result<(), MobError> {
+    ) -> Result<(), RetirementStartAppendError> {
         let parse_session = |session_id: mob_dsl::SessionId| {
             SessionId::parse(&session_id.0).map_err(|error| {
                 MobError::Internal(format!(
@@ -70714,7 +70784,8 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated preserving retirement-start journal omitted session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
@@ -70723,14 +70794,16 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated peer-only retirement-start journal carried session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
             other => {
                 return Err(MobError::Internal(format!(
                     "generated retirement-start append received non-start journal kind {other:?}"
-                )));
+                ))
+                .into());
             }
         };
         let machine_wired_peer_identities =
@@ -70762,7 +70835,8 @@ impl MobActor {
             return Err(MobError::RetirementTopologyIncomplete(format!(
                 "retirement-start for '{}' cannot persist wired cleanup authority without its exact peer endpoint",
                 entry.agent_identity
-            )));
+            ))
+            .into());
         }
         // The retirement of an identity entry the declared apply's seal
         // unlisted (MobMachine's identity_entry_retiring mark) records its
@@ -70799,7 +70873,16 @@ impl MobActor {
             // Resolve wrote-then-error only against this mob's current epoch;
             // another mob may use the same identity/generation in the shared
             // event store.
-            let all_events = self.events.replay_all().await?;
+            let all_events = match self.events.replay_all().await {
+                Ok(all_events) => all_events,
+                // The append failed and the journal cannot be read back:
+                // the row may be durable, and this process cannot tell.
+                Err(read_error) => {
+                    return Err(RetirementStartAppendError::Unreconciled(MobError::from(
+                        read_error,
+                    )));
+                }
+            };
             let events = all_events
                 .iter()
                 .filter(|event| event.mob_id == self.definition.id)
@@ -70812,7 +70895,9 @@ impl MobActor {
                 .iter()
                 .any(|event| event.kind == desired)
             {
-                return Err(MobError::from(error));
+                return Err(RetirementStartAppendError::NotWritten(MobError::from(
+                    error,
+                )));
             }
         }
         let key = format!("{}:{}", entry.agent_identity, entry.generation.get());

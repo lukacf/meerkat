@@ -37,6 +37,50 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `eventLog.memory()` takes `maxEvents`, `maxBytes` and `unbounded`: how
+  much the gateway's in-memory event log keeps. The log keeps its newest
+  events within both limits; a limit left out has the gateway's default,
+  and `unbounded: true` keeps every event and cannot be combined with a
+  limit. The options type is exported as `eventLog.MemoryEventLogOptions`,
+  and the raw form `eventLog({ storage: "memory", max_events: ... })`
+  sends the keys too.
+  - The declaration sends only what was named: `unbounded: false` sends
+    nothing, as leaving it out does.
+  - A limit that is not a positive safe integer, an `unbounded` that is
+    not a boolean, and `unbounded: true` beside a limit throw when the
+    declaration is made.
+  - A gateway reads the three keys when it lists the `event_log_retention`
+    feature capability (`EVENT_LOG_RETENTION`, `supportsEventLogRetention`).
+    An earlier gateway ignores them and keeps every event, so a start that
+    names one of them against a gateway without the capability rejects
+    with `CapabilityUnavailableError` (`data.capability` is
+    `"event_log_retention"`, `method` `"meta/init"`) once `meta/init` has
+    settled, and the gateway is stopped. A declaration that names none of
+    them asks the gateway nothing.
+- `queryEvents` throws the gateway's refusal of a cursor (`-32063`) typed:
+  `EventLogHistoryTrimmedError` when a row the query could have selected
+  was dropped after its `afterSeq`, and `EventLogCursorAheadError` when
+  `afterSeq` is past the newest row. Both are an
+  `EventLogCursorRefusedError`, an `RpcError`, with `afterSeq`,
+  `earliestRetainedSeq`, `latestSeq` and `resumeAfterSeq`, the cursor the
+  gateway names to read on with (one below the oldest row kept;
+  `undefined` while the log holds no row: send no `afterSeq`). Test with
+  `isEventLogCursorRefusedError` and pass `resumeAfterSeq` as the next
+  query's `afterSeq`: one branch handles both. A refusal of a kind this SDK
+  does not list stays the plain `RpcError`. The guards
+  `isEventLogCursorRefusedError`,
+  `isEventLogHistoryTrimmedError` and `isEventLogCursorAheadError`, and
+  `EVENT_LOG_CURSOR_REFUSED_CODE`, `EVENT_LOG_HISTORY_TRIMMED_KIND` and
+  `EVENT_LOG_CURSOR_AHEAD_KIND`, are exported with the three classes.
+- `queryEvents` takes a second argument, `QueryEventsOptions`. With
+  `{ requireComplete: true }` a query with no `afterSeq` rejects with
+  `EventLogHistoryTrimmedError` (`afterSeq` 0) when rows of its selection
+  were dropped, where it is otherwise answered the rows the log holds.
+  `require_complete` is sent only when it is `true`; a gateway that does
+  not know it ignores it. A value that is not a boolean throws a
+  `TypeError` and sends nothing.
+- See the Meta changelog for what changes for a reader of a gateway's
+  event log on an upgrade.
 - `MetaBuilder.sessionIdentityConfigRoot(path)`: the root of the members'
   comms key pairs, sent as `runtime_options.session_identity_config_root`.
   With it the gateway keeps each member session's key pair under

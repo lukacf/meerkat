@@ -28,6 +28,10 @@ use crate::identity_creation::{
 use crate::identity_first::{IdentityFirstRuntimeContext, IdentityRuntime, IdentityRuntimeError};
 use crate::mob_handle_runtime::MobRuntime;
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The host's held
+/// change families below name it where they write such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// What a launch composed for one mob it hosts beside its default mob.
 pub(crate) struct ComposedMobIdentity {
     /// The mob's identity context: an identity runtime over that mob's own
@@ -308,29 +312,53 @@ struct HostHeldChangeFamilies {
     others: std::sync::Weak<super::mob_entries::MobEntries>,
 }
 
-#[async_trait]
 impl HeldChangeFamilies for HostHeldChangeFamilies {
-    async fn of(&self, mob_id: &str) -> HeldFamily {
-        if mob_id == self.launch_mob.as_str() {
-            return match self
-                .launch
-                .upgrade()
-                .and_then(|identities| identities.held_changes())
-            {
-                Some(holder) => HeldFamily::Here(Box::new(holder)),
-                None => HeldFamily::Away,
-            };
-        }
-        match self.others.upgrade() {
-            Some(others) => {
-                others
-                    .held_changes_of(&meerkat_mob::MobId::from(mob_id))
-                    .await
+    fn of<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 str,
+    ) -> BoxedSend<'async_trait, HeldFamily>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.of_boxed(mob_id)
+    }
+}
+
+/// The body of [`HostHeldChangeFamilies`]'s held change families method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl HostHeldChangeFamilies {
+    fn of_boxed<'a>(&'a self, mob_id: &'a str) -> BoxedSend<'a, HeldFamily> {
+        Box::pin(async move {
+            if mob_id == self.launch_mob.as_str() {
+                return match self
+                    .launch
+                    .upgrade()
+                    .and_then(|identities| identities.held_changes())
+                {
+                    Some(holder) => HeldFamily::Here(Box::new(holder)),
+                    None => HeldFamily::Away,
+                };
             }
-            // The runtime is gone: nothing is carried out, and nothing is
-            // decided about the mob.
-            None => HeldFamily::Away,
-        }
+            match self.others.upgrade() {
+                Some(others) => {
+                    others
+                        .held_changes_of(&meerkat_mob::MobId::from(mob_id))
+                        .await
+                }
+                // The runtime is gone: nothing is carried out, and nothing is
+                // decided about the mob.
+                None => HeldFamily::Away,
+            }
+        })
     }
 }
 

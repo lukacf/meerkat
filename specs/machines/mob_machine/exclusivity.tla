@@ -2827,15 +2827,6 @@ GuardEnabled_ReconcileRunning ==
     /\ phase = "Running"
     /\ (placed_completion_lifecycle_quiescing = FALSE)
 
-GuardEnabled_ReconcileStopped ==
-    /\ phase = "Stopped"
-
-GuardEnabled_ReconcileCompleted ==
-    /\ phase = "Completed"
-
-GuardEnabled_ReconcileDestroyed ==
-    /\ phase = "Destroyed"
-
 GuardEnabled_ObserveRuntimeReady(agent_runtime_id, fence_token) ==
     /\ phase = "Running"
     /\ (agent_runtime_id \in live_runtime_ids)
@@ -16869,18 +16860,6 @@ Checked_ReconcileRunning(desired, retire_stale) ==
     /\ ReconcileRunning(desired, retire_stale)
     /\ ambiguous_transition' = FALSE
 
-Checked_ReconcileStopped(desired, retire_stale) ==
-    /\ ReconcileStopped(desired, retire_stale)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReconcileCompleted(desired, retire_stale) ==
-    /\ ReconcileCompleted(desired, retire_stale)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReconcileDestroyed(desired, retire_stale) ==
-    /\ ReconcileDestroyed(desired, retire_stale)
-    /\ ambiguous_transition' = FALSE
-
 Checked_ObserveRuntimeReady(agent_runtime_id, fence_token, runtime_epoch_id) ==
     /\ ObserveRuntimeReady(agent_runtime_id, fence_token, runtime_epoch_id)
     /\ ambiguous_transition' = FALSE
@@ -28815,9 +28794,6 @@ ExclusivityNext ==
     \/ (phase = "Running") /\ \E owner_id \in AgentIdentityValues : \E objective_id \in StringValues : Checked_BindObjectiveOwnerIdempotentRunning(owner_id, objective_id)
     \/ (phase = "Running") /\ \E member_id \in AgentIdentityValues : \E objective_id \in StringValues : \E outcome \in StringValues : Checked_RecoverObjectiveConclusion(member_id, objective_id, outcome)
     \/ (phase = "Running") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : Checked_ReconcileRunning(desired, retire_stale)
-    \/ (phase = "Stopped") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : Checked_ReconcileStopped(desired, retire_stale)
-    \/ (phase = "Completed") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : Checked_ReconcileCompleted(desired, retire_stale)
-    \/ (phase = "Destroyed") /\ \E desired \in SetOfAgentIdentityValues : \E retire_stale \in BOOLEAN : Checked_ReconcileDestroyed(desired, retire_stale)
     \/ (phase = "Running") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E runtime_epoch_id \in OptionRuntimeEpochIdValues : Checked_ObserveRuntimeReady(agent_runtime_id, fence_token, runtime_epoch_id)
     \/ (phase = "Running") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : Checked_StartupMarkReadyRunning(agent_runtime_id, fence_token)
     \/ (phase = "Stopped") /\ \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : Checked_StartupMarkReadyStopped(agent_runtime_id, fence_token)

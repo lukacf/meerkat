@@ -255,6 +255,25 @@ them.
   Until now the record grew without bound for the life of a session, by
   about 3 KiB a turn, and nothing in a stock host reads it.
 
+- **A reconcile of a stopped or completed mob is refused (behavior change):**
+  `MobHandle::reconcile`
+  and `mob/reconcile` on a stopped or completed mob answered Ok; they now
+  answer `MobError::InvalidTransition` (to `Running`), as a spawn on such a
+  mob is answered: on JSON-RPC an error with code -32602 and the message
+  `invalid state transition: Stopped -> Running` (or `Completed`), raised as
+  `MeerkatError` by the Python and TypeScript clients, and nothing is
+  spawned or retired. A destroyed mob answers an error, as before. The Ok
+  was not a reconcile of the list it was given: the mob machine took the
+  input in those phases without computing which members to spawn and
+  retire, so the answer reported the lists of the last reconcile made while
+  the mob ran. A member named again by the new list could be retired by it,
+  when its retire in that earlier reconcile had failed, with no failure
+  reported. A caller that reconciles a stopped mob resumes it first
+  (`mob/lifecycle` with `resume`) and then reconciles; a completed mob is
+  not reconciled. In Meta, `UnifiedRuntime::reconcile` records the desired
+  members as its baseline only once the mob has taken the reconcile, so a
+  refused reconcile leaves the last baseline as it was.
+
 - **Rust hosts that release a run a restart marked resumable (behavior
   change):** `MeerkatMachine::release_resumable_run` keeps its signature and
   now refuses a run whose provisional tail holds committed work of the run:
@@ -570,6 +589,8 @@ them.
   `HostStackError` gains the variant `InvalidIdleMemoryReturn`. The
   figures and what was not measured are in
   [Idle Memory Return](docs/guides/deploying.mdx#idle-memory-return).
+
+- `meerkat-auth-core`, `meerkat`: public pre-registered MCP OAuth clients. A host could install a pre-registered client (`McpOAuthClientProfile`) for an authorization server without dynamic client registration only as a confidential client with a secret (`client_secret_basic` or `client_secret_post`), so a native host whose client is registered as public (a client id, a loopback redirect, PKCE only) could not log in to such a server: `mcp_login_start` failed with `authorization server metadata has no registration_endpoint`. Now `McpOAuthClientProfile::public(issuer, client_id, redirect_uri)` builds a public profile, with the new method `McpOAuthClientAuthMethod::None` (wire name `none`; the enum is `#[non_exhaustive]`). It is installed, replaced, removed and read back as before (`HostAuthService::mcp_install_client_profile` and the rest). Its redirect must be an `http` loopback redirect on `127.0.0.1` or `localhost` with an explicit port, the loopback rule confidential profiles already follow (IPv4 loopback names only: `[::1]` is not accepted, for public or confidential profiles); a registered `https` redirect, the central callback included, is refused for it (`McpOAuthClientProfileRefusal::Invalid("redirect URI")`). A profile with method `none` and a secret, or a confidential method without one, is refused (`Invalid("client secret")`). The login is the same one, with PKCE S256 and the profile's scopes and resource; the code exchange and every refresh send `client_id` in the body with no client authentication, as for a dynamically registered client. The custody row of a public profile holds no secret. The method is one of the profile's facts: replacing a public profile with a confidential one of the same client id and redirect, or the other way round, ends the credential minted under the old one at its next refresh (`reauth_required`), and it is never refreshed as the other kind. Downgrade: a build without this change does not know the method `none`, so it cannot parse a public profile's stored row. Its `bound_profile_from_row` then refuses the slot as `McpOAuthClientProfileRefusal::BindingMismatch` (`configuration_invalid`): its login starts (registered and loopback), `client_profile` and `registered_login_redirect_uri` are refused, a replace is refused (`BindingMismatch`) and an install too (`AlreadyInstalled`), and nothing falls back to dynamic registration; `remove_client_profile_entered` still clears the row, after which that build registers dynamically again. A credential minted under the public profile keeps its access token until it expires; its next refresh in that build reads the profile, is refused, and closes the credential for a new login (`reauth_required`), sending nothing. Unchanged: confidential profiles, their stored rows (they load as before) and their meaning; the server's `token_endpoint_auth_methods_supported` is still not read; the `https` token endpoint rule under an `https` issuer applies to public profiles too. See [Pre-registered clients](docs/api/mcp.mdx). No wire format, schema or SDK changes.
 
 - Python SDK: `MeerkatClient.present_decision` takes the generated
   `DecisionPresentationRequest` of `meerkat.generated.types` beside the
@@ -2306,6 +2327,14 @@ them.
   when such a member is built. Nothing stored changes shape, and nothing
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
+
+- Callers that reconcile a stopped or completed mob. `MobHandle::reconcile`
+  and `mob/reconcile` answered Ok there and now answer
+  `MobError::InvalidTransition` (to `Running`); on JSON-RPC code -32602,
+  raised as `MeerkatError` by the Python and TypeScript clients. Resume a
+  stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
+  completed mob is not reconciled. Nothing stored changes, and a store
+  written by this release is read by 0.9.22 as before.
 
 ### Known issues
 

@@ -2252,6 +2252,138 @@ async fn mob_work_lane_rpcs_validate_params() {
     handle.await.unwrap().unwrap();
 }
 
+/// `mob/reconcile` on a stopped or completed mob is refused as a spawn there
+/// is, with the mob's state in the answer, and not answered from an earlier
+/// reconcile.
+#[cfg(feature = "mob")]
+#[tokio::test]
+async fn mob_reconcile_on_a_mob_that_does_not_run_is_refused() {
+    let (mut writer, mut reader, handle) = spawn_test_server();
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "mob/create",
+            "params": {
+                "definition": {
+                    "id": "reconcile_stopped",
+                    "profiles": {
+                        "worker": {
+                            "model": "claude-sonnet-4-6",
+                            "tools": { "comms": true }
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    let created = read_response(&mut reader).await;
+    assert!(created["error"].is_null(), "mob/create failed: {created}");
+    let mob_id = created["result"]["mob_id"]
+        .as_str()
+        .expect("mob_id should be string")
+        .to_string();
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "mob/lifecycle",
+            "params": {"mob_id": &mob_id, "action": "stop"}
+        }),
+    )
+    .await;
+    let stopped = read_response(&mut reader).await;
+    assert!(
+        stopped["error"].is_null(),
+        "mob/lifecycle(stop) failed: {stopped}"
+    );
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "mob/reconcile",
+            "params": {
+                "mob_id": &mob_id,
+                "desired": [],
+                "options": {"retire_stale": true}
+            }
+        }),
+    )
+    .await;
+    let refused = read_response(&mut reader).await;
+    assert!(
+        refused["result"].is_null(),
+        "a reconcile on a stopped mob must not answer a report: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["code"].as_i64(),
+        Some(-32602),
+        "the refusal's code: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"].as_str(),
+        Some("invalid state transition: Stopped -> Running"),
+        "the refusal names the mob's state: {refused}"
+    );
+
+    // What a caller does instead: resume, and the reconcile is taken. Then a
+    // completed mob refuses it the same way a stopped one did.
+    for (id, action) in [(4, "resume"), (5, "reconcile"), (6, "complete")] {
+        let request = if action == "reconcile" {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mob/reconcile",
+                "params": {"mob_id": &mob_id, "desired": []}
+            })
+        } else {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mob/lifecycle",
+                "params": {"mob_id": &mob_id, "action": action}
+            })
+        };
+        send_request(&mut writer, &request).await;
+        let moved = read_response(&mut reader).await;
+        assert!(
+            moved["error"].is_null() && !moved["result"].is_null(),
+            "{action} on the resumed mob is taken: {moved}"
+        );
+    }
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "mob/reconcile",
+            "params": {"mob_id": &mob_id, "desired": []}
+        }),
+    )
+    .await;
+    let refused = read_response(&mut reader).await;
+    assert!(
+        refused["result"].is_null(),
+        "a reconcile on a completed mob must not answer a report: {refused}"
+    );
+    assert_eq!(refused["error"]["code"].as_i64(), Some(-32602), "{refused}");
+    assert_eq!(
+        refused["error"]["message"].as_str(),
+        Some("invalid state transition: Completed -> Running"),
+        "{refused}"
+    );
+
+    drop(writer);
+    handle.await.unwrap().unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 16. mob_create_rejects_missing_definition (feature-gated)
 // ---------------------------------------------------------------------------

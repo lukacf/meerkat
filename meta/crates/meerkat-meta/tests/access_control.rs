@@ -9950,6 +9950,112 @@ mod streams_follow_the_committed_policy {
             );
             let _ = gateway.runtime().mob_handle().stop().await;
         }
+
+        /// What the listed page writes at this gateway is its caller's
+        /// write here. A person whose grants let them view an agent and no
+        /// more is refused a send to it, as from the gateway's own page,
+        /// and an administrator's send is taken up. The listed page may
+        /// read both answers.
+        #[tokio::test]
+        async fn a_listed_pages_write_is_its_callers_write() {
+            let controller = two_readers();
+            let (_temp_dir, gateway, app) = listing_gateway(Some(&controller)).await;
+            let root = bearer(ROOT);
+            let alice = bearer(ALICE);
+            let mut witness =
+                SseReader::open_with(&app, "/console/timeline/stream", Some(&root)).await;
+            let send = |content: &str| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "test",
+                    "method": "meta/console/send",
+                    "params": {
+                        "identity": "router",
+                        "content": content,
+                        "origin": "test",
+                        "idempotency_key": content,
+                    },
+                })
+            };
+
+            // Alice may view `router` and no more: the route refuses her
+            // send, from the gateway's own page and from the listed page
+            // alike.
+            let from_the_own_page = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/console/rpc")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, alice.as_str())
+                        .body(Body::from(send("alice-from-the-own-page").to_string()))
+                        .expect("send request"),
+                )
+                .await
+                .expect("send response");
+            let own_status = from_the_own_page.status();
+            let own_answer = json_of(from_the_own_page).await;
+            assert_eq!(
+                (
+                    &own_answer["error"]["code"],
+                    &own_answer["error"]["data"]["kind"]
+                ),
+                (&json!(-32030), &json!("access_denied")),
+                "{own_answer:#}"
+            );
+            let listed = from_the_listed_page(
+                &app,
+                "POST",
+                "/console/rpc",
+                Some(&alice),
+                Some(send("alice-from-the-listed-page")),
+            )
+            .await;
+            assert_readable_by_the_listed_page(&listed, "a viewer's send");
+            let listed_status = listed.status();
+            let listed_answer = json_of(listed).await;
+            assert_eq!(
+                (
+                    listed_status,
+                    &listed_answer["error"]["code"],
+                    &listed_answer["error"]["data"]["kind"]
+                ),
+                (own_status, &json!(-32030), &json!("access_denied")),
+                "{listed_answer:#}"
+            );
+
+            // An administrator's send from the listed page is taken up, and
+            // neither of the viewer's sends was.
+            let listed = from_the_listed_page(
+                &app,
+                "POST",
+                "/console/rpc",
+                Some(&root),
+                Some(send("root-from-the-listed-page")),
+            )
+            .await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            assert_readable_by_the_listed_page(&listed, "an administrator's send");
+            let sent = json_of(listed).await;
+            assert_eq!(sent["error"], Value::Null, "{sent:#}");
+            let read = witness
+                .until(
+                    "the frame of the administrator's send",
+                    frame_with("router", "root-from-the-listed-page"),
+                )
+                .await;
+            let of_the_viewer: Vec<&str> = read
+                .iter()
+                .filter(|event| event.data.contains("alice-from-the"))
+                .map(|event| event.data.as_str())
+                .collect();
+            assert!(
+                of_the_viewer.is_empty(),
+                "a refused send was taken up: {of_the_viewer:#?}"
+            );
+            let _ = gateway.runtime().mob_handle().stop().await;
+        }
     }
 
     /// Open streams end once the Console's verifier no longer accepts the

@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "0b32c54ab34371e536f51cd53b4bba28e4194539cafd7f93811449853f383fe4",
+    "model_sha256": "c59aaf1f2608f8d4493bdf3ae63ea99760dbfdd9fe0f6b64ccd1dfad80c816bb",
     "config_sha256": "bc3c97f4a614de32b4c714756008e23281beb28a210409ccb6f471be55faf769",
-    "incoming_companion_sha256": "5e3fd89e6de0de68962dea781622529b581028a65cc89de66a6a82b849ed9fcc",
-    "output_companion_sha256": "7632b875932f3a62189fe3121264f2f7481d410c839b8dcae728f4c7f0f07088",
+    "incoming_companion_sha256": "f94c5c311a1ab80416bc7673c549a0f207f0a74d1fe7a17b0e70c5e43319fe3d",
+    "output_companion_sha256": "bff97ee53f3579ea282bdc23f195846046ec02e5b72e403dc36f1652ad514069",
     "admitted_transitions": {
       "AbortSpawnExecDestroyed": [
         "AgentIdentityValues"
@@ -4399,10 +4399,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "0b32c54ab34371e536f51cd53b4bba28e4194539cafd7f93811449853f383fe4",
+    "model_sha256": "c59aaf1f2608f8d4493bdf3ae63ea99760dbfdd9fe0f6b64ccd1dfad80c816bb",
     "config_sha256": "3653fc0e1ee5d6766f44f8cfd05536d39c2c670eb2b376931ad7b94ec6023ec0",
-    "incoming_companion_sha256": "5e3fd89e6de0de68962dea781622529b581028a65cc89de66a6a82b849ed9fcc",
-    "output_companion_sha256": "94105c983c431b05c60fcd1f15c2eeafae248875c9282e4b88efc94ad71e9c14",
+    "incoming_companion_sha256": "f94c5c311a1ab80416bc7673c549a0f207f0a74d1fe7a17b0e70c5e43319fe3d",
+    "output_companion_sha256": "1f0043a69a387fa01c10dca3b014a1c21ca6225efa2089124220746c1ec0837d",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",

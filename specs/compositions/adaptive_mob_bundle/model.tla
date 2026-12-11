@@ -14162,66 +14162,6 @@ control_mob_ReconcileRunning(arg_desired, arg_retire_stale) ==
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ReconcileStopped(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "control_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("control_mob_authority")
-       /\ control_mob_phase = "Stopped"
-       /\ control_mob_phase' = "Stopped"
-       /\ UnchangedFrame_a77b000626af477a
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ReconcileStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
-control_mob_ReconcileCompleted(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "control_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("control_mob_authority")
-       /\ control_mob_phase = "Completed"
-       /\ control_mob_phase' = "Completed"
-       /\ UnchangedFrame_a77b000626af477a
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ReconcileCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
-control_mob_ReconcileDestroyed(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "control_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("control_mob_authority")
-       /\ control_mob_phase = "Destroyed"
-       /\ control_mob_phase' = "Destroyed"
-       /\ UnchangedFrame_a77b000626af477a
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ReconcileDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
 control_mob_ObserveRuntimeReady(arg_agent_runtime_id, arg_fence_token, arg_runtime_epoch_id) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
@@ -73715,66 +73655,6 @@ layer_mob_ReconcileRunning(arg_desired, arg_retire_stale) ==
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ReconcileStopped(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "layer_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("layer_mob_authority")
-       /\ layer_mob_phase = "Stopped"
-       /\ layer_mob_phase' = "Stopped"
-       /\ UnchangedFrame_fa189f6d6886be26
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ReconcileStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
-layer_mob_ReconcileCompleted(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "layer_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("layer_mob_authority")
-       /\ layer_mob_phase = "Completed"
-       /\ layer_mob_phase' = "Completed"
-       /\ UnchangedFrame_fa189f6d6886be26
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ReconcileCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
-layer_mob_ReconcileDestroyed(arg_desired, arg_retire_stale) ==
-    /\ \E packet \in SeqElements(pending_inputs) :
-       /\ packet.machine = "layer_mob"
-       /\ packet.variant = "Reconcile"
-       /\ packet.payload.desired = arg_desired
-       /\ packet.payload.retire_stale = arg_retire_stale
-       /\ ~HigherPriorityReady("layer_mob_authority")
-       /\ layer_mob_phase = "Destroyed"
-       /\ layer_mob_phase' = "Destroyed"
-       /\ UnchangedFrame_fa189f6d6886be26
-       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
-       /\ observed_inputs' = observed_inputs
-       /\ pending_routes' = pending_routes
-       /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
-       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ReconcileDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
-       /\ UnchangedFrame_392beb16b2281db2
-       /\ model_step_count' = model_step_count + 1
-
-
 layer_mob_ObserveRuntimeReady(arg_agent_runtime_id, arg_fence_token, arg_runtime_epoch_id) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
@@ -121588,9 +121468,6 @@ EntryPacketAdmissible_control_mob(packet) ==
     \/ /\ (packet.variant = "BindObjectiveOwner") /\ (control_mob_phase = "Running") /\ (((IF (packet.payload.objective_id \in DOMAIN control_mob_objective_owner_ids) THEN Some((IF packet.payload.objective_id \in DOMAIN control_mob_objective_owner_ids THEN control_mob_objective_owner_ids[packet.payload.objective_id] ELSE "None")) ELSE None) = Some(packet.payload.owner_id)))
     \/ /\ (packet.variant = "RecoverObjectiveConclusion") /\ (control_mob_phase = "Running") /\ (((IF (packet.payload.objective_id \in DOMAIN control_mob_objective_owner_ids) THEN Some((IF packet.payload.objective_id \in DOMAIN control_mob_objective_owner_ids THEN control_mob_objective_owner_ids[packet.payload.objective_id] ELSE "None")) ELSE None) = Some(packet.payload.member_id)))
     \/ /\ (packet.variant = "Reconcile") /\ (control_mob_phase = "Running") /\ ((control_mob_placed_completion_lifecycle_quiescing = FALSE))
-    \/ /\ (packet.variant = "Reconcile") /\ (control_mob_phase = "Stopped")
-    \/ /\ (packet.variant = "Reconcile") /\ (control_mob_phase = "Completed")
-    \/ /\ (packet.variant = "Reconcile") /\ (control_mob_phase = "Destroyed")
     \/ /\ (packet.variant = "ObserveRuntimeReady") /\ (control_mob_phase = "Running") /\ ((packet.payload.agent_runtime_id \in control_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens THEN control_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
     \/ /\ (packet.variant = "StartupMarkReady") /\ (control_mob_phase = "Running") /\ ((packet.payload.agent_runtime_id \in control_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens THEN control_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
     \/ /\ (packet.variant = "StartupMarkReady") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.agent_runtime_id \in control_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN control_mob_runtime_fence_tokens THEN control_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
@@ -124083,9 +123960,6 @@ EntryPacketAdmissible_layer_mob(packet) ==
     \/ /\ (packet.variant = "BindObjectiveOwner") /\ (layer_mob_phase = "Running") /\ (((IF (packet.payload.objective_id \in DOMAIN layer_mob_objective_owner_ids) THEN Some((IF packet.payload.objective_id \in DOMAIN layer_mob_objective_owner_ids THEN layer_mob_objective_owner_ids[packet.payload.objective_id] ELSE "None")) ELSE None) = Some(packet.payload.owner_id)))
     \/ /\ (packet.variant = "RecoverObjectiveConclusion") /\ (layer_mob_phase = "Running") /\ (((IF (packet.payload.objective_id \in DOMAIN layer_mob_objective_owner_ids) THEN Some((IF packet.payload.objective_id \in DOMAIN layer_mob_objective_owner_ids THEN layer_mob_objective_owner_ids[packet.payload.objective_id] ELSE "None")) ELSE None) = Some(packet.payload.member_id)))
     \/ /\ (packet.variant = "Reconcile") /\ (layer_mob_phase = "Running") /\ ((layer_mob_placed_completion_lifecycle_quiescing = FALSE))
-    \/ /\ (packet.variant = "Reconcile") /\ (layer_mob_phase = "Stopped")
-    \/ /\ (packet.variant = "Reconcile") /\ (layer_mob_phase = "Completed")
-    \/ /\ (packet.variant = "Reconcile") /\ (layer_mob_phase = "Destroyed")
     \/ /\ (packet.variant = "ObserveRuntimeReady") /\ (layer_mob_phase = "Running") /\ ((packet.payload.agent_runtime_id \in layer_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens THEN layer_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
     \/ /\ (packet.variant = "StartupMarkReady") /\ (layer_mob_phase = "Running") /\ ((packet.payload.agent_runtime_id \in layer_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens THEN layer_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
     \/ /\ (packet.variant = "StartupMarkReady") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.agent_runtime_id \in layer_mob_live_runtime_ids)) /\ (((IF (packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens) THEN Some((IF packet.payload.agent_runtime_id \in DOMAIN layer_mob_runtime_fence_tokens THEN layer_mob_runtime_fence_tokens[packet.payload.agent_runtime_id] ELSE "None")) ELSE None) = Some(packet.payload.fence_token)))
@@ -126257,9 +126131,6 @@ CoreNext ==
     \/ \E arg_owner_id \in AgentIdentityValues : \E arg_objective_id \in StringValues : control_mob_BindObjectiveOwnerIdempotentRunning(arg_owner_id, arg_objective_id)
     \/ \E arg_member_id \in AgentIdentityValues : \E arg_objective_id \in StringValues : \E arg_outcome \in StringValues : control_mob_RecoverObjectiveConclusion(arg_member_id, arg_objective_id, arg_outcome)
     \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : control_mob_ReconcileRunning(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : control_mob_ReconcileStopped(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : control_mob_ReconcileCompleted(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : control_mob_ReconcileDestroyed(arg_desired, arg_retire_stale)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_runtime_epoch_id \in OptionRuntimeEpochIdValues : control_mob_ObserveRuntimeReady(arg_agent_runtime_id, arg_fence_token, arg_runtime_epoch_id)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : control_mob_StartupMarkReadyRunning(arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : control_mob_StartupMarkReadyStopped(arg_agent_runtime_id, arg_fence_token)
@@ -128361,9 +128232,6 @@ CoreNext ==
     \/ \E arg_owner_id \in AgentIdentityValues : \E arg_objective_id \in StringValues : layer_mob_BindObjectiveOwnerIdempotentRunning(arg_owner_id, arg_objective_id)
     \/ \E arg_member_id \in AgentIdentityValues : \E arg_objective_id \in StringValues : \E arg_outcome \in StringValues : layer_mob_RecoverObjectiveConclusion(arg_member_id, arg_objective_id, arg_outcome)
     \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : layer_mob_ReconcileRunning(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : layer_mob_ReconcileStopped(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : layer_mob_ReconcileCompleted(arg_desired, arg_retire_stale)
-    \/ \E arg_desired \in SetOfAgentIdentityValues : \E arg_retire_stale \in BOOLEAN : layer_mob_ReconcileDestroyed(arg_desired, arg_retire_stale)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_runtime_epoch_id \in OptionRuntimeEpochIdValues : layer_mob_ObserveRuntimeReady(arg_agent_runtime_id, arg_fence_token, arg_runtime_epoch_id)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : layer_mob_StartupMarkReadyRunning(arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : layer_mob_StartupMarkReadyStopped(arg_agent_runtime_id, arg_fence_token)

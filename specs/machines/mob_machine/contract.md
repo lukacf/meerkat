@@ -5307,21 +5307,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `lifecycle_origin_open`
 - To: `Running`
 
-### `ReconcileStopped`
-- From: `Stopped`
-- On: `Reconcile`(desired, retire_stale)
-- To: `Stopped`
-
-### `ReconcileCompleted`
-- From: `Completed`
-- On: `Reconcile`(desired, retire_stale)
-- To: `Completed`
-
-### `ReconcileDestroyed`
-- From: `Destroyed`
-- On: `Reconcile`(desired, retire_stale)
-- To: `Destroyed`
-
 ### `ObserveRuntimeReady`
 - From: `Running`
 - On: `ObserveRuntimeReady`(agent_runtime_id, fence_token, runtime_epoch_id)

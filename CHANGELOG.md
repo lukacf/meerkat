@@ -767,15 +767,18 @@ them.
   shared build machine under load).
 
 - `meerkat-mob`: a member lookup (`MobHandle::get_member`, which
-  `MobHandle::member` calls) and a status read of a member that is not
-  retiring (`MobHandle::member_status`) no longer copy the mob's whole
-  machine state, whose size follows the mob's: measured in a mob of 1,000
-  members, a lookup took 0.1 ms and about 50 allocations where it took 8.5
-  to 12 ms and 32,000 to 36,000, and such a status read 9 to 10 ms and
-  17,000 to 20,500 allocations where it took 15 to 18 ms and 48,000 to
-  55,000 (in a mob of 100 members a lookup took 0.03 to 0.04 ms where it
-  took 0.4 to 0.6 ms; unoptimised test build, one shared build machine
-  under load), with the same answers and no change to a signature.
+  `MobHandle::member` calls) no longer copies the mob's whole machine
+  state, whose size follows the mob's, and a status read of a member that
+  is not retiring (`MobHandle::member_status`) makes one such copy fewer
+  (the handle now makes none for a member with a session of its own and
+  one for an external member): measured in a mob of 1,000 members, a
+  lookup took 0.1 ms and about 50 allocations where it took 8.5 to 12 ms
+  and 32,000 to 36,000, and a status read of a member with a session of
+  its own 9 to 10 ms and 17,000 to 20,500 allocations where it took 15 to
+  18 ms and 48,000 to 55,000 (in a mob of 100 members a lookup took 0.03
+  to 0.04 ms where it took 0.4 to 0.6 ms; unoptimised test build, one
+  shared build machine under load), with the same answers and no change
+  to a signature.
 
 - A process that has not read a session's event log answers a bounded read
   of the log's last rows from the end of the log. A restore reads the last

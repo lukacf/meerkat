@@ -100,6 +100,7 @@ _GATEWAY_CASES = {
         "test_operation_reads_a_change_by_either_name",
         "test_create_commits_a_dormant_agent",
         "test_update_changes_an_agent_and_says_when_instructions_apply",
+        "test_a_display_group_is_the_label_group_wherever_the_agent_is_read",
         "test_archive_and_unarchive_keep_the_agent",
         "test_remove_retires_the_name_for_good",
         "test_changes_hold_refuses_every_change_until_released",

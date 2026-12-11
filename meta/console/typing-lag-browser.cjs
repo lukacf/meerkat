@@ -1575,8 +1575,19 @@ async function composerRowsCheck(browser, baseUrl, panes) {
       if (line > 1) await newline();
       await page.keyboard.type(`saved ${line}`);
     }
-    // The console saves a draft once the typing has paused.
-    await page.waitForTimeout(1500);
+    // The console saves a draft once the typing has paused, in the tab's
+    // session storage. Wait for the saved draft itself, not for a time by
+    // which it should have been saved.
+    const saved = await page
+      .waitForFunction(() => {
+        const storage = window.sessionStorage;
+        for (let index = 0; index < storage.length; index += 1) {
+          if ((storage.getItem(storage.key(index)) ?? "").includes("saved 7")) return true;
+        }
+        return false;
+      }, null, { timeout: 15_000 })
+      .then(() => true, () => false);
+    if (!saved) failures.push("composer a saved draft: the console did not save the draft within 15 s");
     await page.goto(`${baseUrl}/?turns=60&keep=1`);
     await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
     await page.waitForFunction((sel) => (document.querySelector(sel)?.value.length ?? 0) > 0, first, { timeout: 15_000 }).catch(() => {});

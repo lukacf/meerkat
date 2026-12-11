@@ -6101,6 +6101,12 @@ where
     /// notice alone, never the handover tool or the carry of a recorded
     /// handover.
     pub(crate) tells_compaction_is_near: bool,
+    /// Whether a model request of this agent has been answered since the
+    /// agent was built. Until one has, the transcript holds no answer made
+    /// under a tool list this agent offered, so a boundary that finds the
+    /// list changed tells the host and writes no tool-scope notice. Never
+    /// stored: an agent that is built again has had nothing answered.
+    pub(crate) model_request_answered: bool,
     /// Optional host-supplied compaction summary curator. When present it
     /// produces the compaction summary instead of the summarization LLM call.
     pub(crate) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,

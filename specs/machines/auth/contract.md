@@ -63,6 +63,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveOAuthLoginCredentialDisposition`(credential_present: Bool, force_refresh: Bool, refresh_allowed: Bool)
 - `ResolveSourceCredentialPublication`(credential_material_fingerprint: String)
 - `ResolveStoredPublicationAdoption`(stored_published_at_millis: u64)
+- `ResolveFallbackResumeAdmission`
 
 ## CI Profile Samples
 The CI profile samples `RestoreAuthoritySnapshot`.`last_refresh` as `{None}`, `RestoreAuthoritySnapshot`.`refresh_attempt` as `{0}`, `RestoreCredentialLifecycleSnapshot`.`last_refresh` as `{None}` and `RestoreCredentialLifecycleSnapshot`.`refresh_attempt` as `{0}`; the Deep profile and every composition explore each field's whole domain.
@@ -77,6 +78,7 @@ The CI profile samples `RestoreAuthoritySnapshot`.`last_refresh` as `{None}`, `R
 - `CancelOAuthFlowsForRelease`(browser_flow_ids: Set<String>, device_flow_ids: Set<String>)
 - `SourceCredentialPublicationResolved`(disposition: SourceCredentialPublicationDisposition)
 - `StoredPublicationAdoptionResolved`(disposition: StoredPublicationAdoptionDisposition)
+- `FallbackResumeAdmissionResolved`(disposition: FallbackResumeAdmissionDisposition)
 
 ## Invariants
 - `oauth_flow_membership_consistent`
@@ -1768,9 +1770,85 @@ The CI profile samples `RestoreAuthoritySnapshot`.`last_refresh` as `{None}`, `R
 - Emits: `StoredPublicationAdoptionResolved`
 - To: `Released`
 
+### `ResolveFallbackResumeAdmissionAdmitValid`
+- From: `Valid`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `credential_present`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Valid`
+
+### `ResolveFallbackResumeAdmissionAdmitExpiring`
+- From: `Expiring`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `credential_present`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Expiring`
+
+### `ResolveFallbackResumeAdmissionAdmitExpired`
+- From: `Expired`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `credential_present`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Expired`
+
+### `ResolveFallbackResumeAdmissionAdmitRefreshing`
+- From: `Refreshing`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `credential_present`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Refreshing`
+
+### `ResolveFallbackResumeAdmissionHoldNoCredentialValid`
+- From: `Valid`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `no_credential`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Valid`
+
+### `ResolveFallbackResumeAdmissionHoldNoCredentialExpiring`
+- From: `Expiring`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `no_credential`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Expiring`
+
+### `ResolveFallbackResumeAdmissionHoldNoCredentialExpired`
+- From: `Expired`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `no_credential`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Expired`
+
+### `ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing`
+- From: `Refreshing`
+- On: `ResolveFallbackResumeAdmission`()
+- Guards:
+  - `no_credential`
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Refreshing`
+
+### `ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired`
+- From: `ReauthRequired`
+- On: `ResolveFallbackResumeAdmission`()
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `ReauthRequired`
+
+### `ResolveFallbackResumeAdmissionHoldAbsentReleased`
+- From: `Released`
+- On: `ResolveFallbackResumeAdmission`()
+- Emits: `FallbackResumeAdmissionResolved`
+- To: `Released`
+
 ## Coverage
 ### Code Anchors
-- `auth_lease_handle` (machine `AuthMachine`): `crates/meerkat-runtime/src/handles/auth_lease.rs` — per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), lifecycle event, and wake loop DSL transitions through it
+- `auth_lease_handle` (machine `AuthMachine`): `crates/meerkat-runtime/src/handles/auth_lease.rs` — per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), fallback-resume admission, lifecycle event, and wake loop DSL transitions through it
 - `oauth_flow_handle` (machine `AuthMachine`): `crates/meerkat-runtime/src/handles/oauth_flow.rs` — per-binding AuthMachine-owned OAuth browser and device flow lifecycle authority for admit, verify, begin poll, finish poll, consume, expire, valid, expiring, expired, refreshing, and reauth required phases
 
 ### Scenarios
@@ -1781,3 +1859,4 @@ The CI profile samples `RestoreAuthoritySnapshot`.`last_refresh` as `{None}`, `R
 - `publication_refusal` — a consumer's refusal names the publication it refuses by credential generation and recorded fingerprint: it withdraws the lease to reauth required only while the lease carries that publication, and a late refusal of an earlier or another value, or of a lease already refused or released, changes nothing
 - `source_credential_publication` — a publisher that re-reads its credential value from a source asks for the publication verdict with the value's fingerprint and acquires only on publish: a new value publishes, the recorded value publishes again only when its declared freshness window ran out, and a refused or logged-out value is never published again
 - `stored_publication_adoption` — a shell that read the credential's stored record asks whether the lease takes it, with the record's publication time, and restores the lease from the record only on take: a lease that requires a new sign-in for a credential it holds takes a record published strictly after that credential, and no other lease takes a record; the restore makes the record's time the lease's own, so a record is taken at most once; and every restore that gives a lease another publication than the last one it carried (the credential it holds, or the one it withdrew) advances the lease's generation, so a late refusal of the earlier publication names a superseded one
+- `fallback_resume_admission` — a session that already runs on its model fallback target asks before each request whether the target's credential lets the request go on: a lease that holds a credential and requires no new sign-in is admitted while it is valid, expiring, expired or refreshing, so the request's own credential resolution uses or refreshes it; a lease that requires a new sign-in is held under that name; a lease that holds no credential and a released lease are held as absent; the verdict changes nothing

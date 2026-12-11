@@ -1244,6 +1244,43 @@ The SDK computes nothing: it adds no total and fills in no counter. What each
 counter means for each provider is in Meerkat's
 [usage accounting reference](https://docs.rkat.ai/reference/usage-accounting).
 
+### Model fallback events
+
+From 0.9.23 the four `model_fallback_*` events of a member arrive as typed
+classes that are subclasses of `UnknownEvent`, with the common base
+`ModelFallbackEvent`:
+
+| Class | Fields |
+|-------|--------|
+| `ModelFallbackSkipped` | `target`, `reason`, `context`, `attempt` |
+| `ModelFallbackStaged` | `previous`, `target`, `attempt` |
+| `ModelFallbackCommitted` | `previous`, `target`, `attempt` |
+| `ModelFallbackTargetFailed` | `previous`, `target`, `error` (the failure's message), `error_class` |
+
+`previous` and `target` are `ModelFallbackModel` values (`provider`,
+`model`). `attempt` is the number of the failed attempt the step belongs to;
+it is `None` on `ModelFallbackTargetFailed`, which carries no retry.
+`reason` is one of `MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a
+reason this SDK version does not list; `context` is the context estimate of
+a `context_fit` skip. What the events and the reasons mean is in Meerkat's
+[model fallback reference](https://docs.rkat.ai/concepts/providers#what-a-fallback-reports).
+
+Code written against `UnknownEvent` reads these events unchanged:
+`isinstance(event, UnknownEvent)` holds, `type` and `data` are what they
+were, and a payload the SDK cannot type arrives as the plain `UnknownEvent`,
+as before.
+
+```python
+from meerkat_meta import ModelFallbackCommitted, ModelFallbackSkipped
+
+async for event in handle.subscribe_agent("agent-1"):
+    match event.event:
+        case ModelFallbackSkipped(target=target, reason=reason):
+            print(f"skipped {target.provider}:{target.model}: {reason}")
+        case ModelFallbackCommitted(previous=previous, target=target):
+            print(f"now on {target.model} (was {previous.model})")
+```
+
 ### Structural mob events — durable observability
 
 `MobHandle.query_mob_events()` and `subscribe_mob_events()` project

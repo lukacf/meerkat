@@ -589,6 +589,13 @@ from .events import (
     TurnStarted,
     TurnUsage,
     UnknownEvent,
+    MODEL_FALLBACK_SKIP_REASONS,
+    ModelFallbackCommitted,
+    ModelFallbackEvent,
+    ModelFallbackModel,
+    ModelFallbackSkipped,
+    ModelFallbackStaged,
+    ModelFallbackTargetFailed,
 )
 
 # Config modules (importable as meerkat_meta.auth, etc.)
@@ -1161,6 +1168,13 @@ __all__ = [
     "ToolExecutionStarted",
     "ToolExecutionCompleted",
     "UnknownEvent",
+    "MODEL_FALLBACK_SKIP_REASONS",
+    "ModelFallbackEvent",
+    "ModelFallbackModel",
+    "ModelFallbackStaged",
+    "ModelFallbackSkipped",
+    "ModelFallbackCommitted",
+    "ModelFallbackTargetFailed",
     # Config modules
     "auth",
     "event_log",

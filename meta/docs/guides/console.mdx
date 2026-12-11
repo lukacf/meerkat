@@ -2153,7 +2153,11 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
     persisted interaction id of the turn they replay and are never fresh
     completions, so clients MUST exclude them from live turn handling (the
     rule is stated with the frame shape under `meta/console/query_timeline`
-    in the [JSON-RPC reference](/api/rpc)).
+    in the [JSON-RPC reference](/api/rpc)). A read of an identity (the list
+    of identities, an inspection, a status read) asks for no backfill of a
+    member that is not materialized in the gateway's process: its past
+    turns are re-emitted when its timeline is asked for, and after its next
+    run.
 
     If a requested cursor is no longer replayable, the stream returns `409 replay_unavailable`; refetch a recent page and resume from its `latest_cursor`.
 

@@ -1965,7 +1965,7 @@ struct HandWrittenTrait {
 
 /// The traits whose implementors the row below holds. A further trait is a
 /// further entry here.
-const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 6] = [
+const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 7] = [
     HandWrittenTrait {
         name: "SessionBridge",
         declared_in: "src/identity_first/bridge.rs",
@@ -2028,6 +2028,22 @@ const HAND_WRITTEN_TRAITS: [HandWrittenTrait; 6] = [
         implementors: &[
             ("schedule_wiring.rs", "EndedHolderGuardedRunnables"),
             ("console_schedules.rs", "WithConsoleScheduleRunnable"),
+        ],
+    },
+    HandWrittenTrait {
+        name: "NativeDelivery",
+        declared_in: "src/mob_announcements/native.rs",
+        known_async: &[
+            "route_for",
+            "check_member",
+            "prepare_member",
+            "submit",
+            "status",
+            "input",
+        ],
+        implementors: &[
+            ("mob_announcements/native.rs", "MobNativeDelivery"),
+            ("mob_announcements/native.rs", "AnnouncementNativeDelivery"),
         ],
     },
 ];

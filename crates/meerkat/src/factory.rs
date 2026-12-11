@@ -278,6 +278,28 @@ enum AgentBuildPhase {
     Prepare,
 }
 
+/// The keys of the preloaded skills a build left out, for its log line.
+#[cfg(feature = "skills")]
+struct LeftOutSkillKeys<'a>(
+    &'a [(
+        meerkat_core::skills::SkillKey,
+        meerkat_core::SkillResolutionFailureReason,
+    )],
+);
+
+#[cfg(feature = "skills")]
+impl std::fmt::Display for LeftOutSkillKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (key, _reason)) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{key}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The native member and registry a governed construction binds its
 /// application tool policy with. Binding reads the provider's current
 /// snapshot and validates it, so it happens in exactly one place.
@@ -11719,16 +11741,22 @@ impl AgentFactory {
                     .take()
                     .filter(|ids| !ids.is_empty());
 
-                // Resumed sessions may carry persisted skill IDs from an older
-                // surface or older metadata semantics. Filter to the skills
-                // currently available on this surface instead of failing the
-                // rebuild outright on an incompatible preload.
+                // A build on a session carrier (`resume_session` is set) starts
+                // with the preloaded skills that resolve on this surface and
+                // leaves the others out, reporting each one: it does not
+                // refuse. What governs this is the carrier, not the build's
+                // intent. Every stock surface builds on a carrier, a new
+                // session as much as a resumed one: a new session is minted
+                // on a session assigned beforehand, and a resumed one may
+                // carry skill keys an older surface stored. A build on no
+                // session at all takes its preload list strictly and fails
+                // below on a key that does not resolve.
                 if build_config.resume_session.is_some()
                     && let Some(ids) = preload.as_mut()
                 {
                     // An inventory-listing fault is an infrastructure failure,
                     // not per-skill absence: collapsing it to an empty set
-                    // would mislabel every persisted skill as NotFound and
+                    // would mislabel every requested skill as NotFound and
                     // silently strip prompt activation. Fail the build closed.
                     let available: std::collections::HashSet<_> = engine
                         .list_skills(&meerkat_core::skills::SkillFilter::default())
@@ -11741,9 +11769,9 @@ impl AgentFactory {
                         })?;
                     let requested_ids = std::mem::take(ids);
                     let mut retained = std::collections::HashSet::new();
-                    // Track dropped persisted skills as typed (key, reason) pairs
-                    // so the caller receives a structured recovery signal rather
-                    // than a silently-stripped prompt activation.
+                    // Track the skills left out as typed (key, reason) pairs
+                    // so the caller receives a structured signal rather than
+                    // a silently-stripped prompt activation.
                     let mut dropped: Vec<(
                         meerkat_core::skills::SkillKey,
                         meerkat_core::SkillResolutionFailureReason,
@@ -11758,7 +11786,7 @@ impl AgentFactory {
                             Ok(canonical) => {
                                 // Resolved to a canonical key that this surface
                                 // does not expose: the requested skill is not
-                                // available on resume.
+                                // available to this build.
                                 dropped.push((
                                     requested,
                                     meerkat_core::SkillResolutionFailureReason::NotFound {
@@ -11777,9 +11805,11 @@ impl AgentFactory {
                         }
                     }
                     if !dropped.is_empty() {
-                        // Surface a typed recovery signal: the caller decides how
-                        // to react to persisted skills that no longer resolve on
-                        // this surface. We do not silently strip prompt activation.
+                        // Surface a typed signal: the caller decides how to
+                        // react to preloaded skills that do not resolve on
+                        // this surface. We do not silently strip prompt
+                        // activation. The session that hands the build this
+                        // channel publishes the events when the build ends.
                         if let Some(ref tx) = build_config.event_tx {
                             for (requested, reason) in &dropped {
                                 let _ = tx
@@ -11792,8 +11822,9 @@ impl AgentFactory {
                         }
                         tracing::warn!(
                             dropped_skill_count = dropped.len(),
-                            "persisted active skills are unavailable on the current surface; \
-                             emitted typed SkillResolutionFailed recovery signal"
+                            dropped_skills = %LeftOutSkillKeys(&dropped),
+                            "preloaded skills do not resolve on the current surface and were \
+                             left out; emitted a typed SkillResolutionFailed for each"
                         );
                     }
                     if ids.is_empty() {

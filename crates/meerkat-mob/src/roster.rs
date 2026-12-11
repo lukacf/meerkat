@@ -58,6 +58,41 @@ pub struct MobMemberKickoffSnapshot {
     pub updated_at: SystemTime,
 }
 
+/// Whether a member's kickoff phases are told to its wired peers.
+///
+/// A host states it per spawn ([`crate::SpawnMemberSpec::kickoff_notices`]).
+/// The choice is recorded with the member, on its `MemberSpawned` row and in
+/// the roster, and the member's respawn and rotation keep it. It decides one
+/// thing: whether the mob sends the member's peers a lifecycle notice for
+/// each phase of its kickoff. The kickoff itself is the same for both
+/// values: the first message, the phases MobMachine holds and journals, what
+/// a restart reads to run an owed kickoff once, and the member's own status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KickoffNotices {
+    /// Each phase of the member's kickoff is sent to every peer wired to it,
+    /// as a one-way lifecycle notice the receiving agent is shown. The
+    /// default, and what every release before this type did.
+    #[default]
+    WiredPeers,
+    /// No peer is sent a notice of the member's kickoff.
+    Off,
+}
+
+impl KickoffNotices {
+    /// Whether wired peers are sent the member's kickoff notices.
+    #[must_use]
+    pub fn tells_wired_peers(self) -> bool {
+        matches!(self, Self::WiredPeers)
+    }
+
+    /// Whether this is the default, which stored records leave out.
+    pub(crate) fn is_wired_peers(&self) -> bool {
+        self.tells_wired_peers()
+    }
+}
+
 /// Local session authority of a member's current generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemberLocalSession {
@@ -233,6 +268,16 @@ pub struct Roster {
     #[serde(skip)]
     owed_kickoff_prompts:
         BTreeMap<AgentIdentity, (Generation, crate::event::RecordedKickoffPrompt)>,
+    /// The members whose incarnation was spawned with kickoff notices off,
+    /// with that incarnation's generation, from its `MemberSpawned` row
+    /// (`MemberSpawnedEvent::kickoff_notices`). A member that is not here
+    /// tells its wired peers, the default. The mob actor reads it where it
+    /// realizes a kickoff notice, and a respawn and a rotation read it for
+    /// the member's successor. MobMachine holds no copy: it emits the
+    /// notice effect for every kickoff phase of every member, and no
+    /// kickoff phase and no recovery step reads this record.
+    #[serde(skip)]
+    silent_kickoffs: BTreeMap<AgentIdentity, Generation>,
     /// The continuity intent each member's incarnation was spawned with, with
     /// that incarnation's generation, from its `MemberSpawned` row
     /// (`MemberSpawnedEvent::continuity_intent`): a same-session successor
@@ -598,6 +643,9 @@ impl Roster {
                 {
                     self.owed_kickoff_prompts.remove(agent_identity);
                 }
+                if self.silent_kickoffs.get(agent_identity) == Some(generation) {
+                    self.silent_kickoffs.remove(agent_identity);
+                }
                 if self
                     .spawn_continuity
                     .get(agent_identity)
@@ -771,6 +819,7 @@ impl Roster {
             MobEventKind::MobReset => {
                 self.entries.clear();
                 self.owed_kickoff_prompts.clear();
+                self.silent_kickoffs.clear();
                 self.spawn_continuity.clear();
                 self.resume_from_roles.clear();
                 self.incarnation_builds.clear();
@@ -824,6 +873,7 @@ impl Roster {
         let mut projected = Self {
             creation_history: Default::default(),
             owed_kickoff_prompts: BTreeMap::new(),
+            silent_kickoffs: BTreeMap::new(),
             spawn_continuity: BTreeMap::new(),
             resume_from_roles: BTreeMap::new(),
             incarnation_builds: BTreeMap::new(),
@@ -936,6 +986,24 @@ impl Roster {
     ) -> Option<&crate::event::RecordedKickoffPrompt> {
         let (generation, prompt) = self.owed_kickoff_prompts.get(agent_identity)?;
         (self.entries.get(agent_identity)?.generation == *generation).then_some(prompt)
+    }
+
+    /// Whether the kickoff phases of the current incarnation of
+    /// `agent_identity` are told to its wired peers, from its `MemberSpawned`
+    /// row: the host's choice at the spawn that seated it. The default for a
+    /// member the roster does not hold, and for a row that is not the
+    /// current incarnation's.
+    pub(crate) fn kickoff_notices(&self, agent_identity: &AgentIdentity) -> crate::KickoffNotices {
+        let recorded = self.silent_kickoffs.get(agent_identity);
+        let current = self
+            .entries
+            .get(agent_identity)
+            .map(|entry| &entry.generation);
+        if recorded.is_some() && recorded == current {
+            crate::KickoffNotices::Off
+        } else {
+            crate::KickoffNotices::WiredPeers
+        }
     }
 
     /// The continuity intent the current incarnation of `agent_identity` was
@@ -1208,6 +1276,14 @@ impl Roster {
             None => {
                 self.owed_kickoff_prompts.remove(identity);
             }
+        }
+        // The host's choice for this incarnation's kickoff notices, as the
+        // row says: each seat row replaces what the last one recorded.
+        if member_spawned.kickoff_notices().tells_wired_peers() {
+            self.silent_kickoffs.remove(identity);
+        } else {
+            self.silent_kickoffs
+                .insert(identity.clone(), member_spawned.generation);
         }
         self.spawn_continuity.insert(
             identity.clone(),

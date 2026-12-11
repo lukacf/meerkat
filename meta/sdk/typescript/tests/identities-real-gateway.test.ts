@@ -508,12 +508,16 @@ describe("identity family on a real gateway", () => {
         );
         assert.ok(outcome.outcome === "done", JSON.stringify(outcome));
 
-        // The listing is a read model of the Console: an answer given while
-        // it is being refreshed may predate the create.
+        // The listing is a read model of the Console. For a moment after a
+        // create an answer can predate the agent, or hold its member's
+        // record alone: its name for a display name, and no member id. So
+        // the listing is read again, for ten seconds at most, until it
+        // names both agents with their member ids and their peers.
         const listing = await eventually(
           () => runtime.listIdentities(),
           (records) =>
-            records.some((one) => one.identity === "editor" && one.topologyPeers.length > 0),
+            records.length === 2 &&
+            records.every((one) => one.memberId !== null && one.topologyPeers.length > 0),
         );
         const listed = new Map(listing.map((one) => [one.identity, one]));
         assert.deepEqual([...listed.keys()].sort(), ["editor", "scout"]);

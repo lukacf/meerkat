@@ -142,7 +142,7 @@ describe("identity listing over the Console route", () => {
     const record = parseConsoleIdentityRecord({
       identity: "scout",
       session_id: 7,
-      member_id: null,
+      member_id: ["scout"],
       addressable: "yes",
       labels: { role: "researcher", rank: 3 },
       topology_peers: ["editor", 4],
@@ -152,6 +152,9 @@ describe("identity listing over the Console route", () => {
     assert.equal(record.addressable, false);
     assert.deepEqual(record.labels, { role: "researcher" });
     assert.deepEqual(record.topologyPeers, ["editor"]);
+    // The gateway writes `null` for neither; it reads as none all the same.
+    const none = parseConsoleIdentityRecord({ identity: "scout", session_id: null, member_id: null });
+    assert.deepEqual([none.sessionId, none.memberId], [null, null]);
   });
 
   it("refuses a record that names no identity", async () => {
@@ -258,6 +261,11 @@ describe("identity listing over the Console route", () => {
     [
       "a JSON value that is no object",
       () => new Response('"scout"'),
+      `console RPC ${METHOD} returned a response that is no JSON object`,
+    ],
+    [
+      "a JSON list",
+      () => new Response("[]"),
       `console RPC ${METHOD} returned a response that is no JSON object`,
     ],
     ["nothing", () => new Response("  "), `console RPC ${METHOD} returned an empty response`],

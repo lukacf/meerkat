@@ -4120,6 +4120,21 @@ impl MobActor {
     /// fails ends the retirement not started, with that failure as its
     /// cause.
     async fn retirement_end_leftover_registration(&mut self, continuation: RetirementContinuation) {
+        // Test seam: end the retirement here, not started, as a failure of
+        // one of the member-live steps before this one does.
+        #[cfg(test)]
+        if retirement_stage_test_hooks::take_retirement_failure_before_admission(
+            &continuation.entry.agent_identity,
+        ) {
+            self.finish_retirement(
+                continuation,
+                Err(MobError::Internal(
+                    retirement_stage_test_hooks::INJECTED_RETIREMENT_START_FAILURE.to_string(),
+                )),
+            )
+            .await;
+            return;
+        }
         #[cfg(feature = "runtime-adapter")]
         {
             let dormant = matches!(
@@ -4332,6 +4347,17 @@ impl MobActor {
                         rotation_record,
                     )
                     .await?;
+                }
+                // Test seam: fail the start here, where the machine commit
+                // below can fail: the start row is durable and MobMachine
+                // has not applied it.
+                #[cfg(test)]
+                if retirement_stage_test_hooks::take_retirement_failure_after_its_start_row(
+                    &entry.agent_identity,
+                ) {
+                    return Err(MobError::Internal(
+                        retirement_stage_test_hooks::INJECTED_RETIREMENT_START_FAILURE.to_string(),
+                    ));
                 }
                 continuation.detach =
                     crate::generated::protocol_mob_destroying_session_ingress::extract_obligations(
@@ -8224,6 +8250,61 @@ pub(crate) mod retirement_stage_test_hooks {
             .iter()
             .filter(|drained| *drained == identity)
             .count()
+    }
+
+    static FAILING_BEFORE_ADMISSION: Mutex<Vec<crate::ids::AgentIdentity>> = Mutex::new(Vec::new());
+    static FAILING_AFTER_THE_START_ROW: Mutex<Vec<crate::ids::AgentIdentity>> =
+        Mutex::new(Vec::new());
+
+    /// The reason of the failures [`fail_next_retirement_before_admission`]
+    /// and [`fail_next_retirement_after_its_start_row`] arm.
+    pub(crate) const INJECTED_RETIREMENT_START_FAILURE: &str =
+        "injected failure of a retirement's start";
+
+    /// The next retirement of `identity` fails after its member-live steps
+    /// and before MobMachine admits it, once: nothing of it is journaled and
+    /// its member is never marked Retiring, as when one of those steps fails.
+    pub(crate) fn fail_next_retirement_before_admission(identity: &crate::ids::AgentIdentity) {
+        FAILING_BEFORE_ADMISSION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    pub(super) fn take_retirement_failure_before_admission(
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        take_armed_identity(&FAILING_BEFORE_ADMISSION, identity)
+    }
+
+    /// The next retirement of `identity` fails in its admission after its
+    /// start row was appended and before MobMachine commits the start, once:
+    /// the journal holds the start, the live machine has not applied it.
+    pub(crate) fn fail_next_retirement_after_its_start_row(identity: &crate::ids::AgentIdentity) {
+        FAILING_AFTER_THE_START_ROW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    pub(super) fn take_retirement_failure_after_its_start_row(
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        take_armed_identity(&FAILING_AFTER_THE_START_ROW, identity)
+    }
+
+    fn take_armed_identity(
+        armed: &Mutex<Vec<crate::ids::AgentIdentity>>,
+        identity: &crate::ids::AgentIdentity,
+    ) -> bool {
+        let mut armed = armed.lock().unwrap_or_else(PoisonError::into_inner);
+        match armed.iter().position(|candidate| candidate == identity) {
+            Some(index) => {
+                armed.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     fn take_armed(armed: &Mutex<Vec<SessionId>>, session: &SessionId) -> bool {

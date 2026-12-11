@@ -1186,3 +1186,197 @@ async fn a_line_about_a_wait_for_a_key_binding_leaves_its_key_out() {
         "a line carries the key of a key-binding scope: {every:?}"
     );
 }
+
+// A line about a wait that still lasts says which store call waits, beside
+// the call it waits behind: of several stalled calls the log then says which
+// is which. The line that ends the wait names the scope alone, as before.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_for_a_scope_says_which_call_it_is() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let runtime_id = LogicalRuntimeId::new("named");
+
+    // A write of the runtime whose commit the host holds open: it has the
+    // runtime's scope until that commit settles.
+    let held_open = Arc::new(tokio::sync::Notify::new());
+    *host.commit_gate.lock().unwrap() = Some(Arc::clone(&held_open));
+    let started = host.commits_started.load(Ordering::Acquire);
+    let writer = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        tokio::spawn(async move {
+            store
+                .persist_input_state(
+                    &runtime_id,
+                    &persistable(StoredInputState::new_accepted(InputId::new())),
+                )
+                .await
+        })
+    };
+    while host.commits_started.load(Ordering::Acquire) == started {
+        tokio::task::yield_now().await;
+    }
+    let reader = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        tokio::spawn(async move { store.load_input_states(&runtime_id).await })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("rt:named held by persist_input_state for ")
+                && line.contains(" ms, waited for by load_input_states")
+        }),
+        "no line names the call that waits beside the call that holds the scope: {reported:?}"
+    );
+
+    *host.commit_gate.lock().unwrap() = None;
+    held_open.notify_one();
+    writer.await.unwrap().expect("the held write lands");
+    reader.await.unwrap().expect("the read answers");
+
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended
+            .iter()
+            .any(|line| line.contains("scope=rt:named step=\"host store: wait for a scope\"")),
+        "the line that ends the wait names more than the scope: {ended:?}"
+    );
+}
+
+// A call that takes its scopes through the realm without a name
+// (`SpiRealm::lock_scopes`) says in the line about its wait that it gave
+// none.
+#[tokio::test(start_paused = true)]
+async fn a_call_without_a_name_that_waits_for_a_scope_says_that_it_gave_none() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let scope = ScopeId::new(RUNTIME_FAMILY, "quiet");
+
+    let held = store
+        .locked_for_test(std::slice::from_ref(&scope))
+        .await
+        .expect("the scope locks");
+    let waiting = tokio::spawn({
+        let realm = Arc::clone(&realm);
+        let scope = scope.clone();
+        async move { drop(realm.lock_scopes(std::slice::from_ref(&scope)).await) }
+    });
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("rt:quiet held by locked_for_test for ")
+                && line.contains(" ms, waited for by a call that gave no name")
+        }),
+        "no line says that the call that waits gave no name: {reported:?}"
+    );
+
+    drop(held);
+    waiting.await.expect("the waiting call has the scope");
+}
+
+// A call that waits for a share of the store's gate says which call it is.
+// The line that ends the wait names the gate alone, as before.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_for_a_share_of_the_gate_says_which_call_it_is() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+
+    let whole = store.hold_whole_gate_for_test().await;
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .load_input_states(&LogicalRuntimeId::new("kept-out"))
+                .await
+        })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for a share of the runtime store's gate")
+                && line.contains("the gate, held whole by hold_whole_gate_for_test for ")
+                && line.contains(" ms, waited for by load_input_states")
+        }),
+        "no line names the call that waits for its share of the gate: {reported:?}"
+    );
+
+    drop(whole);
+    reader.await.unwrap().expect("the read answers");
+
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended.iter().any(|line| line.contains(
+            "scope=the gate step=\"host store: wait for a share of the runtime store's gate\""
+        )),
+        "the line that ends the wait for a share names more than the gate: {ended:?}"
+    );
+}
+
+// A cross-scope read that waits for the store's gate whole says which call
+// it is. The line that ends the wait names the gate alone, as before.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_for_the_gate_whole_says_which_call_it_is() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+
+    // A call that stays inside: it holds a share of the gate and a scope.
+    let inside = store
+        .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "stays-inside")])
+        .await
+        .expect("the call's locks");
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for the runtime store's gate, whole")
+                && line.contains("locked_for_test has held a scope for ")
+                && line.contains(" ms, waited for by list_runtime_delivery_authorities")
+        }),
+        "no line names the read that waits for the gate whole: {reported:?}"
+    );
+
+    drop(inside);
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers once the call inside returned");
+
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended.iter().any(|line| line.contains(
+            "scope=the gate step=\"host store: wait for the runtime store's gate, whole\""
+        )),
+        "the line that ends the wait for the gate whole names more than the gate: {ended:?}"
+    );
+}

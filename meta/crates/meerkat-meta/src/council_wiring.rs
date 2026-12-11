@@ -126,6 +126,73 @@ pub fn council_db_for_store_path(store_path: &Path) -> PathBuf {
         .council_db()
 }
 
+/// What a candidate launch's council store answers a write.
+pub(crate) const CANDIDATE_LAUNCH_RECORDS_NO_COUNCIL: &str = "a candidate launch records no \
+    temporary council: it certifies a composition without acting for it, and the authoritative \
+    launch runs and settles the councils of this installation";
+
+/// The council store of a candidate launch: every read is answered by the
+/// store of the installation, and every write is refused.
+///
+/// A launch that does not speak for the composition of its mob storage
+/// certifies that composition without acting for it. A council's record is
+/// written at its admission, before anything else of the council exists,
+/// and every later step of a council (a claim, a seal, an outcome recorded
+/// for a job, a settlement) is a commit of that record: a store that
+/// refuses both admits no council and changes none that a process left.
+pub(crate) struct CandidateCouncilStore(pub(crate) Arc<dyn TemporaryCouncilStore>);
+
+impl CandidateCouncilStore {
+    fn refusal() -> meerkat_mob::store::MobStoreError {
+        meerkat_mob::store::MobStoreError::WriteFailed(
+            CANDIDATE_LAUNCH_RECORDS_NO_COUNCIL.to_string(),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl TemporaryCouncilStore for CandidateCouncilStore {
+    fn durability(&self) -> meerkat_mob::temporary_council::TemporaryCouncilStoreDurability {
+        self.0.durability()
+    }
+
+    async fn insert_new(
+        &self,
+        _record: &meerkat_mob::store::TemporaryCouncilRecord,
+    ) -> Result<meerkat_mob::store::TemporaryCouncilRecord, meerkat_mob::store::MobStoreError> {
+        Err(Self::refusal())
+    }
+
+    async fn load(
+        &self,
+        council_id: &meerkat_mob::temporary_council::TemporaryCouncilId,
+    ) -> Result<Option<meerkat_mob::store::TemporaryCouncilRecord>, meerkat_mob::store::MobStoreError>
+    {
+        self.0.load(council_id).await
+    }
+
+    async fn commit(
+        &self,
+        _record: &meerkat_mob::store::TemporaryCouncilRecord,
+    ) -> Result<meerkat_mob::store::TemporaryCouncilRecord, meerkat_mob::store::MobStoreError> {
+        Err(Self::refusal())
+    }
+
+    async fn list_all(
+        &self,
+    ) -> Result<Vec<meerkat_mob::store::TemporaryCouncilRecord>, meerkat_mob::store::MobStoreError>
+    {
+        self.0.list_all().await
+    }
+
+    async fn list_unfinished(
+        &self,
+    ) -> Result<Vec<meerkat_mob::store::TemporaryCouncilRecord>, meerkat_mob::store::MobStoreError>
+    {
+        self.0.list_unfinished().await
+    }
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -255,5 +322,56 @@ mod tests {
             TemporaryCouncilExitReason::CoordinatorInterrupted
         );
         let _ = runtime.handle().shutdown().await;
+    }
+
+    /// The council store of a candidate launch answers every read from the
+    /// installation's store and refuses every write in the candidate
+    /// launch's words: the record a process left unfinished is listed and
+    /// loaded, and neither an admission nor a commit changes the store.
+    #[tokio::test]
+    async fn a_candidate_council_store_reads_and_refuses_every_write() {
+        use meerkat_mob::temporary_council::TemporaryCouncilStoreDurability;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let inner = Arc::new(
+            SqliteTemporaryCouncilStore::open(temp.path().join("council.sqlite3"))
+                .expect("the council store opens"),
+        );
+        let council_id = TemporaryCouncilId::new("left-unfinished").expect("council id");
+        write_interrupted_council(inner.as_ref(), &council_id).await;
+        let candidate = super::CandidateCouncilStore(inner.clone());
+
+        assert_eq!(
+            candidate.durability(),
+            TemporaryCouncilStoreDurability::Durable
+        );
+        let loaded = candidate
+            .load(&council_id)
+            .await
+            .expect("a read")
+            .expect("the record");
+        assert_eq!(candidate.list_all().await.expect("a read").len(), 1);
+        assert_eq!(candidate.list_unfinished().await.expect("a read").len(), 1);
+
+        for (write, refused) in [
+            ("a commit", candidate.commit(&loaded).await),
+            ("an admission", candidate.insert_new(&loaded).await),
+        ] {
+            let refused = refused.expect_err("a candidate's council store takes no write");
+            assert!(
+                matches!(
+                    &refused,
+                    meerkat_mob::store::MobStoreError::WriteFailed(reason)
+                        if reason == super::CANDIDATE_LAUNCH_RECORDS_NO_COUNCIL
+                ),
+                "{write}: {refused}"
+            );
+        }
+        let after = inner
+            .load(&council_id)
+            .await
+            .expect("a read")
+            .expect("the record");
+        assert_eq!(after.revision, loaded.revision, "the record is as it was");
+        assert!(after.result.is_none(), "and it is not sealed");
     }
 }

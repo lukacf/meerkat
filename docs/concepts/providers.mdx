@@ -1201,6 +1201,101 @@ Ordinary same-model retry is separate. Genuinely unknown provider failures now
 consume the existing bounded retry budget, while explicit terminal classes
 remain non-retryable.
 
+### What a fallback reports
+
+Each step of a fallback is a typed event of the session (wire shapes in the
+[RPC event reference](/api/rpc#notifications)):
+
+| Event | What it says |
+|-------|--------------|
+| `model_fallback_skipped` | A target of the chain was passed over. `target.identity` names its provider and model, `target.reason` says why (see the reasons below), and `target.context` holds the context estimate when the reason is `context_fit`. |
+| `model_fallback_staged` | A target passed selection. `previous` and `target` name the two models. Nothing has changed yet. |
+| `model_fallback_committed` | The session now runs on `target`. Only this event confirms a switch. |
+| `model_fallback_target_failed` | A model call failed on the fallback target the session runs on. It carries `previous`, `target` and the failure as a typed `error`. |
+
+The first three carry `retry`, the retry the step belongs to
+(`retry.plan.attempt` is the number of the failed attempt).
+
+The events are the carrier. A caller that reads the session's event stream is
+told which targets were skipped and why; a caller that reads only the turn's
+result is not. A failed turn's error names the failure that ended the retries
+and no skipped target, and a successful turn's result names no fallback.
+
+**Where the events show.** `rkat run -v` and `rkat run --stream` print one
+line for each of the four events (from 0.9.23). `--stream` prints:
+
+```text
+↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)
+↪ Model fallback staged: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback committed: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback target failed: openai:gpt-5.4: <the failure's message>
+```
+
+`-v` prints the same four lines, each behind two spaces.
+
+The Python and TypeScript SDKs give typed access to the four events (see the
+[Python](/sdks/python/reference#event-compatibility-note) and
+[TypeScript](/sdks/typescript/reference#agentevent-union) references), and so
+do the Meta SDKs. The Console's frame for such an event names the models and
+the skip reason.
+
+**Skip reasons.** `target.reason` is one of eleven values:
+
+| Reason | The target was skipped because |
+|--------|--------------------------------|
+| `provider_boundary` | it is another provider's model and `cross_provider` is off |
+| `auth_unavailable` | no credential can be used for it at that moment |
+| `context_fit` | the request does not fit its context window with `min_context_headroom` to spare, or is over its input limit (`target.context` holds the estimate) |
+| `context_unknown` | the request's size on it could not be estimated |
+| `output_budget` | the request reserves more output than its output limit, or that limit is not known |
+| `tool_parity` | it cannot take a tool the request offers or the native search the request uses (while `require_tool_parity` is on), or it cannot carry the request's structured-output schema |
+| `modality_parity` | the request holds images or video it does not accept |
+| `request_unsupported` | it cannot carry the request as the caller made it: it does not keep a sampling setting or a provider parameter of the request, it cannot place the request's operator instructions, or its own parameters do not resolve |
+| `tool_choice_unsupported` | it cannot honour the request's forced tool choice |
+| `reasoning_effort_unsupported` | its route does not accept the session's `reasoning_effort` level |
+| `admission_unavailable` | the check could not be completed: its profile or its credential authority could not be read, its client gave no size for the request, or the store refused the switch after it was staged |
+
+`auth_unavailable` stands for every credential condition and does not say
+which: no credential is configured or can be resolved for the target, a
+sign-in is missing or has to be made again, a refresh is pending, or the
+credential may not be used at that moment. A required sign-in itself is typed
+where a turn fails or is held for it (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)).
+
+**When a skip is reported.** A skip is reported when a failure consults the
+chain, never earlier. A target that the session's build already found
+unusable (another provider's model while `cross_provider` is off, or a target
+without a usable credential) is not reported when the session is built: it is
+reported as `model_fallback_skipped`, with its reason, at the first failure
+that consults the chain, and again at each later one.
+
+**Which failures consult the chain.** Only a failed model call that is
+retried can reach the chain: its failed attempt is the
+`trigger_after_attempts`-th of the call or a later one, the failed call has
+shown no text or reasoning, and its class is in `triggers`:
+
+| Trigger | The failed call | Default |
+|---------|-----------------|---------|
+| `capacity` | a rate limit, or a retryable provider error of kind `server_overloaded` | on |
+| `provider_unavailable` | a retryable provider error of kind `server_error` | on |
+| `transport` | a retryable provider error of kind `connection_reset` | off |
+| `empty_output` | a retryable provider error of kind `incomplete_response` | off |
+
+These never fall back, whatever `triggers` holds:
+
+- An authentication failure and an invalid model. They are not retried, so
+  the chain is never consulted and the turn fails with the failure.
+- A network timeout, the call timeout and a stalled stream. They are retried
+  on the same model.
+- A request that does not fit the model's context.
+- A provider error of any other kind: `invalid_request`,
+  `request_too_large`, `quota_exhausted`, `content_filtered`, `policy_stop`,
+  `stream_parse_error`, `unknown`, and a request the authorization owner
+  refused or could not judge. Where such a failure is retried, it is retried
+  on the same model.
+- A failure of a call that has already shown text or reasoning.
+- A failure that is not a model call's: a tool, a hook or the store.
+
 ## Image Generation
 
 The `generate_image` builtin routes independently of the active chat model:

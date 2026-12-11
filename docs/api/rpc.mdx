@@ -140,7 +140,7 @@ of this full catalog.
 | `meta/jobs/complete` | Host jobs | `MetaJobCompleteParams` | `MetaJobMutationResult` | Commit successful terminality under exact attempt/fence authority |
 | `meta/jobs/fail` | Host jobs | `MetaJobFailParams` | `MetaJobMutationResult` | Commit failed terminality under exact attempt/fence authority |
 | `meta/jobs/cancel_ack` | Host jobs | `MetaJobCancelAckParams` | `MetaJobMutationResult` | Acknowledge cancellation under exact attempt/fence authority |
-| `session/create` | Session | `CreateSessionParams` | `WireRunResult \| DeferredCreateResult` | Create session and run first turn |
+| `session/create` | Session | `CreateSessionParams` | `WireRunAnswer \| DeferredCreateResult` | Create session and run first turn |
 | `session/list` | Session | `ListSessionsParams` | `ListSessionsResult` | List active sessions |
 | `session/read` | Session | `ReadSessionParams` | `WireSessionInfo` | Get session state |
 | `session/history` | Session | `ReadSessionHistoryParams` | `WireSessionHistory` | Get committed session transcript messages |
@@ -187,7 +187,7 @@ of this full catalog.
 | `session/input_status` | Session | `SessionInputStateParams` | `SessionInputStateResult` | Read an input's stored runtime state (terminal outcome, run association) by input id or idempotency key |
 | `session/recall_input` | Session | `RecallInputParams` | `RecallInputResult` | Withdraw one input only while it is still queued; a run that has taken it is never interrupted (from 0.9.15) |
 | `session/compact` | Session | `CompactSessionParams` | `CompactSessionResult` | Ask a live session's next compaction check to compact, without a rebuild |
-| `turn/start` | Turn | `StartTurnParams` | `WireRunResult` | Start a new turn on existing session |
+| `turn/start` | Turn | `StartTurnParams` | `WireRunAnswer` | Start a new turn on existing session |
 | `turn/interrupt` | Turn | `InterruptParams` | `InterruptResult` | Cancel in-flight turn |
 | `turn/stop_run` | Turn | `StopRunParams` | `StopRunResult` | Stop one exact run and terminalize every contributor bound to it |
 | `live/open` | Live | `LiveOpenParams` | `LiveOpenResult` | Open a live channel; optionally bound its serialized seed messages |
@@ -968,11 +968,26 @@ During execution, `session/event` notifications are emitted (see
   Schema compatibility warnings. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on. Written
+  only on the answers of the first turn after a build that ends with a run
+  result, only to a request that sent `"session_events": false`, and only
+  when the build left a skill out; a request that takes its events reads the
+  same from the `skill_resolution_failed` event. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful run result can retain committed `text` even when post-turn
 structured-output extraction fails. Inspect `structured_output` together with
 `extraction_error`; absence of structured output does not prove extraction was
 never requested. These optional fields in `WireRunResult` are omitted when
 absent, not filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### session/history
 
@@ -1805,6 +1820,21 @@ that request's connection (see [Notifications](#notifications)).
 field. A server before 0.9.5 refuses it on `turn/start` and `mob/turn_start`,
 so the Python and TypeScript SDKs send it, from calls that do not stream
 their turn, only to a server whose contract version is 0.9.5 or later.
+
+Since 0.9.23, a `turn/start` or `session/create` that sent
+`"session_events": false` reads one thing from its answer that the events
+would have told it: `skill_resolution_failures`, the preloaded skills the
+session's build left out. The answering turn is the first turn after the
+build that ends with a run result: every answer whose request that turn
+applied at its start carries the list, read by the request's runtime input
+id, and no later turn's answer does. A turn that ends in an error has no run
+result to carry the list and does not use it up. A `keep_alive` create,
+which answers when its session is built, reads the list for that answer
+without an id, and that answer stands in the answering turn's place: once it
+has named the skills no turn's answer names them again, also when the
+create's own first turn fails.
+`mob/turn_start` answers the run result only: a member's build reports on the
+member's event stream.
 
 A turn that fails returns the JSON-RPC code of its typed cause, as the
 [session error mapping](/reference/capability-matrix#error-codes) does for the

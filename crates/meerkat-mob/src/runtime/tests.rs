@@ -34703,8 +34703,48 @@ async fn spawn_settled_fork_source(
         .expect("source bridge session")
         .clone();
     wait_for_fork_source_settled(handle, &source_session).await;
+    wait_for_kickoff_recorded_started(handle, source_identity).await;
     source
 }
+
+/// Wait until the mob has recorded `identity`'s kickoff as Started.
+///
+/// The runtime's ledger empties when the kickoff turn answers, but the mob
+/// records the kickoff's outcome only when its outcome waiter has told the
+/// actor. A source answered settled before that keeps its kickoff owed in
+/// the journal: a crash then leaves it owed, and a restart wakes the member
+/// to admit it again, so a row that forks after the restart meets a source
+/// with an admitted input (`ForkSourceUnavailable { cause: Running }`) and a
+/// source that was built again.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_kickoff_recorded_started(handle: &MobHandle, identity: &AgentIdentity) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let phase = handle
+            .member_status(identity)
+            .await
+            .expect("the fork source's status")
+            .kickoff
+            .map(|kickoff| kickoff.phase);
+        match phase {
+            Some(crate::roster::MobMemberKickoffPhase::Started) => return,
+            Some(
+                crate::roster::MobMemberKickoffPhase::Pending
+                | crate::roster::MobMemberKickoffPhase::Starting
+                | crate::roster::MobMemberKickoffPhase::CallbackPending,
+            ) => {}
+            other => panic!("the fork source's kickoff did not start: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fork source's kickoff was never recorded Started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(not(feature = "runtime-adapter"))]
+async fn wait_for_kickoff_recorded_started(_handle: &MobHandle, _identity: &AgentIdentity) {}
 
 /// Wait until the source runtime holds no admitted input.
 #[cfg(feature = "runtime-adapter")]

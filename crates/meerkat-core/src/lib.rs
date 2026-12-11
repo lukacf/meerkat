@@ -360,7 +360,7 @@ pub use event::{
     BudgetType, CompactionFailureReason, CompactionFitByteEvidence, CompactionFitTokenEvidence,
     CompactionPreservedHistoryFit, EventEnvelope, EventSourceIdentity, ExternalToolDelta,
     ExternalToolDeltaPhase, InteractionFailureReason, LiveChannelCloseReason,
-    RequestedCompactionSkipReason, RunResumePointKind, ScopedAgentEvent,
+    RequestedCompactionSkipReason, RunResumePointKind, ScopedAgentEvent, SkillResolutionFailure,
     SkillResolutionFailureReason, StreamScopeFrame, StreamTruncationReason, StructuredOutputOrigin,
     ToolCallArguments, ToolCallArgumentsError, ToolConfigChangeOperation, ToolConfigChangeStatus,
     ToolConfigChangedPayload, ToolConfigLifecycleBit, ToolResultBoundAxis, TurnErrorMetadata,

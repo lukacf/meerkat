@@ -1034,10 +1034,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is not read), the gateway's
   gating does not see its tool calls, the Console neither shows that it is
   placed nor delivers a person's message to it (the send is refused) nor
-  loads its earlier conversation, a Console with sign-in gives its frames
-  to an administrator only, a placed agent and a local agent that are wired
-  to each other cannot message each other (the wiring succeeds and shows as
-  wired), and it cannot use the announcement tools.
+  loads its earlier conversation, a placed agent and a local agent that are
+  wired to each other cannot message each other (the wiring succeeds and
+  shows as wired), and it cannot use the announcement tools.
 - The Console serves the frames of an agent placed on a member host to the
   people who may view that agent. No earlier gateway placed an agent (the
   entry above), so in a released build this concerned a Rust host that placed

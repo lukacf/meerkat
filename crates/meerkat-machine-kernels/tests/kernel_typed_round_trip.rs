@@ -4421,6 +4421,7 @@ mod placed_recovery_oracle_rows {
                         (field("autonomous_members"), KernelValue::Bool(true)),
                         (field("hard_cancel_member"), KernelValue::Bool(true)),
                         (field("tracked_input_cancel"), KernelValue::Bool(true)),
+                        (field("member_work_orders"), KernelValue::Bool(false)),
                         (field("memory_store"), KernelValue::Bool(true)),
                         (field("mcp"), KernelValue::Bool(true)),
                         (
@@ -4506,6 +4507,7 @@ mod placed_recovery_oracle_rows {
                         field("operation_owner_session_id"),
                         named_string("SessionId", "owner-session"),
                     ),
+                    (field("member_work_orders"), KernelValue::Bool(false)),
                 ]),
             },
         )
@@ -4841,6 +4843,7 @@ mod placed_recovery_oracle_rows {
         for name in [
             "external_addressable",
             "workgraph_required",
+            "member_work_orders_required",
             "rust_bundles_present",
             "per_spawn_external_tools_present",
             "mob_default_external_tools_present",

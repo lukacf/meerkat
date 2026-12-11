@@ -3129,7 +3129,7 @@ Before the browser leaves for `href`, **Sign out** tells this browser's other ta
 
 ### Listed gateways
 
-`[[gateways]]` tables in the console configuration file name other gateways that this gateway's console page reads beside its own. `meta_gateway` reads them from `config/console.toml`, `rpc_gateway` from the file `runtime_options.console_config_path` names, and a Rust host hands `ConsoleListedGateways::from_console_config_path(path)?` to `UnifiedRuntimeBuilder::console_listed_gateways`. The list is read when the gateway starts, and it is the gateway's whichever realm it is launched for.
+`[[gateways]]` tables in the console configuration file name other gateways that this gateway's console page shows beside its own (see [Several gateways in one console](/guides/console#several-gateways-in-one-console)). `meta_gateway` reads them from `config/console.toml`, `rpc_gateway` from the file `runtime_options.console_config_path` names, and a Rust host hands `ConsoleListedGateways::from_console_config_path(path)?` to `UnifiedRuntimeBuilder::console_listed_gateways`. The list is read when the gateway starts, and it is the gateway's whichever realm it is launched for.
 
 | Key | Value |
 |-----|-------|

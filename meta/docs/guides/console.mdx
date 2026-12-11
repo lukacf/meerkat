@@ -1903,6 +1903,69 @@ SpawnMemberSpec::new(
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |
 
+## Several gateways in one console
+
+After 0.9.23, one console page can show more than one gateway. The gateway
+the page is loaded from names the others in its console configuration file:
+
+```toml
+[[gateways]]
+id = "east"
+name = "East operations"
+base_url = "https://east.ops.example.com"
+```
+
+Each listed gateway stays a gateway of its own, with its own mobs, its own
+sign-in and its own access rules. The gateways do not speak to each other:
+the page asks each one directly from the browser, and a listed gateway
+answers only when its own host lists this console's origin with
+`console_allowed_origins`. [Listed gateways](/reference/configuration#listed-gateways)
+has the keys and the limits, and
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway)
+says what each gateway, and the sign-in in front of it, must be set up to
+do. Run the gateways of one console on one Meta release, each under a host
+name of its own on one site.
+
+With a gateway listed, a strip above the console names the page's own
+gateway first (by its console `title`, or **This gateway**), then each
+listed gateway with what the page knows of it:
+
+| The strip says | Meaning |
+|----------------|---------|
+| *N* agents | You are signed in there, and that gateway shows you this many agents. |
+| Sign in | That gateway asks for a sign-in. |
+| Access control is off there | That gateway answers another gateway's console only while its access control is on. |
+| Cannot be read | The browser got no answer the page may read: the gateway is unreachable, or the sign-in in front of it answered in a way a page of another origin is not shown. |
+
+The page reads each listed gateway when the console loads, once a minute
+while the tab is visible, and when you come back to the tab.
+
+Choose an entry to show that gateway. The whole console is then that
+gateway's, as it shows itself to you: its roster and topology, its chats,
+timeline and logs, its approvals, schedules and work. Every request goes to
+that gateway with what your browser holds for it. Choose the first entry to
+go back. One gateway is shown at a time: there is no roster, topology or
+timeline across gateways. The choice lasts while the page stays loaded, and
+a reload shows the page's own gateway.
+
+A listed gateway that asks for a sign-in offers **Sign in at** its name,
+which opens that gateway's own console in a new tab. Sign in there and come
+back: the page reads the gateway again. This page never holds another
+gateway's credentials and signs nobody in. A gateway that cannot be read
+offers the same new tab and **Try again**, and one whose access control is
+off says so and shows nothing of it.
+
+What this browser keeps for a gateway (queued messages, drafts) is kept
+under that gateway and that person, apart from the page's own.
+
+Some things of a listed gateway are not offered in another gateway's page,
+because they name a script or a page of that gateway and would run as this
+page: voice conversations, custom panels, inline MCP Apps, host-provided
+attention items, the sign-out, the brand's logo, and sidebar buttons that
+dock a host page or link without an address of their own. A listed
+gateway's own list of gateways is not followed either. Open that gateway's
+own console for those.
+
 ## Console configuration
 
 The stock console can be shaped by `config/console.toml` in the conventional workspace layout. `meta_gateway` loads that file automatically; `rpc_gateway` accepts `runtime_options.console_config_path`, and the TypeScript builder exposes `.consoleConfig("config/console.toml")`.
@@ -2402,7 +2465,10 @@ page that rebinds its own name to the console's address cannot drive it. If a
 host proxy converts console auth into cookies
 or another browser-ambient credential, that host must add origin and CSRF
 protection before exposing mutation routes such as `/console/rpc`,
-`/console/rpc/multipart`, or `/console/send`.
+`/console/rpc/multipart`, or `/console/send`. A console that shows
+[several gateways](#several-gateways-in-one-console) relies on such a proxy
+in front of each listed gateway; the origins that proxy must admit are in
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway).
 
 ### Who the console acts as
 

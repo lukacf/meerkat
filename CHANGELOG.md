@@ -431,9 +431,10 @@ them.
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
   and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
   `runs-on` label is what stands between its quotes. A comment in a step's
-  script ends at its line's end, as bash reads it: the check read the line
-  after a comment that ends in a backslash as more of the comment, and now
-  reads it as the command it is. A line that starts with `#` right after a
+  script ends at its line's end, as bash reads it: the check dropped the
+  line after a comment that ends in a backslash with the comment, and now
+  keeps the two, joined, as a command of the step, so what stands on that
+  line is read. A line that starts with `#` right after a
   continued line is the rest of that line, and the rules that step over
   comment lines now read it so. Five rules now read every line, so a
   comment that names what they look for is refused and is reworded: the

@@ -383,7 +383,12 @@ neither the step nor its job sets `continue-on-error`); for a publisher,
 that the step right before each upload of archives is that read and nothing
 else, under no condition. A comment in a step's script ends at its line's
 end, as bash reads it: the line after a comment that ends in a backslash is
-a command, and the check reads it as one. A line that starts with `#` right
+a command. The check joins the two and keeps the joined line as a command,
+so what stands on the second line is read. It does not decide whether bash
+takes the first line for a comment: such a line is refused where a step is
+held to its commands, before a step's strict mode line and right before a
+read, and a comment there is reworded so that it does not end in a
+backslash. A line that starts with `#` right
 after a continued line is the rest of that line, and the rules read it like
 any other. Five rules step over no line at all, so a comment does not name
 what they look for either: the three that read a name (a variable that
@@ -392,7 +397,9 @@ workflow's jobs and in the Windows action; the files the runner takes later
 steps' environment and search path from, and `PATH`, in a publisher; the
 action's variable for the check), and the two that count what writes an
 archive (after the read in a packing step, and a build job's steps that
-pack). The stamp's self-test runs each job's commands in
+pack). A comment counts against a script there and not for it: the packing
+a step must do stands on a line that does not start with `#`. The stamp's
+self-test runs each job's commands in
 a directory that holds exactly what the job checks out, and each publisher's
 read over a set of archives. What the macOS tar
 packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file

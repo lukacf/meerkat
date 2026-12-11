@@ -5294,7 +5294,9 @@ def _writes_archive(line: str) -> bool:
     """Whether a line names a command that writes an archive. The two rules
     that ask it read every line of a script and step over none: what writes
     an archive after a read (_shape_check_faults), and which steps of a job
-    pack. A comment that names such a command counts there too."""
+    pack. A comment that names such a command counts there too. It does not
+    count as the packing a script must do: that is asked of a line that does
+    not start with `#` (_shape_check_faults)."""
     return bool(TAR_CREATES.search(line) or ARCHIVE_WRITERS.search(line))
 
 
@@ -5315,15 +5317,19 @@ BARE_ARCHIVE_READ = re.compile(
 def _comment_lines(lines: list[str]) -> list[bool]:
     """For each line of a script, whether the rules that step over comments
     take it for a comment line: it starts with `#`, and the line before it
-    is not continued. A line is continued when it ends in a backslash and is
-    no comment line itself. So a comment line's backslash joins nothing, and
-    right after a continued line a line that starts with `#` is read as the
-    rest of that line, its own backslash continuing it in turn: bash joins
-    the two before it looks for a comment. The helper reads a line's first
-    character and the line before it, and nothing else of the script. Where
-    a line it reads as joined holds a comment for bash after all, the line
-    is still read whole: there the rules may judge words bash does not
-    run."""
+    is not continued. These rules read a script line by line and join
+    nothing (_code_lines). For them a line is continued when it ends in a
+    backslash and is no comment line itself: a comment line continues
+    nothing, so a second line that starts with `#` after it is a comment
+    line too, and right after a continued line a line that starts with `#`
+    is read as the rest of that line, its own backslash continuing it in
+    turn: bash joins the two before it looks for a comment. The helper reads
+    a line's first character and the line before it, and nothing else of
+    the script. Where a line it reads as joined holds a comment for bash
+    after all, the line is still read whole: there the rules may judge words
+    bash does not run. The two readers that join lines do not ask it: they
+    join every line that ends in a backslash (_script_commands,
+    _logical_command)."""
     comments: list[bool] = []
     continued = False
     for line in lines:
@@ -5349,14 +5355,16 @@ def _code_lines(lines: list[str]) -> list[tuple[int, str]]:
 
 def _logical_command(lines: list[str], index: int) -> str:
     """The command line `index` is part of, as one line: the lines a trailing
-    backslash joins it to, before and after. A comment line joins nothing."""
-    comments = _comment_lines(lines)
-    joined = [line.rstrip().endswith("\\") and not comment for line, comment in zip(lines, comments)]
+    backslash joins it to, before and after. Every line that ends in a
+    backslash is joined to the line after it, a line that starts with `#`
+    too: read by lines, a script does not say whether bash takes such a line
+    for a comment, so a read written right after one is not taken for the
+    bare read."""
     first = index
-    while first > 0 and joined[first - 1]:
+    while first > 0 and lines[first - 1].rstrip().endswith("\\"):
         first -= 1
     last = index
-    while last + 1 < len(lines) and joined[last]:
+    while last + 1 < len(lines) and lines[last].rstrip().endswith("\\"):
         last += 1
     return " ".join(line.strip().removesuffix("\\").strip() for line in lines[first : last + 1])
 
@@ -5378,8 +5386,10 @@ def _shape_check_faults(lines: list[str], where: str) -> list[str]:
     an archive must be followed by the shape check, with no loop ending in
     between (a check after the loop that packs reads one archive, not each),
     and none may follow the last check. The lines that write an archive are
-    counted on every line, a comment included (_writes_archive). A line that
-    only names the check's script (a comment line, an `env` entry) runs
+    counted on every line, a comment included (_writes_archive), and one of
+    them at least is a line that does not start with `#`: a script that
+    names its packing commands only on such lines packs no archive. A line
+    that only names the check's script (a comment line, an `env` entry) runs
     nothing and is no check, and each line that does name it as a command is
     the bare read (BARE_ARCHIVE_READ)."""
     writers = [index for index, line in enumerate(lines) if _writes_archive(line)]
@@ -5391,8 +5401,16 @@ def _shape_check_faults(lines: list[str], where: str) -> list[str]:
         for index in checks
         if not BARE_ARCHIVE_READ.fullmatch(_logical_command(lines, index))
     ]
-    if not writers:
-        return faults + [f"{where} packs no archive"]
+    if all(lines[index].lstrip().startswith("#") for index in writers):
+        return faults + [
+            f"{where} packs no archive"
+            + (
+                ": it names a packing command only on a line that starts with `#`, and such a line is not the "
+                "packing a script must do"
+                if writers
+                else ""
+            )
+        ]
     if not checks:
         return [f"{where} does not run `{ARCHIVE_SHAPE_SCRIPT}` on each archive after it is packed"]
     if max(writers) > max(checks):
@@ -5621,22 +5639,26 @@ def _script_commands(script: str) -> list[str]:
     """A shell script's command lines: backslash continuations joined, blank
     and comment lines dropped.
 
-    A comment line is one of _comment_lines: it ends at its line's end. Bash
-    joins nothing to a comment line that ends in a backslash, so the line
-    after it is a command of its own: joined to the comment it would be
-    dropped here and run there."""
+    A comment line here is a line that starts with `#` and is a whole line
+    by itself: it follows no continued line and does not end in a backslash.
+    A line that ends in a backslash is joined to the line after it whatever
+    it starts with, and the joined line is kept as a command, also when it
+    starts with `#`: read by lines, a script does not say whether bash takes
+    that first line for a comment. If it does, the line after it is a
+    command of the step, and dropped with the comment it would run unread.
+    If it does not, the two are one command. Either way the step has a
+    command there, and a rule that holds a step to its commands sees it."""
     commands: list[str] = []
-    pending = ""
-    lines = script.splitlines()
-    for line, comment in zip(lines, _comment_lines(lines)):
-        if comment:
-            continue
+    pending: str | None = None
+    for line in script.splitlines():
         line = line.strip()
-        line = f"{pending} {line}".strip() if pending else line
-        pending = ""
+        joined = pending is not None
+        if joined:
+            line = f"{pending} {line}".strip()
+        pending = None
         if line.endswith("\\"):
             pending = line[:-1].rstrip()
-        elif line:
+        elif line and (joined or not line.startswith("#")):
             commands.append(line)
     if pending:
         commands.append(pending)
@@ -6088,21 +6110,30 @@ def check_archive_shape(text: str) -> list[str]:
     run, and one packed before the build jobs read their archives was never
     read at all. So the step right before each upload of archives to the
     release is the read of exactly those archives (_publisher_read_faults).
-    A line of a script that starts with `#` is read in one of two ways. The
-    rules whose words also stand in the workflow's comments step over it
-    when the line before it is not continued (_comment_lines): the reader
-    of a script's commands, the reader of a read's line and of the lines
-    that name the read, the rule against a tar command of a runner's own,
-    and the rule that both scripts run from the workflow's checkout. For
-    them a comment line's backslash joins nothing, so the line after it is
-    a command, in a publisher's read step as in a packing step; and right
-    after a continued line a line that starts with `#` is the rest of that
-    line, read like any other. The other rules read every line and step
-    over none: what writes an archive after a read, the count of a job's
-    packing steps, and the three that read a name (a variable that changes
-    what the read runs, a file the runner takes later steps' environment
-    from, the action's variable for the check). A comment that names a
-    packing command or such a variable is refused there with the rest.
+    A line of a script that starts with `#` is read in one of three ways.
+    The two readers that join a script's lines join every line that ends in
+    a backslash to the line after it, such a line too, and keep the joined
+    line as a command (_script_commands, _logical_command): read by lines,
+    a script does not say whether bash takes that line for a comment. So
+    what stands after a comment that ends in a backslash is read, and the
+    comment itself is refused where a step is held to its commands (a
+    publisher's read step), before the strict mode line of a packing step,
+    and right before a read. These readers drop a line that starts with `#`
+    only when it is a whole line by itself. The rules that read a script
+    line by line and whose words also stand in the workflow's comments step
+    over such a line when the line before it is not continued
+    (_comment_lines): the lines that name the read, the rule against a tar
+    command of a runner's own, and the rule that both scripts run from the
+    workflow's checkout. Right after a continued line a line that starts
+    with `#` is the rest of that line for them, read like any other. The
+    other rules read every line and step over none: what writes an archive
+    after a read, the count of a job's packing steps, and the three that
+    read a name (a variable that changes what the read runs, a file the
+    runner takes later steps' environment from, the action's variable for
+    the check). A comment that names a packing command or such a variable
+    is refused there with the rest. It counts against a script only: the
+    packing a script must do is a packing command on a line that does not
+    start with `#`.
 
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused

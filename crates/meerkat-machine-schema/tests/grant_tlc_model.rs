@@ -144,8 +144,12 @@ fn all_other_canonical_owners_keep_implicit_model_defaults() {
     // take: the order, ruling and responsibility machines require every arm
     // within five, four and three steps; the exchange and declared rows
     // machines say which arms a CI run cannot reach.
+    // Meerkat keeps its implicit Ci values/bounds, while four explicitly
+    // correlated Deep domains make handoff, detached-job and peer-overlay
+    // actions available to the existing required-successor coverage gate.
     for schema in meerkat_machine_schema::canonical_machine_schemas() {
         if ![
+            "MeerkatMachine",
             "GrantAuthorityMachine",
             "ToolGrantLifecycleMachine",
             "DurableDecisionMachine",

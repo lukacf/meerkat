@@ -15184,6 +15184,13 @@ impl SessionService for RunMobSessionService {
         self.inner.read_no_action_record(id).await
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -20697,6 +20704,13 @@ impl SessionService for MobCliSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -43522,6 +43536,101 @@ default_model = "gpt-5.4"
         ) -> Result<(), meerkat::ScheduleDomainError> {
             self.host.make_wake_target_live(session_id).await
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the persistence was opened
+    /// for: the schedule service the host takes from it states that realm,
+    /// and a session the host's schedule session host builds from a create
+    /// spec that names no realm stands in it.
+    #[cfg(feature = "session-store")]
+    #[tokio::test]
+    async fn test_cli_schedule_service_stands_in_the_realm_its_scheduled_sessions_are_built_in() {
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(temp.path().to_path_buf(), "schedule-home");
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let own = meerkat_core::RealmId::parse("schedule-home").expect("realm id");
+        assert_eq!(
+            persistence.schedule_service().realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened for"
+        );
+
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+
+        // What the CLI's schedule session host builds from a create spec
+        // that names no realm.
+        let session_id = SessionId::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should be prepared");
+        let create = meerkat::SessionMaterializationSpec {
+            model: "gpt-5.4".to_string(),
+            system_prompt: None,
+            max_tokens: Some(32),
+            provider: None,
+            output_schema: None,
+            structured_output_retries: None,
+            provider_params: None,
+            comms_name: None,
+            peer_meta: None,
+            labels: Default::default(),
+            preload_skills: Vec::new(),
+            additional_instructions: Vec::new(),
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            keep_alive: false,
+            app_context: None,
+        };
+        let mut build = cli_scheduled_session_build(&create, session_id.clone(), None, bindings);
+        let llm_override: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        build.llm_client_override = Some(meerkat::encode_llm_client_override_for_service(
+            llm_override,
+        ));
+        service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: create.model.clone(),
+                prompt: String::new().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: create.max_tokens,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            })
+            .await
+            .expect("the scheduled session is built");
+        let session = service
+            .export_live_session(&session_id)
+            .await
+            .expect("the built session exports");
+        assert_eq!(
+            session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id),
+            Some(own),
+            "a create spec that names no realm is built in the schedule's own realm"
+        );
     }
 
     /// The CLI's schedule host reads the work item a wake refers to as the

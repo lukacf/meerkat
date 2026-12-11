@@ -3,8 +3,11 @@
 use crate::private_machine_codegen::{
     MachineGuardPrefixAdmission, MachineVerificationArtifacts,
     render_machine_guard_prefix_admission, render_machine_verification_artifacts,
+    render_typed_machine_guard_prefix_admission, render_typed_machine_verification_artifacts,
 };
-use meerkat_machine_schema::catalog::dsl::{dsl_meerkat_machine, dsl_schedule_lifecycle_machine};
+use meerkat_machine_schema::catalog::dsl::{
+    dsl_schedule_lifecycle_machine, dsl_typed_meerkat_machine,
+};
 use meerkat_machine_schema::identity::{FieldId, InputVariantId, MachineId, TransitionId};
 use meerkat_machine_schema::{
     Expr, FieldDisclosure, FieldInit, FieldSchema, Guard, MachineSchema, TriggerMatch, TypeRef,
@@ -405,9 +408,9 @@ fn every_changed_input_preserves_original_companion() {
 
 #[test]
 fn deep_hotspot_has_closed_domains_and_canonical_defaults_stay_original() {
-    let schema = dsl_meerkat_machine();
-    let files = render_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
-    let admission = render_machine_guard_prefix_admission(
+    let schema = dsl_typed_meerkat_machine();
+    let files = render_typed_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
+    let admission = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,
@@ -770,6 +773,64 @@ fn map_fixture() -> MachineSchema {
 }
 
 #[test]
+fn map_reading_prefix_binds_map_before_ordered_lookup_and_keeps_checked_arguments() {
+    let mut schema = map_fixture();
+    schema.transitions[0].guards = vec![
+        guard(Expr::MapContainsKey {
+            map: Box::new(Expr::Binding("y".into())),
+            key: Box::new(Expr::Bool(false)),
+        }),
+        // The preceding membership guard must remain before this partial read.
+        guard(Expr::Eq(
+            Box::new(Expr::MapValue {
+                map: Box::new(Expr::Binding("y".into())),
+                key: Box::new(Expr::Bool(false)),
+            }),
+            Box::new(Expr::U64(0)),
+        )),
+        guard(x_is_zero()),
+    ];
+    let files = render_machine_verification_artifacts(&schema).expect("map-read fixture");
+    let admission = render_machine_guard_prefix_admission(
+        &schema,
+        &files.model,
+        &files.exclusivity_model,
+        &files.exclusivity_deep_cfg,
+    )
+    .expect("map-read admission calculation")
+    .expect("canonical scalar map domains admitted");
+    assert_eq!(
+        admission.transitions["PickZero"],
+        ["0..2", "MapBoolU64Values"]
+    );
+    assert_eq!(admission.binding_orders["PickZero"], ["y", "x"]);
+    assert_eq!(
+        next_text(&files.exclusivity_model),
+        r#"    \/ (phase = "Active") /\ \E x \in 0..2 : \E y \in MapBoolU64Values : Checked_PickZero(x, y)"#
+    );
+    assert_eq!(
+        next_text(&admission.model),
+        r#"    \/ (phase = "Active") /\ \E y \in MapBoolU64Values : (GuardPrefix_PickZero_0(y)) /\ (GuardPrefix_PickZero_1(y)) /\ \E x \in 0..2 : Checked_PickZero(x, y)"#
+    );
+    assert!(admission.model.contains(concat!(
+        "    /\\ GuardPrefix_PickZero_0(y)\n",
+        "    /\\ GuardPrefix_PickZero_1(y)\n"
+    )));
+    for operator in [
+        "GuardPrefix_PickZero_0(y) ==",
+        "GuardPrefix_PickZero_1(y) ==",
+    ] {
+        assert_eq!(admission.model.matches(operator).count(), 1);
+    }
+    let fresh = render_machine_verification_artifacts(&schema).expect("unchanged defaults");
+    assert_eq!(files.model, fresh.model);
+    assert_eq!(files.exclusivity_model, fresh.exclusivity_model);
+    assert_eq!(files.exclusivity_deep_cfg, fresh.exclusivity_deep_cfg);
+    // Native source/scheduling control only. No TLC graph-equivalence result
+    // is claimed, and no new case is silently added to a fixed runner inventory.
+}
+
+#[test]
 fn scalar_map_schedule_preserves_full_payload_and_checked_arguments() {
     let schema = map_fixture();
     let files = render_machine_verification_artifacts(&schema).expect("map fixture");
@@ -941,9 +1002,9 @@ fn scalar_map_prefix_preserves_first_guard_error_before_later_false() {
 
 #[test]
 fn live_context_map_hotspot_retains_thirteen_domains_and_uses_six_binding_prefix() {
-    let schema = dsl_meerkat_machine();
-    let files = render_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
-    let admission = render_machine_guard_prefix_admission(
+    let schema = dsl_typed_meerkat_machine();
+    let files = render_typed_machine_verification_artifacts(&schema).expect("Meerkat artifacts");
+    let admission = render_typed_machine_guard_prefix_admission(
         &schema,
         &files.model,
         &files.exclusivity_model,
@@ -983,7 +1044,7 @@ fn live_context_map_hotspot_retains_thirteen_domains_and_uses_six_binding_prefix
         assert!(line.contains(&format!("Checked_{name}(arg_session_id, channel_id, lease_id, append_id, content_digest, reserved_cursor, observation, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)")));
     }
     assert!(!files.exclusivity_model.contains("GuardPrefix_"));
-    let fresh = render_machine_verification_artifacts(&schema).expect("unchanged defaults");
+    let fresh = render_typed_machine_verification_artifacts(&schema).expect("unchanged defaults");
     assert_eq!(files.model, fresh.model);
     assert_eq!(files.exclusivity_model, fresh.exclusivity_model);
     assert_eq!(files.exclusivity_deep_cfg, fresh.exclusivity_deep_cfg);

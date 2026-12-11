@@ -1354,6 +1354,13 @@ impl SessionService for RpcMobSessionService {
         self.service.read_no_action_record(id).await
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.service.read_mob_member_binding(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -28668,53 +28675,86 @@ mod tests {
         keep_alive: bool,
         comms_name: Option<&str>,
     ) -> meerkat::Occurrence {
-        let schedule = runtime
-            .schedule_service()
-            .create(meerkat::CreateScheduleRequest {
-                name: Some("scheduled-delivery".to_string()),
-                description: None,
-                trigger: meerkat::TriggerSpec::Once {
-                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
-                },
-                target: meerkat::TargetBinding::session(
-                    meerkat::SessionTargetBinding::materialize_on_demand(
-                        meerkat::SessionMaterializationSpec {
-                            model: "claude-sonnet-4-5".to_string(),
-                            system_prompt: None,
-                            max_tokens: None,
-                            provider: None,
-                            output_schema: None,
-                            structured_output_retries: None,
-                            provider_params: None,
-                            comms_name: comms_name.map(str::to_string),
-                            peer_meta: None,
-                            labels: Default::default(),
-                            preload_skills: Vec::new(),
-                            additional_instructions: Vec::new(),
-                            realm_id: None,
-                            instance_id: None,
-                            backend: None,
-                            config_generation: None,
-                            keep_alive,
-                            app_context: None,
-                        },
-                        action,
-                    ),
+        fire_a_schedule_written_through(
+            runtime,
+            &runtime.schedule_service(),
+            scheduled_delivery_request(action, keep_alive, comms_name, None),
+        )
+        .await
+    }
+
+    /// A due schedule whose fire builds a session and runs `action` on it:
+    /// the request of [`fire_scheduled_action_on_a_new_session`], with the
+    /// realm its create spec names, if it names one.
+    fn scheduled_delivery_request(
+        action: meerkat::ScheduledSessionAction,
+        keep_alive: bool,
+        comms_name: Option<&str>,
+        realm_id: Option<&str>,
+    ) -> meerkat::CreateScheduleRequest {
+        meerkat::CreateScheduleRequest {
+            name: Some("scheduled-delivery".to_string()),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+            },
+            target: meerkat::TargetBinding::session(
+                meerkat::SessionTargetBinding::materialize_on_demand(
+                    meerkat::SessionMaterializationSpec {
+                        model: "claude-sonnet-4-5".to_string(),
+                        system_prompt: None,
+                        max_tokens: None,
+                        provider: None,
+                        output_schema: None,
+                        structured_output_retries: None,
+                        provider_params: None,
+                        comms_name: comms_name.map(str::to_string),
+                        peer_meta: None,
+                        labels: Default::default(),
+                        preload_skills: Vec::new(),
+                        additional_instructions: Vec::new(),
+                        realm_id: realm_id.map(str::to_string),
+                        instance_id: None,
+                        backend: None,
+                        config_generation: None,
+                        keep_alive,
+                        app_context: None,
+                    },
+                    action,
                 ),
-                misfire_policy: meerkat::MisfirePolicy::Skip,
-                overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
-                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
-                labels: Default::default(),
-                planning_horizon_days: Some(1),
-                planning_horizon_occurrences: Some(1),
-            })
-            .await
-            .expect("create the schedule");
+            ),
+            misfire_policy: meerkat::MisfirePolicy::Skip,
+            overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+            missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+            labels: Default::default(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    /// Write `request` through `writer`, a schedule service over the
+    /// runtime's schedule store, and return the terminal occurrence the
+    /// runtime's schedule host leaves for it.
+    async fn fire_a_schedule_written_through(
+        runtime: &Arc<SessionRuntime>,
+        writer: &meerkat::ScheduleService,
+        request: meerkat::CreateScheduleRequest,
+    ) -> meerkat::Occurrence {
+        let schedule = writer.create(request).await.expect("create the schedule");
+        terminal_occurrence_of(runtime, &schedule.schedule_id).await
+    }
+
+    /// The terminal occurrence the runtime's schedule host leaves for the
+    /// one planned occurrence of `schedule_id`.
+    async fn terminal_occurrence_of(
+        runtime: &Arc<SessionRuntime>,
+        schedule_id: &meerkat::ScheduleId,
+    ) -> meerkat::Occurrence {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
         loop {
             let occurrence = runtime
                 .schedule_service()
-                .list_occurrences(&schedule.schedule_id)
+                .list_occurrences(schedule_id)
                 .await
                 .expect("occurrences")
                 .into_iter()
@@ -28812,6 +28852,110 @@ mod tests {
                 "the scheduled {kind} must complete on its new session: {occurrence:?}"
             );
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm, which on this host is the realm its persistence was opened
+    /// with. The runtime's schedule service states that realm; a create
+    /// spec that names no realm and one that names that realm each build a
+    /// session that stands in it. A spec that names another realm is
+    /// refused when it is written, and one stored earlier (here through a
+    /// service over the same store that stood in that realm) builds no
+    /// session: its occurrence fails naming the member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_fire_builds_its_session_in_the_schedules_own_realm() {
+        let (_temp, runtime) = scheduled_delivery_runtime().await;
+        let own = meerkat_core::RealmId::parse("scheduled-delivery").expect("realm id");
+        let service = runtime.schedule_service();
+        assert_eq!(
+            service.realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened with"
+        );
+
+        for named in [None, Some("scheduled-delivery")] {
+            let occurrence = fire_a_schedule_written_through(
+                &runtime,
+                &service,
+                scheduled_delivery_request(scheduled_prompt(), false, None, named),
+            )
+            .await;
+            assert_eq!(
+                occurrence.phase,
+                meerkat::OccurrencePhase::Completed,
+                "a spec that names {named:?} builds: {occurrence:?}"
+            );
+            let session = runtime
+                .load_persisted_session(&occurrence.materialized_session_id())
+                .await
+                .expect("load persisted session")
+                .expect("the fired session has a document");
+            assert_eq!(
+                session
+                    .session_metadata()
+                    .and_then(|metadata| metadata.realm_id),
+                Some(own.clone()),
+                "a spec that names {named:?} builds its session in the schedule's own realm"
+            );
+        }
+
+        let another =
+            || scheduled_delivery_request(scheduled_prompt(), false, None, Some("another"));
+        let refused = service.create(another()).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(meerkat::ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "a spec that names another realm is refused when it is written: {refused:?}"
+        );
+
+        let stood_in_another = meerkat::ScheduleService::new(service.store());
+        stood_in_another.stand_in_realm(Some(
+            meerkat_core::RealmId::parse("another").expect("realm id"),
+        ));
+        let stored = stood_in_another
+            .create(another())
+            .await
+            .expect("a service that stood in that realm stores the spec");
+        // The runtime's schedule host is woken by a write through its own
+        // service, and the stored schedule was written through another: a
+        // write of the runtime's own, due far ahead, wakes it now.
+        let mut wake = scheduled_delivery_request(scheduled_prompt(), false, None, None);
+        wake.trigger = meerkat::TriggerSpec::Once {
+            due_at_utc: chrono::Utc::now() + chrono::Duration::days(365),
+        };
+        service.create(wake).await.expect("the wake is written");
+        let occurrence = terminal_occurrence_of(&runtime, &stored.schedule_id).await;
+        assert_eq!(
+            (
+                occurrence.phase,
+                serde_json::to_value(occurrence.failure_class).expect("failure class"),
+            ),
+            (
+                meerkat::OccurrencePhase::DeliveryFailed,
+                serde_json::json!("target_materialization_failed"),
+            ),
+            "a stored spec that names another realm builds no session: {occurrence:?}"
+        );
+        assert!(
+            occurrence
+                .failure_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("realm_id")),
+            "the detail names the member: {:?}",
+            occurrence.failure_detail
+        );
+        let unbuilt = occurrence.materialized_session_id();
+        assert!(
+            !runtime.staged_sessions.contains(&unbuilt).await
+                && runtime
+                    .load_persisted_session(&unbuilt)
+                    .await
+                    .expect("load persisted session")
+                    .is_none(),
+            "no session is staged or stored for the refused fire"
+        );
     }
 
     /// A reasoning effort level in a schedule's session materialization spec

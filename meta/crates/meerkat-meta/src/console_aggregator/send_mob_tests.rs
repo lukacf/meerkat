@@ -2162,9 +2162,18 @@ struct FailsTheFirstLists {
 /// frame of the event that carries the text `never_written`, and counts how
 /// often it was handed that frame. With `refuses_the_marker` it refuses the
 /// frame of the marker an event store is born with, so a runtime registered
-/// for the default mob records no position at its replay.
+/// for the default mob records no position at its replay. It counts how
+/// often it is handed the position of a runtime's console events, the stored
+/// watermark of that kind. During the first write of the frame of the event
+/// that carries the text `a_burst_at_the_event` it makes 64 more events
+/// than a channel of 4096 holds, without a yield, and keeps that event's id;
+/// and it keeps the reason the first gap marker it is handed gives. It
+/// refuses the write of a position that is the `fails_the_position_write`th
+/// it is handed.
 struct AtALag {
     events: ConsoleEventStore,
+    position_writes: std::sync::atomic::AtomicUsize,
+    fails_the_position_write: Option<usize>,
     gap_writes: std::sync::atomic::AtomicUsize,
     event_frames: std::sync::atomic::AtomicUsize,
     event_frames_before_the_first_gap: std::sync::atomic::AtomicUsize,
@@ -2174,6 +2183,10 @@ struct AtALag {
     never_written: Option<&'static str>,
     handed_the_never_written: std::sync::atomic::AtomicUsize,
     refuses_the_marker: bool,
+    a_burst_at_the_event: Option<&'static str>,
+    burst_at_the_event: std::sync::atomic::AtomicUsize,
+    written_while_the_burst_was_made: std::sync::Mutex<Option<String>>,
+    first_gap_reason: std::sync::Mutex<Option<String>>,
 }
 
 impl AtALag {
@@ -2212,6 +2225,17 @@ impl ConsoleLogStore for FailsTheFirstLists {
             if frame.identity == crate::console_contracts::CONSOLE_GAP_IDENTITY {
                 at.gap_writes
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                at.first_gap_reason
+                    .lock()
+                    .expect("the first gap's reason")
+                    .get_or_insert_with(|| {
+                        frame
+                            .payload
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    });
                 // What the log had been handed when the first gap marker
                 // came stays as it is from here on.
                 let _ = at.event_frames_before_the_first_gap.compare_exchange(
@@ -2228,6 +2252,13 @@ impl ConsoleLogStore for FailsTheFirstLists {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if text == at.arrives_at_the_event && one_of_the_first(&at.arrive_at_the_event) {
                     at.arrives(ARRIVED_DURING_A_REPLAY).await;
+                }
+                if text == at.a_burst_at_the_event && one_of_the_first(&at.burst_at_the_event) {
+                    at.written_while_the_burst_was_made
+                        .lock()
+                        .expect("the event written while the burst was made")
+                        .clone_from(&frame.source_event_id);
+                    made_without_a_yield(&at.events, BURST_FROM, BURST).await;
                 }
             }
             if text.is_some() && text == at.never_written {
@@ -2377,6 +2408,17 @@ impl ConsoleLogStore for FailsTheFirstLists {
         source_kind: ConsoleFrameSourceKind,
         source_cursor: &str,
     ) -> ConsoleLogResult<()> {
+        if let Some(at) = self.at_a_lag.as_ref()
+            && source_kind == ConsoleFrameSourceKind::ConsoleEvent
+        {
+            let handed = at
+                .position_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if at.fails_the_position_write == Some(handed) {
+                return Err(std::io::Error::other("the write of a position failed").into());
+            }
+        }
         self.inner
             .record_source_watermark(runtime_key, source_kind, source_cursor)
             .await
@@ -3772,6 +3814,15 @@ const ARRIVED_DURING_A_GAP_WRITE: &str = "arrived-during-a-gap-write";
 /// event its store held.
 const ARRIVED_DURING_A_REPLAY: &str = "arrived-during-a-replay";
 
+/// The first of the events a row's log makes in a burst: the row made
+/// `event-0` and `event-1` before it.
+const BURST_FROM: usize = 2;
+
+/// How many events a burst is: 64 more than a channel of 4096 holds, so the
+/// next read of a registration that had taken every event before it answers
+/// that it lagged.
+const BURST: usize = 4096 + 64;
+
 /// Where a lag row reads the position of the registration it made: the last
 /// event the registration wrote.
 enum PositionOf {
@@ -3899,6 +3950,14 @@ struct LagWith {
     /// is made before the lag, so a runtime registered for the default mob
     /// has no position when it lags.
     no_position: bool,
+    /// While the frame of the event that carries this text is written for
+    /// the first time, 64 more events than a channel of 4096 holds are made
+    /// (`BURST`).
+    a_burst_at_the_event: Option<&'static str>,
+    /// The log refuses this write of a position, counted from the first it
+    /// is handed: the one of the marker an event store is born with, at the
+    /// registration's replay.
+    fails_the_position_write: Option<usize>,
 }
 
 /// What a lag row found.
@@ -3921,6 +3980,48 @@ struct AfterALag {
     handed_the_never_written: usize,
     /// How many frames of events the log was handed in all.
     event_frames: usize,
+    /// How often the log was handed the registration's position after the
+    /// registration's replay at its start was over.
+    position_writes: usize,
+}
+
+/// The log of a row over `events`: it forwards to a log in memory and does
+/// what `with` asks of a lag row's log (`AtALag`).
+fn log_of_a_lag_row(events: &ConsoleEventStore, with: LagWith) -> Arc<FailsTheFirstLists> {
+    let (inner, _dir) = log_of_a_host(Log::Memory);
+    Arc::new(FailsTheFirstLists {
+        inner,
+        fail_lists: std::sync::atomic::AtomicUsize::new(0),
+        fail_moves: std::sync::atomic::AtomicUsize::new(0),
+        fail_send_reads: std::sync::atomic::AtomicUsize::new(0),
+        fail_gap_writes: std::sync::atomic::AtomicUsize::new(0),
+        at_a_lag: Some(AtALag {
+            events: events.clone(),
+            position_writes: std::sync::atomic::AtomicUsize::new(0),
+            fails_the_position_write: with.fails_the_position_write,
+            gap_writes: std::sync::atomic::AtomicUsize::new(0),
+            event_frames: std::sync::atomic::AtomicUsize::new(0),
+            event_frames_before_the_first_gap: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            arrive_at_gap_writes: std::sync::atomic::AtomicUsize::new(with.arrive_at_gap_writes),
+            arrives_at_the_event: with.arrives_at_the_event,
+            arrive_at_the_event: std::sync::atomic::AtomicUsize::new(1),
+            never_written: with.never_written,
+            handed_the_never_written: std::sync::atomic::AtomicUsize::new(0),
+            refuses_the_marker: with.no_position,
+            a_burst_at_the_event: with.a_burst_at_the_event,
+            burst_at_the_event: std::sync::atomic::AtomicUsize::new(1),
+            written_while_the_burst_was_made: std::sync::Mutex::new(None),
+            first_gap_reason: std::sync::Mutex::new(None),
+        }),
+    })
+}
+
+/// How often `log` has been handed the position of a runtime's console
+/// events.
+fn position_writes_of(log: &FailsTheFirstLists) -> usize {
+    log.at_a_lag.as_ref().map_or(0, |at| {
+        at.position_writes.load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 
 /// One lag of a registration. The registration reads an event store of its
@@ -3946,27 +4047,8 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
         (0, KEPT)
     };
     let before_the_lag = usize::from(!with.no_position);
-    let (inner, _dir) = log_of_a_host(Log::Memory);
     let events = ConsoleEventStore::with_member_capacity(members);
-    let counted = Arc::new(FailsTheFirstLists {
-        inner,
-        fail_lists: std::sync::atomic::AtomicUsize::new(0),
-        fail_moves: std::sync::atomic::AtomicUsize::new(0),
-        fail_send_reads: std::sync::atomic::AtomicUsize::new(0),
-        fail_gap_writes: std::sync::atomic::AtomicUsize::new(0),
-        at_a_lag: Some(AtALag {
-            events: events.clone(),
-            gap_writes: std::sync::atomic::AtomicUsize::new(0),
-            event_frames: std::sync::atomic::AtomicUsize::new(0),
-            event_frames_before_the_first_gap: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            arrive_at_gap_writes: std::sync::atomic::AtomicUsize::new(with.arrive_at_gap_writes),
-            arrives_at_the_event: with.arrives_at_the_event,
-            arrive_at_the_event: std::sync::atomic::AtomicUsize::new(1),
-            never_written: with.never_written,
-            handed_the_never_written: std::sync::atomic::AtomicUsize::new(0),
-            refuses_the_marker: with.no_position,
-        }),
-    });
+    let counted = log_of_a_lag_row(&events, with);
     let store: Arc<dyn ConsoleLogStore> = counted.clone();
     let mob = meerkat_mob::MobId::from(super::tests::unique_console_mob_id(tag));
     let runtime = super::tests::build_empty_runtime(mob.as_str()).await;
@@ -3979,6 +4061,7 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
     )
     .await
     .is_ok();
+    let positions_at_the_start = position_writes_of(&counted);
     made_without_a_yield(&events, 0, before_the_lag).await;
     let wrote_what_was_made = before_the_lag == 0
         || position
@@ -4004,6 +4087,7 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
                 read(&at.event_frames),
             )
         });
+    let position_writes = position_writes_of(&counted) - positions_at_the_start;
     runtime.shutdown().await;
     AfterALag {
         replayed,
@@ -4014,6 +4098,7 @@ async fn after_a_lag(of: EventOf, tag: &str, with: LagWith) -> AfterALag {
         event_frames_before_the_gap,
         handed_the_never_written,
         event_frames,
+        position_writes,
     }
 }
 
@@ -4266,5 +4351,462 @@ async fn the_default_mobs_registration_without_a_position_says_the_gap_after_a_l
         (found.gap_markers, found.event_frames_before_the_gap),
         (1, 0),
         "the loss is said in one gap marker, before the first event the store still held"
+    );
+}
+
+/// How a position row makes its events.
+#[derive(Clone, Copy, Debug)]
+enum Made {
+    /// All of them before the registration's live projection takes the
+    /// first, so the projection is behind its channel until it has written
+    /// the last one.
+    AheadOfTheProjection,
+    /// One at a time, each when the registration has written the one before:
+    /// the projection has caught up with its channel after every event.
+    OneAtATime,
+}
+
+/// A runtime registered for the default mob over an event store of its own,
+/// with the log of a lag row, its replay at its start over.
+struct ADefaultRegistration {
+    counted: Arc<FailsTheFirstLists>,
+    store: Arc<dyn ConsoleLogStore>,
+    aggregator: MetaConsoleAggregator,
+    runtime: UnifiedRuntime,
+    position: PositionOf,
+    /// The registration's replay at its start was over before any event.
+    replayed: bool,
+    /// How often the log had been handed the registration's position then.
+    positions_at_the_start: usize,
+}
+
+impl ADefaultRegistration {
+    async fn over(events: &ConsoleEventStore, tag: &str, with: LagWith) -> Self {
+        let counted = log_of_a_lag_row(events, with);
+        let store: Arc<dyn ConsoleLogStore> = counted.clone();
+        let mob = meerkat_mob::MobId::from(super::tests::unique_console_mob_id(tag));
+        let runtime = super::tests::build_empty_runtime(mob.as_str()).await;
+        let aggregator = console_over(Arc::clone(&store));
+        let position =
+            registered_for_a_lag_row(EventOf::TheDefaultMob, &aggregator, &runtime, &mob, events);
+        let replayed = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            aggregator.history_backfill_converged(),
+        )
+        .await
+        .is_ok();
+        let positions_at_the_start = position_writes_of(&counted);
+        Self {
+            counted,
+            store,
+            aggregator,
+            runtime,
+            position,
+            replayed,
+            positions_at_the_start,
+        }
+    }
+
+    /// Wait until the registration has written the newest event of `events`
+    /// and handed the log its position, and say whether it has.
+    async fn wrote_the_newest(&self, events: &ConsoleEventStore) -> bool {
+        self.position
+            .is_the_newest_event(&self.aggregator, &self.store, events)
+            .await
+    }
+
+    /// How often the log has been handed the registration's position since
+    /// its replay at its start was over.
+    fn position_writes(&self) -> usize {
+        position_writes_of(&self.counted) - self.positions_at_the_start
+    }
+}
+
+/// What a position row found.
+struct PositionsWritten {
+    /// The registration's replay at its start was over before any event.
+    replayed: bool,
+    /// The registration wrote the newest of the row's events.
+    wrote_the_newest: bool,
+    /// How often the log was handed the registration's position while the
+    /// row's events were written.
+    position_writes: usize,
+    /// How many frames of events the log was handed.
+    event_frames: usize,
+}
+
+/// How often a runtime registered for the default mob hands its log the
+/// position of its console events, the log's stored watermark, while it
+/// writes `count` events made as `made` says. The count starts when the
+/// registration's replay at its start is over.
+///
+/// That position is what a recovery after a lag replays from. Nothing else
+/// reads it: a registration's replay at its start writes everything its
+/// store holds and asks for no position.
+async fn positions_written(tag: &str, count: usize, made: Made) -> PositionsWritten {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(&events, tag, LagWith::default()).await;
+    match made {
+        Made::AheadOfTheProjection => made_without_a_yield(&events, 0, count).await,
+        Made::OneAtATime => {
+            for index in 0..count {
+                made_without_a_yield(&events, index, 1).await;
+                registered.wrote_the_newest(&events).await;
+            }
+        }
+    }
+    let wrote_the_newest = registered.wrote_the_newest(&events).await;
+    let position_writes = registered.position_writes();
+    let event_frames = registered.counted.at_a_lag.as_ref().map_or(0, |at| {
+        at.event_frames.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    registered.runtime.shutdown().await;
+    PositionsWritten {
+        replayed: registered.replayed,
+        wrote_the_newest,
+        position_writes,
+        event_frames,
+    }
+}
+
+/// A registration that is behind its channel hands the log its position
+/// once, when it has caught up. Fifty events are made before the live
+/// projection takes the first: it writes their fifty frames and is behind
+/// until the last, and the position it hands over then is the last event's.
+///
+/// RED on the base: the log is handed a position with every event, fifty
+/// here, each a statement with a commit of its own in the log's file.
+#[tokio::test]
+async fn the_default_mobs_registration_that_is_behind_hands_over_its_position_once() {
+    let found = positions_written(
+        "send-rows-position-behind-default-mob",
+        50,
+        Made::AheadOfTheProjection,
+    )
+    .await;
+    assert!(
+        found.replayed && found.wrote_the_newest,
+        "the registration's replay is over and it wrote the newest of the fifty events, whose \
+         position the log holds"
+    );
+    assert_eq!(
+        (found.event_frames, found.position_writes),
+        (50, 1),
+        "fifty events' frames, and one position: the last event's, handed over when the \
+         registration had caught up"
+    );
+}
+
+/// A registration that keeps up with its channel hands the log its position
+/// with every event, as before. Each of five events is made when the one
+/// before is written, so the projection has caught up after each one. A
+/// registration that kept its position until it lagged would pass the row
+/// above and hand over nothing here.
+#[tokio::test]
+async fn the_default_mobs_registration_that_keeps_up_hands_over_each_events_position() {
+    let found = positions_written(
+        "send-rows-position-keeps-up-default-mob",
+        5,
+        Made::OneAtATime,
+    )
+    .await;
+    assert!(
+        found.replayed && found.wrote_the_newest,
+        "the registration's replay is over and it wrote the newest of the five events, whose \
+         position the log holds"
+    );
+    assert_eq!(
+        (found.event_frames, found.position_writes),
+        (5, 5),
+        "five events' frames and five positions, one with each event"
+    );
+}
+
+/// A recovery after a lag hands the log its position once for its whole
+/// replay. The registration writes one event and hands over its position.
+/// After the lag its recovery writes the 4096 events its store holds and
+/// hands over the last one's position; the one later event's follows.
+///
+/// RED on the base: the recovery hands over a position with each of the 4096
+/// events it replays.
+#[tokio::test]
+async fn the_default_mobs_recovery_hands_over_its_position_once_for_its_replay() {
+    let found = after_a_lag(
+        EventOf::TheDefaultMob,
+        "send-rows-position-recovery-default-mob",
+        LagWith::default(),
+    )
+    .await;
+    assert!(
+        went_on_after_the_lag(&found),
+        "the registration's replay is over, it has a position, and after the lag it wrote the \
+         newest event its store holds and one made later"
+    );
+    assert_eq!(
+        (found.gap_markers, found.position_writes),
+        (1, 3),
+        "one gap marker, and three positions: the event's that was made before the lag, the \
+         last replayed event's, and the later event's"
+    );
+}
+
+/// A recovery after a lag replays from the position of the last event its
+/// registration wrote, also where the registration was behind its channel
+/// when it lagged and had not handed that position over. The registration
+/// writes one event and hands over its position. While it writes a second
+/// one, 64 more events than its channel holds are made: it is behind when
+/// that write ends, and its next read answers that it lagged. The store no
+/// longer holds either event, so the recovery says the gap, and the gap
+/// marker names the position the store refused: the second event's, the
+/// last one written, and not the first's, the last one handed over before
+/// the lag.
+///
+/// A control on the base, which hands over a position with every event.
+#[tokio::test]
+async fn the_default_mobs_recovery_replays_from_the_last_event_its_registration_wrote() {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(
+        &events,
+        "send-rows-position-read-default-mob",
+        LagWith {
+            a_burst_at_the_event: Some("event-1"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    made_without_a_yield(&events, 0, 1).await;
+    let wrote_the_first = registered.wrote_the_newest(&events).await;
+    let first = registered
+        .position
+        .read(&registered.aggregator, &registered.store)
+        .await;
+    // The log makes the burst while it writes this event's frame.
+    made_without_a_yield(&events, 1, 1).await;
+    let wrote_the_newest = registered.wrote_the_newest(&events).await;
+    let (gap_markers, second, reason) =
+        registered
+            .counted
+            .at_a_lag
+            .as_ref()
+            .map_or((0, None, None), |at| {
+                (
+                    at.gap_writes.load(std::sync::atomic::Ordering::SeqCst),
+                    at.written_while_the_burst_was_made
+                        .lock()
+                        .expect("the event written while the burst was made")
+                        .clone(),
+                    at.first_gap_reason
+                        .lock()
+                        .expect("the first gap's reason")
+                        .clone(),
+                )
+            });
+    registered.runtime.shutdown().await;
+
+    assert!(
+        registered.replayed && wrote_the_first && wrote_the_newest,
+        "the registration's replay is over, it wrote the first event, and after the lag it \
+         wrote the newest event its store holds"
+    );
+    let (first, second, reason) = (
+        first.expect("the first event's position was handed over"),
+        second.expect("the second event's frame was written"),
+        reason.expect("the recovery wrote a gap marker"),
+    );
+    assert_ne!(first, second, "two events, two positions");
+    assert_eq!(gap_markers, 1, "the lost stretch is said in one gap marker");
+    assert!(
+        reason.ends_with(&format!(":{second}")),
+        "the recovery asked its store for the position of the last event the registration \
+         wrote ({second}), not for the one handed over before it ({first}): {reason}"
+    );
+}
+
+/// Wait, for at most a minute, until `reached` says so, and say whether it
+/// did.
+async fn reached_within_a_minute(reached: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    loop {
+        let done = reached();
+        if done || tokio::time::Instant::now() >= deadline {
+            break done;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A position the log refused is handed over again. The log refuses the
+/// write of the first event's position, and the registration, which had
+/// caught up, keeps it. Then 64 more events than its channel holds are made
+/// and its next read answers that it lagged: it hands the position over
+/// before its recovery reads the stored one, and the gap marker names it,
+/// the first event's, as the position the store refused.
+///
+/// RED on the base: a position whose write failed is dropped (and the
+/// failure is said as an event that was not written, though its frame is in
+/// the log), so the recovery asks its store for the position before it, the
+/// one of the marker the store was born with.
+#[tokio::test]
+async fn the_default_mobs_position_that_could_not_be_written_is_handed_over_again() {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(
+        &events,
+        "send-rows-position-kept-default-mob",
+        LagWith {
+            // The first is the marker's, at the registration's replay.
+            fails_the_position_write: Some(2),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    made_without_a_yield(&events, 0, 1).await;
+    let refused = reached_within_a_minute(|| registered.position_writes() == 1).await;
+    let first = events.latest_event_id().await;
+    let stored_then = registered
+        .position
+        .read(&registered.aggregator, &registered.store)
+        .await;
+    made_without_a_yield(&events, 1, BURST).await;
+    let wrote_the_newest = registered.wrote_the_newest(&events).await;
+    let (gap_markers, reason) = registered
+        .counted
+        .at_a_lag
+        .as_ref()
+        .map_or((0, None), |at| {
+            (
+                at.gap_writes.load(std::sync::atomic::Ordering::SeqCst),
+                at.first_gap_reason
+                    .lock()
+                    .expect("the first gap's reason")
+                    .clone(),
+            )
+        });
+    registered.runtime.shutdown().await;
+
+    assert!(
+        registered.replayed && refused && wrote_the_newest,
+        "the registration's replay is over, the log was handed the first event's position and \
+         refused it, and after the lag the registration wrote the newest event its store holds"
+    );
+    let (first, reason) = (
+        first.expect("the first event"),
+        reason.expect("the recovery wrote a gap marker"),
+    );
+    assert_ne!(
+        stored_then.as_deref(),
+        Some(first.as_str()),
+        "the log refused the first event's position"
+    );
+    assert_eq!(gap_markers, 1, "the lost stretch is said in one gap marker");
+    assert!(
+        reason.ends_with(&format!(":{first}")),
+        "the recovery asked its store for the position the log had refused ({first}), which \
+         the registration handed over again before the recovery read it: {reason}"
+    );
+}
+
+/// A recovery that could not write an event hands over the position of the
+/// last event it wrote. The frame of one event in the middle of what the
+/// store holds is refused every time: the recovery's replay ends there, and
+/// the registration goes on from the receiver that lagged. The log is handed
+/// four positions: the event's that was made before the lag, the last one
+/// the replay wrote, the newest event's when the registration has caught
+/// up, and the later event's.
+///
+/// RED on the base: a position with every event the replay and the receiver
+/// that lagged wrote.
+#[tokio::test]
+async fn the_default_mobs_failed_recovery_hands_over_the_position_of_the_last_event_it_wrote() {
+    let found = after_a_lag(
+        EventOf::TheDefaultMob,
+        "send-rows-position-failed-recovery-default-mob",
+        LagWith {
+            never_written: Some("event-2100"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    assert!(
+        went_on_after_the_lag(&found),
+        "the registration's replay is over, it has a position, and after the lag it wrote the \
+         newest event its store holds and one made later, although one event in the middle \
+         cannot be written"
+    );
+    assert_eq!(
+        (found.gap_markers, found.position_writes),
+        (1, 4),
+        "one gap marker, and four positions: the event's that was made before the lag, the \
+         last one the failed replay wrote, the newest event's and the later event's"
+    );
+}
+
+/// A recovery leaves no older position for its registration to hand over.
+/// The registration is behind when it lags (a burst is made while it writes
+/// its second event), and the log refuses the hand-over of that event's
+/// position before the recovery. The recovery runs all the same, from the
+/// position the log holds, and hands over the position of the last event it
+/// replayed. The position the registration could not hand over is older
+/// than that one and is dropped: after an event that leaves no position
+/// (its frame is refused) nothing is handed over, and the next event's
+/// position is the fourth the log is handed after the registration's
+/// replay: the first event's, the refused one, the recovery's and this one.
+///
+/// RED on the base by count: a position with every event.
+#[tokio::test]
+async fn the_default_mobs_recovery_leaves_no_older_position_to_hand_over() {
+    let events = ConsoleEventStore::with_member_capacity(0);
+    let registered = ADefaultRegistration::over(
+        &events,
+        "send-rows-position-dropped-default-mob",
+        LagWith {
+            a_burst_at_the_event: Some("event-1"),
+            // The marker's, the first event's, then the hand-over before
+            // the recovery.
+            fails_the_position_write: Some(3),
+            // The event made after the burst.
+            never_written: Some("event-4162"),
+            ..LagWith::default()
+        },
+    )
+    .await;
+    made_without_a_yield(&events, 0, 1).await;
+    let wrote_the_first = registered.wrote_the_newest(&events).await;
+    // The log makes the burst while it writes this event's frame.
+    made_without_a_yield(&events, 1, 1).await;
+    let wrote_the_newest = registered.wrote_the_newest(&events).await;
+    // An event whose frame the log refuses: it leaves no position.
+    made_without_a_yield(&events, BURST_FROM + BURST, 1).await;
+    let refused = reached_within_a_minute(|| {
+        registered.counted.at_a_lag.as_ref().is_some_and(|at| {
+            at.handed_the_never_written
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+    })
+    .await;
+    made_without_a_yield(&events, BURST_FROM + BURST + 1, 1).await;
+    let wrote_a_later_event = registered.wrote_the_newest(&events).await;
+    let gap_markers = registered.counted.at_a_lag.as_ref().map_or(0, |at| {
+        at.gap_writes.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let position_writes = registered.position_writes();
+    registered.runtime.shutdown().await;
+
+    assert!(
+        registered.replayed
+            && wrote_the_first
+            && wrote_the_newest
+            && refused
+            && wrote_a_later_event,
+        "the registration's replay is over, it wrote the first event, after the lag it wrote \
+         the newest event its store holds, the log was handed the event it refuses, and the \
+         registration wrote the event made after that"
+    );
+    assert_eq!(
+        (gap_markers, position_writes),
+        (1, 4),
+        "one gap marker, and four positions: the first event's, the one the log refused \
+         before the recovery, the recovery's and the last event's; none after the event that \
+         left no position"
     );
 }

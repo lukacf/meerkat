@@ -1726,9 +1726,12 @@ them.
   again. A session created by 0.8.10 or earlier kept its labels. A host's
   own `SessionAgentBuilder` writes the build's initial metadata entries
   into the session it builds, as the stock factory does, or its sessions
-  keep their labels on the live handle only. No wire type, schema or SDK
-  changes; `docs/reference/session-contracts.mdx` (Labels) states the
-  rules.
+  keep their labels on the live handle only. A create that names labels
+  reaches such a builder with build options also when its caller gave
+  none (the default options and the labels entry), where it reached it
+  with none: a builder that tells an absent `build` from default options
+  sees the difference. No wire type, schema or SDK changes;
+  `docs/reference/session-contracts.mdx` (Labels) states the rules.
 
 - A stored session in a run is listed as active. Where sessions are stored,
   the session list took `is_active` from the session's stored runtime state,

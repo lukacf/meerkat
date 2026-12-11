@@ -4094,6 +4094,11 @@ pub trait SessionAgentBuilder: Send + Sync {
     /// entries ([`crate::SESSION_LABELS_KEY`]), and a builder that does not
     /// write it leaves the session's document, and with it the session's
     /// saved catalog entry, without labels.
+    ///
+    /// So a create that names labels reaches the builder with build options
+    /// also when its caller gave none: the default options and that one
+    /// entry. A builder that tells a request without `build` from one with
+    /// default options sees such a create as the second.
     async fn build_agent(
         &self,
         req: &CreateSessionRequest,

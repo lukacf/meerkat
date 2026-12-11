@@ -23,6 +23,19 @@ use crate::identity_first::bridge::CompactionFloorRegistry;
 use crate::identity_first::types::AgentIdentity;
 use crate::runtime::{CompactionFloorRecord, RecordRetention};
 
+/// What the identity records' store answered when this process last wrote
+/// a compaction floor record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloorRecordKeeping {
+    /// This process has written no compaction floor record yet.
+    NotAsked,
+    /// The store keeps no such record: a restart forgets a removal that is
+    /// owed.
+    NotKept,
+    /// The store keeps the record, this long.
+    Kept(RecordRetention),
+}
+
 /// Now, in Unix milliseconds.
 fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
@@ -41,7 +54,7 @@ impl IdentityRuntime {
     /// Refused typed, with nothing asked of Core, when the record cannot be
     /// written. A store that keeps no such record says so and the step goes
     /// on: a restart then forgets a removal that is owed, as before
-    /// ([`Self::compaction_floor_record_retention`] keeps the answer). A
+    /// ([`Self::compaction_floor_record_keeping`] keeps the answer). A
     /// head of Core's journal that does not read is recorded as unread: the
     /// removal of such a record is owed whatever the journal holds.
     pub(super) async fn record_compaction_floor_locked(
@@ -90,7 +103,10 @@ impl IdentityRuntime {
                 *self
                     .compaction_floor_retention
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retention);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = match retention {
+                    Some(retention) => FloorRecordKeeping::Kept(retention),
+                    None => FloorRecordKeeping::NotKept,
+                };
                 Ok(())
             }
             Err(error) => Err(IdentityRuntimeError::IdentityHistoryUnavailable {
@@ -134,10 +150,10 @@ impl IdentityRuntime {
         }
     }
 
-    /// How long the identity records' store said it keeps a compaction
-    /// floor record, when this process last wrote one: `Some(None)` for a
-    /// store that keeps none, `None` before this process's first write.
-    pub(crate) fn compaction_floor_record_retention(&self) -> Option<Option<RecordRetention>> {
+    /// What the identity records' store answered when this process last
+    /// wrote a compaction floor record: how long it keeps one, or that it
+    /// keeps none.
+    pub(crate) fn compaction_floor_record_keeping(&self) -> FloorRecordKeeping {
         *self
             .compaction_floor_retention
             .lock()

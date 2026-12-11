@@ -1200,16 +1200,18 @@ enum FailedRestore {
 
 impl FailedRestore {
     /// What the call's answer says of the restoring rebuild that failed
-    /// with `error`.
-    fn answer(&self, error: &impl std::fmt::Display) -> String {
+    /// with `error`. `may_still_be_on` is the end of an answer whose call
+    /// may have left its threshold on the member
+    /// ([`CompactOperation::may_still_be_on`]).
+    fn answer(&self, error: &impl std::fmt::Display, may_still_be_on: &str) -> String {
         match self {
             Self::ThresholdOff => format!(
                 "the temporary threshold was taken off the member, and its rebuild failed after \
                  that ({error})"
             ),
             Self::MayRemain => format!(
-                "the member could not be rebuilt at its original threshold ({error}); {}",
-                CompactOperation::MAY_STILL_BE_ON
+                "the member could not be rebuilt at its original threshold ({error}); \
+                 {may_still_be_on}"
             ),
             Self::Replaced => {
                 format!("the member could not be rebuilt at its original threshold ({error})")
@@ -1257,6 +1259,35 @@ impl CompactOperation {
     /// The words every answer ends with whose call may have left its
     /// temporary threshold on the member.
     const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
+
+    /// The clause that goes before [`Self::MAY_STILL_BE_ON`] where the
+    /// identity records' store keeps no record of the threshold across a
+    /// restart.
+    const FORGOTTEN_AT_A_RESTART: &str = "a gateway restart forgets that its removal is owed";
+
+    /// The end of an answer whose call may have left its temporary
+    /// threshold on the member: [`Self::MAY_STILL_BE_ON`], and before it,
+    /// where the identity records' store answered that it keeps no record
+    /// of the threshold across a restart (it keeps none, or only for the
+    /// life of the process), that a gateway restart forgets the removal
+    /// that is owed. A store that keeps the record across restarts, and a
+    /// store this process has not yet asked, add nothing.
+    fn may_still_be_on(&self) -> String {
+        use crate::identity_first::runtime::FloorRecordKeeping;
+        use crate::runtime::RecordRetention;
+        match self.ctx.runtime.runtime().compaction_floor_record_keeping() {
+            FloorRecordKeeping::NotAsked | FloorRecordKeeping::Kept(RecordRetention::Durable) => {
+                Self::MAY_STILL_BE_ON.to_string()
+            }
+            FloorRecordKeeping::NotKept | FloorRecordKeeping::Kept(RecordRetention::Process) => {
+                format!(
+                    "{}; {}",
+                    Self::FORGOTTEN_AT_A_RESTART,
+                    Self::MAY_STILL_BE_ON
+                )
+            }
+        }
+    }
 
     /// The call ends without having taken its temporary threshold off the
     /// seat its first rebuild made, on the session `session_id`: its
@@ -1328,7 +1359,7 @@ impl CompactOperation {
             self.error(
                 "compact_member_superseded",
                 stage,
-                format!("{detail}; {}", Self::MAY_STILL_BE_ON),
+                format!("{detail}; {}", self.may_still_be_on()),
             )
         } else {
             self.error("compact_member_superseded", stage, detail)
@@ -1364,7 +1395,7 @@ impl CompactOperation {
                     format!(
                         "an earlier call's temporary threshold could not be taken off the member \
                          ({removal}); {}",
-                        Self::MAY_STILL_BE_ON
+                        self.may_still_be_on()
                     ),
                 );
             }
@@ -1382,7 +1413,7 @@ impl CompactOperation {
                 "admission",
                 format!(
                     "a prior compaction floor remains unsettled; {}",
-                    Self::MAY_STILL_BE_ON
+                    self.may_still_be_on()
                 ),
             );
         }
@@ -1452,7 +1483,7 @@ impl CompactOperation {
                     Some(reason) => self.error(
                         "compact_member_rebuild_failed",
                         "floor_install",
-                        format!("{}; {reason}; {}", failure.error, Self::MAY_STILL_BE_ON),
+                        format!("{}; {reason}; {}", failure.error, self.may_still_be_on()),
                     ),
                 };
             }
@@ -1499,7 +1530,7 @@ impl CompactOperation {
                         format!(
                             "maintenance admission outcome is unknown: {error}; original key and \
                              cleanup ownership retained without resubmission; {}",
-                            Self::MAY_STILL_BE_ON
+                            self.may_still_be_on()
                         ),
                         data,
                     );
@@ -1546,7 +1577,7 @@ impl CompactOperation {
                             "profile_restore",
                             format!(
                                 "the maintenance turn was not admitted ({error}); {}",
-                                left.answer(&restore)
+                                left.answer(&restore, &self.may_still_be_on())
                             ),
                         ),
                     },
@@ -1584,7 +1615,7 @@ impl CompactOperation {
                          terminal is pending/unknown; runtime retains completion and \
                          profile-cleanup ownership, no retire or rebuild attempted; {}",
                         self.timeout_ms,
-                        Self::MAY_STILL_BE_ON
+                        self.may_still_be_on()
                     ),
                 );
                 let _ = sender.send(response);
@@ -1608,7 +1639,7 @@ impl CompactOperation {
                                 "exact compaction terminal is unknown after read failure: \
                                  {error}; runtime retains completion and profile-cleanup \
                                  ownership, no retire or rebuild attempted; {}",
-                                Self::MAY_STILL_BE_ON
+                                self.may_still_be_on()
                             ),
                         );
                         let _ = sender.send(response);
@@ -1665,7 +1696,7 @@ impl CompactOperation {
                     format!(
                         "compact_member {deadline_detail}exact input ended as {class}; profile \
                          restoration was not authorized; {}",
-                        Self::MAY_STILL_BE_ON
+                        self.may_still_be_on()
                     ),
                     data,
                 );
@@ -1698,14 +1729,14 @@ impl CompactOperation {
                     "profile_restore",
                     format!(
                         "compact_member {deadline_detail}exact input ended as {class}; {}",
-                        left.answer(&error)
+                        left.answer(&error, &self.may_still_be_on())
                     ),
                     data,
                 ),
                 None => self.error(
                     "compact_member_rebuild_failed",
                     "profile_restore",
-                    left.answer(&error),
+                    left.answer(&error, &self.may_still_be_on()),
                 ),
             };
         }
@@ -4687,7 +4718,13 @@ comms = true
                 .await
                 .expect("the compaction floor records list")
                 .into_iter()
-                .map(|record| (record.identity, record.floor.get()))
+                .map(|record| {
+                    (
+                        record.identity,
+                        record.floor.get(),
+                        record.asked_after.is_some(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         seed_a_long_conversation(&harness).await;
@@ -4736,10 +4773,11 @@ comms = true
             ),
             (
                 (Some(256), Some(256)),
-                vec![(harness.identity.as_str().to_string(), 256)],
+                vec![(harness.identity.as_str().to_string(), 256, true)],
             ),
             "the process that is about to stop: ((its registry's floor, the seat's threshold), \
-             (identity, floor) of each record the store lists)"
+             (identity, floor, whether the record keeps a head of Core's journal) of each \
+             record the store lists)"
         );
 
         // The next process: an identity runtime composed as the harness

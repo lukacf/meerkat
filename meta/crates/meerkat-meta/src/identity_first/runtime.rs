@@ -144,6 +144,7 @@ mod core_views_tests;
 mod created;
 mod declare;
 mod identity_family;
+pub(crate) use compaction_floor_record::FloorRecordKeeping;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
 mod launch_preview;
@@ -3965,8 +3966,8 @@ pub struct IdentityRuntime {
     compaction_floor_records_reading: tokio::sync::Mutex<()>,
     /// What the identity records' store answered when this process last
     /// wrote a compaction floor record: how long it keeps one, or that it
-    /// keeps none. `None` before the first write.
-    compaction_floor_retention: StdMutex<Option<Option<crate::runtime::RecordRetention>>>,
+    /// keeps none.
+    compaction_floor_retention: StdMutex<compaction_floor_record::FloorRecordKeeping>,
     reset_roster_source: StdRwLock<Option<ResetRosterSource>>,
     /// The mob's instruction records as this process first read them
     /// ([`instruction_append::InstructionRecordsAtStart`]).
@@ -5095,7 +5096,9 @@ impl IdentityRuntime {
             compaction_floors: None,
             compaction_floor_records_read: AtomicBool::new(false),
             compaction_floor_records_reading: tokio::sync::Mutex::new(()),
-            compaction_floor_retention: StdMutex::new(None),
+            compaction_floor_retention: StdMutex::new(
+                compaction_floor_record::FloorRecordKeeping::NotAsked,
+            ),
             reset_roster_source: StdRwLock::new(None),
             instruction_records_at_start: Default::default(),
             runtime_services: AgentRuntimeServices::empty(),

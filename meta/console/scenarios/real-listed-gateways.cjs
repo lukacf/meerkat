@@ -21,7 +21,9 @@
 // What the rows show: the strip and what it says of each gateway; that the
 // person signs in at EAST in EAST's own console, in a tab of its own; that
 // the page then shows of EAST exactly what EAST's own console shows that
-// person, and EAST's rules refuse the page what they refuse her; that a
+// person, and EAST's rules keep from the page what they keep from her (each
+// of EAST's agents holds an earlier turn, made beside the page: she is read
+// the one and nothing of the other); that a
 // message sent from the page arrives at EAST as hers; that no front is sent
 // another front's cookie, and none a token from the browser; that a gateway
 // whose access control is off refuses the page; and that a page of an origin
@@ -55,7 +57,11 @@ const { signToken, holdersOf } = require("./real-hosted-mobs-caller-scope.cjs");
 const consoleDir = path.join(__dirname, "..");
 const repoRoot = path.resolve(consoleDir, "..");
 
-/** The person of the run, and the administrator each access file names; no request is made as the administrator. */
+/**
+ * The person of the run, and the administrator EAST's access file names. No
+ * page is the administrator's: the harness asks EAST as its administrator
+ * beside the page, to read the frames EAST's rules keep from the person.
+ */
 const ADA = "ada@example.test";
 const OWNER = "owner@example.test";
 
@@ -134,6 +140,18 @@ const keyNames = (key, name) => key === name || key.endsWith(`/${name}`) || key.
 
 /** The key of the agent `name` among a roster's keys. */
 const keyOf = (keys, name) => keys.find((key) => keyNames(key, name));
+
+/** Whether `value` (frames, or a whole answer) holds a turn: the note it began with and what was answered. */
+const holdsTurn = (value, turn) => {
+  const text = JSON.stringify(value ?? null);
+  return text.includes(turn.text) && text.includes(turn.answer);
+};
+
+/** Whether `value` holds anything of a turn: its note, or its answer. */
+const holdsAnyOf = (value, turn) => {
+  const text = JSON.stringify(value ?? null);
+  return text.includes(turn.text) || text.includes(turn.answer);
+};
 
 /**
  * Why the keys of a roster are not exactly the agents `names`, or `null`
@@ -290,13 +308,14 @@ const PLAN = [
   ["fixture:no-credential", "the gateways start with no provider key, each with a home directory of its own"],
   ["fixture:three-gateways", "HOME lists EAST and WEST, each of which lists HOME's origin; every gateway has its own mob, members, state and signing secret"],
   ["fixture:secrets-apart", "a sign-in token of one gateway is refused by the two others"],
+  ["fixture:earlier-turns", "each of EAST's agents holds an earlier turn, made beside the page, and EAST reads its administrator both"],
   ["home:own-gateway", "signed in at HOME's front, the page shows HOME's agents and names the person"],
   ["home:strip", "the strip names HOME first, EAST as waiting for a sign-in and WEST as refusing while its access control is off"],
   ["east:front-answers-alone", "while EAST's front answers a request without a session by itself, with no cross-origin header, the page can only say that EAST cannot be read, and offers EAST's own console"],
   ["east:sign-in-state", "shown before a sign-in there, EAST is a sign-in state with a link to EAST's own console and nothing of EAST"],
   ["east:own-console", "the person signs in at EAST's front in a tab of its own, and EAST's own console shows her the agent EAST's rules show her and not the other"],
   ["east:shown", "back in the page, EAST shows exactly the agents its own console shows her, and names her"],
-  ["east:rules-decide", "asked from the page with her EAST sign-in, EAST reads her the frames of the agent its rules show her and refuses those of the one they do not"],
+  ["east:rules-decide", "asked from the page with her EAST sign-in, EAST reads her the earlier turn of the agent its rules show her and no frame of the one they do not"],
   ["east:send", "a message sent from the page arrives at EAST as hers, its answer is shown, and HOME is asked nothing for it"],
   ["isolation:fronts", "no front was sent another front's cookie, and none a token from the browser"],
   ["isolation:home", "while EAST is shown HOME is asked nothing, and going back shows HOME's agents"],
@@ -432,10 +451,13 @@ async function runListedGateways() {
       .filter((agent) => agent?.kind !== "module_agent")
       .map((agent) => agent.member_id ?? agent.identity ?? agent.agent_id).sort();
     /** A JSON-RPC request on `name`'s console door, beside the page, as ADA. */
-    const directRpc = async (name, method, params) => (await direct(name, "/console/rpc", {
-      method: "POST", headers: { "content-type": "application/json" },
+    const directRpc = async (name, method, params, email = ADA) => (await direct(name, "/console/rpc", {
+      email, method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     })).json;
+    /** The frames `name`'s gateway keeps of `identity`, as `email` is read them beside the page. */
+    const framesOf = async (name, identity, email = ADA) =>
+      (await directRpc(name, "meta/console/query_timeline", { identity, mode: "recent", limit: 200 }, email))?.result?.frames ?? [];
 
     await book.run("fixture:three-gateways", async () => {
       const read = {};
@@ -472,6 +494,33 @@ async function runListedGateways() {
         }
       }
       return statuses;
+    });
+    /** The earlier turn of each of EAST's agents, by agent: the note it was sent and what it answered. */
+    const earlier = {};
+    await book.run("fixture:earlier-turns", async () => {
+      const kept = {};
+      for (const agent of GATEWAYS.east.agents) {
+        // Neither text names its agent: an answer that only spells the
+        // agent's name back holds nothing of its turn.
+        const turn = { text: `An earlier note ${randomBytes(8).toString("hex")}`, answer: `An earlier answer ${randomBytes(8).toString("hex")}.` };
+        const planned = await fetch(`${running.east.baseUrl}/host/__fixture/model`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source: turn.answer, delay_ms: 0, chunk_chars: 1024 }),
+        });
+        assert.equal(planned.status, 200, `EAST's scripted model takes its plan: HTTP ${planned.status}`);
+        await running.east.gateway.request("meta/send_message", { member_id: agent, message: turn.text });
+        await eventually(async () => holdsTurn(await framesOf("east", agent, OWNER), turn),
+          `EAST reads its administrator the earlier turn of ${agent}`, 60_000);
+        earlier[agent] = turn;
+        kept[agent] = (await framesOf("east", agent, OWNER)).length;
+      }
+      // Each agent's frames hold its own turn and nothing of the other's.
+      for (const agent of GATEWAYS.east.agents) {
+        const frames = await framesOf("east", agent, OWNER);
+        for (const other of GATEWAYS.east.agents) {
+          assert.equal(holdsAnyOf(frames, earlier[other]), other === agent, `${agent}'s frames and the earlier turn of ${other}`);
+        }
+      }
+      return { frames_read_to_the_administrator: kept };
     });
 
     // -- the browser ----------------------------------------------------------
@@ -619,16 +668,36 @@ async function runListedGateways() {
     await book.run("east:rules-decide", async () => {
       const frames = (identity) => pageFetch(page, `${fronts.east.origin}/console/rpc`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "meta/console/query_timeline", params: { identity, mode: "recent", limit: 10 } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "meta/console/query_timeline", params: { identity, mode: "recent", limit: 200 } }),
       });
       const [shown] = GATEWAYS.east.shown;
       const hidden = GATEWAYS.east.agents.find((name) => !GATEWAYS.east.shown.includes(name));
       const granted = await frames(shown);
-      const refused = await frames(hidden);
-      evidence.answers.push({ row: "east:rules-decide", granted, refused });
-      assert(granted.shown && Array.isArray(granted.json?.result?.frames), `EAST reads her the frames of ${shown}: ${JSON.stringify(granted)}`);
-      assert(refused.shown && refused.json?.error && !refused.json.result, `EAST refuses her the frames of ${hidden}: ${JSON.stringify(refused)}`);
-      return { granted: { frames: granted.json.result.frames.length }, refused: refused.json.error };
+      const withheld = await frames(hidden);
+      evidence.answers.push({ row: "east:rules-decide", granted, withheld });
+      // The agent EAST's rules show her: her page is read its earlier turn.
+      assert(granted.shown && Array.isArray(granted.json?.result?.frames), `EAST reads her the frames of ${shown}: ${JSON.stringify(granted).slice(0, 2_000)}`);
+      assert(holdsTurn(granted.json.result.frames, earlier[shown]), `the frames EAST reads her of ${shown} hold its earlier turn`);
+      // The agent they do not: EAST answers her page (an answer the page is
+      // shown, whatever its form), with no frame, and with nothing of the
+      // turn EAST keeps of that agent, nor of the other's under its name.
+      assert.equal(withheld.shown, true, `the page is shown EAST's answer for ${hidden}: ${JSON.stringify(withheld).slice(0, 2_000)}`);
+      assert.deepEqual(withheld.json?.result?.frames ?? [], [], `EAST reads her no frame of ${hidden}`);
+      for (const agent of GATEWAYS.east.agents) {
+        assert.equal(holdsAnyOf(withheld, earlier[agent]), false, `EAST's answer for ${hidden} holds nothing of the earlier turn of ${agent}`);
+      }
+      // The turn is there to keep from her: EAST reads it to its administrator, beside the page.
+      const kept = await framesOf("east", hidden, OWNER);
+      assert(holdsTurn(kept, earlier[hidden]), `EAST keeps the earlier turn of ${hidden}, and reads it to its administrator`);
+      // Asked beside the page as her, EAST decides the same: the rules are EAST's, whatever page asks.
+      const beside = await directRpc("east", "meta/console/query_timeline", { identity: hidden, mode: "recent", limit: 200 });
+      assert.deepEqual(beside?.result?.frames ?? [], [], `asked beside the page as her, EAST reads no frame of ${hidden}`);
+      assert.equal(holdsAnyOf(beside, earlier[hidden]), false);
+      return {
+        granted: { frames: granted.json.result.frames.length },
+        withheld: { status: withheld.status, error: withheld.json?.error ?? null, frames: 0 },
+        kept_for_the_administrator: kept.length,
+      };
     });
 
     let homeMark = null;
@@ -816,7 +885,7 @@ async function runListedGateways() {
 module.exports = {
   scenarios: [{ id: "real-listed-gateways", family: "console", backend: "real", run: runListedGateways }],
   PLAN, GATEWAYS, ADA, OWNER, SITE,
-  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, rosterFault, startFront, foreignCredentialFault,
+  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, foreignCredentialFault,
 };
 if (require.main === module) {
   require("../scenario-registry.cjs").runScenarios(module.exports.scenarios).catch((error) => {

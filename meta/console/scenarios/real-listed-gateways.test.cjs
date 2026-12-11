@@ -13,7 +13,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const {
   scenarios, PLAN, GATEWAYS, ADA, OWNER, SITE,
-  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, rosterFault, startFront, foreignCredentialFault,
+  originOf, cookieNameOf, parseCookies, accessToml, consoleToml, changes, keyNames, keyOf, holdsTurn, holdsAnyOf, rosterFault, startFront, foreignCredentialFault,
 } = require("./real-listed-gateways.cjs");
 
 test("the scenario is one real-backend console scenario, run from its own file: the default list does not hold it", () => {
@@ -28,6 +28,10 @@ test("the plan names each row once, and the gateways are what the rows say of th
   const ids = PLAN.map(([id]) => id);
   assert.equal(new Set(ids).size, ids.length);
   assert(PLAN.every(([id, about]) => /^[a-z]+:[a-z-]+$/.test(id) && about.length > 20));
+  // The rules row reads the turns the fixture row made, and both stand before the page's own message.
+  assert.deepEqual(["fixture:earlier-turns", "east:rules-decide", "east:send"].map((id) => ids.indexOf(id)).filter((at) => at < 0), []);
+  assert(ids.indexOf("fixture:earlier-turns") < ids.indexOf("east:rules-decide"));
+  assert(ids.indexOf("east:rules-decide") < ids.indexOf("east:send"));
   // HOME is the page's own; it lists the two others, one with access control on and one with it off.
   assert.equal(GATEWAYS.home.listed, undefined);
   assert.deepEqual([GATEWAYS.east.access, GATEWAYS.west.access], ["on", "off"]);
@@ -99,6 +103,26 @@ test("a roster's rows are matched to agents by name, whatever prefix a key carri
   assert.match(rosterFault(["east-visible", "east-hidden"], ["east-visible"]), /2 rows for 1 agents/);
   assert.match(rosterFault([], ["east-visible"]), /no single row for east-visible/);
   assert.match(rosterFault(["x/a", "y/a"], ["a"]), /no single row for a/);
+});
+
+test("a turn is held by what holds its note and its answer, and anything of it by what holds either", () => {
+  const turn = { text: "An earlier note 0a1b", answer: "An earlier answer 2c3d." };
+  const frames = [
+    { kind: "user_input", payload: { content: "An earlier note 0a1b" } },
+    { kind: "assistant_text", payload: { text: "An earlier answer 2c3d." } },
+  ];
+  assert.equal(holdsTurn(frames, turn), true);
+  assert.equal(holdsTurn(frames.slice(0, 1), turn), false);
+  assert.equal(holdsTurn(frames.slice(1), turn), false);
+  assert.equal(holdsAnyOf(frames.slice(0, 1), turn), true);
+  assert.equal(holdsAnyOf(frames.slice(1), turn), true);
+  // An answer that names the agent and nothing of its turn holds none of it, whatever its form.
+  assert.equal(holdsAnyOf({ shown: true, status: 200, json: { error: { code: -32001, message: "unknown identity: east-hidden" } } }, turn), false);
+  assert.equal(holdsAnyOf({ shown: true, status: 200, json: { result: { frames: [] } } }, turn), false);
+  assert.equal(holdsAnyOf([], turn), false);
+  assert.equal(holdsAnyOf(null, turn), false);
+  assert.equal(holdsAnyOf(undefined, turn), false);
+  assert.equal(holdsTurn(undefined, turn), false);
 });
 
 /** A gateway stand-in: records each request and answers as `answer(request)` says. */

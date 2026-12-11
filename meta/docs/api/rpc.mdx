@@ -10192,7 +10192,11 @@ nothing does not.
   spec digest the delivery expects. What can still refuse or stop a
   delivery after the try needs the member the try may have replaced: the
   member's wake, a governed delivery's bind, and Meerkat's own admission.
-  A delivery refused there has made the removal.
+  A delivery refused or stopped at one of those three has made the
+  removal, and the member is left seated and not awake. The two checks are
+  made again when the delivery itself takes the identity's lock: a change
+  between the try and that moment (an alias that moved) can refuse a
+  delivery whose try was already made.
 - One delivery tries once. A governed delivery whose bind is made again
   tries at its first bind alone.
 - The removal is the step every seat is asked through, with no threshold.

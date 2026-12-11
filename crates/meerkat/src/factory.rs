@@ -22017,6 +22017,8 @@ mod tests {
         catalog_target: bool,
         /// The params the session is built with.
         session_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+        /// The turn's reasoning preference, if it carries one.
+        preference: Option<meerkat_core::model_profile::capabilities::EffortLevel>,
     }
 
     /// What one turn that fails over observed: the run's result, the events
@@ -22078,15 +22080,40 @@ mod tests {
                 _ => None,
             }
         }
+
+        /// What each prepared attempt reported for the turn's reasoning
+        /// preference, in order: whether it is a fallback attempt, its model,
+        /// and the outcome judged for it.
+        fn preference_reports(
+            &self,
+        ) -> Vec<(
+            bool,
+            Option<String>,
+            Option<meerkat_core::lifecycle::run_primitive::ReasoningLoweringOutcome>,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt,
+                        model,
+                        outcome,
+                        ..
+                    } => Some((fallback_attempt.is_some(), model.clone(), *outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
     }
 
     /// One turn of a session on an Anthropic model whose every call fails
     /// recoverably, with a chain of one OpenAI target. The factory builds
     /// the agent with its own fallback client, as the rows above do, over
     /// their route-reporting clients, which record the provider tag of every
-    /// request. The events are read from the agent's event tap, which
-    /// carries the events of the commit as well as those of the run's
-    /// channel.
+    /// request: the failing model on its provider's direct route, the target
+    /// on an account's route whose list states `low` and `high`. The events
+    /// are read from the agent's event tap, which carries the events of the
+    /// commit as well as those of the run's channel.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     async fn fallback_turn(turn: FallbackTurn<'_>) -> FallbackTurnObservation {
         use meerkat_core::model_profile::capabilities::EffortLevel;
@@ -22129,6 +22156,10 @@ mod tests {
         agent.set_runtime_execution_kind(Some(
             meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
         ));
+        agent.set_active_turn_request_reasoning(
+            turn.preference
+                .map(meerkat_core::lifecycle::run_primitive::ReasoningBatchDisposition::Apply),
+        );
         let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
         *agent.event_tap().lock() = Some(meerkat_core::event_tap::EventTapState {
             tx: tap_tx,
@@ -22185,6 +22216,7 @@ mod tests {
                 backup_model: target_model,
                 catalog_target: true,
                 session_params: None,
+                preference: None,
             })
             .await;
 
@@ -22240,6 +22272,7 @@ mod tests {
                 backup_model: target_model,
                 catalog_target,
                 session_params: None,
+                preference: None,
             })
             .await;
 
@@ -22302,6 +22335,7 @@ mod tests {
                 })),
                 ..Default::default()
             }),
+            preference: None,
         })
         .await;
 
@@ -22325,6 +22359,145 @@ mod tests {
             "the retry runs on the session's own model"
         );
         assert_eq!(observed.identity.model, PRIMARY_MODEL);
+    }
+
+    // ---- a turn's reasoning preference across a fallback ----
+
+    /// A turn's reasoning preference is no requirement of the caller. The
+    /// failing model applied it to its own request; the fallback target is
+    /// admitted all the same, and the fallback attempt is judged on the
+    /// route the target's client observes: the account's route states the
+    /// level, so the attempt reports it applied and the target's request
+    /// carries it. The session holds no level before or after.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_preference_the_failing_model_applied_does_not_stop_a_fallback() {
+        use meerkat_core::lifecycle::run_primitive::{ReasoningEffort, ReasoningLoweringOutcome};
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_applied",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: None,
+            preference: Some(EffortLevel::High),
+        })
+        .await;
+
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::High));
+        let reports = observed.preference_reports();
+        assert_eq!(
+            reports.first(),
+            Some(&(false, Some(PRIMARY_MODEL.to_string()), applied)),
+            "the failing model applied the preference to its own request"
+        );
+        let skipped = observed.skipped();
+        assert!(
+            skipped.is_empty(),
+            "the applied preference skips no target: {skipped:?}"
+        );
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        assert_eq!(
+            reports.get(1),
+            Some(&(true, Some(BACKUP_MODEL.to_string()), applied)),
+            "the fallback attempt is judged on the target's own route"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::High),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed
+                .identity
+                .provider_params
+                .as_ref()
+                .and_then(|params| params.reasoning_effort),
+            None,
+            "a preference is never stored as the session's level"
+        );
+    }
+
+    /// A session at a reasoning effort level whose turn prefers another
+    /// level falls back to a model that has no catalog row and is served on
+    /// an account's route. The fallback attempt is judged on that route, as
+    /// its client observes it: the account states the preferred level, so
+    /// the attempt reports it applied and the target's request carries it,
+    /// not the session's level. The identity the session commits to keeps
+    /// the session's own level.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_attempt_sends_the_preferred_level_the_targets_own_route_takes() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ProviderParamsOverride, ReasoningEffort, ReasoningLoweringOutcome,
+        };
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let level_only = ProviderParamsOverride {
+            reasoning_effort: Some(EffortLevel::High),
+            ..Default::default()
+        };
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_target",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: Some(level_only.clone()),
+            preference: Some(EffortLevel::Low),
+        })
+        .await;
+
+        let skipped = observed.skipped();
+        assert!(skipped.is_empty(), "no target is skipped: {skipped:?}");
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+        assert_eq!(
+            observed.preference_reports(),
+            [
+                (false, Some(PRIMARY_MODEL.to_string()), applied),
+                (true, Some(BACKUP_MODEL.to_string()), applied),
+            ],
+            "the failing model on its route, the fallback attempt on the target's own"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::Low),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed.identity.provider_params,
+            Some(level_only),
+            "the session keeps its own level"
+        );
     }
 
     /// A proof of absence for the stored forms. An ordinary model fallback

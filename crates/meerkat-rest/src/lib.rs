@@ -21251,6 +21251,48 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         }
     }
 
+    /// `limit` and `offset` are read at most once each, as before the query
+    /// was read by hand: a second `limit` or a second `offset` answers 400.
+    /// A query key the list does not know is ignored.
+    #[tokio::test]
+    async fn test_list_sessions_reads_limit_and_offset_once_and_ignores_other_keys() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions?limit=1&limit=2", StatusCode::BAD_REQUEST),
+            ("/sessions?offset=0&offset=1", StatusCode::BAD_REQUEST),
+            ("/sessions?limit=5&anything=x", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            }
+        }
+    }
+
     /// The values a `label` pair may take. A pair is split at its first `=`,
     /// so a value may hold `=`; a value may be empty; an empty key names a
     /// label with an empty key. The same pair named twice is one pair. The

@@ -16306,6 +16306,9 @@ mod idle_pass_tests;
 mod durability_gate_wait_tests;
 
 #[cfg(test)]
+mod reload_after_stop_tests;
+
+#[cfg(test)]
 mod commit_deadline_tests;
 
 #[cfg(test)]

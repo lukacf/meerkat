@@ -126,6 +126,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
 
+- `meta/status` and the gateway's init result name the members whose last
+  wake ended for a cause that clears on its own and that have not come up
+  since: `retrying_members`, each entry with `member_id` and `kind`
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved). Such a member is not broken and was
+  listed nowhere: it read as dormant, and the cause was in Core's warning
+  in the log alone. The field is present only when there is such a member,
+  so a result that names none has the keys it had; when Core cannot list
+  its entries the result carries `retrying_members_error` and no list. The
+  entry goes when a wake of the member ends live, when the member is
+  recorded broken or when it is retired, and a new process starts without
+  it. The gateway also logs one warning at ready with the count and up to
+  eight names. An entry carries the kind and never the failure's text.
+  Python SDK: `StatusResult.retrying_members`, a list of the new
+  `RetryingMember` (`member_id`, `kind`), empty when the gateway names
+  none, and `retrying_members_error`, the gateway's text when it could not
+  list them (`None` otherwise). TypeScript SDK:
+  `StatusResult.retryingMembers`, optional, of the new `RetryingMember`
+  (`memberId`, `kind`), and `retryingMembersError`, optional. In both, an
+  error text beside an empty or absent list means the list is unknown. A
+  delivery refused for the
+  session limit (`-32052`) is the plainest case: the member is named until
+  its next wake ends live. Shown by rows over the real gateway for the
+  status read; the init result writes the list through the same function,
+  which a unit row holds, and no row holds a member retrying at ready. See
+  "`retrying_members`" under `meta/status` in `docs/api/rpc.mdx`.
+
+- Python and TypeScript SDKs: a member's four `model_fallback_*` events are
+  typed. Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the event union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did, as an
+  unknown event with the wire payload in `data`: code that reads `data`
+  itself is unchanged.
+
+- The Console says which models a model fallback is about. The frame of a
+  skipped target names the target and the reason ("openai:gpt-5.5: request
+  unsupported"), the frames of a staged and a committed switch name both
+  models ("anthropic:claude-sonnet-4-5 to openai:gpt-5.5"). The frames
+  showed their title alone.
+
 - **A host can switch Meerkat's near-compaction notice off for its
   members.** A member whose context nears a compaction is told once, by a
   system notice that names `memory_handover`. A host that asks its agents
@@ -555,6 +602,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   input queued, two kills in a row, a misspelt gate at the first build and
   at the start after a kill, the two builds that were refused) and by rows
   of the hook with Core's factory.
+- The Console shows the failure of a fallback target. The frame of a
+  `model_fallback_target_failed` event read the failure from keys this
+  event does not carry and showed none. It reads the event's own report
+  and names the target with it ("openai:gpt-5.5: Rate limited (429)").
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)
@@ -689,8 +740,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     are answered by the mob alone as well and were not run. A member spawned
     that way has its agent mob tools. Also not reached:
     `UnifiedRuntime::spawn_member`, which starts a configured module's
-    process; and a temporary council a host starts itself, which is refused
-    where it creates its mob and leaves its own record in the council store.
+    process.
+- A candidate launch's mob tools run none of the passes that take up what a
+  process that ended left in the stores. They were not told that their
+  launch does not speak, so they ran the passes that follow a restore as on
+  every launch. Over the state directory of an installation a candidate
+  launch
+  - sealed a temporary council that a process had left unfinished, as
+    interrupted;
+  - recorded the outcome of a sealed council for the job it was bound to,
+    settled it and queued its delivery to the member that convened it (the
+    authoritative launch that followed ran that delivery and delivered
+    nothing of its own);
+  - committed the end of a detached fork's job to the mob's journal and
+    queued the delivery of its outcome to the member that forked, over a mob
+    that a shutdown stopped and over a mob left running alike;
+  - built a mob that a member's session created, when it loaded one, as the
+    mob of a launch that speaks, whose actor reconciled an identity intent
+    left in the child's store and wrote a status row for it;
+  - removed the files of an empty mob store, over an opened store and over
+    a declared store (the store configuration of a gateway) alike;
+  - and started the forked-participant sweeper and the sweep over the
+    dormant mob stores, whose loads also tear down a child mob whose owner
+    session is archived and finish a destroy a mob's history left open
+    (each of the first five by a row over a candidate launch that fails
+    without the part of this change that holds it; these by the source and
+    by Core's rows of a state nobody told).
+
+  A candidate launch now tells its mob tools that it does not speak
+  (`MobMcpState::set_composition_authority`, new in Meerkat). They start
+  none of these passes, do none of a load's duties on a stored mob and build
+  a mob they build themselves as a candidate's, and one `candidate launch
+  census` warning says so. Each record stays as it was found, and the
+  authoritative launch seals, delivers, sweeps and tears down itself, once.
+  - The council store of a candidate launch answers every read and refuses
+    every write. A temporary council that a Rust host starts itself on a
+    candidate launch is therefore refused at its admission, in the candidate
+    launch's words, and leaves no record; it was refused where it creates
+    its mob, after its record was written. Where a launch installs no
+    council store (child mobs bound to the process), the mob tools keep
+    councils in memory, nothing is wrapped, and such a council is still
+    refused where it creates its mob.
+  - Not reached: the explicit verbs of the mob-tool state that a Rust host
+    calls itself (`relink_detached_councils`,
+    `relink_restored_fork_children`, a council's `sweep_unfinished`), and
+    the restart reconciler of the live delegation coordinator, which a
+    launch arms as before.
 - `meta/compact_member` no longer leaves its temporary threshold on a
   member without saying so. The call's first rebuild seats the member with
   the temporary threshold. Through 0.9.22 a call that failed after that

@@ -3977,6 +3977,212 @@ fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_an_abandoned_wak
     assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::Abandoned);
 }
 
+/// Open an operator's wake of the Dormant local member: its attempt.
+fn open_operators_wake(authority: &mut MobMachineAuthority, local: &str) -> u64 {
+    MobMachineMutator::apply(
+        authority,
+        MobMachineInput::WakeMember {
+            agent_identity: identity(local),
+            cause: MemberWakeCause::Operator,
+            observed_missing: false,
+            input_class: PeerInputClass::Content,
+            sender_waking: false,
+        },
+    )
+    .expect("the operator's wake is admitted");
+    *authority
+        .state()
+        .member_wake_attempts
+        .get(&identity(local))
+        .expect("the member's wake is open")
+}
+
+/// End an operator's wake of the Dormant local member retryable, for `kind`.
+fn wake_ends_retryable(
+    authority: &mut MobMachineAuthority,
+    local: &str,
+    kind: MemberWakeRetryableKind,
+) {
+    let attempt = open_operators_wake(authority, local);
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalRetryable {
+            agent_identity: identity(local),
+            attempt,
+            kind,
+        })
+        .expect("the retryable end of the wake is answered");
+}
+
+/// The kind the machine records for the local member's last retryable wake,
+/// with the member's phase.
+fn retrying_and_phase(
+    authority: &MobMachineAuthority,
+    local: &str,
+) -> (
+    Option<MemberWakeRetryableKind>,
+    Option<MemberMaterializationPhase>,
+) {
+    (
+        authority
+            .state()
+            .member_wake_retrying
+            .get(&identity(local))
+            .copied(),
+        authority
+            .state()
+            .member_materialization
+            .get(&identity(local))
+            .copied(),
+    )
+}
+
+/// A wake that ends retryable records its kind for the member, each kind,
+/// the later one over the earlier. A wake that is abandoned back to Dormant
+/// keeps the record. The record ends where the retry ends: a wake that ends
+/// Live, a wake that records the member Broken, and the end of the member's
+/// seat.
+#[test]
+fn a_retryable_wake_is_recorded_until_the_member_is_live_broken_or_retired() {
+    let seeded = placed_and_local_members("alpha", "beta");
+    let dormant = || as_replayed_dormant(seeded.state(), "beta");
+    let recorded = |kind| (Some(kind), Some(MemberMaterializationPhase::Dormant));
+
+    // Recorded, each kind, the later one over the earlier.
+    let mut authority = dormant();
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, Some(MemberMaterializationPhase::Dormant)),
+        "a member whose wakes never ended retryable has no record"
+    );
+    for kind in [
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+        MemberWakeRetryableKind::HostingClaimHeld,
+        MemberWakeRetryableKind::WakeTimedOut,
+    ] {
+        wake_ends_retryable(&mut authority, "beta", kind);
+        assert_eq!(
+            retrying_and_phase(&authority, "beta"),
+            recorded(kind),
+            "{kind:?}"
+        );
+    }
+
+    // An abandoned wake keeps the record.
+    let attempt = open_operators_wake(&mut authority, "beta");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (
+            Some(MemberWakeRetryableKind::WakeTimedOut),
+            Some(MemberMaterializationPhase::Waking)
+        ),
+        "the record stands while the member is woken again"
+    );
+    authority
+        .apply_signal(MobMachineSignal::AbandonMemberWake {
+            agent_identity: identity("beta"),
+            attempt,
+            kind: MemberWakeAbandonKind::NotCurrent,
+            reason: "the wake is no longer current".to_string(),
+        })
+        .expect("the abandoned wake is answered");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        recorded(MemberWakeRetryableKind::WakeTimedOut),
+        "an abandoned wake keeps the record"
+    );
+
+    // A wake that ends Live ends the record.
+    let attempt = open_operators_wake(&mut authority, "beta");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalBound {
+            agent_identity: identity("beta"),
+            attempt,
+        })
+        .expect("the wake's binding is requested");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalSucceeded {
+            agent_identity: identity("beta"),
+            attempt,
+        })
+        .expect("the wake ends Live");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, Some(MemberMaterializationPhase::Live)),
+        "a wake that ends Live ends the record"
+    );
+
+    // A refused build preparation is recorded like any other kind.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::BuildPreparationRefused,
+    );
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        recorded(MemberWakeRetryableKind::BuildPreparationRefused)
+    );
+
+    // A wake that records the member Broken ends the record.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+    );
+    let attempt = open_operators_wake(&mut authority, "beta");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalFailed {
+            agent_identity: identity("beta"),
+            reason: "the member's session cannot be restored".to_string(),
+            attempt,
+        })
+        .expect("the failed wake is answered");
+    assert!(
+        authority
+            .state()
+            .member_restore_failures
+            .contains_key(&identity("beta")),
+        "the member is recorded Broken"
+    );
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, None),
+        "a member recorded Broken has no retry record"
+    );
+
+    // The end of the member's seat ends the record.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+    );
+    let session = authority
+        .state()
+        .member_session_bindings
+        .get(&identity("beta"))
+        .cloned()
+        .expect("the local member's session is bound");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::Retire {
+            mob_id: MobId("test-mob".to_string()),
+            agent_runtime_id: runtime_id("beta", 0),
+            agent_identity: identity("beta"),
+            generation: Generation(0),
+            releasing: Some(session.clone()),
+            session_id: Some(session),
+        },
+    )
+    .expect("the member's retirement starts");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, None),
+        "a retiring member has no retry record"
+    );
+}
+
 /// The local member is Waking for a cause that owes nothing when the edge to
 /// the placed member is recorded, and its operation owner ends while it
 /// wakes: the member is marked. The wake then ends `end`.

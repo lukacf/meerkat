@@ -17,7 +17,7 @@ describe("the words for what the page knows of a listed gateway", () => {
     [{ kind: "signed_in", agents: 12 }, "12 agents"],
     [{ kind: "sign_in" }, "Sign in"],
     [{ kind: "refused" }, "Access control is off there"],
-    [{ kind: "unreachable" }, "Not reachable"],
+    [{ kind: "unreachable" }, "Cannot be read"],
     [{ kind: "loading" }, ""],
     [undefined, ""],
   ])("%j reads %j", (state, words) => {

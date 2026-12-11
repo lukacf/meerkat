@@ -1325,6 +1325,44 @@ function ConsoleReachRefusedState({ gateway, strip, onRetry }: { gateway: Listed
   );
 }
 
+/** A gateway the host lists before its first answer: the strip stays above
+ * the wait, so the person can go back to their own gateway. */
+function ConsoleListedGatewayLoading({ strip }: { strip: React.ReactNode }): React.JSX.Element {
+  const display = useConsoleDisplay({}, null);
+  return (
+    <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
+      {strip}
+      <div className="console-gateway-state__loading" data-testid="console-loading" aria-live="polite" aria-busy="true">
+        <span className="msg__typing-dots" aria-hidden="true">
+          <span /><span /><span />
+        </span>
+        <span>Loading console…</span>
+      </div>
+    </div>
+  );
+}
+
+/** A gateway the host lists gave this page no answer it may read. The page
+ * cannot tell why: the gateway may be down, or a sign-in in front of it may
+ * have answered in a way a page of another origin is not shown. That
+ * gateway's own console, in a tab of its own, says which; the page reads
+ * the gateway again when the person comes back or asks. */
+function ConsoleGatewayUnreadState({ gateway, strip, detail, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; detail: string; onRetry: () => void }): React.JSX.Element {
+  return (
+    <ConsoleGatewayStateFrame strip={strip} testId="console-gateway-unread" reason="unread">
+      <h1 className="console-sign-in__title">{gateway.name} cannot be read from this console</h1>
+      <p className="console-sign-in__text">
+        {gateway.name} gave this page no answer it may read. It may be unreachable, or it may be waiting for you to sign in there: a sign-in in front of a gateway does not always say so to another gateway&apos;s console. Open {gateway.name}, sign in if it asks, then come back to this tab.
+      </p>
+      {detail ? <p className="console-sign-in__text console-gateway-state__detail" data-testid="console-gateway-unread-detail">{detail}</p> : null}
+      <div className="console-sign-in__actions">
+        <a className="cc-btn cc-btn--primary" data-testid="console-gateway-open" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer">Open {gateway.name}</a>
+        <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
+      </div>
+    </ConsoleGatewayStateFrame>
+  );
+}
+
 /** The one sign-in state: the login ended (an expired login, a sign-out in
  * another tab, a front's sign-in redirect), so no view of it stays. */
 function ConsoleSignInState({ reason, onRetry, gateway, strip }: { reason: "ended" | "signed_out"; onRetry: () => void; gateway: ListedGateway | null; strip: React.ReactNode }): React.JSX.Element {
@@ -3698,6 +3736,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [loadExperience]);
+
+  // A listed gateway that could not be read is read again when the person
+  // asks, and when they come back to the tab: a sign-in at that gateway
+  // happens in a tab of its own.
+  const readListedGatewayAgain = React.useCallback(() => {
+    void loadExperience().then(() => setError(""), (e) => setError(errorMessage(e)));
+  }, [loadExperience]);
+  React.useEffect(() => {
+    if (!listedGateway || !error) return undefined;
+    const retry = () => { if (document.visibilityState !== "hidden") readListedGatewayAgain(); };
+    window.addEventListener("focus", retry);
+    return () => window.removeEventListener("focus", retry);
+  }, [listedGateway, error, readListedGatewayAgain]);
 
   // The console reads its lists before it has seen the gateway's
   // capabilities. When an answer first says the gateway hosts mobs behind
@@ -7397,6 +7448,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets],
   );
 
+  // A gateway the host lists is shown under the strip from its first
+  // moment: the person can go back to their own gateway while it loads, and
+  // when it cannot be read.
+  if (gateway.listed && loading) return <ConsoleListedGatewayLoading strip={gateway.strip} />;
+  if (gateway.listed && error) {
+    return <ConsoleGatewayUnreadState gateway={gateway.listed} strip={gateway.strip} detail={error} onRetry={readListedGatewayAgain} />;
+  }
   if (loading)
     return (
       <div

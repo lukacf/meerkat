@@ -248,10 +248,26 @@
 }
 .meta-gateway-strip__state { color: var(--_cc-foreground-muted); font-weight: 400; }
 
-/* A listed gateway that asks for a sign-in or refuses the page: the strip
-   stays above the state, so the person can go back to their own gateway. */
+/* A listed gateway that asks for a sign-in, refuses the page, cannot be read
+   or has not answered yet: the strip stays above the state, so the person
+   can go back to their own gateway. */
 .console-gateway-state { display: flex; flex-direction: column; height: 100%; }
 .console-gateway-state > .console-sign-in { flex: 1; min-height: 0; }
+.console-gateway-state__loading {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-height: 0;
+  background: var(--_cc-surface-canvas);
+  color: var(--_cc-foreground);
+}
+.console-gateway-state__detail {
+  font-family: var(--_cc-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 
 /* === One sign-in state: the login ended, or this browser signed out === */
 .console-sign-in {

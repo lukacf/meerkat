@@ -278,18 +278,110 @@ describe("a listed gateway whose access control is off", () => {
 });
 
 describe("a listed gateway the page cannot read", () => {
-  it("is not reachable in the strip, and the page's own gateway is untouched", async () => {
-    const home = homeGateway();
-    twoGateways(home, eastGateway());
+  /** EAST gives the page no answer it may read until `answers` is set. The
+   * browser reports a failed request, the same for a gateway that is down
+   * and for an answer that a page of another origin is not shown (a sign-in
+   * in front of the gateway that answers without the cross-origin headers). */
+  function unreadEast(): { answers: boolean } {
+    const east = { answers: false };
+    twoGateways(homeGateway(), eastGateway());
     vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
-      if (String(input).startsWith(EAST)) throw new TypeError("Failed to fetch");
+      if (String(input).startsWith(EAST) && !east.answers) throw new TypeError("Failed to fetch");
+      return routed(input, init);
+    })(globalThis.fetch));
+    return east;
+  }
+
+  it("says so in the strip, and the page's own gateway is untouched", async () => {
+    unreadEast();
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("unreachable"));
+    expect(screen.getByTestId("console-gateway-east").textContent).toBe("East operationsCannot be read");
+    expect(screen.getByTestId("meerkat-console")).toBeTruthy();
+    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+  });
+
+  it("shown, it keeps the strip, says that it cannot be read and offers that gateway's own console", async () => {
+    unreadEast();
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    const state = await screen.findByTestId("console-gateway-unread");
+    expect(state.textContent).toContain("East operations cannot be read from this console");
+    // The page cannot tell a gateway that is down from a sign-in it is not
+    // shown: that gateway's own console, in a tab of its own, says which.
+    const link = screen.getByTestId("console-gateway-open") as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe(`${EAST}/console`);
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    // Nothing of either gateway's views is shown, no bare error stands in for
+    // the page, and the strip stays above the state.
+    expect(screen.queryByTestId("meerkat-console")).toBeNull();
+    expect(screen.queryByTestId("console-error")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+    expect(screen.getByTestId("console-gateway-east").getAttribute("aria-current")).toBe("true");
+
+    await show("home");
+    await homeIsShown();
+    expect(screen.queryByTestId("console-gateway-unread")).toBeNull();
+  });
+
+  it("is read again when the person comes back to the tab, and shown once it answers", async () => {
+    const east = unreadEast();
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("console-gateway-unread");
+    // Still no answer: coming back changes nothing.
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(screen.getByTestId("console-gateway-unread")).toBeTruthy();
+    // The person signed in at EAST (or EAST came back) and returns to this tab.
+    east.answers = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(screen.queryByTestId("console-gateway-unread")).toBeNull();
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+  });
+
+  it("is read again when the person asks", async () => {
+    const east = unreadEast();
+    render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    const state = await screen.findByTestId("console-gateway-unread");
+    east.answers = true;
+    await act(async () => { fireEvent.click(state.querySelector("button")!); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    expect(screen.queryByTestId("console-gateway-unread")).toBeNull();
+  });
+});
+
+describe("a listed gateway that has not answered yet", () => {
+  it("is shown under the strip while it loads, and the person can go back", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let hold = false;
+    twoGateways(homeGateway(), eastGateway());
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input).startsWith(EAST) && hold) await held;
       return routed(input, init);
     })(globalThis.fetch));
     render(<ConsoleApp baseUrl="" />);
     await homeIsShown();
-    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("unreachable"));
-    expect(screen.getByTestId("console-gateway-east").textContent).toBe("East operationsNot reachable");
-    expect(screen.getByTestId("meerkat-console")).toBeTruthy();
-    expect(screen.queryByTestId("console-sign-in")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("console-gateway-east").getAttribute("data-state")).toBe("signed_in"));
+    // From here EAST takes its time over every answer.
+    hold = true;
+    await act(async () => { fireEvent.click(screen.getByTestId("console-gateway-east")); });
+    await screen.findByTestId("console-loading");
+    expect(screen.getByTestId("console-gateway-strip")).toBeTruthy();
+    expect(screen.getByTestId("console-gateway-east").getAttribute("aria-current")).toBe("true");
+    expect(screen.queryByTestId("meerkat-console")).toBeNull();
+
+    await act(async () => { fireEvent.click(screen.getByTestId("console-gateway-home")); });
+    await homeIsShown();
+    expect(screen.getByTestId("console-gateway-home").getAttribute("aria-current")).toBe("true");
+    release();
   });
 });

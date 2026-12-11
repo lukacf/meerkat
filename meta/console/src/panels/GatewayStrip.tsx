@@ -32,7 +32,7 @@ export function listedGatewayStateWords(state: ListedGatewayState | undefined): 
     case "refused":
       return "Access control is off there";
     case "unreachable":
-      return "Not reachable";
+      return "Cannot be read";
     default:
       return "";
   }

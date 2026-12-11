@@ -3819,6 +3819,11 @@ fn a_goal_bound_to_a_key_no_member_holds_wakes_nobody_and_the_gateway_says_so() 
         head(&created.to_string(), 400)
     ));
     let item_id = created["result"]["item"]["id"].as_str().map(str::to_string);
+    // The pursuit weighs the write on a task of its own and says on the
+    // gateway's log that it could ask nobody: the row waits for that line,
+    // then keeps the quiet window.
+    let warned = stderr_line_counter(&gateway, &[REFUSED_HAND_OVER_LINE, " WARN "]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || warned() >= 1);
     gateway.settle(CONTROL_QUIET);
     let requests_after_create = scene.model.seen();
     let refusals_after_create = gateway.refused_hand_overs();
@@ -3831,6 +3836,9 @@ fn a_goal_bound_to_a_key_no_member_holds_wakes_nobody_and_the_gateway_says_so() 
     if let Some(item_id) = item_id.as_deref() {
         gateway.revise(item_id, REVISED);
     }
+    // The line about the revision: the row waits for it as for the first.
+    let refused = stderr_line_counter(&gateway, &[REFUSED_HAND_OVER_LINE]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || refused() > refusals_after_create);
     gateway.settle(CONTROL_QUIET);
     let requests_after_revision = scene.model.seen();
     let refusals_after_revision = gateway.refused_hand_overs();
@@ -4585,6 +4593,29 @@ fn settled_input_rows(state: &Path) -> Option<usize> {
         .map(|(inputs, _)| inputs.len())
 }
 
+/// Counts the lines of `gateway`'s stderr that hold every text of `texts`,
+/// without borrowing the gateway, so that a row can wait for a line with
+/// [`Gateway::eventually`]. The gateway writes its log on one pipe and its
+/// answers on another, and this process reads each on a thread of its own:
+/// a line the gateway has written can still be on its way when an answer,
+/// a model request or a stored row that came after it has been read.
+fn stderr_line_counter(
+    gateway: &Gateway,
+    texts: &'static [&'static str],
+) -> impl Fn() -> usize + use<> {
+    let stderr = Arc::clone(&gateway.stderr);
+    move || {
+        stderr
+            .lock()
+            .map(|sink| {
+                sink.iter()
+                    .filter(|line| texts.iter().all(|text| line.contains(text)))
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// Counts the lines of `gateway`'s stderr that say a pursuit was attached,
 /// without borrowing the gateway.
 fn attach_line_counter(gateway: &Gateway) -> impl Fn() -> usize + use<> {
@@ -5006,6 +5037,12 @@ fn a_committed_write_whose_wake_was_not_admitted_at_a_kill_takes_one_turn_under_
     gateway.say_claim("RECOVERED claim (after the second boot)", &item_after);
     let original_lease_live = lease_is_live(&item_before);
     let record_after = gateway.ledger_record(&goal.binding_id, "at the end of the bound");
+    // The start-time pass writes its lines on a task of its own, and they
+    // reach this process on another pipe than the answers read above: the
+    // row waits for the two it expects before it counts.
+    let again = stderr_line_counter(&gateway, &[HANDED_OVER_AGAIN_LINE]);
+    let admitted = stderr_line_counter(&gateway, &[ADMITTED_NOW_LINE]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || again() >= 1 && admitted() >= 1);
     let handed_over_again = gateway.stderr_lines_with(HANDED_OVER_AGAIN_LINE);
     let admitted_at_the_second_hand_over = gateway.stderr_lines_with(ADMITTED_NOW_LINE);
     let held_at_the_second_hand_over = gateway.stderr_lines_with(HELD_ITS_INPUT_LINE);
@@ -5957,6 +5994,11 @@ fn kill_b_an_admitted_start_whose_turn_had_not_begun_takes_one_turn_after_the_se
     });
     let settled = gateway.eventually(RECOVERY_WAIT, || settled_input_rows(&scene.state).is_some());
     gateway.settle(SETTLE);
+    // The pursuit's lines reach this process on another pipe than what the
+    // row has waited for: it waits for the two it expects before the read.
+    let again = stderr_line_counter(&gateway, &[HANDED_OVER_AGAIN_LINE]);
+    let held = stderr_line_counter(&gateway, &[HELD_ITS_INPUT_LINE]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || again() >= 1 && held() >= 1);
     let after = read_after_the_second_boot(&scene, &mut gateway, &goal, requests_at_kill);
     gateway.shutdown_best_effort();
 
@@ -6448,6 +6490,15 @@ fn kill_d_a_run_that_ended_with_its_completion_unrecorded_is_completed_with_no_s
             .is_ok_and(|record| record.is_weighed())
     });
     gateway.settle(SETTLE);
+    // The pursuit's lines reach this process on another pipe than the file
+    // the row has waited for: it waits for the three it expects before the
+    // read.
+    let again = stderr_line_counter(&gateway, &[HANDED_OVER_AGAIN_LINE]);
+    let held = stderr_line_counter(&gateway, &[HELD_ITS_INPUT_LINE]);
+    let recorded = stderr_line_counter(&gateway, &[COMPLETED_FROM_THE_ANSWER_LINE]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || {
+        again() >= 1 && held() >= 1 && recorded() >= 1
+    });
     let after = read_after_the_second_boot(&scene, &mut gateway, &goal, requests_at_kill);
     let requests_since_kill = scene.model.seen() - requests_at_kill;
 
@@ -7079,6 +7130,10 @@ fn stop_a_start_whose_turn_ran_at_an_ordinary_stop_is_ended_incomplete_and_a_nam
             .is_ok_and(|record| record.record == "ended_incomplete")
     });
     let after = read_after_the_second_boot(&scene, &mut gateway, &goal, requests_at_stop);
+    // The gateway wrote this line while it started, on another pipe than
+    // its answers: the row waits for it before it counts.
+    let stopped = stderr_line_counter(&gateway, &[LEFT_STOPPED_LINE]);
+    let _ = gateway.eventually(RECOVERY_WAIT, || stopped() >= 1);
     let left_stopped = gateway.stderr_lines_with(LEFT_STOPPED_LINE);
     gateway.say(format!(
         "after the second boot: its lines that say the mob was left stopped until its \

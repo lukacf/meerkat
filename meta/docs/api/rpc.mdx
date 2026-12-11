@@ -1688,6 +1688,7 @@ not establish that no identities are registered.
 | `meta/find_members` | `{label_key, label_value}` | `MobMemberListEntry[]` |
 | `meta/member_status` | `{member_id}` | `MobMemberSnapshot` (deep inspection) |
 | `meta/ensure_member` | see below | worker plane: `MobMemberListEntry` or `null`; identity plane: identity receipt |
+| `meta/spawn_member` (SDK/stdin only) | `{profile, meerkat_id, initial_message?, kickoff_notices?}`, or `{module_id}` | member form: `{accepted, meerkat_id}`, a member spawned from a profile of the mob's definition, which no roster row declares; `kickoff_notices` (`wired_peers` or `off`) says whether the phases of its kickoff are told to its wired peers. Module form: `{accepted, module_id}`. See [`meta/spawn_member`](#meta%2Fspawn_member) |
 | `meta/retire_member` | `{member_id}` | acceptance acknowledgement; an identity member is released, as by `meta/retire`, and keeps its incarnation |
 | `meta/send_message` | `{member_id, message \| content, handling_mode?, member_mob_id?}` | `{accepted, member_id, session_id}`: the host's dispatch to a member. On the stdio gateway `member_mob_id` names the mob of a member that sits in a mob a member of the served mob made; the answer then carries `member_mob_id` too, and a mob no such member made is refused (`foreign_mob_target`). See [`meta/release_member`](#meta/release_member) |
 | `meta/release_member` | `{member_id, member_mob_id?, expected_session_id?}` | `{mob_id, agent_identity, release, session_id?, reporting_members, mob_kept, keep_not_recorded?}`: the host releases a plain mob member's live session; the member stays seated on its session at its generation and its next delivery wakes it. A long-term agent is refused (`release_member_long_term_agent`); see [`meta/release_member`](#meta/release_member) |
@@ -2087,6 +2088,65 @@ keyed on its comms name. To keep a member from messaging peers, use
 `read_only = true` or a per-member tool policy, not `comms = false`. On the
 identity plane the same refusal does not error the RPC: the receipt's `outcome`
 is `broken` and the reason lives in the identity's bootstrap status `error`.
+
+### `meta/spawn_member`
+
+Spawn a member of the mob. The method has two forms, told apart by their
+params, and it is served on the stdio gateway only.
+
+- With `module_id` it starts a module of the gateway's module runtime and
+  answers `{accepted, module_id}`.
+- With `profile` and `meerkat_id` it spawns a member from a profile of the
+  mob's definition and answers `{accepted, meerkat_id}`, where `meerkat_id`
+  is the member the gateway seated. This is the member form. Such a member is
+  not a long-term agent: no roster row declares it.
+
+<Accordion title="Parameters of the member form">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `profile` | `string` | yes | Profile name to build the member from |
+| `meerkat_id` | `string` | yes | The member's id; an id in a reserved namespace is refused |
+| `initial_message` | `string` | no | The member's first message |
+| `kickoff_notices` | `string` | no | `wired_peers` or `off`: whether the phases of the member's kickoff are told to its wired peers. Left out, or `null`, the request states nothing and the peers are told |
+</Accordion>
+
+`kickoff_notices` is the member form's one typed member. A value that is
+neither `wired_peers` nor `off` is refused with `-32602`
+(`Invalid params: kickoff_notices: ...`) before anything is reserved or
+spawned. The form's other members are read by name, and a member of another
+name is not read, as before: a misspelled `kickoff_notices` states nothing.
+
+With `off` the member's kickoff sends its wired peers no lifecycle notice,
+for a first message and for an autonomous member's fallback prompt alike, and
+each notice a peer is not sent is a model turn that peer does not spend. Only
+the notices are withheld: the first message is recorded and run as before,
+and the member's own status (`kickoff.phase` in `meta/member_status` and in
+the member's row of `meta/list_members`) holds the kickoff's phase. A host
+that turns the notices off and needs the kickoff's outcome reads it there.
+See [Spawning a member whose kickoff tells no
+peer](https://docs.rkat.ai/guides/comms#spawning-a-member-whose-kickoff-tells-no-peer)
+for what the peers are told otherwise, and for what a restart does with a
+first message that has not run.
+
+In the Console, a member spawned with `off` leaves no kickoff notice in its
+wired peers' conversations. The option changes nothing else that the mob
+records: the kickoff's phases are journaled for that member as for any
+other.
+
+The option is per spawn and is recorded with the member; the member's
+respawn keeps it. It is the host's: no agent-facing spawn tool takes it. It
+exists on this form only. A long-term agent's kickoff notices are sent as
+before, and so are those of a member that `meta/ensure_member` spawns:
+neither a roster row nor an `ensure_member` request carries the option. In
+the SDKs the member form is `MobHandle.spawn_profile_member(profile,
+meerkat_id, initial_message=..., kickoff_notices=...)` in Python and
+`MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+kickoffNotices })` in TypeScript. A Rust host states the option on Core's
+`SpawnMemberSpec` (`with_kickoff_notices`), which `UnifiedRuntime::spawn`
+takes as it is.
+
+A gateway of 0.9.22 or earlier does not read `kickoff_notices`: the request
+is served and the notices are sent.
 
 ### `meta/release_member`
 

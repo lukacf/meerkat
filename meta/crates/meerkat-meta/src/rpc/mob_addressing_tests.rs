@@ -7123,6 +7123,190 @@ async fn a_module_spawn_for_a_mob_without_an_identity_context_is_refused_as_a_mo
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A runtime over one mob that seats the members a request spawns: its
+/// `worker` profile has comms, as a mob's members must ([`runtime`]'s has
+/// not, so a member spawn there is refused as a wiring error whatever else
+/// the request states). The members' sessions are kept in the directory
+/// returned with it.
+async fn runtime_that_seats_members(instance: &str) -> (UnifiedRuntime, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = Box::pin(
+        UnifiedRuntime::builder()
+            .mob_spec(super::tests::rpc_test_mob_spec(&dir).expect("mob spec"))
+            .module_config(crate::MetaConfig {
+                modules: Vec::new(),
+                discovery: crate::DiscoverySpec {
+                    namespace: format!("member-spawn-rows-{instance}"),
+                    modules: Vec::new(),
+                },
+                pre_spawn: Vec::new(),
+            })
+            .timeout(Duration::from_secs(5))
+            .build(),
+    )
+    .await
+    .expect("runtime builds");
+    (runtime, dir)
+}
+
+/// The member form of `meta/spawn_member` reads one typed option,
+/// `kickoff_notices`, whose values are `wired_peers` and `off`. A value
+/// outside the two is refused as invalid params before anything is reserved
+/// or spawned: the mob holds no member of the refused request. A request
+/// that states one of the two, `null` or nothing is served, and so is one
+/// that states a member of another name, which is not read, as before.
+#[tokio::test]
+async fn a_member_spawn_refuses_a_kickoff_notices_value_outside_its_two() {
+    let (host, _sessions) = runtime_that_seats_members("refusal").await;
+    let mut wrong = Vec::new();
+    for (index, stated) in [
+        json!("sometimes"),
+        json!("OFF"),
+        json!(true),
+        json!(["off"]),
+        json!({"mode": "off"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let member = format!("refused-{index}");
+        let answer = stdio(
+            &host,
+            "meta/spawn_member",
+            json!({"profile": "worker", "meerkat_id": member, "kickoff_notices": stated}),
+        )
+        .await;
+        let refused = answer.as_ref().is_some_and(|answer| {
+            answer["error"]["code"] == json!(-32602)
+                && answer["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("Invalid params: kickoff_notices:"))
+        });
+        let seated = host
+            .mob_handle()
+            .get_member(&meerkat_mob::AgentIdentity::from(member.as_str()))
+            .await
+            .map(|entry| entry.is_some());
+        if !refused || !matches!(seated, Ok(false)) {
+            wrong.push(format!(
+                "kickoff_notices {stated}: answered {}; a member of the request is seated: \
+                 {seated:?}",
+                answer.as_ref().map_or_else(
+                    || "no JSON".to_string(),
+                    |answer| answer.get("error").unwrap_or(answer).to_string()
+                )
+            ));
+        }
+    }
+    for (member, stated) in [
+        ("states-off", json!({"kickoff_notices": "off"})),
+        (
+            "states-wired-peers",
+            json!({"kickoff_notices": "wired_peers"}),
+        ),
+        ("states-null", json!({"kickoff_notices": null})),
+        ("states-another-name", json!({"kickoff_notice": "off"})),
+        ("states-nothing", json!({})),
+    ] {
+        let mut params = json!({"profile": "worker", "meerkat_id": member});
+        if let (Some(params), Some(stated)) = (params.as_object_mut(), stated.as_object()) {
+            params.extend(stated.clone());
+        }
+        let answer = stdio(&host, "meta/spawn_member", params).await;
+        if answer
+            .as_ref()
+            .is_none_or(|answer| answer["result"]["accepted"] != json!(true))
+        {
+            wrong.push(format!("{member} is not served: {answer:?}"));
+        }
+    }
+    host.shutdown().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What the member form's `kickoff_notices` records with the member it
+/// spawns: `off` is recorded, and a request that states `wired_peers`,
+/// `null`, nothing, or a member of another name records the default. The
+/// choice is read from the mob the gateway serves, as Core recorded it. A
+/// Rust host states the option on Core's spec, which `UnifiedRuntime::spawn`
+/// takes as it is: the last member is spawned that way.
+#[tokio::test]
+async fn a_member_spawn_records_the_kickoff_notices_it_states() {
+    let (host, _sessions) = runtime_that_seats_members("record").await;
+    let mut recorded = Vec::new();
+    for (member, stated) in [
+        ("states-off", json!({"kickoff_notices": "off"})),
+        (
+            "states-wired-peers",
+            json!({"kickoff_notices": "wired_peers"}),
+        ),
+        ("states-null", json!({"kickoff_notices": null})),
+        ("states-another-name", json!({"kickoff_notice": "off"})),
+        ("states-nothing", json!({})),
+    ] {
+        let mut params = json!({"profile": "worker", "meerkat_id": member});
+        if let (Some(params), Some(stated)) = (params.as_object_mut(), stated.as_object()) {
+            params.extend(stated.clone());
+        }
+        let answer = stdio(&host, "meta/spawn_member", params)
+            .await
+            .unwrap_or_else(|| panic!("{member}: the spawn answers"));
+        let seated = answer["result"]["meerkat_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{member}: the spawn names its member: {answer}"));
+        recorded.push((
+            member,
+            host.mob_handle()
+                .member_kickoff_notices(&meerkat_mob::AgentIdentity::from(seated))
+                .await,
+        ));
+    }
+    let rust_door = Box::pin(
+        host.spawn(
+            meerkat_mob::SpawnMemberSpec::from_wire(
+                "worker".to_string(),
+                "rust-door".to_string(),
+                None,
+                None,
+                None,
+            )
+            .with_kickoff_notices(meerkat_mob::KickoffNotices::Off),
+        ),
+    )
+    .await;
+    assert!(
+        rust_door.is_ok(),
+        "the Rust door's spawn is served: {:?}",
+        rust_door.as_ref().err()
+    );
+    recorded.push((
+        "rust-door",
+        host.mob_handle()
+            .member_kickoff_notices(&crate::member_comms_id::mob_member_id("rust-door"))
+            .await,
+    ));
+    host.shutdown().await;
+    assert_eq!(
+        recorded,
+        vec![
+            ("states-off", meerkat_mob::KickoffNotices::Off),
+            (
+                "states-wired-peers",
+                meerkat_mob::KickoffNotices::WiredPeers
+            ),
+            ("states-null", meerkat_mob::KickoffNotices::WiredPeers),
+            (
+                "states-another-name",
+                meerkat_mob::KickoffNotices::WiredPeers
+            ),
+            ("states-nothing", meerkat_mob::KickoffNotices::WiredPeers),
+            ("rust-door", meerkat_mob::KickoffNotices::Off),
+        ],
+        "what the mob records for each member the member form spawned, and for the one the \
+         Rust door spawned"
+    );
+}
+
 /// `meta/send_message` takes the console events of the mob it names once
 /// its params are judged: a request for another mob that is refused for its
 /// params makes no console event store for that mob.

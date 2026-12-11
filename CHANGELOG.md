@@ -1011,37 +1011,35 @@ them.
   with its committed document. On a runtime store that keeps whole documents
   and records no transcript facts of its own (the in-memory store, and a host
   store through the store adapter), that comparison asked the session's own
-  task for a copy of the live document whenever the service no longer held
-  the committed document in memory: once 64 other sessions' documents had
-  been loaded since the session's turn began, for a document larger than the
-  service's 64 MiB budget, and after another writer had committed the
-  session. A session's task answers nothing while its turn runs, so the read
-  waited for the whole turn, and a tool call that reads its own session
-  waited until its tool timeout: a mob member's WorkGraph call (which has
-  resolved its caller through such a read since 0.9.20), a member's liveness
-  check, a mob's run accounting. The comparison now reads the committed
-  document from the store and takes the live side from the transcript
-  authority the session last published; it asks nothing of the session's
-  task. A session that commits, or leaves the service, while the document is
-  read is asked about again. The service also remembers the committed
-  transcript's revision and message count of the sessions whose document it
-  has verified (16,384 of them at most, the oldest going first), apart from
-  the documents it keeps and outside their bounds,
-  so such a read loads no document unless the session's committed document
-  has changed since. A session the service forgets (a discard, an archive)
-  no longer leaves its committed document among the 64 the service keeps.
-  SQLite and JSONL realms were not affected: their runtime store answers the
-  comparison itself.
-  A schedule host probes a session target with such a read. Where the read
-  waited, the probe answered after the turn that the session was ready, and
-  an occurrence under `skip_if_running` that fell due during the turn was
-  delivered behind it; the probe now answers during the turn that the
-  session is busy and the occurrence is skipped, as it already was wherever
-  the read did not wait (the read's answer is held by rows; that the probe
-  decides by it is read from the source, not run). A session whose document
-  another writer committed during its turn is the exception: its read
-  answers that committed document, which says not active, during the turn
-  as it did after it.
+  task for a copy of the live document whenever the service no longer held the
+  committed document in memory: once 64 other sessions' documents had been
+  loaded since the session's turn began, for a document larger than the
+  service's 64 MiB budget, and after another writer had committed the session.
+  A session's task answers nothing while its turn runs, so the read waited for
+  the whole turn, and a tool call that reads its own session waited until its
+  tool timeout: a mob member's WorkGraph call (which resolved its caller
+  through such a read in 0.9.20 to 0.9.22), a member's liveness check, a mob's
+  run accounting. The comparison now reads the committed document from the
+  store and takes the live side from the transcript authority the session last
+  published; it asks nothing of the session's task. A session that commits, or
+  leaves the service, while the document is read is asked about again. The
+  service also remembers the committed transcript's revision and message count
+  of the sessions whose document it has verified (16,384 of them at most, the
+  oldest going first), apart from the documents it keeps and outside their
+  bounds, so such a read loads no document unless the session's committed
+  document has changed since. A session the service forgets (a discard, an
+  archive) no longer leaves its committed document among the 64 the service
+  keeps. SQLite and JSONL realms were not affected: their runtime store
+  answers the comparison itself. A schedule host probes a session target with
+  such a read. Where the read waited, the probe answered after the turn that
+  the session was ready, and an occurrence under `skip_if_running` that fell
+  due during the turn was delivered behind it; the probe now answers during
+  the turn that the session is busy and the occurrence is skipped, as it
+  already was wherever the read did not wait (the read's answer is held by
+  rows; that the probe decides by it is read from the source, not run). A
+  session whose document another writer committed during its turn is the
+  exception: its read answers that committed document, which says not active,
+  during the turn as it did after it.
 
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,

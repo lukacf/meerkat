@@ -219,6 +219,21 @@ fn an_in_place_scan_keeps_the_sums_of_rows_below_the_lowest_it_changed() {
         1 + 4,
         "after a change to a covered row every assistant row is serialized again"
     );
+
+    // The last row the sums cover is a row they cover.
+    let last = messages.len() - 1;
+    let buffer = messages.begin_in_place_scan_from(last);
+    buffer[last] = answer(&"a".repeat(13));
+    messages.finish_in_place_scan(Some(last));
+    assert_eq!(
+        messages.assistant_rows_pressure(),
+        Some(measured(&messages))
+    );
+    assert_eq!(
+        serialized() - before,
+        1 + 4 + 4,
+        "after a change to the last covered row as well"
+    );
 }
 
 /// A scan that never reports (its future was dropped) may have changed any

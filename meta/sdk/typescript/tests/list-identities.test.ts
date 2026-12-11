@@ -67,16 +67,18 @@ function result(value: unknown): (posted: Posted) => Response {
     });
 }
 
+// Every member has a value of its own, so a read of one member from another
+// member's place on the wire shows.
 const SCOUT = {
   identity: "scout",
   display_name: "Scout",
   runtime_key: "newsroom",
-  runtime_member_id: "scout",
+  runtime_member_id: "rt:scout:0",
   session_id: "0198a1c2-0000-7000-8000-000000000001",
-  member_id: "scout",
-  visibility: "visible",
+  member_id: "member-scout",
+  visibility: "addressable",
   addressable: true,
-  health: "ok",
+  health: "ready",
   labels: { role: "researcher", group: "Review" },
   topology_peers: ["editor"],
 };
@@ -100,14 +102,14 @@ describe("identity listing over the Console route", () => {
         identity: "scout",
         displayName: "Scout",
         runtimeKey: "newsroom",
-        runtimeMemberId: "scout",
-        visibility: "visible",
+        runtimeMemberId: "rt:scout:0",
+        visibility: "addressable",
         addressable: true,
-        health: "ok",
+        health: "ready",
         sessionId: "0198a1c2-0000-7000-8000-000000000001",
         topologyPeers: ["editor"],
         labels: { role: "researcher", group: "Review" },
-        memberId: "scout",
+        memberId: "member-scout",
       },
     ]);
   });

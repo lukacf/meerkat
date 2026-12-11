@@ -107,6 +107,20 @@ them.
   in the Python SDK and `signInRequired(error)` in the TypeScript and Web
   SDKs.
 
+- **Rust callers that write `MobSpawnParams` or `MobSpawnSpecParams` in
+  full:** the request types of `mob/spawn` and of a `mob/spawn_many` spec
+  gain the public member `kickoff_notices`, an `Option`, in both crates
+  that publish them: `meerkat_contracts::MobSpawnParams` and
+  `meerkat_contracts::MobSpawnSpecParams` (`Option<WireMobKickoffNotices>`),
+  and `meerkat_rpc::handlers::mob::MobSpawnParams` and
+  `meerkat_rpc::handlers::mob::MobSpawnSpecParams`
+  (`Option<meerkat_mob::KickoffNotices>`). None of the four has a default
+  and none is `#[non_exhaustive]`, so a struct literal that names every
+  member needs `kickoff_notices: None`, which states nothing. Code that
+  builds them from JSON or only reads members is unaffected. On the wire
+  the member is optional and left out when it is not stated: a request
+  without it is the request a server always took. See Added. (#3508)
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -392,6 +406,57 @@ them.
     JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
     for the build's warning log line.
 
+- **A host can spawn a mob member whose kickoff tells no peer.** Every phase
+  of a member's kickoff is sent to its wired peers as a lifecycle notice,
+  and each notice costs the receiving peer a model turn. A host that starts
+  a member for a task often needs none of them: its own spawn call told it
+  that the member started. A spawn now states `kickoff_notices`:
+  `wired_peers`, which is the default and what every earlier release did,
+  or `off`. With `off` none of the six kickoff notices
+  (`mob.kickoff_pending`, `mob.kickoff_starting`,
+  `mob.kickoff_callback_pending`, `mob.kickoff_started`,
+  `mob.kickoff_failed`, `mob.kickoff_cancelled`) is sent to the member's
+  wired peers, for a first message and for an autonomous member's fallback
+  prompt alike.
+  - Only the notices are withheld. The first message is recorded with the
+    membership and run once as before, a process that ends before it ran
+    runs it at the next start, and the member's own status holds the
+    kickoff's phase, now and after a restart (`kickoff.phase` in the
+    member's status and in the answer of a kickoff wait). A later message of
+    the member reaches its peers as before. MobMachine is unchanged: it
+    emits the same effects for the kickoff of a member spawned with the
+    option as for one spawned without it, and the choice is read where a
+    notice would be sent.
+  - The choice is the host's and is per spawn. Rust:
+    `SpawnMemberSpec::with_kickoff_notices(KickoffNotices::Off)`
+    (`meerkat_mob::KickoffNotices`, new). JSON-RPC: `"kickoff_notices":
+    "off"` on `mob/spawn` and on a spec of `mob/spawn_many` (wire type
+    `WireMobKickoffNotices`, new). MCP: `kickoff_notices` on
+    `meerkat_mob_spawn` and on a spec of `meerkat_mob_spawn_many`. Browser
+    runtime: `kickoff_notices` on a spawn spec. Python SDK:
+    `Mob.spawn(..., kickoff_notices="off")`,
+    `MeerkatClient.spawn_mob_member(..., kickoff_notices="off")`, and the
+    `kickoff_notices` key of a `spawn_many` spec. TypeScript SDK:
+    `kickoffNotices: "off"` on a spawn spec. Web SDK:
+    `kickoff_notices: 'off'` on a spawn spec.
+  - It is recorded with the member: on its spawn row in the mob's journal,
+    where the key is written only when the choice is not the default, and
+    in the roster. A respawn's successor and a rotation's next incarnation
+    keep it, whatever their own spec states; to change it, retire the member
+    and spawn it again. `MobHandle::member_kickoff_notices(identity)` reads
+    the recorded choice.
+  - No agent-facing tool takes it, and none lists it. `fork_off`, and the
+    operator spawn tools of a member placed on another host, refuse a call
+    that states it, as they refuse every argument they do not define; the
+    other spawn tools do not read it. A member an agent spawns is recorded
+    with the default.
+  - Limits. A member declared through `mob/ensure_member` has no such
+    member in its spec, and its kickoff notices are sent as before. The
+    recorded choice has no wire read.
+
+  See "Spawning a member whose kickoff tells no peer" in
+  `docs/guides/comms.mdx`. (#3508)
+
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
@@ -614,8 +679,26 @@ them.
   keys do not stand at column 4, a job that calls a reusable workflow of
   another repository, and, in
   the jobs that pack or publish, bash's `BASH_FUNC_` functions, `SHELLOPTS`
-  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. The
-  release guide lists what a pass of the check does not say.
+  and `BASHOPTS` and the loader's `LD_*` and `DYLD_*` variables. A quoted
+  `runs-on` label is what stands between its quotes. A comment in a step's
+  script ends at its line's end, as bash reads it: the check dropped the
+  line after a comment that ends in a backslash with the comment, and now
+  keeps the two, joined, as a command of the step, so what stands on that
+  line is read. A line that starts with `#` right after a
+  continued line is the rest of that line, and the rules that step over
+  comment lines now read it so. Six rules now read every line, so a
+  comment that names what they look for is refused and is reworded: the
+  three that read a name (a variable that changes what a read runs, in the
+  jobs that pack or publish, above the workflow's jobs and in the Windows
+  action; the runner's environment and search path files and `PATH`, in a
+  publisher; the action's variable for the check), the two that count
+  what writes an archive (after the read in a packing step, and a build
+  job's steps that pack), and the one that names a `gh release`
+  subcommand, in every step of the workflow. The
+  release guide lists what a pass of the check does not say; it now says
+  there that the semver baseline's attach job is held by less than a
+  publisher, that an action is held by its name and not by its commit, and
+  which of the release action's inputs the checks read.
 
 - An approval file store that holds no record is opened without a sync
   call once it exists. Up to 0.9.22 every open of `approvals.json` synced
@@ -1030,6 +1113,41 @@ them.
   registration detached until a resume. That holds for one that fails after
   the two seconds as well: the watcher goes on waiting for the unregister's
   end and warns then. Earlier releases log the warning in both cases.
+
+- A read of a session whose turn is running no longer waits for the turn.
+  `read`, and the check whether a session is live, compare the live session
+  with its committed document. On a runtime store that keeps whole documents
+  and records no transcript facts of its own (the in-memory store, and a host
+  store through the store adapter), that comparison asked the session's own
+  task for a copy of the live document whenever the service no longer held the
+  committed document in memory: once 64 other sessions' documents had been
+  loaded since the session's turn began, for a document larger than the
+  service's 64 MiB budget, and after another writer had committed the session.
+  A session's task answers nothing while its turn runs, so the read waited for
+  the whole turn, and a tool call that reads its own session waited until its
+  tool timeout: a mob member's WorkGraph call (which resolved its caller
+  through such a read in 0.9.20 to 0.9.22), a member's liveness check, a mob's
+  run accounting. The comparison now reads the committed document from the
+  store and takes the live side from the transcript authority the session last
+  published; it asks nothing of the session's task. A session that commits, or
+  leaves the service, while the document is read is asked about again. The
+  service also remembers the committed transcript's revision and message count
+  of the sessions whose document it has verified (16,384 of them at most, the
+  oldest going first), apart from the documents it keeps and outside their
+  bounds, so such a read loads no document unless the session's committed
+  document has changed since. A session the service forgets (a discard, an
+  archive) no longer leaves its committed document among the 64 the service
+  keeps. SQLite and JSONL realms were not affected: their runtime store
+  answers the comparison itself. A schedule host probes a session target with
+  such a read. Where the read waited, the probe answered after the turn that
+  the session was ready, and an occurrence under `skip_if_running` that fell
+  due during the turn was delivered behind it; the probe now answers during
+  the turn that the session is busy and the occurrence is skipped, as it
+  already was wherever the read did not wait (the read's answer is held by
+  rows; that the probe decides by it is read from the source, not run). A
+  session whose document another writer committed during its turn is the
+  exception: its read answers that committed document, which says not active,
+  during the turn as it did after it.
 
 - A run that is still executing one hour after it was staged no longer writes
   an error line. In 0.9.22 any run that lasted longer than an hour, however
@@ -1499,6 +1617,16 @@ them.
   session) prints one read-only statement for the schedule store that lists
   the stored schedules the create spec rule of this release affects, and
   says what its columns mean.
+
+- Hosts that spawn members with `kickoff_notices` and later go back to
+  0.9.22. A 0.9.22 server refuses a spawn request that states
+  `kickoff_notices`: the member is unknown to its request types, which
+  refuse unknown members, so `mob/spawn` and `mob/spawn_many` answer
+  invalid params and the MCP tools refuse the call. A journal row with the
+  new key is read by 0.9.22 as an ordinary member row: the member is
+  restored as it was, the key is not read, and the notices of its kickoff
+  are sent again. Nothing has to be changed in a store before going back.
+  (#3508)
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

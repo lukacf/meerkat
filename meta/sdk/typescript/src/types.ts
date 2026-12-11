@@ -358,6 +358,47 @@ export interface SpawnResult {
 /** Alias for backward compatibility. */
 export type SpawnMemberResult = SpawnResult;
 
+/**
+ * Whether the phases of a spawned member's kickoff are told to its wired
+ * peers: `"wired_peers"`, which is what a spawn that states nothing does, or
+ * `"off"`.
+ */
+export type KickoffNotices = "wired_peers" | "off";
+
+/** The values of {@link KickoffNotices}. */
+export const KICKOFF_NOTICES: readonly KickoffNotices[] = [
+  "wired_peers",
+  "off",
+];
+
+/** What `MobHandle.spawnProfileMember` takes beside the profile and the id. */
+export interface ProfileMemberSpawnOptions {
+  /** The member's first message. */
+  readonly initialMessage?: string;
+  /**
+   * Whether the phases of the member's kickoff are told to its wired peers.
+   * Left out, the spawn states nothing and the peers are told.
+   */
+  readonly kickoffNotices?: KickoffNotices;
+}
+
+/** Result of spawning a member from one of the mob's profiles. */
+export interface ProfileMemberSpawnResult {
+  readonly accepted: boolean;
+  /** The member the gateway seated. */
+  readonly meerkatId: string;
+}
+
+export function parseProfileMemberSpawnResult(
+  raw: unknown,
+): ProfileMemberSpawnResult {
+  const d = asRecord(raw);
+  return {
+    accepted: Boolean(d.accepted),
+    meerkatId: String(d.meerkat_id ?? ""),
+  };
+}
+
 export function parseSpawnResult(raw: unknown): SpawnResult {
   const d = asRecord(raw);
   return {
@@ -2403,6 +2444,15 @@ export interface RichMemberSnapshot {
   readonly currentSessionId: string | null;
   readonly peerConnectivity: PeerConnectivitySnapshot | null;
   readonly progress: MemberProgressSnapshot | null;
+  /**
+   * The member's kickoff state as the gateway answered it, when the member
+   * has one: `phase` (`pending`, `starting`, `callback_pending`, `started`,
+   * `failed` or `cancelled`), `error` when the kickoff failed, and
+   * `updated_at`. It is the place a host reads a kickoff's outcome for a
+   * member spawned with `kickoffNotices: "off"`, whose peers are told
+   * nothing of it. `null` when the member has no kickoff.
+   */
+  readonly kickoff?: Readonly<Record<string, unknown>> | null;
 }
 
 /**
@@ -2534,6 +2584,12 @@ export function parseRichMemberSnapshot(raw: unknown): RichMemberSnapshot {
     progress:
       typeof d.progress === "object" && d.progress !== null
         ? parseMemberProgressSnapshot(d.progress)
+        : null,
+    kickoff:
+      typeof d.kickoff === "object" &&
+      d.kickoff !== null &&
+      !Array.isArray(d.kickoff)
+        ? { ...(d.kickoff as Record<string, unknown>) }
         : null,
   };
 }

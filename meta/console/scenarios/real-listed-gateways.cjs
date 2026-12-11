@@ -26,8 +26,10 @@
 // the one and nothing of the other); that a
 // message sent from the page arrives at EAST as hers; that no front is sent
 // another front's cookie, and none a token from the browser; that a gateway
-// whose access control is off refuses the page; and that a page of an origin
-// EAST does not list reads nothing of EAST and changes nothing there.
+// whose access control is off refuses the page; that a page of an origin
+// EAST does not list reads nothing of EAST and changes nothing there; and
+// that EAST, switched off by its administrator while the page shows it, ends
+// the page's stream, refuses its reopening and is shown again once it is on.
 //
 // The gateways are the persistent gateway (the mcp_apps_gateway_fixture
 // example, with its scripted model) started with no provider key. Each
@@ -60,7 +62,8 @@ const repoRoot = path.resolve(consoleDir, "..");
 /**
  * The person of the run, and the administrator EAST's access file names. No
  * page is the administrator's: the harness asks EAST as its administrator
- * beside the page, to read the frames EAST's rules keep from the person.
+ * beside the page, to read the frames EAST's rules keep from the person and
+ * to switch EAST's access control off and on.
  */
 const ADA = "ada@example.test";
 const OWNER = "owner@example.test";
@@ -323,6 +326,7 @@ const PLAN = [
   ["unlisted:read", "a page of an origin EAST does not list is shown nothing of EAST's answer to a read with her sign-in"],
   ["unlisted:write", "the same page's write with her sign-in is stopped by EAST's front and does not reach EAST"],
   ["unlisted:preflight", "the same page's request that needs the browser's permission is never sent: EAST gives none"],
+  ["east:switched-off", "when EAST's administrator switches its access control off while EAST is shown, EAST ends the page's stream and refuses its reopening, the page says so and shows nothing of EAST, and shows EAST again once it is switched on"],
   ["fixture:secret-unretained", "no signing secret, session id or token is in anything the run keeps"],
 ];
 
@@ -837,6 +841,56 @@ async function runListedGateways() {
       return asked[0];
     });
     await stranger.close();
+
+    await book.run("east:switched-off", async () => {
+      const listedName = GATEWAYS.east.listed.name;
+      const streamOf = (record) => record.origin === fronts.home.origin && record.path === "/console/timeline/stream";
+      /** EAST's administrator switches EAST's access control, beside the page, as its console's own editor does. */
+      const switchAccess = async (enabled) => {
+        const read = await directRpc("east", "meta/access/get", {}, OWNER);
+        assert(typeof read?.result?.owner_instance === "string" && Number.isInteger(read.result.revision),
+          `EAST reads its administrator its access configuration: ${JSON.stringify(read?.error ?? Object.keys(read?.result ?? {}))}`);
+        const switched = await directRpc("east", "meta/access/enable", {
+          checked_v1: { enabled, owner_instance: read.result.owner_instance, expected_revision: read.result.revision },
+        }, OWNER);
+        assert(Number.isInteger(switched?.result?.revision), `EAST takes its administrator's switch to ${enabled}: ${JSON.stringify(switched)}`);
+        return switched.result.revision;
+      };
+      // EAST is shown again, with a stream of the page open there.
+      const shownMark = fronts.east.mark();
+      await stripEntry("east").click();
+      await eventually(async () => JSON.stringify(await rosterOf()) === JSON.stringify(evidence.rosters.east_in_page), "the page shows EAST's agents again", 30_000);
+      await eventually(() => fronts.east.since(shownMark).some((record) => streamOf(record) && record.status === 200), "the page has a stream open at EAST", 30_000);
+
+      const offMark = fronts.east.mark();
+      const revisionOff = await switchAccess(false);
+      // EAST ends the stream and refuses its reopening; the page says so,
+      // and shows nothing of EAST.
+      const state = page.getByTestId("console-reach-refused");
+      await state.waitFor({ timeout: 12_000 });
+      const reopened = fronts.east.since(offMark).filter(streamOf);
+      assert(reopened.length > 0, "the page opened its stream at EAST again after EAST ended it");
+      assert(reopened.every((record) => record.status === 403 && record.allow_origin === fronts.home.origin),
+        `EAST refused each reopening of the stream, readably: ${JSON.stringify(reopened)}`);
+      assert.equal(await state.getAttribute("data-reason"), "access_control_off");
+      assert((await state.innerText()).includes(`${listedName} does not answer this console`));
+      assert.equal(await page.getByTestId("meerkat-console").count(), 0, "nothing of a console is shown");
+      assert.deepEqual(await rosterOf(), [], "no agent of EAST is shown");
+      const answered = await pageFetch(page, `${fronts.east.origin}/console/experience`);
+      evidence.answers.push({ row: "east:switched-off", answered });
+      assert.deepEqual({ shown: answered.shown, status: answered.status, error: answered.json?.error, reason: answered.json?.reason },
+        { shown: true, status: 403, error: "remote_reach_refused", reason: "access_control_off" }, "EAST answers the page the typed refusal");
+      await shot("9-east-switched-off");
+
+      // Switched on again, EAST is shown once the person asks.
+      const revisionOn = await switchAccess(true);
+      await state.getByRole("button", { name: "Try again" }).click();
+      await eventually(async () => JSON.stringify(await rosterOf()) === JSON.stringify(evidence.rosters.east_in_page), "the page shows EAST's agents once its access control is on again", 30_000);
+      assert.equal(await page.getByTestId("console-reach-refused").count(), 0);
+      await stripEntry("home").click();
+      await eventually(async () => JSON.stringify(await rosterOf()) === JSON.stringify(evidence.rosters.home), "the page shows HOME's agents again", 30_000);
+      return { stream_reopenings_refused: reopened.length, revisions: { off: revisionOff, on: revisionOn } };
+    });
 
     await book.run("fixture:secret-unretained", async () => {
       const secrets = unkept();

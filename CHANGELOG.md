@@ -1338,6 +1338,44 @@ them.
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
 
+- A wait on a detached job no longer stays running after its job ended
+  while the session had no runtime registration. A job's delivery tells the
+  job's end to the session's wait (`JobAwaitCoordinator::await_job`) once.
+  A delivery applied while the session has no registration is told to no
+  operations registry: the stock delivery hosts route it to their base sink
+  alone, and it is acknowledged there without the wait being told. If the
+  session's stored operations row holds the wait as running, the
+  registration the session has next recovers a wait that no delivery ends.
+  The row holds a running wait when the registry stored its operations
+  while the wait ran and the session's registration then left without an
+  unregister: the process ended, or an archive, a predecessor settlement
+  or a durability reload removed the registration. The wait then stayed
+  running until the session was unregistered or the same job was awaited
+  again. Meanwhile `mob/member_status` reported the `awaiting_detached`
+  activity with the ended job, `jobs/health` counted the session in
+  `awaiting_members`, and a mob start read the session's runtime as
+  holding recovery work. Every session-owned build through
+  `FactoryAgentBuilder` with a job store and a realm now reads the job of
+  each running wait the session holds and tells an ended job's end to its
+  wait as a delivery does (the new
+  `JobAwaitCoordinator::reconcile_waits`, which answers a
+  `JobWaitReconciliation`). A wait whose job cannot be read, or whose end
+  cannot be told, is left running with a warning that names the wait and
+  the cause, and is asked again at the session's next build; it does not
+  fail the build. A host whose builder holds another job store than the
+  one it awaits in gets that warning at every session-owned build, for
+  each running wait of the session, also while the job still runs: the
+  builder's store does not hold the job. Such a host gives the builder
+  the store it awaits in. Each wait is read under the realm its own
+  source names, whatever realm the session is built under. A registration
+  that is not built keeps such a wait as running until its next build:
+  one a host attached an executor to without building an agent, or one a
+  mob published for a member whose restore failed. Nothing of the session
+  runs on such a registration meanwhile. A host that builds session
+  agents with a builder of its own calls `reconcile_waits` when it builds
+  an agent on a registration. By source the wait, its recovery as running
+  and the route to the base sink alone are in 0.9.0.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility

@@ -3309,13 +3309,16 @@ pub async fn handle_mob_turn_start(
         session_events: mob_params.session_events,
     };
 
-    super::turn::start_turn_with_params(
+    // A member's turn answers the run result only: what its build left out
+    // is on the member's event stream and in no answer of the mob surface.
+    super::turn::start_turn_with_params_answering(
         id,
         turn_params,
         runtime,
         notification_sink,
         runtime_adapter,
         request_context,
+        super::turn::TurnAnswerShape::MobMember,
     )
     .await
 }

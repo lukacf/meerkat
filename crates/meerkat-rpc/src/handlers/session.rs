@@ -486,6 +486,13 @@ fn canonical_skill_ids(
 /// Result for `session/create` — uses canonical wire type from contracts.
 pub type CreateSessionResult = meerkat_contracts::WireRunResult;
 
+/// What `session/create` answers when it runs a first turn: the
+/// [`CreateSessionResult`] and, beside it, the skills the session's build
+/// left out, for a request that did not take its turn's events
+/// (`session_events: false`). With nothing to say it is the
+/// [`CreateSessionResult`]'s own JSON.
+pub type CreateSessionAnswer = meerkat_contracts::WireRunAnswer;
+
 /// Result for `session/read` — uses canonical wire type from contracts.
 pub type ReadSessionResult = meerkat_contracts::WireSessionInfo;
 
@@ -896,6 +903,13 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         return RpcResponse::success(id, result);
     }
 
+    // This create runs the session's first turn, and when that turn is
+    // refused before a build it leaves no session
+    // (`leave_no_session_for_a_refused_level`). The session is listed
+    // meanwhile, so another request can be waiting for the turn's build:
+    // it takes the session over only once this create has answered.
+    let _session_held_for_this_create = runtime.hold_staged_session_for_create(&session_id);
+
     // Set up MCP lifecycle event forwarding. Agent execution events flow
     // through SessionRuntimeExecutor's own channel, not this one.
     let (mcp_event_tx, mut mcp_event_rx) =
@@ -910,7 +924,7 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
 
     // Start the initial turn — route through runtime for V9 consistency
     let session_events = params.session_events.unwrap_or(true);
-    let result = if params.keep_alive {
+    let answer = if params.keep_alive {
         // The create answers once its first turn has built the session,
         // and that turn runs on. A turn that ends before its session was
         // built (a refused scoped tool grant gate, for example) answers the
@@ -955,7 +969,13 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         // means no promotion signalled this create: an error (a build that
         // failed) is answered as an immediate create answers it, and a
         // success (a session some other path built) answers the placeholder.
-        tokio::select! {
+        // The create answers for what the build left out as well: the first
+        // turn's own answer, which would carry it, is read by no one. A
+        // create that took its events reads the report there and its answer
+        // writes no list; one that did not is written the list, and that
+        // answer settles what the build owes, so that no turn's answer
+        // names the skills a second time when the first turn fails.
+        let skill_resolution_failures = tokio::select! {
             biased;
             () = first_build.built() => {
                 // The create answers the build. A turn that already ended
@@ -966,10 +986,15 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
                 if let Ok(Err(rpc_err)) = first_turn.try_recv() {
                     log_unanswered_first_turn_failure(&session_id, &rpc_err);
                 }
+                if session_events {
+                    Vec::new()
+                } else {
+                    runtime.settle_build_skill_resolution_failures(&session_id).await
+                }
             }
             outcome = &mut first_turn => match outcome {
                 // Built by some other path than a promotion.
-                Ok(Ok(_)) => {}
+                Ok(Ok(first_turn_answer)) => first_turn_answer.skill_resolution_failures,
                 Ok(Err(rpc_err)) => {
                     return RpcResponse::from_error(
                         id,
@@ -984,22 +1009,25 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
                     );
                 }
             },
-        }
+        };
 
-        meerkat_core::RunResult {
-            reasoning_effort: None,
-            text: String::new(),
-            session_id: session_id.clone(),
-            usage: Default::default(),
-            turns: 0,
-            tool_calls: 0,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: None,
-            run_usage: None,
-            request_usage: Vec::new(),
+        crate::session_runtime::RuntimeTurnAnswer {
+            result: meerkat_core::RunResult {
+                reasoning_effort: None,
+                text: String::new(),
+                session_id: session_id.clone(),
+                usage: Default::default(),
+                turns: 0,
+                tool_calls: 0,
+                terminal_cause_kind: None,
+                structured_output: None,
+                extraction_error: None,
+                schema_warnings: None,
+                skill_diagnostics: None,
+                run_usage: None,
+                request_usage: Vec::new(),
+            },
+            skill_resolution_failures,
         }
     } else {
         match runtime
@@ -1018,7 +1046,7 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
             )
             .await
         {
-            Ok(r) => r,
+            Ok(answer) => answer,
             Err(rpc_err) => {
                 return RpcResponse::from_error(
                     id,
@@ -1028,10 +1056,9 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         }
     };
 
-    let mut response: CreateSessionResult = result.into();
-    response.session_ref = runtime
-        .realm_id()
-        .map(|realm| meerkat_contracts::format_session_ref(&realm, &response.session_id));
+    // A request that took its first turn's events read the build's report
+    // there; one that did not reads it beside the run result.
+    let response: CreateSessionAnswer = answer.into_wire(runtime.realm_id(), session_events);
     RpcResponse::success(id, response)
 }
 
@@ -1058,8 +1085,14 @@ async fn leave_no_session_for_a_refused_level(
         .as_ref()
         .and_then(meerkat_core::SessionError::reasoning_effort_refusal_from_data)
         .is_some();
-    // Still staged: the refused build put the staged session back, and no
-    // other request can have built it, since no caller was given its id.
+    #[cfg(test)]
+    if refused_for_its_level {
+        runtime.wait_refused_create_removal_hook().await;
+    }
+    // Still staged: the refused build put the staged session back. Its id
+    // is listed, so a request can have waited for that build; such a
+    // request takes the session over only once this create has answered
+    // (`SessionRuntime::hold_staged_session_for_create`).
     if refused_for_its_level
         && runtime.pending_session_exists(session_id).await
         && let Err(cleanup_error) = runtime.archive_session(session_id).await

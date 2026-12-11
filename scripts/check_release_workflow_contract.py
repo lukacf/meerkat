@@ -201,7 +201,8 @@ class Step:
     def raw_with(self, name: str) -> str:
         """The `with.<name>` block scalar (a github-script `script`) as the
         action receives it, relative indentation and blank lines kept; empty
-        when the step has none."""
+        when the step has none. The input's name is taken in any case, as
+        the runner takes it."""
         for index, line in enumerate(self.lines):
             match = KEY_LINE.match(line)
             if not (match and len(match.group(1)) == 8 and match.group(2) == "with"):
@@ -211,7 +212,7 @@ class Step:
                 if inner.strip() and _indent(inner) <= 8:
                     break
                 key = KEY_LINE.match(inner)
-                if not (key and len(key.group(1)) == 10 and key.group(2) == name):
+                if not (key and len(key.group(1)) == 10 and key.group(2).lower() == name):
                     continue
                 if not re.fullmatch(r"\s*\|[+-]?\s*", key.group(3)):
                     return ""
@@ -230,7 +231,12 @@ class Step:
         return self.nested("env")
 
     def nested(self, name: str) -> dict[str, str]:
-        """The step's `<name>:` mapping (`env`, `with`), values unquoted."""
+        """The step's `<name>:` mapping (`env`, `with`), values unquoted.
+
+        An input's name under `with` is given in lower case: the runner
+        hands an action its inputs by their names in upper case, so `Files`
+        is the input `files`, and a check that asks for `files` must find
+        it. Names under `env` keep their case, as the shell keeps it."""
         for index, line in enumerate(self.lines):
             match = KEY_LINE.match(line)
             if match and len(match.group(1)) == 8 and match.group(2) == name:
@@ -240,7 +246,7 @@ class Step:
                         break
                     nested.append(candidate)
                 return {
-                    key: value.strip().strip("'\"")
+                    (key.lower() if name == "with" else key): value.strip().strip("'\"")
                     for key, value in parse_mapping(nested, 10).items()
                 }
         return {}
@@ -335,8 +341,9 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
         faults.append(f"{where} line {number} is in a form the contract checks do not read ({why}): `{line.strip()}`")
 
     seen_step = False
-    mapping_open = False
+    mapping_open: str | None = None
     nested_seen = False
+    inputs: set[str] = set()
     for number, line in region:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -344,7 +351,7 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
         indent = _indent(line)
         if indent == dash or (indent == keys and seen_step):
             match = (STEP_FIRST_KEY if indent == dash else BARE_KEY_LINE).match(line)
-            mapping_open = False
+            mapping_open = None
             nested_seen = False
             if not match:
                 unread(
@@ -362,7 +369,8 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
                 unread(number, line, fault)
             if key in STEP_MAPPINGS:
                 if _value_is_block(value):
-                    mapping_open = True
+                    mapping_open = key
+                    inputs = set()
                 else:
                     unread(number, line, f"`{key}` is written as a block, one key to a line")
         elif not seen_step or indent < keys:
@@ -375,6 +383,14 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
                     unread(number, line, "a key of `with` or `env` is written `<key>:`, unquoted and with no space before the colon")
                 elif _key_value_fault(match.group(3)):
                     unread(number, line, _key_value_fault(match.group(3)) or "")
+                elif mapping_open == "with":
+                    # The runner takes an input's name in any case, and the
+                    # checks read it so (Step.nested): two spellings of one
+                    # name are one input, and which the action gets is not
+                    # for a check to guess.
+                    if match.group(2).lower() in inputs:
+                        unread(number, line, "an input under `with` is named once, and the runner takes its name in any case")
+                    inputs.add(match.group(2).lower())
             elif indent < nested or not nested_seen:
                 unread(number, line, f"the keys of `with` and `env` stand at column {nested}")
     return faults
@@ -382,15 +398,23 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
 
 def _unread_workflow_lines(text: str) -> list[str]:
     """The lines of a workflow that the line parser does not read: a
-    top-level key, a job's name, a job's key, or a line of a job's steps
-    (_steps_region_faults) in a form other than the one the parser takes."""
+    top-level key, a job's name, a job's key, a name under the workflow's or
+    a job's `env`, or a line of a job's steps (_steps_region_faults) in a
+    form other than the one the parser takes. A job's keys stand at column 4,
+    the first of them on the line under the job's name: YAML takes any
+    deeper column, and the parser would then read a job without a key."""
     faults: list[str] = []
 
     def unread(number: int, line: str, why: str) -> None:
         faults.append(f"workflow line {number} is in a form the contract checks do not read ({why}): `{line.strip()}`")
 
     in_jobs = False
+    job_opened = False
     region: list[tuple[int, str]] | None = None
+    # An open `env` block: the column of its key, and whether one of its
+    # names was seen (they stand two columns further in).
+    env_parent: int | None = None
+    env_seen = False
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -404,18 +428,38 @@ def _unread_workflow_lines(text: str) -> list[str]:
                 continue
             faults.extend(_steps_region_faults(region, 6, "workflow"))
             region = None
+        if env_parent is not None:
+            if indent > env_parent:
+                if indent == env_parent + 2:
+                    env_seen = True
+                    match = BARE_KEY_LINE.match(line)
+                    if not match:
+                        unread(number, line, "a name under `env` is written `<NAME>:`, unquoted and with no space before the colon")
+                    elif _key_value_fault(match.group(3)):
+                        unread(number, line, _key_value_fault(match.group(3)) or "")
+                elif not env_seen or indent < env_parent + 2:
+                    unread(number, line, f"the names under this `env` stand at column {env_parent + 2}")
+                continue
+            env_parent = None
+        if job_opened:
+            job_opened = False
+            if indent != 4:
+                unread(number, line, "a job's keys stand at column 4, the first on the line under its name")
         if indent == 0:
             match = BARE_KEY_LINE.match(line)
             if not match:
                 unread(number, line, "a top-level key is written `<key>:`")
             elif match.group(2) in WORKFLOW_BLOCKS and not _value_is_block(match.group(3)):
                 unread(number, line, f"`{match.group(2)}` is written as a block under its key")
+            elif match.group(2) == "env":
+                env_parent, env_seen = 0, False
             in_jobs = bool(match) and match.group(2) == "jobs"
         elif not in_jobs:
             continue
         elif indent == 2:
             if not JOB_HEADER.match(line):
                 unread(number, line, "a job is named `<name>:` on a line of its own")
+            job_opened = True
         elif indent == 4:
             match = BARE_KEY_LINE.match(line)
             if not match:
@@ -427,6 +471,8 @@ def _unread_workflow_lines(text: str) -> list[str]:
                     unread(number, line, f"`{match.group(2)}` is written as a block under its key")
                 elif match.group(2) == "steps":
                     region = []
+                elif match.group(2) == "env":
+                    env_parent, env_seen = 4, False
         elif indent in (1, 3):
             unread(number, line, "a job's name stands at column 2 and its keys at column 4")
     if region is not None:
@@ -5428,13 +5474,58 @@ PUBLISHER_ACTIONS = ("actions/checkout", "actions/download-artifact", GH_RELEASE
 # changes whose files stand where the read runs.
 PUBLISHER_CHECKOUT_OPTIONS = ("fetch-depth", "persist-credentials", "ref", "sparse-checkout", "sparse-checkout-cone-mode")
 # Names that change what the shell or the interpreter of a read runs before
-# the read: bash sources the file `BASH_ENV` names when it starts, and Python
-# takes its modules and its start from the `PYTHON*` variables.
-READ_ENVIRONMENT = re.compile(r"\b(BASH_ENV|PYTHON[A-Z]+)\b")
+# the read: bash sources the file `BASH_ENV` names when it starts, takes a
+# function from a `BASH_FUNC_<name>%%` variable (one named `python3` stands
+# in for the interpreter) and its options from `SHELLOPTS` and `BASHOPTS`
+# (`noexec` reads a script and runs nothing); Python takes its modules and
+# its start from the `PYTHON*` variables; and the loader takes libraries
+# from the `LD_*` and `DYLD_*` variables.
+READ_ENVIRONMENT = re.compile(
+    r"\b(BASH_ENV|BASHOPTS|SHELLOPTS|PYTHON[A-Z]+|LD_[A-Z_]+|DYLD_[A-Z_]+)\b|\b(BASH_FUNC_\w*)"
+)
 # What a publisher's steps leave as the runner made it: the search path, and
 # the files the runner takes later steps' environment and search path from.
 # A directory put first on the path can hold another `python3`.
 PUBLISHER_ENVIRONMENT = re.compile(r"\b(GITHUB_ENV|GITHUB_PATH)\b|(?<![\w${])(PATH)\s*[:=]")
+# The keys of a publisher's job. A list of the names to refuse would grow
+# with every key that changes what the read runs or runs in (a container, a
+# service, a matrix, a job-level `env`), so the keys a publisher may set are
+# the ones named here; `continue-on-error` and `defaults` have rules of their
+# own.
+PUBLISHER_JOB_KEYS = (
+    "name",
+    "needs",
+    "if",
+    "runs-on",
+    "permissions",
+    "steps",
+    "timeout-minutes",
+    "concurrency",
+    "environment",
+    "outputs",
+)
+PUBLISHER_JOB_KEYS_RULED_ELSEWHERE = ("continue-on-error", "defaults")
+# The keys of a publisher's step that uses an action. An `env` there is in
+# the action's own process: node takes options from its environment, so the
+# checkout the read's script comes from can fetch another tree, and the
+# upload can name other files. A list of the names to refuse would grow with
+# every such option, so the keys such a step may set are the ones named
+# here.
+PUBLISHER_ACTION_STEP_KEYS = ("name", "if", "uses", "with")
+# The label a publisher runs under: the one that is there, that of an Ubuntu
+# image GitHub hosts, whose `python3` the read runs. `ubuntu-latest` is
+# another image after each move, so a publisher moved to another image
+# changes this label in the same change. The check reads the label, not the
+# runners the repository has registered.
+PUBLISHER_RUNNER = "ubuntu-24.04"
+# The names under the workflow's own `env`: each is in the environment of
+# every job, the publishers' reads included, so a name added there is added
+# here in the change that adds it.
+WORKFLOW_ENV_NAMES = ("CARGO_TERM_COLOR", "MEERKAT_RELEASE_BUILDBUDDY")
+# Where a job may take a reusable workflow from: this repository. What a
+# workflow of another repository does with the release's token is read by
+# no check here.
+LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
 # Each publisher's steps before its read of the archives, by name and in
 # order. A step added there runs in the tree and the environment the read
 # runs in, whatever it does, so it is refused until its name stands here: in
@@ -5461,6 +5552,22 @@ PUBLISHER_STEPS_BEFORE_READ = {
         "Require the release version in every published binary",
         "Verify exact-tag release build provenance",
         "Require the release tree to gate its test hooks",
+    ),
+}
+# Each publisher's steps after its upload of the archives, by name and in
+# order. The job's token writes to the release, and a step there can put a
+# file on it with any command (a quoted or a computed `gh` is shell, which no
+# rule here reads), so a step added there is refused until its name stands
+# here. An edit inside one of these steps is not seen.
+PUBLISHER_STEPS_AFTER_UPLOAD = {
+    CRITICAL_PUBLISH_JOB: (
+        "Describe the prebuilt commit of an earlier commit's prebuild",
+        "Publish the prebuilt commit description",
+    ),
+    ASSET_PUBLISH_JOB: (
+        "Download published release archives",
+        "Check the published manifest",
+        "Publish complete release manifest",
     ),
 }
 WORKFLOW_COMMIT = "${{ github.sha }}"
@@ -5580,7 +5687,7 @@ def _read_environment_faults(lines: list[str], where: str) -> list[str]:
     runner takes later steps' environment from."""
     names = sorted(
         {
-            match.group(1)
+            match.group(1) or match.group(2)
             for line in lines
             if not line.lstrip().startswith("#")
             for match in READ_ENVIRONMENT.finditer(line)
@@ -5590,8 +5697,9 @@ def _read_environment_faults(lines: list[str], where: str) -> list[str]:
         return []
     return [
         f"{where} names {', '.join(f'`{name}`' for name in names)}: bash sources the file `BASH_ENV` names when it "
-        "starts and Python takes its modules and its start from the `PYTHON*` variables, so either changes what a "
-        "read of the archives runs before it reads"
+        "starts, takes a function from a `BASH_FUNC_` variable and its options from `SHELLOPTS` and `BASHOPTS`, "
+        "Python takes its modules and its start from the `PYTHON*` variables, and the loader takes libraries from "
+        "the `LD_*` and `DYLD_*` variables, so each changes what a read of the archives runs before it reads"
     ]
 
 
@@ -5644,6 +5752,117 @@ def _publisher_step_faults(job: str, names: list[str]) -> list[str]:
             f"job `{job}` runs its steps before the read of the archives in another order than the check holds "
             f"({', '.join(f'`{name}`' for name in held)})"
         )
+    return faults
+
+
+def _publisher_later_step_faults(job: str, names: list[str]) -> list[str]:
+    """How a publisher's steps after its upload of the archives differ from
+    the ones the check holds for it by name (PUBLISHER_STEPS_AFTER_UPLOAD)."""
+    held = PUBLISHER_STEPS_AFTER_UPLOAD[job]
+    faults = [
+        f"job `{job}` runs `{name}` after its upload of the archives, a step the check does not hold for that job: "
+        "the job's token writes to the release and a step can put a file on it with any command, so its name joins "
+        "`PUBLISHER_STEPS_AFTER_UPLOAD` in the change that adds it"
+        for name in names
+        if name not in held
+    ]
+    faults.extend(
+        f"job `{job}` does not run `{name}` after its upload of the archives, where the check holds it; a step "
+        "that is renamed or removed changes `PUBLISHER_STEPS_AFTER_UPLOAD` in the same change"
+        for name in held
+        if name not in names
+    )
+    if not faults and tuple(names) != held:
+        faults.append(
+            f"job `{job}` runs its steps after the upload of the archives in another order than the check holds "
+            f"({', '.join(f'`{name}`' for name in held)})"
+        )
+    return faults
+
+
+def _publisher_job_faults(text: str, job: str) -> list[str]:
+    """A publisher's job keys other than the ones the check names
+    (PUBLISHER_JOB_KEYS), and a `runs-on` other than the one label of an
+    Ubuntu image GitHub hosts (PUBLISHER_RUNNER): either changes what the
+    job's read of the archives runs, or what it runs in."""
+    fields = parse_mapping(job_block(text, job), 4)
+    faults: list[str] = []
+    extra = [key for key in fields if key not in (*PUBLISHER_JOB_KEYS, *PUBLISHER_JOB_KEYS_RULED_ELSEWHERE)]
+    if extra:
+        faults.append(
+            f"job `{job}` sets {', '.join(f'`{key}`' for key in extra)}; a publisher's job keys are "
+            f"{', '.join(f'`{key}`' for key in PUBLISHER_JOB_KEYS)}: a container, a service, a matrix or a job-level "
+            "`env` changes what its read of the archives runs or runs in"
+        )
+    # The label as YAML reads it: without a comment after it and without
+    # quotes around it.
+    runner = re.split(r"\s+#", fields.get("runs-on", ""), maxsplit=1)[0].strip().strip("'\"")
+    if runner != PUBLISHER_RUNNER:
+        faults.append(
+            f"job `{job}` runs on `{runner}`; a publisher's read of the archives runs on an Ubuntu image GitHub "
+            f"hosts, under the one label the check holds (`runs-on: {PUBLISHER_RUNNER}`), with that image's "
+            "`python3`; a publisher moved to another image changes `PUBLISHER_RUNNER` in the same change"
+        )
+    return faults
+
+
+def _publisher_action_step_faults(text: str, job: str) -> list[str]:
+    """Keys of a publisher's steps that use an action other than the ones
+    the check names (PUBLISHER_ACTION_STEP_KEYS)."""
+    faults: list[str] = []
+    for step in job_steps(job_block(text, job)):
+        if "uses" not in step.fields:
+            continue
+        extra = [key for key in step.fields if key not in PUBLISHER_ACTION_STEP_KEYS]
+        if extra:
+            faults.append(
+                f"job `{job}` step `{step.name}` sets {', '.join(f'`{key}`' for key in extra)}; a publisher's step "
+                f"that uses an action has the keys {', '.join(f'`{key}`' for key in PUBLISHER_ACTION_STEP_KEYS)}: "
+                "an `env` there is in the action's own process, where it can change what a checkout fetches or "
+                "an upload names, so a key added to such a step joins `PUBLISHER_ACTION_STEP_KEYS` in the change "
+                "that adds it"
+            )
+    return faults
+
+
+def _top_level_block(text: str, key: str) -> list[str]:
+    """The lines under a top-level key of the workflow, wherever the key
+    stands in the file."""
+    block: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and _indent(line) == 0:
+            inside = re.match(rf"^{re.escape(key)}:\s*(?:#.*)?$", line) is not None
+            continue
+        if inside:
+            block.append(line)
+    return block
+
+
+def _workflow_env_faults(text: str) -> list[str]:
+    """Names under the workflow's own `env` other than the ones the check
+    holds (WORKFLOW_ENV_NAMES): each is in the environment of every job."""
+    added = [name for name in parse_mapping(_top_level_block(text, "env"), 2) if name not in WORKFLOW_ENV_NAMES]
+    if not added:
+        return []
+    return [
+        f"the workflow sets {', '.join(f'`{name}`' for name in added)} for every job; the names under its `env` are "
+        f"{', '.join(f'`{name}`' for name in WORKFLOW_ENV_NAMES)}: a name added there is in the environment of each "
+        "publisher's read of the archives, so it joins `WORKFLOW_ENV_NAMES` in the change that adds it"
+    ]
+
+
+def _reusable_workflow_faults(text: str) -> list[str]:
+    """Jobs that call a reusable workflow from outside this repository."""
+    faults: list[str] = []
+    for job in _job_names(text):
+        called = parse_mapping(job_block(text, job), 4).get("uses")
+        if called is not None and not called.startswith(LOCAL_WORKFLOW_PREFIX):
+            faults.append(
+                f"job `{job}` calls the workflow `{called}`; a job of the release workflow calls only a workflow of "
+                f"this repository (`{LOCAL_WORKFLOW_PREFIX}`): what another repository's workflow does with the "
+                "release's token is read by no check"
+            )
     return faults
 
 
@@ -5735,6 +5954,7 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                 )
             if job in PUBLISHER_STEPS_BEFORE_READ and uploads == 1:
                 violations.extend(_publisher_step_faults(job, [before.name for before in steps[: index - 1]]))
+                violations.extend(_publisher_later_step_faults(job, [later.name for later in steps[index + 1 :]]))
             violations.extend(_continues_on_error(text, job))
             # The runner takes a status function's name in any case (it
             # compares the four names without regard to case).
@@ -5812,10 +6032,14 @@ def check_archive_shape(text: str) -> list[str]:
     The check judges what it reads. A line of the workflow, or of the
     Windows action's steps, in a form its parser does not read is refused
     before any other rule: a quoted key, a space before the colon, a flow
-    mapping, an alias, a step whose dash is followed by more than one space.
-    YAML and the runner read such a line as the plain form, and a rule that
-    stepped over it would answer for another workflow than the one that runs
-    (_unread_workflow_lines, _unread_action_lines).
+    mapping, an alias, a step whose dash is followed by more than one space,
+    a job whose keys do not stand at column 4, a name under the workflow's
+    or a job's `env` in another form or at another column, and an input
+    under `with` that is named twice. The runner takes an input's name in
+    any case, and the checks read it so: `Files` is the release action's
+    `files`. YAML and the runner read such a line as the plain form,
+    and a rule that stepped over it would answer for another workflow than
+    the one that runs (_unread_workflow_lines, _unread_action_lines).
 
     An upload's condition and patterns are read as the runner and the
     release action read them: a status function's name in any case, and
@@ -5823,23 +6047,43 @@ def check_archive_shape(text: str) -> list[str]:
     none of the four status functions: `always()`, `failure()` and
     `cancelled()` run the upload after a failed read, and so does
     `success()` once it is negated or compared; a step that names none runs
-    only when every step before it passed. A file reaches a
-    release through the release action alone, or through the semver
-    baseline's `gh release upload`: the workflow runs no other `gh release`
-    subcommand but `download`, `view` and `list`, and a publisher uses no
-    action but its checkout, the artifact download and the release action. The read
-    runs the check of this repository at the workflow's own commit: every
-    checkout before the read counts, the one there is has no `if` and takes
-    only the options that leave it this repository's tree; and neither a
-    held job, nor the workflow above its jobs, nor the action names
-    `BASH_ENV` or a `PYTHON*` variable, which change what the shell or the
-    interpreter runs before the read. A publisher's steps before its read
-    are the ones this check holds by name (PUBLISHER_STEPS_BEFORE_READ), and
-    no step of a publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets
-    `PATH`, through which a step reaches the environment and the search path
-    of the steps after it. No archive is written again after its
-    read, in any of tar's spellings or by `zip`, and the action's script
-    does not assign the variable that names the check.
+    only when every step before it passed.
+
+    Where a list of what to refuse kept growing, the check holds a list of
+    what is there. A publisher's job keys are the ones it names
+    (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
+    and its `runs-on` is the one label that is there, that of an Ubuntu
+    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. A
+    publisher's step that uses an action has the keys it names
+    (PUBLISHER_ACTION_STEP_KEYS): an `env` there is in the action's own
+    process, on the checkout the read's script comes from as on the upload.
+    The names under the workflow's own `env`, which every job's environment
+    holds, are the ones it names (WORKFLOW_ENV_NAMES). A publisher's steps
+    before its read and after its upload are the ones it holds by name, in
+    order (PUBLISHER_STEPS_BEFORE_READ, PUBLISHER_STEPS_AFTER_UPLOAD): a
+    step before the read runs in the tree and the environment the read runs
+    in, and a step after the upload runs with a token that writes to the
+    release. A step, a key or a name added there is added to the list in
+    the change that adds it.
+
+    As far as a command's own words show it, a file reaches a release
+    through the release action, or through the semver baseline's `gh release
+    upload`: the workflow runs no other `gh release` subcommand but
+    `download`, `view` and `list`, a publisher uses no action but its
+    checkout, the artifact download and the release action, and a job calls
+    no reusable workflow of another repository. The read runs the check of
+    this repository at the workflow's own commit: every checkout before the
+    read counts, the one there is has no `if` and takes only the options
+    that leave it this repository's tree; and neither a held job, nor the
+    workflow above its jobs, nor the action names a variable that changes
+    what the shell, the interpreter or the loader runs before the read
+    (READ_ENVIRONMENT: `BASH_ENV`, a `BASH_FUNC_` function, `SHELLOPTS`,
+    `BASHOPTS`, the `PYTHON*`, `LD_*` and `DYLD_*` variables). No step of a
+    publisher names `GITHUB_ENV` or `GITHUB_PATH` or sets `PATH`, through
+    which a step reaches the environment and the search path of the steps
+    after it. No archive is written again after its read, in any of tar's
+    spellings or by `zip`, and the action's script does not assign the
+    variable that names the check.
 
     What the check does not judge, so that a pass is read for no more than
     it is. A packing step that is skipped (`if: false`) packs nothing, so no
@@ -5847,15 +6091,17 @@ def check_archive_shape(text: str) -> list[str]:
     read's line and the step's strict mode, not the shell around the read:
     a `set +e`, a condition, a function or a subshell around it, a read that
     names another archive, and a file copied over the archive after it are
-    not seen. The list of a publisher's step names sees a step that is
-    added, renamed or removed; it does not see an edit inside one of those
-    steps, such as a line that rewrites the check before the read runs. The
-    publisher's read is the one held whole: its step is the strict mode line
-    and the read, and nothing else. And the
-    release action's patterns match dot-named files where the shell's do
-    not: a dot-named archive in a publisher's directory would be uploaded
-    and not read; the step before the read fills that directory with
-    exactly the expected names.
+    not seen. The lists of a publisher's step names see a step that is
+    added, renamed or removed; they do not see an edit inside one of those
+    steps, such as a line that rewrites the check before the read runs, or
+    one that uploads with a quoted or a computed `gh` (shell, which no rule
+    here reads). The publisher's read is the one held whole: its step is the
+    strict mode line and the read, and nothing else. What a reusable
+    workflow of this repository does is not read here. And the release
+    action's patterns match dot-named files where the shell's do not: a
+    dot-named archive in a publisher's directory would be uploaded and not
+    read; the step before the read fills that directory with exactly the
+    expected names.
     """
     violations: list[str] = []
     # A line the parser does not read is judged before any rule that would
@@ -5882,6 +6128,10 @@ def check_archive_shape(text: str) -> list[str]:
         violations.extend(_read_environment_faults(job_block(text, job), f"job `{job}`"))
     for job in ARCHIVE_PUBLISH_JOBS:
         violations.extend(_publisher_environment_faults(job_block(text, job), f"job `{job}`"))
+        violations.extend(_publisher_job_faults(text, job))
+        violations.extend(_publisher_action_step_faults(text, job))
+    violations.extend(_workflow_env_faults(text))
+    violations.extend(_reusable_workflow_faults(text))
     reader = _archive_shape_reader()
     violations.extend(_publisher_read_faults(text, [ARCHIVE_SHAPE_SCRIPT] + ([reader] if reader else [])))
     for job in BINARY_BUILD_JOBS:

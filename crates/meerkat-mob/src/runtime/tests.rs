@@ -24,6 +24,8 @@ mod event_log_reads;
 #[cfg(feature = "openai-live")]
 mod existing_live_delegation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod external_member_restart_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod forked_and_adopted_member_work_in_flight;
 mod historical_metadata;
 mod host_human_input;
@@ -34701,8 +34703,48 @@ async fn spawn_settled_fork_source(
         .expect("source bridge session")
         .clone();
     wait_for_fork_source_settled(handle, &source_session).await;
+    wait_for_kickoff_recorded_started(handle, source_identity).await;
     source
 }
+
+/// Wait until the mob has recorded `identity`'s kickoff as Started.
+///
+/// The runtime's ledger empties when the kickoff turn answers, but the mob
+/// records the kickoff's outcome only when its outcome waiter has told the
+/// actor. A source answered settled before that keeps its kickoff owed in
+/// the journal: a crash then leaves it owed, and a restart wakes the member
+/// to admit it again, so a row that forks after the restart meets a source
+/// with an admitted input (`ForkSourceUnavailable { cause: Running }`) and a
+/// source that was built again.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_kickoff_recorded_started(handle: &MobHandle, identity: &AgentIdentity) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let phase = handle
+            .member_status(identity)
+            .await
+            .expect("the fork source's status")
+            .kickoff
+            .map(|kickoff| kickoff.phase);
+        match phase {
+            Some(crate::roster::MobMemberKickoffPhase::Started) => return,
+            Some(
+                crate::roster::MobMemberKickoffPhase::Pending
+                | crate::roster::MobMemberKickoffPhase::Starting
+                | crate::roster::MobMemberKickoffPhase::CallbackPending,
+            ) => {}
+            other => panic!("the fork source's kickoff did not start: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fork source's kickoff was never recorded Started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(not(feature = "runtime-adapter"))]
+async fn wait_for_kickoff_recorded_started(_handle: &MobHandle, _identity: &AgentIdentity) {}
 
 /// Wait until the source runtime holds no admitted input.
 #[cfg(feature = "runtime-adapter")]
@@ -103569,16 +103611,16 @@ const MOB_PARITY_UNWIRE_EXTERNAL_PEER_GAP: &str = "kernel gap: the external_peer
 const MOB_PARITY_UNWIRE_MEMBERS_GAP: &str = "projection gap: wiring_edges is not projected, so the \
      kernel takes UnwireMembersAlreadyAbsent where the runtime removes the edge the probe wired \
      (UnwireMembersRunning); no projected key tells the two arms apart";
-const MOB_PARITY_PEER_REBIND_GAP: &str = "projection gap: the only arm needs identity_to_runtime \
-     (identity_present), member_peer_ids and member_peer_endpoints, none projected; \
-     expected_peer_endpoint keeps its typed default, since the lead's endpoint lives in \
-     member_peer_endpoints, and current_peer_id_matches_expected calls \
-     mob_machine_member_peer_endpoint_peer_id (KERNEL_UNIMPLEMENTED_NATIVE_HELPERS)";
+const MOB_PARITY_PEER_REBIND_GAP: &str = "projection gap in this modeled-kernel fixture: formal_available_fields omits \
+     identity_to_runtime, member_peer_ids and member_peer_endpoints, although the broader \
+     runtime snapshot records them. The kernel pre-state keeps their empty initial maps, so \
+     AuthorizeMemberPeerRebindRunning stops at identity_present before the implemented endpoint \
+     helper. The runtime probe uses the lead's actual endpoint; the modeled input pins only \
+     agent_identity and leaves expected_peer_endpoint at its typed default.";
 const MOB_PARITY_PEER_OVERLAY_GAP: &str = "projection gap: the only arm needs identity_to_runtime \
      (identity_present), member_peer_ids and member_peer_endpoints, none projected; \
      expected_peer_endpoint keeps its typed default, since the lead's endpoint lives in \
-     member_peer_endpoints. The peer-id and overlay guards call \
-     mob_machine_member_peer_endpoint_peer_id, mob_machine_member_peer_overlay_complete and \
+     member_peer_endpoints. The overlay guards call mob_machine_member_peer_overlay_complete and \
      mob_machine_member_peer_overlay_peer_ids_unique (KERNEL_UNIMPLEMENTED_NATIVE_HELPERS) and \
      read wiring_edges, external_peer_edges and member_restore_failures, which are not projected \
      either";

@@ -225,6 +225,22 @@ pub use meerkat_contracts::wire::{InterruptResult, WireInterruptOutcome};
 /// Result for `turn/start` — uses canonical wire type from contracts.
 pub type TurnResult = meerkat_contracts::WireRunResult;
 
+/// What `turn/start` answers: the [`TurnResult`] and, beside it, the skills
+/// the session's build left out, for a request that did not take the turn's
+/// events (`session_events: false`) and whose turn was the first one after
+/// that build. With nothing to say it is the [`TurnResult`]'s own JSON.
+pub type TurnAnswer = meerkat_contracts::WireRunAnswer;
+
+/// Which answer a turn started here writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnAnswerShape {
+    /// `turn/start`: a [`TurnAnswer`].
+    Session,
+    /// `mob/turn_start`: the [`TurnResult`] only. In a mob a build's report
+    /// is on the member's event stream and in no answer.
+    MobMember,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -306,20 +322,43 @@ pub async fn handle_start(
     .await
 }
 
-/// Typed `turn/start` entrypoint shared with identity-native callers
-/// (`mob/turn_start`). Takes a fully-formed [`StartTurnParams`] so callers can
-/// route typed params without re-serializing through a JSON `Map`.
+/// Typed `turn/start` entrypoint. Takes a fully-formed [`StartTurnParams`]
+/// so callers can route typed params without re-serializing through a JSON
+/// `Map`. Identity-native callers (`mob/turn_start`) share its body and
+/// write the run result only.
 ///
 /// A build setting (`max_tokens`, `output_schema`,
 /// `structured_output_retries`) is refused first, before any session work:
 /// wire `turn/start` refuses it while parsing, and a typed caller here.
 pub async fn start_turn_with_params(
     id: Option<RpcId>,
+    params: StartTurnParams,
+    runtime: Arc<SessionRuntime>,
+    notification_sink: &NotificationSink,
+    runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
+    request_context: Option<RequestContext>,
+) -> RpcResponse {
+    start_turn_with_params_answering(
+        id,
+        params,
+        runtime,
+        notification_sink,
+        runtime_adapter,
+        request_context,
+        TurnAnswerShape::Session,
+    )
+    .await
+}
+
+/// [`start_turn_with_params`] with the answer the calling method writes.
+pub(crate) async fn start_turn_with_params_answering(
+    id: Option<RpcId>,
     mut params: StartTurnParams,
     runtime: Arc<SessionRuntime>,
     notification_sink: &NotificationSink,
     _runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
     request_context: Option<RequestContext>,
+    answer_shape: TurnAnswerShape,
 ) -> RpcResponse {
     if let Some(setting) = first_build_setting_on_turn(
         params.max_tokens.is_some(),
@@ -373,7 +412,8 @@ pub async fn start_turn_with_params(
     };
 
     // The turn's session/event copies go to this request's connection.
-    let result = match runtime
+    let session_events = params.session_events.unwrap_or(true);
+    let answer = match runtime
         .start_turn_via_runtime_on_connection(
             &session_id,
             params.prompt,
@@ -389,11 +429,11 @@ pub async fn start_turn_with_params(
             },
             request_context,
             Some(notification_sink.clone()),
-            params.session_events.unwrap_or(true),
+            session_events,
         )
         .await
     {
-        Ok(r) => r,
+        Ok(answer) => answer,
         // The typed data (the turn error, a callback-pending payload) stays
         // on the response with its typed code.
         Err(rpc_err) => {
@@ -401,10 +441,13 @@ pub async fn start_turn_with_params(
         }
     };
 
-    let mut response: TurnResult = result.into();
-    response.session_ref = runtime
-        .realm_id()
-        .map(|realm| meerkat_contracts::format_session_ref(&realm, &response.session_id));
+    // A request that took the turn's events read the build's report there;
+    // one that did not reads it beside the run result. A mob member's turn
+    // answers the run result only.
+    let response: TurnAnswer = answer.into_wire(
+        runtime.realm_id(),
+        session_events || answer_shape == TurnAnswerShape::MobMember,
+    );
     RpcResponse::success(id, response)
 }
 

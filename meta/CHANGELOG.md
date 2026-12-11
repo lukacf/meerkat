@@ -541,6 +541,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ConsoleListedGateways::from_console_config_path` and hands it to
   `UnifiedRuntimeBuilder::console_listed_gateways`. See
   `docs/reference/configuration.mdx`, "Listed gateways".
+- Console: one console page shows several gateways. With `[[gateways]]`
+  tables in the console configuration, a strip above the console names the
+  page's own gateway and each listed one with what the page knows of it:
+  how many agents the person sees there, that a sign-in is needed, that the
+  gateway's access control is off, or that it cannot be read. Choosing an
+  entry shows that gateway in the page, as that gateway shows itself to the
+  person; every request goes to it with what the browser holds for it, and
+  the page holds no credential of it. A person signs in at each gateway, in
+  that gateway's own console, and each gateway's own access rules decide
+  what they see and may do there: the console offers at a listed gateway
+  what it offers in that gateway's own page, messages, decisions on held
+  actions, schedules, changes to agents and an administrator's access
+  configuration included. One gateway is shown at a time, in the look of
+  the page's own gateway (the person's choices, else the defaults its
+  `appearance` sets): a listed gateway's own `appearance` is not applied in
+  another gateway's page. Voice, custom panels, inline MCP Apps, host
+  attention items, the sign-out, the logo and sidebar buttons that name a
+  page of a listed gateway are not offered in another gateway's page. The
+  gateways of one console belong on one site, each under a host name of its
+  own: the page relies on the cookie of the sign-in in front of each
+  gateway, which a browser sends across sites only where third-party
+  cookies are allowed. See the console guide, "Several gateways in one
+  console".
 
 ### Changed
 

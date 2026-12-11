@@ -5187,7 +5187,11 @@ impl WorkOrderExchange {
     /// answered, by the one function that answers the offer's commit, under
     /// one hold of the read side: "applied in this load" is the pinned
     /// seat, "not known" is not known, and every other answer is not
-    /// pinned. For the host's own read.
+    /// pinned. It is the member's answer, whichever text the row names it
+    /// by ([`Self::offer_to_the_member_under_the_guard`]): a member that
+    /// one row names by its name and another by its member id stands the
+    /// same in both, as an offer to it is answered once. For the host's own
+    /// read.
     pub fn declared_members(&self) -> Vec<DeclaredMember> {
         let state = self.read_side();
         let table = {
@@ -5200,7 +5204,11 @@ impl WorkOrderExchange {
         acceptors_in_force(table.as_ref())
             .into_iter()
             .map(|((mob, member), pairs)| {
-                let standing = match self.offer_under_the_guard(&state, &mob, &member) {
+                let answer = {
+                    let seated_as = crate::member_comms_id::work_order_acceptor_member_id(&member);
+                    self.offer_to_the_member_under_the_guard(&state, &mob, &seated_as)
+                };
+                let standing = match answer {
                     OfferAnswer::AppliedInThisLoad(seat) => MemberStanding::Pinned(seat),
                     OfferAnswer::NotKnown => MemberStanding::NotKnown,
                     OfferAnswer::NotApplied | OfferAnswer::NotDeclared => MemberStanding::NotPinned,

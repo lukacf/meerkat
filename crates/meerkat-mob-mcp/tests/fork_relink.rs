@@ -5344,22 +5344,22 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// headroom under the [`WORKER_STACK_BUDGET`]
 /// ([`restart_relink_keeps_its_worker_stack_headroom`]).
 ///
-/// The target was set on 2 December 2026 as the scenario's need of that day
-/// plus 28,672 bytes. In a debug build it needed 1,196,032 bytes then
+/// The target has been 1,224,704 bytes since it was set in November 2026. On
+/// 2 December 2026 the scenario needed 1,196,032 bytes in a debug build
 /// (1,191,936 overflowed, in the member's turn, at the compaction check of
-/// its turn effects), with the run loop, the run's failure handling and the
-/// session task's commands that are not a turn awaited through boxed forms
-/// and with the notices refresh of the agent's model boundary
-/// (`refresh_calling_llm_boundary_notices` of `meerkat-core`) built and boxed
-/// in its own frame. The target leaves 348,160 bytes (22%) to the budget.
-/// Every need here is that of a build of this package alone with its test
-/// features.
+/// its turn effects), 28,672 under the target, with the run loop, the run's
+/// failure handling and the session task's commands that are not a turn
+/// awaited through boxed forms and with the notices refresh of the agent's
+/// model boundary (`refresh_calling_llm_boundary_notices` of `meerkat-core`)
+/// built and boxed in its own frame. The target leaves 348,160 bytes (22%)
+/// to the budget. Every need here is that of a build of this package alone
+/// with its test features.
 ///
 /// Measured on 10 December 2026 the scenario needs 1,204,224 bytes
 /// (1,200,128 overflows, at the same place), 20,480 under this target. Main
 /// needed 1,212,416 before this change, 12,288 under it. Read under a
 /// debugger at the overflow, frame by frame, the path had grown by 17,328
-/// bytes since the target was set: 9,984 in the frame of a run
+/// bytes since 2 December: 9,984 in the frame of a run
 /// (`Agent::run_inner`), which had come to await the run-start guidance of a
 /// fresh run inline; 3,616 in the generated machine authority's apply, which
 /// is now two frames; and 3,728 in the other frames of a turn.

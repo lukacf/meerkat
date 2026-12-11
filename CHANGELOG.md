@@ -2075,6 +2075,14 @@ them.
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
 
+- Callers that reconcile a stopped or completed mob. `MobHandle::reconcile`
+  and `mob/reconcile` answered Ok there and now answer
+  `MobError::InvalidTransition` (to `Running`); on JSON-RPC code -32602,
+  raised as `MeerkatError` by the Python and TypeScript clients. Resume a
+  stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
+  completed mob is not reconciled. Nothing stored changes, and a store
+  written by this release is read by 0.9.22 as before.
+
 ### Known issues
 
 - A WorkGraph wait whose caller goes away while the wait is being stored

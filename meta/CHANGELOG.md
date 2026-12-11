@@ -1176,6 +1176,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mean; a gateway's schedule store is `schedule.sqlite` in its state
   directory.
 
+- Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
+  run. A stopped or completed mob, and a runtime whose mob still waits for
+  its activation, now answer `UnifiedRuntimeReconcileError::Mob` with the
+  mob's refusal where they answered Ok, and the baseline is kept. Resume a
+  stopped mob first (through `mob_handle()`); a host that activates its
+  runtime itself activates it first (`activate_without_identity_context()`,
+  or the identity bootstrap); then reconcile.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking

@@ -323,6 +323,7 @@ import type {
   WireProvisionApiKeyResult,
   WireRealmConnectionSet,
   WireRealmList,
+  WireRunAnswer,
   WireRunResult,
   WireSessionHistory,
   WireSessionInfo,
@@ -425,7 +426,7 @@ export interface RpcMethodContracts {
   };
   "session/create": {
     params: Record<string, unknown>;
-    result: (WireRunResult | DeferredCreateResult) & Record<string, unknown>;
+    result: (WireRunAnswer | DeferredCreateResult) & Record<string, unknown>;
   };
   "session/list": {
     params: ListSessionsParams;
@@ -497,7 +498,7 @@ export interface RpcMethodContracts {
   };
   "turn/start": {
     params: Record<string, unknown>;
-    result: (WireRunResult) & Record<string, unknown>;
+    result: (WireRunAnswer) & Record<string, unknown>;
   };
   "turn/interrupt": {
     params: InterruptParams;

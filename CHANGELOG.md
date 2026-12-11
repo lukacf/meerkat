@@ -76,6 +76,37 @@ them.
   delivery for an unregistered session go on (see Fixed). No signature
   changes, and `JobCompositionError` is `#[non_exhaustive]`.
 
+- Behaviour-only (not measured by the gate): a failed turn says in its typed
+  reason when a sign-in has to be made again. When a turn's provider request
+  fails on authentication and Meerkat's own record of the session's sign-in
+  says that a new one is required, the turn error's `reason` is
+  `auth_reauth_required`, with `binding_key` (the session's binding as
+  `<realm>/<binding>`) and `message`. For such a turn the reason was
+  `llm_auth_error` and is the new reason now: a caller that matched
+  `llm_auth_error` to learn of this case no longer finds it there. No type,
+  wire shape or schema changes, and the reason with its members was already
+  released. Nothing else of the answer changes: the kind stays
+  `llm_failure`, `retryable` stays `false`, and JSON-RPC answers `-32010`,
+  REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
+  `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
+  text, as before. The MCP server's answer now also carries the turn error
+  as `data.error`, and `rkat run` prints one more line on stderr that names
+  the binding and the command to sign in. The reason names the binding
+  alone: it holds no provider text, no auth profile and no account. A
+  credential the provider refuses while that record still holds it as
+  usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
+  session whose host keeps no such record. A session that runs on a model
+  fallback target answers the reason for the target's binding; a turn that
+  starts on such a target while its credential is not usable is held with
+  `model_fallback_resume_held`, as before. The run's failed event is
+  unchanged and does not carry the requirement: its report names the turn's
+  terminal cause, a failed turn whose cause is an LLM failure, as for every
+  LLM failure, and no LLM reason, neither `llm_auth_error` nor the new one.
+  A host that watches only events therefore does not see that a sign-in is
+  needed; the turn's error says it. New readers: `sign_in_required(error)`
+  in the Python SDK and `signInRequired(error)` in the TypeScript and Web
+  SDKs.
+
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
   after the last variant already published, `TemporarilyUnavailable`. No
@@ -228,6 +259,14 @@ them.
   service's own type. The `SessionService` trait, the ephemeral service and
   every wire shape are unchanged.
 
+- `meerkat-auth-core` can say how far a failed refresh request got.
+  `exchange_refresh_token_with_progress` sends the same request as
+  `exchange_refresh_token` and returns the same error inside a
+  `TokenRequestFailure`, beside a `TokenRequestProgress`: no connection, no
+  response status, or the status the endpoint answered. Both types are open
+  (`#[non_exhaustive]`). The existing functions and `OAuthError` are
+  unchanged.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
@@ -242,6 +281,59 @@ them.
   when the request was encoded, because the client put the value itself
   into the request. A mapping is sent as it is, as before. The client
   checks neither form: the server answers for both.
+
+- A session that starts without one of its preloaded skills now says which
+  skill it left out to every caller, not only to one that reads the right
+  events. A preloaded skill that does not resolve where the session is built
+  (no source has a skill of that key, or its source cannot load it) never
+  stopped a session on a stock surface: the build leaves it out, the session
+  starts with the others and the build reports the skill with a
+  `skill_resolution_failed` event. Until now that event waited for the first
+  turn. A session that ran no turn never showed it, `rkat run --stream` did
+  not show it, and a caller that read only an answer saw nothing.
+  - The event is on the session's event stream, and in its durable event
+    log, as soon as the session is built, and the events of the first turn
+    after the build begin with it, once. `rkat run --stream` shows it.
+  - An answer read without events names the skills in a new member,
+    `skill_resolution_failures` (a list of `skill_key` and typed `reason`),
+    beside the run result: JSON-RPC `session/create` and `turn/start` for a
+    request that sent `"session_events": false`, REST `POST /sessions` and
+    `POST /sessions/{id}/messages`, MCP `meerkat_run` and `meerkat_resume`
+    unless the call asked for `stream` on a transport that can deliver
+    notifications, and `rkat run` and `rkat resume` with `--output json`,
+    with or without `--stream`.
+    It is written only when a skill was left out, and only on the answers of
+    one turn, the first turn after the build that ends with a run result, so
+    every other answer is byte for byte what it was. Every request that turn
+    applied at its start reads it, and no request of a later turn does; a
+    turn that ends in an error has no run result to carry the list and does
+    not use it up. A JSON-RPC `keep_alive` create reads it in the answer it
+    writes when the build is done, and that answer stands in the turn's
+    place: no later answer names the skills again.
+  - `rkat run` and `rkat resume` say it on stderr in the text and HTML
+    outputs, one line for each skill, and still exit 0: a run that streams
+    shows the stream's own `skill failed` line, and a run that does not
+    prints `Warning: preloaded skill <key> was left out, the run went on
+    without it: <reason>`.
+  - Python `RunResult.skill_resolution_failures` and TypeScript
+    `RunResult.skillResolutionFailures` hold the list whichever way the call
+    was made: from the answer on a call that does not stream, from the events
+    the stream delivered on one that does. `None`, or an absent property,
+    means nothing was reported; a server before 0.9.23 never reports on a
+    call that does not stream. TypeScript adds the guard
+    `isSkillResolutionFailed`.
+  - In a mob the report stays on the member's event stream: no spawn answer,
+    tool answer or `mob/turn_start` answer names it.
+  - Rust: `meerkat_core::SkillResolutionFailure`,
+    `meerkat_contracts::{WireRunAnswer, WireSkillResolutionFailure}`, and
+    `build_skill_resolution_failures`,
+    `build_skill_resolution_failures_for_input` and
+    `settle_build_skill_resolution_failures` on `EphemeralSessionService`
+    and `PersistentSessionService`. The list is never part of `RunResult`
+    and is stored nowhere. `rpc-methods.json` names `WireRunAnswer` as the
+    result of `session/create` and `turn/start`; with nothing left out its
+    JSON is `WireRunResult`'s. See Changed for the REST OpenAPI document and
+    for the build's warning log line.
 
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
@@ -315,6 +407,34 @@ them.
   enumerating finite scalar-map payloads when their complete, nonempty
   domain is proved. Map contents, guard order, and transition effects stay
   unchanged; partial or unproved domains retain the original enumeration.
+
+- The `skill_resolution_failed` events of a session's build are published
+  when the build ends, and the first turn that starts after the build hands
+  them to its own caller once, before its other events. Two readers receive
+  events they did not receive before: `rkat run --stream` and
+  `rkat resume --stream` print the stream's `skill failed` line for a
+  `--skill` that does not resolve, and a reader of REST
+  `GET /sessions/{id}/events` receives the event of a build that a
+  `POST /sessions/{id}/messages` ran (the server builds a session it does
+  not hold live again there). The same holds for any caller of the session
+  service that gives the first turn an event sink. A reader of the
+  session's event stream (JSON-RPC `session/stream_open`, the durable event
+  log) finds the event before the first turn's `run_started` and still
+  once; the JSON-RPC `session/event` notifications of a first turn carried
+  it before and carry it once. A build sends no other event before it ends,
+  so no other event moves.
+  - The REST OpenAPI document (`rest-openapi.json`) no longer has a
+    `WireRunResult` component: `POST /sessions` and
+    `POST /sessions/{id}/messages` name `WireRunAnswer`, which has the same
+    members and the new list, and no route names the old one. The wire is
+    unchanged; a client generated from the document gets its model renamed.
+  - The warning a build logs when it leaves preloaded skills out has a new
+    text, `preloaded skills do not resolve on the current surface and were
+    left out; emitted a typed SkillResolutionFailed for each`, with the
+    skills' keys in the field `dropped_skills` beside `dropped_skill_count`.
+    The text it had, `persisted active skills are unavailable on the current
+    surface; emitted typed SkillResolutionFailed recovery signal`, is gone:
+    a log match on it stops matching.
 
 - Generated TLA `OperationSource` samples now include optional `realm_id`
   and `job_id` fields used by recovery helpers, preserving existing sample
@@ -500,18 +620,26 @@ them.
   read, which validates the whole log as before; non-Unix platforms always
   take that read. The validation is not removed, it moves: it is made once
   per process and log by the first read or exact append that needs the
-  index. For a restored session that is the publication of its first
-  interaction terminal (`InteractionComplete`, `InteractionFailed`,
-  `InteractionCallbackPending`). That terminal is appended, and only then
-  published live, after the index is built: about half a second later at
-  that size, once per session and process, and growing with the log. A
-  requester that waits for that terminal, and anything that forwards the
-  session's live events, sees it that much later, and the rows of that
-  turn reach the log that much later; the turn's own result does not wait.
-  A process that stops inside that time has appended neither the
-  terminal's row nor those rows. Whether they reach the log then depends
-  on the stop waiting for the event log's writes, as it did for the few
-  milliseconds this took before. The terminal is kept either way: the
+  index. Where the event projection is installed (it writes a session's
+  events to the log and the derived session files), that is the
+  projection's pass for the first event after the restore: it appends the
+  event's row and then reads the log back from that row, with an unbounded
+  read, which builds the index. So the validation starts with the
+  session's first event after the restore and runs in the projection,
+  beside the turn: about half a second at that size, once per session and
+  process, and growing with the log. The rows of that turn and the derived
+  session files reach disk that much later; the turn's own result does not
+  wait, nor do the session's live events, which are published before the
+  projection handles them (read from the source). An interaction terminal
+  (`InteractionComplete`, `InteractionFailed`,
+  `InteractionCallbackPending`) is appended before it is published live,
+  with an exact append that needs the same index: one published after that
+  validation does not wait for the log, and one published while it runs
+  waits for the rest of it (the second read from the source, not run). A
+  process that stops inside that time has not appended the rows the
+  projection still holds. Whether they reach the log then depends on the
+  stop waiting for the event log's writes, as it did for the few
+  milliseconds this took before. A terminal is kept either way: the
   runtime commits it to the interaction's outbox before it is published,
   and the next start publishes what an outbox still holds, which appends
   the row once. A damaged row elsewhere in a log is reported by the first
@@ -528,7 +656,9 @@ them.
   appends of every other session of the store waited for the read. A
   restore built the index, so this met a session only after the store had
   dropped its index (it keeps those of 256 logs); with the entry above it
-  would have met the first interaction terminal of every restored session.
+  would have met a restored session's first exact append wherever no read
+  of the log had built the index before it (a terminal that a start
+  publishes from an outbox is one such).
 
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
@@ -613,6 +743,20 @@ them.
   points, and the host store reference (Reads While A Save Is In Flight)
   says what Core keeps to answer this way.
 
+- Turns on a GitHub Copilot device sign-in keep running while the sign-in's
+  own renewal gets no answer. When the renewal request timed out or failed
+  on the network before any answer, or GitHub's token endpoint answered
+  408, 429 or a 5xx, the Copilot token already minted from the sign-in
+  keeps serving until it expires, and the renewal is tried again 30 seconds
+  later. Such a turn used to fail on authentication and was not retried.
+  Once no valid token is left, the turn fails with a retryable error
+  (network timeout, connection reset, rate limited or server error), which
+  the agent loop retries. A refused renewal still requires a new sign-in
+  and keeps no token serving, and a session build during the outage still
+  fails as `source_unavailable`. This is for a session whose own binding is
+  the sign-in: a session that runs on it as a model fallback target is
+  still held before a request while the renewal is pending.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 
@@ -647,6 +791,26 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A model fallback to a GPT-5.6 or GPT-6 model is committed. A fallback
+  whose target was an OpenAI catalog model that gives its requests a
+  prompt-cache key naming the model (the eleven GPT-5.6 and GPT-6 rows) was
+  staged and then skipped with the reason `request_unsupported`, whatever
+  the failing model: the retries ran on the failing model, the target was
+  never asked, and the turn ended with the failing model's failure. Before
+  a fallback is committed its request is rebuilt for the target and judged
+  once more, and there the target's own request defaults were read as
+  requirements of the caller that the target did not keep. A field of the
+  request that equals a default the target's request carries is no
+  requirement of the caller now: the request rebuilt for the target is
+  admitted, and so is a failed request that names a provider parameter
+  with the value the target's own default already carries. A
+  provider-specific parameter the caller set
+  (`provider_params.provider_tag`) that the target does not carry still
+  skips the target, with the same reason. A target without
+  request defaults of its own (a custom model, or a catalog model whose row
+  names no prompt-cache default, such as GPT-5.5) fell back before and
+  still does. Every release since 0.8.49 has this defect.
 
 - A Rust embedding that drives an agent itself (`Agent::run`, with no
   runtime in front of it) can run that agent again after a run that failed
@@ -766,6 +930,17 @@ them.
     the host asks again, unless the session has ended, which ends the wake
     as before.
 
+- A token endpoint that answers a refused grant with a success status and
+  an OAuth `error` member is read as the refusal it carries. Such an answer
+  used to count as one that could not be decoded, so a refused refresh was
+  tried again at every use and never asked for a new sign-in. It is now a
+  token endpoint error with its status and code: a code the credential
+  lifecycle lists as permanent (`invalid_grant`, for one) requires a new
+  sign-in, and any other code is held as temporary, as the same code under
+  an error status is. This holds for every OAuth token request
+  (authorization code and refresh) of every provider. Only the code is kept
+  of such an answer.
+
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
   spoken. The voice model can create a delegation when the user has said
@@ -795,6 +970,17 @@ them.
   request again: nothing runs twice, and the user has to ask again. A refused
   delegation gets no answer on the voice channel; how the voice model carries
   on after one is not established.
+
+- A member placed on a member host starts without a preloaded skill that
+  host cannot resolve, as a member spawned on the controlling host does, and
+  reports it: the `skill_resolution_failed` event that names the skill is in
+  the member's event log on that host from the launch on, where the mob's
+  supervisor reads the member's events. Until now such a launch failed with
+  `Failed to preload skill`, unless it carried the member's
+  operator-instruction snapshot. A fresh launch now always mints its session
+  on a session carrier of the pre-assigned id, which is how every stock
+  surface builds a new session; a launch whose skills all resolve is built
+  as it was.
 
 - On a GPT Live voice channel, words the user speaks later in a call no longer
   count as the rest of an earlier request. When the voice model delegates what

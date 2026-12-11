@@ -3108,6 +3108,79 @@ fn session_document_retired_transition_variant_keeps_its_published_index() {
     }
 }
 
+/// MobMachine's retired `TransitionId` variants: the reconcile arms of the
+/// Stopped, Completed and Destroyed phases. A reconcile is admitted only
+/// while the mob runs, so the arms no longer exist; their variants keep the
+/// indexes they were published at, right after the Running arm, so no
+/// published discriminant moves, and each is an enum name and nothing else.
+#[test]
+fn mob_retired_reconcile_variants_keep_their_published_index() {
+    const RETIRED: [(&str, usize); 3] = [
+        ("ReconcileStopped", 434),
+        ("ReconcileCompleted", 435),
+        ("ReconcileDestroyed", 436),
+    ];
+    let schema = mob_machine();
+    let coverage = canonical_machine_coverage_manifests()
+        .into_iter()
+        .find(|coverage| coverage.machine == schema.machine)
+        .expect("mob coverage manifest");
+    let kernel = render_machine_kernel_module(&schema);
+    let variants = transition_id_variants(&kernel);
+    let index = |name: &str| variants.iter().position(|variant| variant == name);
+    assert_eq!(index("ReconcileRunning"), Some(433));
+    for (name, published) in RETIRED {
+        assert_eq!(index(name), Some(published), "{name}");
+    }
+    assert_eq!(index("ObserveRuntimeReady"), Some(437));
+    let unique: BTreeSet<&String> = variants.iter().collect();
+    assert_eq!(
+        unique.len(),
+        variants.len(),
+        "every TransitionId variant is in the enum once"
+    );
+
+    let model = render_machine_semantic_model(&schema).expect("render machine semantic model");
+    let contract = render_machine_contract_markdown(&schema, &coverage);
+    let mapping = render_machine_mapping_coverage(&schema, &coverage);
+    for (name, _) in RETIRED {
+        assert!(
+            schema
+                .transitions
+                .iter()
+                .all(|transition| transition.name.as_ref() != name),
+            "{name} is no transition of the schema"
+        );
+        let mentions: Vec<&str> = kernel
+            .lines()
+            .filter(|line| mentions_identifier(line, name))
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![format!("    {name},").as_str()],
+            "the kernel names {name} once, as an enum member"
+        );
+        assert!(
+            kernel.contains(&format!(
+                "    /// Retired: never fired. No transition has this id any more; the\n    \
+                 /// variant keeps its place so that no published discriminant moves.\n    \
+                 {name},"
+            )),
+            "the kernel documents {name} as retired"
+        );
+        for (document, text) in [
+            ("model", &model),
+            ("contract", &contract),
+            ("mapping", &mapping),
+        ] {
+            assert!(
+                !mentions_identifier(text, name),
+                "the machine's {document} does not name the retired variant {name}"
+            );
+        }
+    }
+}
+
 /// A retired name is never given to a transition again: rendering refuses a
 /// schema that still has a transition of that name.
 #[test]

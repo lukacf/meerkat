@@ -1244,6 +1244,25 @@ const SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] =
         follows: "ResolveRunStartInstructionsNoChange",
     }];
 
+// Published MobMachine `TransitionId` variants whose transition no longer
+// exists, under the rules of the lists above. A reconcile is admitted only
+// while the mob runs: in Stopped, Completed and Destroyed no arm takes it.
+#[cfg(not(test))]
+const MOB_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] = &[
+    RetiredTransitionVariant {
+        name: "ReconcileStopped",
+        follows: "ReconcileRunning",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileCompleted",
+        follows: "ReconcileStopped",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileDestroyed",
+        follows: "ReconcileCompleted",
+    },
+];
+
 /// The published `TransitionId` variants of `machine` whose transition no
 /// longer exists.
 #[cfg(not(test))]
@@ -1251,6 +1270,7 @@ fn retired_transition_variants(machine: &str) -> &'static [RetiredTransitionVari
     match machine {
         "MeerkatMachine" => MEERKAT_TRANSITION_ENUM_RETIRED,
         "SessionDocumentMachine" => SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED,
+        "MobMachine" => MOB_TRANSITION_ENUM_RETIRED,
         _ => &[],
     }
 }

@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "2021a5276545370b9af87536254cadc1a4dde79857c45ef2e6aea92e8a6cc661",
+    "model_sha256": "b90fe60ef969ff93cf1de84a875820266ecee7362cc8cf2387ce314f839f6cf7",
     "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "6cd143bfea5185cb37ceee0f133ad21565f04ba2b1a85ecb51ae154e54a7a56f",
-    "output_companion_sha256": "96ba7beba0e627d6ef81be937138c1e67cce020ad42eea78a9b3ba8efccecf73",
+    "incoming_companion_sha256": "96e7a0640baa6c11eb911fbec82e235a13c9794767bc5c0fbb961a53295a9404",
+    "output_companion_sha256": "611cc276eb2676b86eeba7ebb8f10815c669590f42f96b1a7073702f599aa7ed",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -2890,10 +2890,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "2021a5276545370b9af87536254cadc1a4dde79857c45ef2e6aea92e8a6cc661",
+    "model_sha256": "b90fe60ef969ff93cf1de84a875820266ecee7362cc8cf2387ce314f839f6cf7",
     "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "6cd143bfea5185cb37ceee0f133ad21565f04ba2b1a85ecb51ae154e54a7a56f",
-    "output_companion_sha256": "d29e975eff6dbbc639fee2735ca7fdde22cf5df5c7e957345d3cdef7824c14db",
+    "incoming_companion_sha256": "96e7a0640baa6c11eb911fbec82e235a13c9794767bc5c0fbb961a53295a9404",
+    "output_companion_sha256": "cacfe9b57417553d6475f49ed442f377166a7acb0baa5aaea0a39f374f5741c9",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -8162,6 +8162,30 @@
         "StringValues"
       ],
       "ObserveLiveProviderTurnStartedIdle": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnAttached": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnIdle": [
+        "StringValues",
+        "AgentRuntimeIdValues",
+        "FenceTokenValues",
+        "GenerationValues",
+        "StringValues",
+        "StringValues"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnRunning": [
         "StringValues",
         "AgentRuntimeIdValues",
         "FenceTokenValues",
@@ -22584,6 +22608,30 @@
         "generation"
       ],
       "ObserveLiveProviderTurnStartedIdle": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnAttached": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnIdle": [
+        "interaction_id",
+        "provider_turn_ref",
+        "channel_id",
+        "runtime_id",
+        "fence_token",
+        "generation"
+      ],
+      "ObserveLiveProviderTurnStartedOverHeldTurnRunning": [
         "interaction_id",
         "provider_turn_ref",
         "channel_id",

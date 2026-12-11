@@ -4042,6 +4042,56 @@ mod tests {
     }
 
     #[test]
+    fn typed_record_matching_and_helper_arguments_reject_extra_fields() {
+        let kernel = GeneratedMachineKernel::new_typed(typed_meerkat_machine());
+        let state = kernel.initial_state().expect("typed oracle state");
+        let ty = TypeRef::Named(named_type_id("SessionLlmCapabilitySurface"));
+        let capability = capability_surface(true);
+        let args = |surface| {
+            BTreeMap::from([
+                (field_id("target_capability_surface"), surface),
+                (field_id("next_capability_base_filter"), tool_filter_all()),
+            ])
+        };
+        assert!(kernel.value_matches_type(&capability, &ty));
+        assert_eq!(
+            kernel
+                .evaluate_helper(
+                    &state,
+                    "meerkat_session_llm_capability_base_filter_matches",
+                    &args(capability.clone()),
+                )
+                .expect("complete capability record"),
+            KernelValue::Bool(true),
+        );
+
+        let mut extra = capability;
+        let KernelValue::Named { value, .. } = &mut extra else {
+            panic!("named capability fixture");
+        };
+        let KernelValue::Map(fields) = value.as_mut() else {
+            panic!("capability record fixture");
+        };
+        // This runtime-only field is absent from the typed capability record.
+        assert_eq!(
+            fields.insert(
+                string_key("supports_mid_conversation_system_messages"),
+                KernelValue::Bool(true),
+            ),
+            None,
+        );
+        assert!(!kernel.value_matches_type(&extra, &ty));
+        assert!(matches!(
+            kernel.evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(extra),
+            ),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
+    #[test]
     fn typed_record_defaults_and_matching_retain_recursive_field_domains() {
         use meerkat_machine_schema::{
             NamedTypeBinding, TypedMachineSchema, TypedRecordBinding, TypedRecordField,
@@ -4695,6 +4745,66 @@ mod tests {
                 &text,
                 false,
             );
+        }
+    }
+
+    #[test]
+    fn public_typed_helper_equality_preserves_same_path_nominal_aliases() {
+        use meerkat_machine_schema::{
+            Expr, FieldDisclosure, FieldSchema, HelperSchema, NamedTypeBinding, TypedMachineSchema,
+            TypedRecordMetadata,
+        };
+
+        for (type_name, equal) in [("ToolName", true), ("OtherToolName", false)] {
+            let mut schema = meerkat_machine();
+            schema.named_types.push(NamedTypeBinding::type_path(
+                "OtherToolName",
+                "meerkat_core::types::ToolName",
+            ));
+            let comparisons = [
+                ("typed_alias_eq", false, false),
+                ("typed_alias_neq", false, true),
+                ("typed_alias_reverse_eq", true, false),
+                ("typed_alias_reverse_neq", true, true),
+            ];
+            for (helper_name, reverse, negate) in comparisons {
+                let named = Box::new(Expr::Binding("value".into()));
+                let text = Box::new(Expr::String("view_image".into()));
+                let (left, right) = if reverse {
+                    (text, named)
+                } else {
+                    (named, text)
+                };
+                schema.helpers.push(HelperSchema {
+                    name: helper_name.into(),
+                    params: vec![FieldSchema {
+                        name: field_id("value"),
+                        ty: TypeRef::Named(named_type_id(type_name)),
+                        disclosure: FieldDisclosure::Visible,
+                    }],
+                    returns: TypeRef::Bool,
+                    body: if negate {
+                        Expr::Neq(left, right)
+                    } else {
+                        Expr::Eq(left, right)
+                    },
+                });
+            }
+            // Public typed construction accepts consistent noncanonical descriptors.
+            let typed = TypedMachineSchema::try_new(schema, TypedRecordMetadata::new())
+                .expect("same Rust path with distinct nominal names is a valid typed descriptor");
+            let kernel = GeneratedMachineKernel::new_typed(typed);
+            let state = kernel.initial_state().expect("typed oracle state");
+            let args = BTreeMap::from([(field_id("value"), named_string(type_name, "view_image"))]);
+            for (helper_name, _, negate) in comparisons {
+                assert_eq!(
+                    kernel
+                        .evaluate_helper(&state, helper_name, &args)
+                        .expect("declared named argument and Bool helper result"),
+                    KernelValue::Bool(equal != negate),
+                    "{type_name}: {helper_name}",
+                );
+            }
         }
     }
 

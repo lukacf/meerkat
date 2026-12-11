@@ -364,6 +364,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   call of the name is answered `tool_not_found`. Both come with the change
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
+- Console: the chat composer's text input grows with its draft. It is two
+  lines tall, and one line taller for each further line of the draft, up to
+  ten; a longer draft scrolls inside the input. A line that wraps at the
+  input's width counts as one that a line break starts. The height follows
+  the draft as it is typed, pasted and deleted, and is two lines again once a
+  send has emptied it. Enter still sends and Shift+Enter still starts a line.
+  Every chat panel has this composer: a docked chat, each panel of a split
+  and a side chat. The composer of the embeddable conversation panel
+  (`ConsoleComposer` of the components package) is unchanged.
+
 - Forge: a start that finds another pairing than its package records stops
   with one line that names both sides, for example `This Forge 0.3.1 runs
   its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
@@ -492,6 +502,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Console: a change of a chat transcript's height in a chat panel that keeps
+  its own size (the queued messages' note appearing above the composer or
+  going, and now a composer that gains or loses a line) no longer makes the
+  browser report `ResizeObserver loop completed with undelivered
+  notifications` as an error event on the window. The turn rail observed its
+  own height and resized itself in the same callback; its height is now
+  worked out where its position is set.
+
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1

@@ -501,6 +501,14 @@ them.
   it. A session that is no member's, and a member's session that is not
   archived, are answered as before.
 
+- WorkGraph tools of a mob member: a member's work graph call names the
+  member by the binding its mob seated it with, and a session resolver the
+  host installed (`WorkGraphService::with_attention_realm_resolver`) is no
+  longer asked for it (see Fixed). An embedder's own resolver is still asked
+  for the sessions that are not mob members. The stock resolver's answer for
+  a member's session is the same key, so with it no answer of a call
+  changes.
+
 - Canonical transition-exclusivity checks evaluate early guards before
   enumerating finite scalar-map payloads when their complete, nonempty
   domain is proved. Map contents, guard order, and transition effects stay
@@ -961,6 +969,57 @@ them.
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
 
+- A mob's start no longer ends `Stopped`, or with a broken member, when one
+  member's runtime stops while the start restores the members' bindings. A
+  mob started again in a process that still holds its members' registrations
+  takes over a registration whose runtime has stopped, but it looked once
+  per member, before it registered the member. A runtime that stopped a
+  moment later, by itself or by its host, was met in one of two ways. Before
+  the registration: the start failed with `restore composition custody for
+  member '<name>': materialization registration for session <id> has another
+  owner`, or with `Runtime stop cleanup is still in progress for runtime
+  rt:session:<id>` while the stop's cleanup was running, the mob entered
+  `Stopped`, and requests to its members were refused with
+  `mob_not_running`. After it: the mob ran and that member was broken with
+  `MemberRestoreFailed` (`... was restored at this start but its readiness
+  failed: session '<id>' has no committed runtime attachment; explicit
+  create or resume is required`). The start now takes such a registration
+  over where it meets it, at the registration and at the readiness check,
+  waiting for a stop cleanup that is still running for the same bound as the
+  first look does, and the member is served again on its session, as one
+  whose runtime had stopped before the start began. A registration with a
+  live owner, a stop cleanup that failed and one still running at the bound
+  are answered as before. `meerkat-runtime` gains
+  `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
+  and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
+  this defect.
+
+- A mob member's work graph call no longer waits on a read of the member's
+  own session. A work graph tool call whose answer depends on its caller
+  (every write, such as `workgraph_create`, `workgraph_update`,
+  `workgraph_add_evidence` and `workgraph_close`, and `workgraph_events`
+  with `exclude_own`) resolved that caller in the dispatch by asking the
+  host's session resolver, which for a mob reads the member's session
+  through the session service. While the member's own run was in a lap that
+  read could stay unanswered, and the write waited until the tool timeout;
+  `workgraph_get`, `workgraph_list`, `workgraph_ready` and
+  `workgraph_snapshot`, which depend on no caller, were answered
+  throughout. On a host that uses named audiences those four resolve the
+  caller too and could wait the same way. A member's work graph tools are
+  built by its mob for the member it seats, so the mob now states the
+  member on that tool surface and each call is bound to the member's key
+  directly: no resolver is asked and no session is read for a member's work
+  graph call, a write or a read. The key is the one the member's binding
+  lowers to, which is what the stock resolver answered for the member's
+  session, so the `actor` of a write's event, the audiences a call is
+  judged by and the event feed without the caller's own events are
+  unchanged. For an embedder that builds a tool surface for one agent,
+  `WorkGraphToolSurface::with_caller` states its caller and
+  `WorkGraphService::for_caller_in_session` binds a call to a caller the
+  host states. Not covered: on the JSON-RPC server a standalone session's
+  work graph call still resolves its caller by a read of the session.
+  0.9.20 to 0.9.22 have this defect.
+
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
   reads the tool sources as they stand at the call, and a session backs the
@@ -1147,6 +1206,22 @@ them.
   between) do not join the request either, because a turn joins a request
   whole or not at all.
 
+- On a GPT Live voice channel, a user turn that was open when the member's
+  runtime stopped no longer blocks the channel after the member resumes. The
+  channel stays open across a stop. The end of the turn that was open arrives
+  while the runtime is stopped, is refused, and is not sent again, so after
+  the resume the channel still recorded that turn as open and refused the
+  start of every later user turn: nothing the user said afterwards on that
+  channel became a turn or a request, until the channel was closed and opened
+  again. Now the start of a new turn on a channel that still records an
+  earlier turn as open takes that turn's place, whatever kept its end from
+  arriving: the earlier turn is abandoned, its end is refused if it still
+  arrives, and the channel goes on taking turns. One warning in the log names
+  the channel when this happens. Earlier releases with the GPT Live channel
+  are affected. Not covered: an earlier turn that had already handed off a
+  request is not replaced, and while it is recorded as open the start of a
+  later turn is still refused as before.
+
 - A job's end is no longer told to the operations registry of a
   registration its session no longer has, and that registry no longer
   replaces the session's stored operations row. Two paths take a
@@ -1328,6 +1403,44 @@ them.
   `session/external_event` and `turn/interrupt` answered in that time
   before and are unchanged. REST and the MCP server build a session when
   they create it and never had the window.
+
+- A wait on a detached job no longer stays running after its job ended
+  while the session had no runtime registration. A job's delivery tells the
+  job's end to the session's wait (`JobAwaitCoordinator::await_job`) once.
+  A delivery applied while the session has no registration is told to no
+  operations registry: the stock delivery hosts route it to their base sink
+  alone, and it is acknowledged there without the wait being told. If the
+  session's stored operations row holds the wait as running, the
+  registration the session has next recovers a wait that no delivery ends.
+  The row holds a running wait when the registry stored its operations
+  while the wait ran and the session's registration then left without an
+  unregister: the process ended, or an archive, a predecessor settlement
+  or a durability reload removed the registration. The wait then stayed
+  running until the session was unregistered or the same job was awaited
+  again. Meanwhile `mob/member_status` reported the `awaiting_detached`
+  activity with the ended job, `jobs/health` counted the session in
+  `awaiting_members`, and a mob start read the session's runtime as
+  holding recovery work. Every session-owned build through
+  `FactoryAgentBuilder` with a job store and a realm now reads the job of
+  each running wait the session holds and tells an ended job's end to its
+  wait as a delivery does (the new
+  `JobAwaitCoordinator::reconcile_waits`, which answers a
+  `JobWaitReconciliation`). A wait whose job cannot be read, or whose end
+  cannot be told, is left running with a warning that names the wait and
+  the cause, and is asked again at the session's next build; it does not
+  fail the build. A host whose builder holds another job store than the
+  one it awaits in gets that warning at every session-owned build, for
+  each running wait of the session, also while the job still runs: the
+  builder's store does not hold the job. Such a host gives the builder
+  the store it awaits in. Each wait is read under the realm its own
+  source names, whatever realm the session is built under. A registration
+  that is not built keeps such a wait as running until its next build:
+  one a host attached an executor to without building an agent, or one a
+  mob published for a member whose restore failed. Nothing of the session
+  runs on such a registration meanwhile. A host that builds session
+  agents with a builder of its own calls `reconcile_waits` when it builds
+  an agent on a registration. By source the wait, its recovery as running
+  and the route to the base sink alone are in 0.9.0.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

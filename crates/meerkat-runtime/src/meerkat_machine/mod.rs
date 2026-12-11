@@ -1973,6 +1973,21 @@ pub enum StoppedRegistrationTakeover {
     StopCleanupPending,
 }
 
+/// What
+/// [`MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`]
+/// did for one session.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBindingsOrStoppedResidue {
+    /// The session is registered and these are its local bindings, as
+    /// [`MeerkatMachine::prepare_local_session_bindings`] answers them.
+    Bindings(meerkat_core::SessionRuntimeBindings),
+    /// The session's registration was the completed residue of a stopped
+    /// attachment. It was taken over: its canonical unregister completed,
+    /// and nothing was registered in its place.
+    TookOverStoppedResidue,
+}
+
 /// Where a detached registration's machine-owned unregister stands.
 #[derive(Debug, Clone)]
 pub enum RuntimeDetachedUnregister {
@@ -11294,6 +11309,7 @@ pub struct LiveProviderTurnStartedAuthority {
     binding: crate::live_execution::LiveDelegationRuntimeBinding,
     interaction_id: meerkat_core::InteractionId,
     provider_turn_ref: String,
+    superseded_held_turn: bool,
 }
 
 #[cfg(feature = "live")]
@@ -11311,6 +11327,21 @@ impl LiveProviderTurnStartedAuthority {
     #[must_use]
     pub fn provider_turn_ref(&self) -> &str {
         &self.provider_turn_ref
+    }
+
+    /// Whether this start took the place of a turn the channel still
+    /// recorded as open.
+    ///
+    /// A provider holds one user turn open per channel, so a fresh turn's
+    /// start says the held one has ended although its end never reached the
+    /// machine. The machine abandoned the held turn's interaction with this
+    /// start (the generated `LiveHeldProviderTurnAbandoned` effect). A holder
+    /// of a record of the channel's open turn replaces that record with this
+    /// turn when this is true; the held turn's own end, should it still
+    /// arrive, is refused.
+    #[must_use]
+    pub const fn superseded_held_turn(&self) -> bool {
+        self.superseded_held_turn
     }
 }
 

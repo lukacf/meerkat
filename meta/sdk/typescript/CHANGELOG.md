@@ -50,6 +50,55 @@
   state recorded, and a start that does not find the key pairs brings every
   restored member up broken. An empty path throws. The Python builder has
   the same method, `session_identity_config_root(path)`.
+- `AgentSpec.displayGroup` and `AgentSet.displayGroup`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clearDisplayGroup` takes it off,
+  and `AgentRecord.displayGroup` reads it back, absent where the agent has
+  none. `displayGroup` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character throws a `TypeError`.
+  - The member beside a `labels.group` that names another group throws a
+    `TypeError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labelsRemove` contradicts. The same group named twice
+    is fine.
+  - `labels: { group: ... }` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.displayGroup` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
+    members, `display_group` and `clear_display_group`, with the same rule.
+- `rt.listIdentities()`: the roster as the Console lists it
+  (`meta/console/list_identities`), one `ConsoleIdentityRecord` per member.
+  Each record names the member's current session (`sessionId`), which makes
+  the listing the identity to session map. Beside it a record holds
+  `identity`, `displayName`, `memberId`, `runtimeKey`, `runtimeMemberId`,
+  `visibility`, `addressable`, `health`, `topologyPeers` and `labels`. The
+  Python SDK has the call as `list_identities()`; the TypeScript SDK had
+  none.
+  - The gateway serves the listing on its Console HTTP route alone, and the
+    call carries no token. So only a Console the host opened
+    (`consoleAuthRequired(false)`) answers it. A Console that requires a
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
+  - Before the gateway is started the call rejects with `NotConnectedError`.
+    An answer that is no JSON-RPC answer is a `TransportError`, as is a
+    route that cannot be reached. A record that names no identity is a
+    `ContractMismatchError`.
+  - `labels` are display data: under `role` the Console lists the member's
+    role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
+  - The listing is the host's whichever mob is named: the call is on the
+    runtime, not on a `MobHandle`.
+  - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.
 - `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
   handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
   `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,

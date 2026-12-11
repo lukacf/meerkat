@@ -2669,12 +2669,14 @@ class MetaRuntime:
         addressability and health. This is the supported identity -> session
         map.
 
-        ``labels`` are display data. ``labels["role"]`` keeps whatever the
-        roster provider supplied (often human role prose) and falls back to
-        the profile name only when the provider set none; it is not the
-        member's profile or instruction authority. A member's instructions
-        come from the mob definition the runtime was started with (its
-        profiles and skills) and the projected roster, not from labels.
+        ``labels`` are display data, as the Console shows them. Under
+        ``labels["role"]`` it lists the member's role in its mob (the name
+        of its profile), whatever label named ``role`` the member carries;
+        an agent with no live member is listed with its profile there,
+        unless its declared labels name a role. It is not the member's
+        profile or instruction authority. A member's instructions come from
+        the mob definition the runtime was started with (its profiles and
+        skills) and the projected roster, not from labels.
 
         Served over the gateway's console HTTP surface, so it requires
         ``rust_http_base_url`` (available once the gateway is started).

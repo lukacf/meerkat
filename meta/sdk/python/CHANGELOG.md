@@ -45,6 +45,30 @@ All notable changes to the Python SDK are documented here.
   pairs brings every restored member up broken. An empty path is a
   `ValueError`. The TypeScript builder has the same method,
   `sessionIdentityConfigRoot(path)`.
+- `AgentSpec.display_group` and `AgentSet.display_group`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clear_display_group` takes it off,
+  and `AgentRecord.display_group` reads it back, `None` where the agent has
+  none. `display_group` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character raises `ValueError`.
+  - The member beside a `labels["group"]` that names another group raises
+    `ValueError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labels_remove` contradicts. The same group named
+    twice is fine.
+  - `labels={"group": ...}` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.display_group` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The TypeScript SDK has the
+    same members, `displayGroup` and `clearDisplayGroup`, with the same
+    rule.
 - `HostToolCall.dedupe_key`: the dedupe key of a host tool call, for a
   handler that declares a `call` parameter. It is a `ToolCallDedupeKey`
   (`run_id`, `round`, `call_id`, `call_digest`), frozen, so two keys of one

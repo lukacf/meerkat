@@ -166,6 +166,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   built after the gateway starts with it. It needs Meerkat Core of this
   release. (#3507)
 
+- The Console shows a member's kickoff from the member's own record. The
+  gateway writes one Console frame for each phase a mob records of a
+  member's kickoff (kind `member_kickoff_updated`, under the member's
+  identity, with the phase, the error of a failed kickoff and the member's
+  role), and the activity rail, Today and the logs read it: "Kickoff
+  started", and "Kickoff failed" as a warning with the reason. Until now the
+  Console learned of a kickoff only from the notice a wired peer received,
+  so a member wired to nobody showed no kickoff at all, a failed one
+  included. A kickoff needs no first message: a mob runs one for a fresh
+  `autonomous_host` member (the default runtime mode) at every spawn, so
+  nearly every spawn of such a member now writes three frames (pending,
+  starting, started), not only a spawn with a first message, and whatever
+  counts a member's Console events counts them. The spawns
+  that run no kickoff write none: a member its mob spawns again from an
+  adopted identity's declaration (an identity reconcile spawn), a resume of
+  a session whose first turn already started, and a `turn_driven` member
+  spawned with no first message. Where a peer's notice of the same phase is
+  held too, the two are one line. The frame is read by whoever may view the
+  member, where the gateway can tie the record to the member's seat. A
+  record it cannot tie to one is read by administrators only on a console
+  that identifies people; the Console guide lists the cases, a member with
+  no session in the gateway's process among them. A pending record is such a
+  record when the gateway reads it before its member is on the roster, which
+  is the usual order, because a mob writes it when it admits the spawn: on
+  such a console that "Kickoff pending" is read by administrators only, and
+  whoever may view the member reads the kickoff from "Kickoff starting" on.
+  In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
+  records from its first start on this release (a mob's first start, and a
+  mob created again under its id, also look back 1,024 journal events for
+  them); a member of a mob that a member's own tool created has none, and
+  its kickoff shows only through the notices its wired peers receive, as
+  before. The frame is removable by the console log's retention, and a
+  gateway of this release walks the old end of a log that declares one once
+  more at its first start (see "Console log retention" in the configuration
+  reference). A Console of an earlier release names the frame in one
+  neutral line.
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions

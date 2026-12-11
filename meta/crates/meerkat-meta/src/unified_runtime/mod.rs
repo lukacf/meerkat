@@ -108,6 +108,10 @@ pub mod live_compose;
 #[cfg(all(test, feature = "openai-live"))]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod live_raw_session_tests;
+pub(crate) mod member_kickoff_frame;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod member_kickoff_frame_tests;
 pub mod memory_event_log;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -1091,6 +1095,12 @@ impl UnifiedRuntime {
                 Arc::downgrade(&other_mobs),
             );
         let mob_event_ingress = Some(mob_event_ingress);
+        // Made before the reader of the mob's journal: the reader writes
+        // the records of its members' kickoffs into them.
+        let console_events = ConsoleEventStore::new();
+        // The stores know their launch mob: asked for it by its id they
+        // answer the launch mob's own store, never a second one.
+        console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         let mob_events_task = Self::spawn_mob_events_subscriber(
             mob_runtime.handle(),
             mob_events_store.clone(),
@@ -1099,6 +1109,7 @@ impl UnifiedRuntime {
             mob_runtime.private_owners().clone(),
             mob_runtime.speaks_for_composition(),
             mob_runtime.work_order_host_slot(),
+            console_events.clone(),
         );
         // The probe starts at construction while the error hook is installed
         // later (`set_error_hook`), so it holds the late-bound slot and reads
@@ -1110,10 +1121,6 @@ impl UnifiedRuntime {
             Arc::clone(&error_hook),
             Arc::clone(&actor_loop_health),
         );
-        let console_events = ConsoleEventStore::new();
-        // The stores know their launch mob: asked for it by its id they
-        // answer the launch mob's own store, never a second one.
-        console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         if let Some(binary) = mob_runtime.binary_blob_store() {
             // The session store's own adapter: content-addressed image ids
             // match the ones persisted history carries. Where the host
@@ -1360,6 +1367,10 @@ impl UnifiedRuntime {
     /// `work_orders` is the slot the launch binds its part of work orders
     /// in. The task reads it at each event that ends a member's seat, not
     /// when it is made: the launch mob's task is made before the bind.
+    ///
+    /// `console_events` is the Console events of the mob: the task writes
+    /// the records of its members' kickoffs into them.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_mob_events_subscriber(
         handle: MobHandle,
         store: MobEventsStore,
@@ -1370,6 +1381,7 @@ impl UnifiedRuntime {
         private_owners: crate::private_owners::PrivateOwners,
         speaks_for_composition: bool,
         work_orders: work_order_exchange_host::WorkOrderHostSlot,
+        console_events: ConsoleEventStore,
     ) -> Option<JoinHandle<()>> {
         let runtime_handle = tokio::runtime::Handle::try_current().ok()?;
         Some(runtime_handle.spawn(run_mob_events_subscription_of_a_host(
@@ -1380,6 +1392,7 @@ impl UnifiedRuntime {
             private_owners,
             speaks_for_composition,
             work_orders,
+            Some(member_kickoff_frame::KickoffRecords::of(console_events)),
         )))
     }
 
@@ -5917,8 +5930,12 @@ async fn subscribe_agent_events_for_console_forwarder(
 /// - persisted cursor present → `subscribe_after(cursor)`. On
 ///   `MobError::StaleEventCursor` (the ledger has been truncated past
 ///   our checkpoint) the task logs a warning and falls through to a
-///   fresh `subscribe()` at the current latest.
-/// - no persisted cursor → `subscribe()` (latest, no replay).
+///   fresh subscription, as with no persisted cursor.
+/// - no persisted cursor → `subscribe()` (latest, no replay) for a reader
+///   that writes no record of a kickoff. A reader that writes them begins a
+///   bounded number of events before the latest and does nothing with that
+///   tail but write the kickoff records in it
+///   ([`subscribe_with_no_place`]).
 ///
 /// Exits when the upstream `event_rx` closes (machine destroyed) or
 /// when subscription setup fails after a stale-cursor fallback.
@@ -5941,7 +5958,8 @@ pub(crate) fn run_mob_events_subscription(
     speaks_for_composition: bool,
 ) -> impl std::future::Future<Output = ()> + Send {
     // No part of work orders is given: the end of a member's seat asks
-    // no carrier for a pass.
+    // no carrier for a pass. And no Console events: no record of a member's
+    // kickoff is written.
     run_mob_events_subscription_of_a_host(
         handle,
         store,
@@ -5950,6 +5968,30 @@ pub(crate) fn run_mob_events_subscription(
         private_owners,
         speaks_for_composition,
         work_order_exchange_host::WorkOrderHostSlot::default(),
+        None,
+    )
+}
+
+/// [`run_mob_events_subscription`] with `kickoff_records`, where the
+/// records of the members' kickoffs are written, and nothing else of a
+/// launch: what the rows of a member's kickoff record call.
+#[cfg(test)]
+pub(crate) fn run_mob_events_subscription_with_kickoff_records(
+    handle: MobHandle,
+    store: MobEventsStore,
+    persistent_metadata: Arc<dyn PersistentMetadataStore>,
+    speaks_for_composition: bool,
+    kickoff_records: member_kickoff_frame::KickoffRecords,
+) -> impl std::future::Future<Output = ()> + Send {
+    run_mob_events_subscription_of_a_host(
+        handle,
+        store,
+        persistent_metadata,
+        None,
+        crate::private_owners::PrivateOwners::default(),
+        speaks_for_composition,
+        work_order_exchange_host::WorkOrderHostSlot::default(),
+        Some(kickoff_records),
     )
 }
 
@@ -5958,6 +6000,12 @@ pub(crate) fn run_mob_events_subscription(
 /// member's seat also asks that part's carrier for a pass
 /// ([`carry_for_an_ended_seat`]). The creates admitted so far are noted
 /// here, when the task is made and before it runs.
+///
+/// `kickoff_records` is where the records of the members' kickoffs are
+/// written: the Console events of the reader's mob. Where the launch speaks
+/// for its composition, each record becomes one event of them
+/// ([`member_kickoff_frame::record_member_kickoff`]).
+#[allow(clippy::too_many_arguments)]
 fn run_mob_events_subscription_of_a_host(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5966,6 +6014,7 @@ fn run_mob_events_subscription_of_a_host(
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
     work_orders: work_order_exchange_host::WorkOrderHostSlot,
+    kickoff_records: Option<member_kickoff_frame::KickoffRecords>,
 ) -> impl std::future::Future<Output = ()> + Send {
     let admitted_at_start = private_owners.creates_admitted();
     run_mob_events_subscription_since(
@@ -5977,7 +6026,32 @@ fn run_mob_events_subscription_of_a_host(
         speaks_for_composition,
         admitted_at_start,
         work_orders,
+        kickoff_records,
     )
+}
+
+/// The subscription of a reader that has no place of its own in the
+/// journal: none is stored for it, or the stored one lies past the
+/// journal's end. With it, the journal's end as it stood when the reader
+/// began: the events up to there are the reader's tail.
+///
+/// A reader that writes the records of its members' kickoffs begins
+/// [`member_kickoff_frame::KICKOFF_TAIL_EVENTS`] before that end, so that a
+/// kickoff the mob recorded before the reader's subscription stood still
+/// has its frame. A reader that writes none begins at the end and has no
+/// tail.
+async fn subscribe_with_no_place(
+    events: &meerkat_mob::runtime::MobEventsView,
+    kickoff_records: Option<&member_kickoff_frame::KickoffRecords>,
+) -> Result<(meerkat_mob::MobEventsSubscription, u64), MobError> {
+    let Some(kickoff_records) = kickoff_records else {
+        return Ok((events.subscribe().await?, 0));
+    };
+    let end = events.latest_cursor().await?;
+    let subscription = events
+        .subscribe_after(end.saturating_sub(kickoff_records.tail_events()))
+        .await?;
+    Ok((subscription, end))
 }
 
 /// [`run_mob_events_subscription_of_a_host`], with the creates noted when
@@ -5992,6 +6066,7 @@ async fn run_mob_events_subscription_since(
     speaks_for_composition: bool,
     admitted_at_start: crate::private_owners::CreatesAdmitted,
     work_orders: work_order_exchange_host::WorkOrderHostSlot,
+    kickoff_records: Option<member_kickoff_frame::KickoffRecords>,
 ) {
     let mob_id = handle.mob_id().as_str().to_string();
     let resume_cursor = match persistent_metadata.get_subscription_cursor(&mob_id).await {
@@ -6006,7 +6081,14 @@ async fn run_mob_events_subscription_since(
         }
     };
 
+    // The Console log is the authoritative launch's: a candidate launch
+    // writes no record of a kickoff into it, at the journal's tail or after.
+    let kickoff_records = kickoff_records.filter(|_| speaks_for_composition);
     let events = handle.events();
+    // The journal's end as it stood when a reader with no place of its own
+    // began: the events up to it are its tail. A reader that reads on from
+    // its stored place has none.
+    let mut tail_end = 0;
     let mut subscription = match resume_cursor {
         Some(cursor) => match events.subscribe_after(cursor).await {
             Ok(sub) => sub,
@@ -6020,8 +6102,11 @@ async fn run_mob_events_subscription_since(
                     latest_cursor,
                     "mob_events subscription: persisted cursor is past ledger frontier; resuming at latest"
                 );
-                match events.subscribe().await {
-                    Ok(sub) => sub,
+                match subscribe_with_no_place(&events, kickoff_records.as_ref()).await {
+                    Ok((sub, end)) => {
+                        tail_end = end;
+                        sub
+                    }
                     Err(err) => {
                         tracing::warn!(
                             mob_id = %mob_id,
@@ -6041,8 +6126,11 @@ async fn run_mob_events_subscription_since(
                 return;
             }
         },
-        None => match events.subscribe().await {
-            Ok(sub) => sub,
+        None => match subscribe_with_no_place(&events, kickoff_records.as_ref()).await {
+            Ok((sub, end)) => {
+                tail_end = end;
+                sub
+            }
             Err(err) => {
                 tracing::warn!(
                     mob_id = %mob_id,
@@ -6063,6 +6151,18 @@ async fn run_mob_events_subscription_since(
     // opt-in: that launch's own pump releases it when it is shown the event.
     let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
+        // The tail of a reader with no place of its own: events the mob
+        // recorded before the reader began. The reader does one thing with
+        // them, which is to write the records of kickoffs among them, each
+        // once by its place. Nothing else of the reader is shown them, and
+        // they do not move its stored place: they were never its to read on
+        // from, and its next start without a place reads them again.
+        if event.cursor <= tail_end {
+            if let Some(kickoff_records) = kickoff_records.as_ref() {
+                kickoff_records.record(&handle, &event).await;
+            }
+            continue;
+        }
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
@@ -6093,6 +6193,15 @@ async fn run_mob_events_subscription_since(
                 );
             }
             continue;
+        }
+        // The record of a member's kickoff is an event of the mob's Console
+        // events, written before the cursor moves past it: a stop in between
+        // shows the reader the record again, and it is then written once all
+        // the same, by the place in the journal its event's id names. A
+        // candidate launch never comes here: the Console log is the
+        // authoritative launch's.
+        if let Some(kickoff_records) = kickoff_records.as_ref() {
+            kickoff_records.record(&handle, &event).await;
         }
         if let Err(err) = persistent_metadata
             .set_subscription_cursor(&mob_id, envelope.cursor)

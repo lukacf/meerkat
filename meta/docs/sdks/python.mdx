@@ -864,10 +864,12 @@ the Console lists it in, and `AgentRecord.display_group` reads it back
 `AgentSet(clear_display_group=True)` takes it off. `display_group` writes
 the label `group`: a host whose access rules select agents by that label
 reads a display group as an access attribute too. Apart from that it is
-display only. It is a label change, the change class `descriptive` of your
-policy, and a policy that reserves `group` refuses it `reserved_key` like
-any other write of that label. A `console_group` that the host's
-declaration gives an agent wins in the Console.
+display only. It is a label change: the change class `descriptive` of your
+policy, unless the policy reserves `group`. A policy that only reserves the
+key refuses the write `reserved_key`; one that names `group` an authority
+field takes the write as an `authority` change, which sets a value the
+policy lists and only under a human decision. A `console_group` that the
+host's declaration gives an agent wins in the Console.
 
 The SDK trims a display group at its ends (space, tab, line feed, carriage
 return, vertical tab, form feed) and raises `ValueError`, before anything is

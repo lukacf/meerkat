@@ -369,13 +369,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     no member's they are not handed on, and neither is a label whose key
     differs from one of them only by letter case, on any build. Every other
     label arrives as written, a label named `session_id` included.
-  - A mob member's build is handed the same profile name, session id and
-    member labels as before. What changes is a session that is no mob
-    member's and carries such labels: its builder is handed no profile name
-    and none of the five labels, at its first build and at every later one,
-    a session built by an earlier release included. A builder that selects
-    by one of them for such a session reads a label of its own instead.
-
+  - A mob member's build is handed the same profile name and member labels
+    as before, and the same session id unless a label named `session_id`
+    was written on the member: its builder is then handed the member's own
+    session id, where earlier releases handed on the label's value. What
+    changes besides is a session that is no mob member's and carries such
+    labels: its builder is handed no profile name and none of the five
+    labels, at its first build and at every later one, a session built by
+    an earlier release included. A builder that selects by one of them for
+    such a session reads a label of its own instead.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,

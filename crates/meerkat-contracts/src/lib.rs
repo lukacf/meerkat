@@ -655,6 +655,7 @@ pub use wire::{
     WireMobDestroyReport,
     WireMobError,
     WireMobErrorDetail,
+    WireMobKickoffNotices,
     WireMobLifecycleAction,
     WireMobLifecycleFailure,
     WireMobLifecycleStatus,

@@ -186,6 +186,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   more at its first start (see "Console log retention" in the configuration
   reference). A Console of an earlier release names the frame in one
   neutral line.
+
+- A host can spawn a member whose kickoff tells no peer, through the stdio
+  gateway and both SDKs. The member form of `meta/spawn_member` (`profile`,
+  `meerkat_id` and `initial_message`) reads one typed member,
+  `kickoff_notices`: `wired_peers`, the default, or `off`. With `off` the
+  phases of the member's kickoff are not sent to its wired peers as
+  lifecycle notices, each of which costs the receiving peer a model turn.
+  The first message is recorded and run as before, and the member's own
+  status holds the kickoff's phase (`kickoff.phase` in `meta/member_status`
+  and in the member's row of `meta/list_members`). It is Core's per-spawn
+  option, recorded with the member and kept by its respawn: see the Core
+  changelog and "Spawning a member whose kickoff tells no peer" in Core's
+  comms guide.
+  - A value that is neither `wired_peers` nor `off` is refused with `-32602`
+    (`Invalid params: kickoff_notices: ...`) before anything is reserved or
+    spawned. `null` states nothing. A member of another name is not read,
+    as before.
+  - Python SDK: `MobHandle.spawn_profile_member(profile, meerkat_id, *,
+    initial_message=None, kickoff_notices=None)`, new, the typed call for
+    the member form; it answers a `ProfileMemberSpawnResult`. TypeScript
+    SDK: `MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+    kickoffNotices })`. Both refuse a value outside the two before anything
+    is sent.
+  - Both SDKs' `RichMemberSnapshot` (the answer of `member_status` and
+    `memberStatus`) now carries `kickoff`, the member's kickoff state as the
+    gateway answers it, which the typed snapshot left out. It is where a
+    host that turned the notices off reads the kickoff's outcome.
+  - A Rust host states the option on Core's `SpawnMemberSpec`
+    (`with_kickoff_notices`), which `UnifiedRuntime::spawn` takes as it is.
+  - The option is per spawn and exists on this form only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    that `meta/ensure_member` spawns: a roster row (`DurableAgentSpec`) and
+    an `ensure_member` request do not carry it. No agent-facing spawn tool
+    takes it.
+
+  See `meta/spawn_member` in `docs/api/rpc.mdx`. (#3508)
+
 - Forge: the terminal command drives only the server of its own folder's
   build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
   runtime selected for Forge's own setup team: its Meta and Core versions
@@ -217,6 +254,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
   and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
   object itself. A handler that does not take the call is served as before.
+- `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
+  off unless it is set. A gateway with many members keeps its resident
+  memory near the peak of its last burst of turns, because glibc keeps
+  freed memory inside its arenas. With a number of seconds the gateway looks
+  at its members' sessions that often and, once two looks in a row find
+  them unchanged and none in a run, asks glibc to return the memory it
+  holds free to the system. A member that is not in a run does not keep the
+  gateway from returning memory, whatever stands open for it (a background
+  job, an input that has not been taken up). The gateway's own work after a
+  burst takes part of the returned memory back, so a later look of the same
+  idle stretch returns memory again once the gateway has grown, since the
+  last return, by an eighth of what that return left and by 64 MiB at
+  least, never twice within a minute. Both gateways' default log filters
+  show the feature's lines: one at INFO at the latest five seconds after
+  the start that says it is on, and one for each return of 64 MiB or more;
+  a gateway that left it off writes none. Measured with 128 members: the
+  first return gave 981 MiB of 2,895 MiB back in 215 ms. The gateway then
+  worked on for eight minutes on what the burst had left behind and touched
+  about 500 MiB of the returned memory again each minute, and each minute
+  the return handed that back: seven returns in all. At rest the level then
+  rose by 189 MiB and stood there, under an eighth of what the last return
+  had left, and memory was not returned again. The next burst takes the
+  memory back within a few turns, so the return lowers the level between
+  bursts and not the next peak, and a gateway that is never idle returns
+  nothing. Unset or `0` changes nothing; a value that is not a whole number
+  of seconds is refused at startup; glibc only. See
+  [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -337,6 +401,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   call of the name is answered `tool_not_found`. Both come with the change
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
+- Console: the chat composer's text input grows with its draft. It is two
+  lines tall, and one line taller for each further line of the draft, up to
+  ten; a longer draft scrolls inside the input. A line that wraps at the
+  input's width counts as one that a line break starts. The height follows
+  the draft as it is typed, pasted and deleted, and is two lines again once a
+  send has emptied it. Enter still sends and Shift+Enter still starts a line.
+  Every chat panel has this composer: a docked chat, each panel of a split
+  and a side chat. The composer of the embeddable conversation panel
+  (`ConsoleComposer` of the components package) is unchanged.
+
 - Forge: a start that finds another pairing than its package records stops
   with one line that names both sides, for example `This Forge 0.3.1 runs
   its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
@@ -352,6 +426,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   select the guide of another Meta release with both releases named. See
   "The package and its runtimes do not match" in Forge's troubleshooting
   page.
+- **Build callback options (behavior change):** the gateway takes what it
+  states about a build in the options of `callback/build_agent`
+  (`SessionAgentBuilder.build_agent` in both SDKs) from the build itself, and
+  a label of the same name no longer sets it.
+  - `profile_name` is the role of the build's typed member binding, which a
+    mob gives its member's build. A build that is no mob member's is handed
+    none (`None`, `null`). Earlier releases took it from a `profile_name`
+    label, else a `role` label, of the build.
+  - `session_id` is the id of the session the build is seated on, and is
+    absent where the build carries no session. Earlier releases took it
+    first from a label named `session_id`. `resume_session_id` is unchanged.
+  - Among `labels`, the five labels a mob states for its member (`mob_id`,
+    `role`, `profile_name`, `meerkat_id`, `agent_identity`) are handed on
+    from a member's build alone, as its mob stamped them. On a build that is
+    no member's they are not handed on, and neither is a label whose key
+    differs from one of them only by letter case, on any build. Every other
+    label arrives as written, a label named `session_id` included.
+  - A mob member's build is handed the same profile name and member labels
+    as before, and the same session id unless a label named `session_id`
+    was written on the member: its builder is then handed the member's own
+    session id, where earlier releases handed on the label's value. What
+    changes besides is a session that is no mob member's and carries such
+    labels: its builder is handed no profile name and none of the five
+    labels, at its first build and at every later one, a session built by
+    an earlier release included. A builder that selects by one of them for
+    such a session reads a label of its own instead.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -465,6 +565,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Console: a change of a chat transcript's height in a chat panel that keeps
+  its own size (the queued messages' note appearing above the composer or
+  going, and now a composer that gains or loses a line) no longer makes the
+  browser report `ResizeObserver loop completed with undelivered
+  notifications` as an error event on the window. The turn rail observed its
+  own height and resized itself in the same callback; its height is now
+  worked out where its position is set.
+
 - Forge: installing a package's gateway and maintenance tool no longer
   holds them in memory. The package's installer kept each downloaded
   archive whole, asked the decompressor for its whole size limit at once (1
@@ -691,14 +799,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   retire and the wake of any rebuild of such a member does (read from the
   source; not run). The threshold is off, the answer is the plain failure
   and the gateway logs a warning.
-  Not changed: an owed removal is tried again only by the next
-  `meta/compact_member` for the identity, not at the member's next
-  delivery, and a gateway restart forgets that it is owed; a gateway that
-  stops while the threshold is on the seat leaves it there with no record,
-  and nothing at a start takes it off; no RPC method reads whether a seat
-  carries the threshold, or how an operation ended after an early answer
-  (the gateway's log has it); and a member that an earlier release left
-  with the threshold keeps it through the upgrade. The
+  An owed removal is tried again by the next `meta/compact_member` for the
+  identity, and also at the member's next delivery through the gateway
+  (`meta/send`, `meta/dispatch`, a schedule's fire, a Console message; a
+  wake that delivers nothing does not try), while the member holds no
+  work: a delivery that finds the member in a run, waiting after its run
+  for a job or a background operation, or with another member seated under
+  its session (a delegate, a helper, a member it spawned), asks for
+  nothing, and no run and no wait is ended for a removal. A delivery the
+  gateway refuses for
+  its expected alias or spec digest tries nothing, and one delivery tries
+  once. The delivery that makes the removal wakes the member's successor
+  and pays that start; a wake that fails refuses it. A try the host
+  refuses leaves the member on its seat
+  with the threshold and is made again at the next delivery. Only a removal
+  that leaves the member seated throughout is made at a delivery. A member
+  that would have to be retired first (the four kinds above, and a member
+  the same-session step does not serve) keeps the threshold until the next
+  `meta/compact_member` for the identity, and so does a member of a
+  composition whose session bridge does not say whether its session holds
+  work. A peer's message does not pass the gateway: it never tries the
+  removal, and a run it starts while a try is under way can be ended by
+  the try's step; the peer is then told once, with the typed outcome
+  `ended_unfinished`, that the member may have processed its message in
+  part and will not take it up again, and whether to send it again is the
+  sender's to judge. For a Rust host that composes its own runtime: the
+  runtime takes the bridge's floor registry with
+  `IdentityRuntime::with_compaction_floors`, as the stock gateways hand it,
+  and a session bridge of the host's own answers the new provided method
+  `SessionBridge::member_session_holds_work` (its default is that it cannot
+  say, so no delivery tries the removal).
+  Not changed: a gateway restart forgets that a removal is owed; a gateway
+  that stops while the threshold is on the seat leaves it there with no
+  record, and nothing at a start takes it off; no RPC method reads whether a
+  seat carries the threshold, or how an operation ended after an early
+  answer (the gateway's log has it); and a member that an earlier release
+  left with the threshold keeps it through the upgrade. The
   `meta/compact_member` section of the RPC reference lists the answers and
   what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
@@ -714,6 +850,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the record of the session cannot be read now, the gateway asks again after
   its pause, unless the session has ended, which ends the wake as before. A
   waiter is woken as before, whoever it is.
+
+- A shutdown that skips the mob's terminal teardown now says so, and says
+  only what it saw. When the mob's stop does not complete,
+  `UnifiedRuntime::shutdown` logs one warning. It says how the stop routine
+  ended: the mob did not answer within the bound, flow runs were left
+  unsettled at the bound, the Stop was still refused at the bound, or the
+  routine ended with an error. It also gives the kind of the error, the state
+  transition the mob refused where there is one, what the routine was waiting
+  on when its bound ran out, the bound and the elapsed time, the mob's
+  lifecycle as its handles read it at that moment, and whether the mob's
+  actor had stopped with a failure on record. It says that the terminal
+  teardown is skipped, and with it the stand-down of child mobs where the
+  runtime owns a child root. The line holds kinds, ids and counts, and none
+  of the error's text. Before, the runtime logged nothing on this path.
+  The text of `MobRuntimeError::MobStopFlowRunsUnsettled` no longer speaks of
+  unsettled flow runs when no run was being settled and no refusal was
+  recorded: it says the mob did not answer in time. A Stop that was refused
+  before the bound ran out at the listing of the flow runs is now recorded as
+  the error's `last_refusal`, so that error names the refusal where it said
+  that none was recorded. A caller sees the changed text in two places: the
+  error's `Display`, and the `error` string of an in-flight drain report
+  whose outcome is `stop_failed`, which is that same text. The report's
+  fields and outcome values are unchanged. The gateways' warning for a
+  shutdown whose cleanup is not attested also names the terminal teardown's
+  outcome. The HTTP gateway (`meta_gateway`) no longer logs "shutdown
+  complete" when its runtime's report is absent or does not attest complete
+  cleanup: it logs a warning that names the phases that did not complete, or
+  says that there was no report. Where the only thing left is durable child
+  mobs held until the process exits, it says that. Its exit status is
+  unchanged. The choice of that line is new public Rust API:
+  `GatewayRuntimeShutdown::closing()` returns the non-exhaustive enum
+  `gateway_composition::GatewayRuntimeClosing`. Nothing else changes: the
+  same skip, the same error kinds and the same wire shape.
 
 - A host tool call carries its dedupe key. Meerkat makes a dedupe key for
   every tool call of a run's tool round (the run, the round, the call's id,
@@ -788,6 +957,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mob tools answers `mob_create_refused`, and the launch no longer asks its
   `Discovery` at its start. Members and mobs are made by the launch that
   speaks for the composition.
+
+- Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
+  gateway, or go back to one. A 0.9.22 gateway does not read the member:
+  the request is served, the member is spawned, and its kickoff notices are
+  sent. Nothing is refused there, so nothing tells the host that the
+  notices were sent. A member row that a newer gateway wrote with the
+  choice is read by 0.9.22 as an ordinary member row, and that member's
+  notices are sent again (see the Core changelog). (#3508)
 
 - Schedules that create a session: Meerkat's scheduling guide
   (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a

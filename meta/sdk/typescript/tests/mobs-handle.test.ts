@@ -223,6 +223,7 @@ const RUNTIME_ONLY: readonly string[] = [
   "sseBridge",
   "mobHandle",
   "mob",
+  "listIdentities",
   "realmMcpServers",
   "realmMcpInstall",
   "realmMcpSetSecret",
@@ -1028,9 +1029,14 @@ describe("a handle for a mob named by its id", () => {
     assert.equal((rt.mobHandle() as unknown as { _runtime: MetaRuntime })._runtime, rt);
     assert.notEqual(view, rt);
     assert.ok(view instanceof MetaRuntime);
-    // Whatever it sent, the view has its two send paths and nothing else, and
-    // can take nothing more; what was learned of the gateway is the runtime's.
-    assert.deepEqual(Object.getOwnPropertyNames(view).sort(), ["_rpc", "sseBridge"]);
+    // Whatever it sent, the view has its three send paths and nothing else,
+    // and can take nothing more; what was learned of the gateway is the
+    // runtime's.
+    assert.deepEqual(Object.getOwnPropertyNames(view).sort(), [
+      "_consoleRpc",
+      "_rpc",
+      "sseBridge",
+    ]);
     assert.equal(Object.isFrozen(view), true);
     assert.deepEqual(Object.getOwnPropertyNames(rt).sort(), heldBefore);
     // It reads the runtime's state as it is now ...
@@ -1043,6 +1049,38 @@ describe("a handle for a mob named by its id", () => {
     assert.throws(() => view.setRustHttpBase("http://127.0.0.1:11"), TypeError);
     assert.equal((rt as unknown as Record<string, unknown>)._running, true);
     assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:10");
+  });
+
+  it("the view names its mob on the Console route", async () => {
+    // No call of a handle takes this path of the runtime today; the view
+    // still answers for it, so a call that takes it later names its mob.
+    const run = newRun();
+    const rt = newRuntime(run, { features: [MOB_ADDRESSING] });
+    const view = (rt.mob("mob-b") as unknown as { _runtime: MetaRuntime })._runtime;
+    const posted: Sent[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(new URL(String(url)).pathname, "/console/rpc");
+      const payload = JSON.parse(String(init?.body));
+      posted.push(asSent(payload));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: {} }));
+    }) as typeof fetch;
+    try {
+      await view._consoleRpc("meta/console/list_identities", {});
+      // The runtime's own call names no mob: the listing is the host's.
+      await rt.listIdentities();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(posted, [
+      { method: "meta/console/list_identities", params: { mob_id: "mob-b" } },
+      { method: "meta/console/list_identities", params: {} },
+    ]);
+    // The capability was read once, for the view; nothing else went by stdio.
+    assert.deepEqual(
+      run.transport.map((sent) => sent.method),
+      ["meta/capabilities"],
+    );
   });
 });
 

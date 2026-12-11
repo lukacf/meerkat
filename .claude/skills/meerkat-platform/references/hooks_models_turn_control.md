@@ -142,8 +142,10 @@ timestamp_ms, payload}`; `payload.type` is the event type.
   batch disposition (`{"disposition": "apply", "level": ...}`,
   `superseded_by_explicit`, `conflicting` or `mixed_with_unpreferred`);
   `request_reasoning_lowered {requested, baseline, outcome?}` reports the
-  level judged for each provider attempt the turn prepares, including a
-  fallback attempt that is then skipped (no request is sent for it). The
+  level judged for each provider attempt the turn prepares. A model-fallback
+  attempt is reported once its fallback is committed (after
+  `model_fallback_committed`) and is judged as every request on the target
+  is; an attempt that is skipped before its request reports nothing. The
   preference is judged by the model's catalog row, except where the route
   of the client that serves the request states levels itself: on a GitHub
   Copilot route whose account entry for the model states levels, the entry

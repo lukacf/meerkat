@@ -112,6 +112,11 @@ const JSON_OUT = arg("json", null);
 // Windowed transcript equivalence (#544): the same filled history rendered
 // windowed and unwindowed must look identical at every scroll position.
 const EQUIVALENCE = Boolean(arg("equivalence", false));
+// The composer's height: its text input is two lines tall, one line taller
+// for each further line of the draft up to ten, and scrolls inside itself
+// beyond that. Checked on the rendered console with real keys, a real paste
+// and real deletion, in one chat and in two side by side.
+const COMPOSER_ROWS = Boolean(arg("composer-rows", false));
 const MAX_MOUNTED_ELEMENTS = arg("max-mounted-elements", null) === null ? null : Number(arg("max-mounted-elements"));
 const HEADED = Boolean(arg("headed", false));
 const FILL = !arg("no-fill", false);
@@ -332,28 +337,67 @@ function analyzeTrace(trace) {
   };
 }
 
+// How long one click of the history fill may take. Short: a control the page
+// took away is not waited for; the fill reads the page again instead.
+const FILL_CLICK_MS = 2000;
+
+/// Clicks a control of the history fill. The page may take such a control
+/// away by itself: scrolled to its top, the transcript reveals earlier turns
+/// and loads older history on its own, and a click first scrolls its control
+/// into view, which is that scroll. Resolves false when the click could not be
+/// delivered within FILL_CLICK_MS (the control was detached, covered, or never
+/// came to rest); nothing was clicked then. Any other failure is thrown.
+async function clickedInFill(control) {
+  try {
+    await control.click({ timeout: FILL_CLICK_MS });
+    return true;
+  } catch (error) {
+    if (error?.name === "TimeoutError") return false;
+    throw error;
+  }
+}
+
 async function fillHistory(page) {
   // Page back like an operator scrolling up: reveal mounted-but-windowed turns
   // and load older pages until history is exhausted or the log is trimmed.
+  //
+  // The fact, not the click: the fill is done when the page offers neither
+  // control and loads nothing. A click that could not be delivered is followed
+  // by another reading of the page, because the page may have done by itself
+  // what the click was for. Only a control that the page offers at reading
+  // after reading, with no reading of a load in between, and that cannot be
+  // clicked for FACT_BOUND_MS ends the fill, as a failure that names it.
+  let undelivered = 0;
   for (let step = 0; step < 400; step += 1) {
     const reveal = page.locator('[data-testid^="chat-reveal-earlier"]');
-    if (await reveal.count()) {
-      await reveal.first().click();
-      await page.waitForTimeout(60);
-      continue;
-    }
     const older = page.locator("button.conv__history:not([disabled])", { hasText: "Load older history" });
-    if (!(await older.count())) {
+    let control;
+    if (await reveal.count()) control = { locator: reveal.first(), name: "the control that reveals earlier turns", pause: 60 };
+    else if (await older.count()) control = { locator: older.first(), name: '"Load older history"', pause: 120 };
+    else {
       const loading = page.locator("button.conv__history[disabled]");
       if (await loading.count()) {
+        undelivered = 0;
         await page.waitForTimeout(100);
         continue;
       }
       break;
     }
-    await older.first().click();
-    await page.waitForTimeout(120);
+    if (await clickedInFill(control.locator)) {
+      undelivered = 0;
+      await page.waitForTimeout(control.pause);
+      continue;
+    }
+    undelivered += FILL_CLICK_MS;
+    if (undelivered >= FACT_BOUND_MS) throw new Error(`the history fill could not click ${control.name} for ${undelivered} ms, although the page kept offering it`);
   }
+  // Every page leaves the fill with its pointer at one place. A delivered
+  // click leaves the pointer on the control it clicked, at the top of the
+  // transcript. A page that loaded its history by itself before any click
+  // was delivered would leave it where it was, and the turn under a pointer
+  // shows its hover controls: two pages that are compared would differ by
+  // those controls alone.
+  await page.mouse.move(0, 0);
 }
 
 // Deterministic work counters: renders by component, transcript
@@ -890,6 +934,20 @@ function notShownInView(reading) {
   return `${what}${measured}; shown in view on ${reading.framesShown} of ${reading.frames} frames read in ${reading.ms} ms${reading.framesStopped ? " (animation frames stopped before the bound)" : ""}; over time: ${reading.trail.length ? reading.trail.join(", ") : "nothing read"}${more}`;
 }
 
+/// Waits on a fact, not for a time: `fact` is evaluated in the page once per
+/// animation frame until it holds. Resolves true when it did and false when
+/// FACT_BOUND_MS passed first; the caller then reads the page and says what
+/// it showed. Any other failure of the evaluation is thrown.
+async function heldInPage(page, fact) {
+  try {
+    await page.waitForFunction(fact, null, { timeout: FACT_BOUND_MS });
+    return true;
+  } catch (error) {
+    if (error?.name === "TimeoutError") return false;
+    throw error;
+  }
+}
+
 function transcriptState(page) {
   return page.evaluate(() => {
     const body = document.querySelector(".conv__body");
@@ -1072,33 +1130,46 @@ async function findBand(windowed, oracle, turns) {
 
 /// Find in transcript reaches a turn beyond the find band from the live edge:
 /// it is mounted, brought into view and its match highlighted.
+///
+/// Each of its readings waits on its fact, not for a time: how long the
+/// window takes to park a turn, to mount one and to bring it into view depends
+/// on the runner. A reading that never comes ends its wait at FACT_BOUND_MS
+/// and says what the page showed then.
 async function inAppFind(page, turns) {
   const failures = [];
   await page.evaluate(() => { const body = document.querySelector(".conv__body"); body.scrollTop = body.scrollHeight; });
+  // A pause for the page to take the scroll in; nothing is judged on it.
   await settled(page);
   const needle = "(request 3)";
-  const before = await page.evaluate(() => Boolean(document.querySelector('.conv__body > [data-chat-turn-index="3"]:not([hidden])')));
-  if (before) failures.push(`turns=${turns}: turn 4 was already shown at the live edge, so the find check proves nothing`);
+  // The check proves something only when the match's turn is not shown before
+  // the find: with the transcript at its live edge the window keeps it parked
+  // or out of the DOM.
+  const parked = await heldInPage(page, () => {
+    const body = document.querySelector(".conv__body");
+    return body.scrollHeight - body.scrollTop - body.clientHeight < 2
+      && !document.querySelector('.conv__body > [data-chat-turn-index="3"]:not([hidden])');
+  });
+  if (!parked) failures.push(`turns=${turns}: ${FACT_BOUND_MS} ms after it was scrolled to its live edge the transcript was not at that edge with turn 4 out of the shown turns, so the find check proves nothing`);
   await page.click('[data-testid^="chat-find-open:"]');
   await page.fill('[data-testid^="chat-find:"]', needle);
-  await settled(page); await settled(page); await settled(page);
-  const state = await page.evaluate(() => {
-    const body = document.querySelector(".conv__body");
-    const turn = document.querySelector('.conv__body > [data-chat-turn-index="3"]');
-    const a = turn?.getBoundingClientRect(), b = body.getBoundingClientRect();
-    return {
+  const shown = await turnShownInView(page, 3);
+  if (process.env.EQUIVALENCE_DEBUG) process.stdout.write(`  find in transcript, turn 4: ${shown.held ? "held" : "not held"} after ${shown.frames} frames in ${shown.ms} ms; over time: ${shown.trail.join(", ")}${shown.trailMore > 0 ? `, and ${shown.trailMore} later changes not listed` : ""}\n`);
+  if (!shown.held) failures.push(`turns=${turns}: find in transcript did not bring the match's turn into view (the wait ended after ${shown.ms} ms; its bound is ${FACT_BOUND_MS} ms): ${notShownInView(shown)}`);
+  // The count and the highlight are waited for as well: the highlight is set
+  // after the match's turn is mounted.
+  const said = await heldInPage(page, () => document.querySelector('[data-testid^="chat-find-count:"]')?.textContent === "1 of 1"
+    && (globalThis.CSS?.highlights?.get("transcript-find")?.size ?? 0) >= 1);
+  if (!said) {
+    const state = await page.evaluate(() => ({
       count: document.querySelector('[data-testid^="chat-find-count:"]')?.textContent ?? "",
-      shown: Boolean(turn && !turn.hasAttribute("hidden")),
-      inView: Boolean(a && a.bottom > b.top && a.top < b.bottom),
       highlights: globalThis.CSS?.highlights?.get("transcript-find")?.size ?? 0,
-    };
-  });
-  if (state.count !== "1 of 1") failures.push(`turns=${turns}: find in transcript counted "${state.count}" for a unique string`);
-  if (!state.shown || !state.inView) failures.push(`turns=${turns}: find in transcript did not bring the match's turn into view`);
-  if (state.highlights < 1) failures.push(`turns=${turns}: find in transcript did not highlight the match`);
+    }));
+    if (state.count !== "1 of 1") failures.push(`turns=${turns}: find in transcript counted "${state.count}" for a unique string`);
+    if (state.highlights < 1) failures.push(`turns=${turns}: find in transcript did not highlight the match`);
+    if (state.count === "1 of 1" && state.highlights >= 1) failures.push(`turns=${turns}: find in transcript counted and highlighted the match only after its wait of ${FACT_BOUND_MS} ms had ended`);
+  }
   await page.keyboard.press("Escape");
-  await settled(page);
-  const closed = await page.evaluate(() => !document.querySelector('[data-testid^="chat-find:"]') && !(globalThis.CSS?.highlights?.has("transcript-find")));
+  const closed = await heldInPage(page, () => !document.querySelector('[data-testid^="chat-find:"]') && !(globalThis.CSS?.highlights?.has("transcript-find")));
   if (!closed) failures.push(`turns=${turns}: Escape did not close find and clear its highlight`);
   return failures;
 }
@@ -1242,11 +1313,527 @@ async function pinning(page, turns) {
   return failures;
 }
 
+/// What a composer shows for its draft. Read two frames after the last
+/// input, so that a height the composer owed the transcript for one frame
+/// has been settled. `lines` is the draft's own line count, by a measure
+/// that is not the composer's and that leaves the textarea as it is: a copy
+/// of the textarea outside the composer, as wide as the textarea's box, with
+/// no height and no scrollbar. (Giving the textarea itself no height would
+/// lay it out afresh, and take away a scrollbar that a person still sees.)
+async function composerState(page, selector) {
+  return page.evaluate((sel) => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+      const textarea = document.querySelector(sel);
+      const input = textarea.closest(".composer__input") ?? textarea.parentElement;
+      const conv = textarea.closest(".conv");
+      const body = conv.querySelector(".conv__body");
+      const composer = conv.querySelector(".composer");
+      const style = getComputedStyle(textarea);
+      const line = Number.parseFloat(style.lineHeight);
+      const pad = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      const scrollTop = textarea.scrollTop;
+      const copy = document.createElement("textarea");
+      copy.value = textarea.value;
+      copy.tabIndex = -1;
+      copy.setAttribute("aria-hidden", "true");
+      for (const name of [
+        "boxSizing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+        "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "fontKerning", "fontFeatureSettings",
+        "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textIndent", "textRendering", "tabSize",
+        "whiteSpace", "overflowWrap", "wordBreak", "lineBreak", "hyphens", "direction",
+      ]) copy.style[name] = style[name];
+      Object.assign(copy.style, {
+        position: "fixed", left: "-20000px", top: "0px", width: `${textarea.offsetWidth}px`, height: "0px",
+        margin: "0px", border: "0px", overflow: "hidden", resize: "none", visibility: "hidden",
+      });
+      document.body.append(copy);
+      const lines = Math.round((copy.scrollHeight - pad) / line);
+      copy.remove();
+      resolve({
+        lines,
+        rows: (input.getBoundingClientRect().height - pad) / line,
+        overflow: textarea.scrollHeight - textarea.clientHeight,
+        scrollbar: textarea.offsetWidth - textarea.clientWidth,
+        // Whether a person can scroll the draft: by the wheel or a scrollbar.
+        byHand: style.overflowY !== "hidden",
+        scrollTop,
+        // In view: within half a line of the draft's end (a caret is shown
+        // by its own height, which is less than its line's).
+        atEnd: scrollTop + textarea.clientHeight >= textarea.scrollHeight - line / 2,
+        offEdge: Math.round(body.scrollHeight - body.scrollTop - body.clientHeight),
+        covered: Math.round(body.getBoundingClientRect().bottom - composer.getBoundingClientRect().top),
+        breaks: textarea.value.split("\n").length,
+        value: textarea.value,
+        line,
+        width: textarea.clientWidth,
+      });
+    }, 0)));
+  }), selector);
+}
+
+/// What is wrong with a composer's state for its draft: two lines tall up to
+/// two lines, as tall as the draft up to ten, ten and scrolling inside
+/// beyond; nothing of a draft that fits out of view, and no scrollbar for it.
+function composerProblems(state, edge) {
+  const problems = [];
+  const want = Math.min(10, Math.max(2, state.lines));
+  if (Math.abs(state.rows - want) > 0.05) problems.push(`the input is ${fmt2(state.rows)} lines tall for a draft of ${state.lines}, not ${want}`);
+  if (state.lines > 10) {
+    // More than a rounded pixel: a line is out of view.
+    if (state.overflow <= state.line / 2) problems.push("a draft of more than ten lines does not scroll inside the input");
+    if (!state.byHand) problems.push("a draft of more than ten lines cannot be scrolled by hand");
+  } else {
+    if (state.overflow > 1) problems.push(`${state.overflow}px of the draft are out of view`);
+    if (state.scrollTop > 1) problems.push(`the input is scrolled ${state.scrollTop}px inside`);
+    if (state.scrollbar > 0) problems.push("the input shows a scrollbar for a draft that fits");
+  }
+  if (state.offEdge - edge > 1) problems.push(`the transcript is ${state.offEdge - edge}px off its live edge`);
+  if (state.covered > 0) problems.push(`the composer covers ${state.covered}px of the transcript`);
+  return problems;
+}
+
+/// Prints one composer state and returns what is wrong with it.
+function judgeComposer(label, state, edge) {
+  const problems = composerProblems(state, edge);
+  process.stdout.write(
+    `[typing-lag-browser] composer ${label}: draft of ${state.lines} line(s) (${state.breaks} by line breaks), ` +
+      `input ${fmt2(state.rows)} line(s) tall${state.overflow > 1 ? `, ${state.overflow}px scroll inside, its scrollbar ${state.scrollbar}px wide` : ""}` +
+      `${problems.length ? ` FAIL ${problems.join("; ")}` : ""}\n`,
+  );
+  return problems.map((problem) => `composer ${label}: ${problem}`);
+}
+
+/// One action at a time until `done` says so, every state judged without a
+/// line of its own: how many keys, how many with something wrong, and what,
+/// with the numbers taken out of the words so that like failures count as one.
+async function everyKey(page, selector, edge, action, done) {
+  const kinds = new Map();
+  let keys = 0;
+  let failed = 0;
+  let last = null;
+  while (keys < 4000) {
+    await action();
+    last = await composerState(page, selector);
+    keys += 1;
+    const problems = composerProblems(last, edge);
+    if (problems.length) failed += 1;
+    for (const problem of problems) {
+      const kind = problem.replace(/\d+(\.\d+)?/g, "N");
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    }
+    if (done(last)) break;
+  }
+  const words = kinds.size ? `: ${[...kinds].map(([kind, count]) => `${kind} x${count}`).join("; ")}` : "";
+  return { keys, failed, kinds, words, last };
+}
+
+async function composerRowsCheck(browser, baseUrl, panes) {
+  const failures = [];
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: DPR });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  // An undelivered resize observation is reported to the window, not thrown.
+  // And what each frame painted of the first chat's composer, read in the
+  // first task after the frame's own callback, when the frame has been
+  // produced: how tall the input was, whether it was scrolled inside, and
+  // whether the composer lay over the transcript.
+  await page.addInitScript(() => {
+    window.__windowErrors = [];
+    window.addEventListener("error", (event) => window.__windowErrors.push(String(event.message)));
+    window.__composerFrames = [];
+    window.__composerFrameFacts = { painted: 0, cut: 0 };
+    // A draft that changes after a frame's callback and before this read
+    // (a render between the two) is in the page but was not in that frame:
+    // such a read is not a painted state and is left out. The draft's copy
+    // in the composer's measure changes exactly when the draft does, and a
+    // composer that is mounted brings a new copy.
+    let draftChangedSinceFrame = false;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "attributes") {
+          draftChangedSinceFrame = true;
+          return;
+        }
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1 && (node.matches(".composer__measure") || node.querySelector(".composer__measure"))) {
+            draftChangedSinceFrame = true;
+            return;
+          }
+        }
+      }
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-value"] });
+    const afterFrame = new MessageChannel();
+    afterFrame.port1.onmessage = () => {
+      const textarea = document.querySelector('textarea[data-testid="chat-composer:router:main"]');
+      if (!textarea || draftChangedSinceFrame) return;
+      const input = textarea.closest(".composer__input") ?? textarea.parentElement;
+      const conv = textarea.closest(".conv");
+      const style = getComputedStyle(textarea);
+      const line = Number.parseFloat(style.lineHeight);
+      const pad = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      window.__composerFrames.push({
+        rows: (input.getBoundingClientRect().height - pad) / line,
+        scrollTop: textarea.scrollTop,
+        chars: textarea.value.length,
+        covered: Math.round(
+          conv.querySelector(".conv__body").getBoundingClientRect().bottom - conv.querySelector(".composer").getBoundingClientRect().top,
+        ),
+      });
+      if (window.__composerFrames.length > 6000) window.__composerFrames.shift();
+      // Counted over every painted frame of the page: lines of the draft out
+      // of view in a textarea that cannot be scrolled by hand. The mark of a
+      // draft that fits takes the scrollbar away; this is the frame in which
+      // it would have done so for a draft that does not fit.
+      window.__composerFrameFacts.painted += 1;
+      if (textarea.scrollHeight - textarea.clientHeight > line / 2 && style.overflowY === "hidden") {
+        window.__composerFrameFacts.cut += 1;
+      }
+    };
+    const tick = () => {
+      draftChangedSinceFrame = false;
+      afterFrame.port2.postMessage(0);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await page.goto(`${baseUrl}/?turns=60${panes === 2 ? "&panes=2" : ""}`);
+  await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+  const first = 'textarea[data-testid="chat-composer:router:main"]';
+  const second = 'textarea[data-testid="chat-composer:identity:agent-001"]';
+  const where = panes === 2 ? "two chats side by side, " : "";
+  // At the live edge, where an operator types.
+  await page.evaluate(() => {
+    for (const body of document.querySelectorAll(".conv__body")) body.scrollTop = body.scrollHeight;
+  });
+  await page.waitForTimeout(1000);
+  const newline = () => page.keyboard.press("Shift+Enter");
+  const clear = async () => {
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Backspace");
+  };
+  const check = async (selector, label, edge) => {
+    const state = await composerState(page, selector);
+    failures.push(...judgeComposer(`${where}${label}`, state, edge));
+    return state;
+  };
+
+  await page.click(first);
+  const edge = (await composerState(page, first)).offEdge;
+  await check(first, "empty", edge);
+  // Typed, one numbered line at a time.
+  for (let line = 1; line <= 12; line += 1) {
+    if (line > 1) {
+      await newline();
+      // The new line counts while it is still empty: the caret is on it.
+      await check(first, `a line break after ${line - 1} line(s)`, edge);
+    }
+    await page.keyboard.type(String(line));
+    const state = await check(first, `${line} numbered line(s) typed`, edge);
+    if (state.breaks !== line) failures.push(`composer ${where}typing: the draft holds ${state.breaks} lines after ${line} were typed`);
+    if (line > 10 && !state.atEnd) failures.push(`composer ${where}typing line ${line}: the line being typed is out of view`);
+  }
+  // Deleted again, a character at a time.
+  for (const left of [11, 10, 9, 7, 3, 2, 1]) {
+    for (let presses = 0; presses < 60; presses += 1) {
+      const lines = await page.evaluate((sel) => document.querySelector(sel).value.split("\n").length, first);
+      if (lines <= left) break;
+      await page.keyboard.press("Backspace");
+    }
+    const state = await check(first, `deleted back to ${left} line(s)`, edge);
+    if (state.breaks !== left) failures.push(`composer ${where}deleting: the draft holds ${state.breaks} lines, not ${left}`);
+  }
+  await clear();
+  await check(first, "cleared", edge);
+  // Pasted: eleven lines at once.
+  await page.evaluate((text) => navigator.clipboard.writeText(text), Array.from({ length: 11 }, (_, i) => `pasted line ${i + 1}`).join("\n"));
+  await page.keyboard.press("Control+V");
+  const pasted = await check(first, "eleven lines pasted", edge);
+  if (pasted.breaks !== 11) failures.push(`composer ${where}paste: the draft holds ${pasted.breaks} lines, not the 11 pasted`);
+  await clear();
+  await check(first, "paste deleted", edge);
+  // One long line, which wraps at the input's width: lines without a break.
+  const words = "the quick brown fox jumps over the lazy dog and ";
+  let wrapped = await composerState(page, first);
+  for (const upTo of [2, 3, 5, 10, 11, 13]) {
+    for (let chunks = 0; chunks < 400 && wrapped.lines < upTo; chunks += 1) {
+      await page.keyboard.type(words);
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `one long line wrapped to ${upTo} or more`, edge);
+    if (wrapped.breaks !== 1) failures.push(`composer ${where}wrapping: the draft holds ${wrapped.breaks} line breaks`);
+  }
+  // Deleted back across the cap a key at a time, every key judged: a draft
+  // that fits again shows no scrollbar from the first key at which it fits.
+  // (A scrollbar takes width from the text and wraps it into more lines, so
+  // one that stayed would hold lines out of view until more is deleted.)
+  const perKey = await everyKey(page, first, edge, async () => {
+    await page.keyboard.press("Backspace");
+  }, (state) => state.lines <= 9);
+  wrapped = perKey.last ?? wrapped;
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the long line deleted a key at a time down to 9 wrapped lines: ` +
+      `${perKey.keys} keys judged, ${perKey.failed} with the input not as its draft${perKey.words}\n`,
+  );
+  for (const [kind, count] of perKey.kinds) failures.push(`composer ${where}the long line deleted a key at a time: ${kind} (${count} keys)`);
+  if (perKey.keys < 50) failures.push(`composer ${where}the long line deleted a key at a time: only ${perKey.keys} keys were judged`);
+  // And typed up again across the cap a key at a time: the input has its
+  // line at the key that wraps one, and scrolls from the key that makes the
+  // eleventh.
+  let typed = 0;
+  const perKeyUp = await everyKey(page, first, edge, async () => {
+    await page.keyboard.type(words[typed % words.length]);
+    typed += 1;
+  }, (state) => state.lines >= 12);
+  wrapped = perKeyUp.last ?? wrapped;
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the long line typed a key at a time up to 12 wrapped lines: ` +
+      `${perKeyUp.keys} keys judged, ${perKeyUp.failed} with the input not as its draft${perKeyUp.words}\n`,
+  );
+  for (const [kind, count] of perKeyUp.kinds) failures.push(`composer ${where}the long line typed a key at a time: ${kind} (${count} keys)`);
+  if (perKeyUp.keys < 50) failures.push(`composer ${where}the long line typed a key at a time: only ${perKeyUp.keys} keys were judged`);
+  // And on down, judged where it rests.
+  for (const downTo of [4, 2]) {
+    for (let presses = 0; presses < 4000 && wrapped.lines > downTo; presses += 1) {
+      await page.keyboard.press("Backspace");
+      if (presses % 8 === 7) wrapped = await composerState(page, first);
+    }
+    while (wrapped.lines > downTo) {
+      await page.keyboard.press("Backspace");
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `the long line deleted back to ${downTo} wrapped line(s)`, edge);
+  }
+  await clear();
+  // A wrapped draft of ten lines, the window made narrower and wide again:
+  // the draft has more lines in a narrower input and ten again in the wide
+  // one, where it fits and shows no scrollbar.
+  wrapped = await composerState(page, first);
+  for (let chunks = 0; chunks < 400 && wrapped.lines < 10; chunks += 1) {
+    await page.keyboard.type(words);
+    wrapped = await composerState(page, first);
+  }
+  while (wrapped.lines > 10) {
+    await page.keyboard.press("Backspace");
+    wrapped = await composerState(page, first);
+  }
+  await check(first, "a wrapped draft of ten lines", edge);
+  for (const [width, label] of [[1000, "the window made 1000px wide"], [760, "the window made 760px wide"], [1440, "the window made 1440px wide again"]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(300);
+    const resized = await composerState(page, first);
+    failures.push(...judgeComposer(`${where}${label}`, resized, resized.offEdge));
+    if (width === 1440 && resized.lines !== 10) failures.push(`composer ${where}${label}: the draft has ${resized.lines} lines, not the ten it had`);
+  }
+  await clear();
+  // A word with no space in it (an address, a path) wraps where the input
+  // ends: the composer's measure breaks it where the textarea does, at every
+  // key of its way back under the cap.
+  const unbroken = "abcdefghij".repeat(4);
+  wrapped = await composerState(page, first);
+  for (const upTo of [3, 11]) {
+    for (let chunks = 0; chunks < 400 && wrapped.lines < upTo; chunks += 1) {
+      await page.keyboard.type(unbroken);
+      wrapped = await composerState(page, first);
+    }
+    wrapped = await check(first, `one word without a space wrapped to ${upTo} or more`, edge);
+    if (wrapped.breaks !== 1) failures.push(`composer ${where}one word: the draft holds ${wrapped.breaks} line breaks`);
+  }
+  const perKeyWord = await everyKey(page, first, edge, async () => {
+    await page.keyboard.press("Backspace");
+  }, (state) => state.lines <= 9);
+  process.stdout.write(
+    `[typing-lag-browser] composer ${where}the word deleted a key at a time down to 9 wrapped lines: ` +
+      `${perKeyWord.keys} keys judged, ${perKeyWord.failed} with the input not as its draft${perKeyWord.words}\n`,
+  );
+  for (const [kind, count] of perKeyWord.kinds) failures.push(`composer ${where}the word deleted a key at a time: ${kind} (${count} keys)`);
+  if (perKeyWord.keys < 50) failures.push(`composer ${where}the word deleted a key at a time: only ${perKeyWord.keys} keys were judged`);
+  await clear();
+  if (panes === 1) {
+    // While a reply streams into the transcript, which follows its live
+    // edge: each line still has its row in the frame it is typed in, so no
+    // frame paints the input scrolled inside.
+    await page.evaluate(() => {
+      window.__composerFrames = [];
+      window.__stopStream = window.__perf.streamReply(25);
+    });
+    await page.waitForFunction(() => window.__perf.streamed > 5, null, { timeout: 30_000 });
+    const before = await page.evaluate(() => window.__perf.streamed);
+    for (let line = 1; line <= 7; line += 1) {
+      if (line > 1) await newline();
+      await page.keyboard.type(String(line), { delay: 30 });
+    }
+    // The transcript's edge is not judged here: a streamed token can arrive
+    // between a frame and this read, and the transcript follows it a frame later.
+    await check(first, "seven lines typed while a reply streams", Number.POSITIVE_INFINITY);
+    const stream = await page.evaluate(() => {
+      const frames = window.__composerFrames;
+      window.__composerFrames = [];
+      const streamed = window.__perf.streamed;
+      window.__stopStream?.();
+      return { frames, streamed };
+    });
+    const scrolledInside = stream.frames.filter((frame) => frame.rows < 9.95 && frame.scrollTop > 1).length;
+    const overTranscript = stream.frames.filter((frame) => frame.covered > 0).length;
+    process.stdout.write(
+      `[typing-lag-browser] composer ${where}while a reply streams: ${stream.streamed - before} tokens streamed during the typing, ` +
+        `${stream.frames.length} frames painted, the input scrolled inside in ${scrolledInside}, the composer over the transcript in ${overTranscript}\n`,
+    );
+    if (stream.streamed - before < 5) failures.push(`composer ${where}while a reply streams: only ${stream.streamed - before} tokens streamed during the typing`);
+    if (scrolledInside > 0) failures.push(`composer ${where}while a reply streams: ${scrolledInside} frame(s) painted the input scrolled inside`);
+    await page.waitForTimeout(500);
+    await clear();
+  }
+  // Shift+Enter keeps a line in the draft; Enter sends it, and the input is two lines again.
+  await page.keyboard.type("a");
+  await newline();
+  await page.keyboard.type("b");
+  await newline();
+  await page.keyboard.type("c");
+  const beforeSend = await check(first, "three lines before a send", edge);
+  if (beforeSend.value !== "a\nb\nc") failures.push(`composer ${where}Shift+Enter: the draft is ${JSON.stringify(beforeSend.value)}`);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction((sel) => document.querySelector(sel).value === "", first, { timeout: 10_000 });
+  const afterSend = await composerState(page, first);
+  failures.push(...judgeComposer(`${where}after a send`, afterSend, afterSend.offEdge));
+  if (afterSend.rows > 2.05) failures.push(`composer ${where}after a send: the input is ${fmt2(afterSend.rows)} lines tall`);
+
+  if (panes === 2) {
+    // The second chat's input follows its own draft, and the first one's does not move.
+    await page.click(second);
+    const secondEdge = (await composerState(page, second)).offEdge;
+    for (let line = 1; line <= 5; line += 1) {
+      if (line > 1) await newline();
+      await page.keyboard.type(String(line));
+    }
+    await check(second, "second chat, five lines typed", secondEdge);
+    const firstNow = await composerState(page, first);
+    if (Math.abs(firstNow.rows - 2) > 0.05) failures.push(`composer ${where}the first chat's input is ${fmt2(firstNow.rows)} lines tall while the second holds five lines`);
+    await page.keyboard.type(` ${words.repeat(12)}`);
+    await check(second, "second chat, its last line wrapped", secondEdge);
+  }
+
+  // The composer's measure is laid out as the textarea is: the same text
+  // properties, so the same wraps. (A tree without the measure has no row to
+  // compare; its heights have already failed above.)
+  const parity = await page.evaluate((sel) => {
+    const textarea = document.querySelector(sel);
+    const measure = textarea.closest(".composer__input")?.querySelector(".composer__measure");
+    if (!measure) return null;
+    const names = [
+      "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "fontKerning", "fontFeatureSettings",
+      "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textIndent", "textRendering", "tabSize",
+      "whiteSpace", "overflowWrap", "wordBreak", "lineBreak", "hyphens", "direction", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom",
+    ];
+    const a = getComputedStyle(textarea);
+    const b = getComputedStyle(measure);
+    const c = getComputedStyle(measure, "::after");
+    const differing = [];
+    for (const name of names) {
+      const mine = name.startsWith("padding") ? b[name] : c[name];
+      if (a[name] !== mine) differing.push(`${name}: textarea ${a[name]}, measure ${mine}`);
+    }
+    const composer = textarea.closest(".composer");
+    const input = textarea.closest(".composer__input");
+    if (getComputedStyle(composer).fontSize !== getComputedStyle(input).fontSize) {
+      differing.push(`font size: composer ${getComputedStyle(composer).fontSize}, input ${getComputedStyle(input).fontSize}`);
+    }
+    if (Math.abs(measure.clientWidth - textarea.clientWidth) > 0.5) differing.push(`width: textarea ${textarea.clientWidth}, measure ${measure.clientWidth}`);
+    return { differing, compared: names.length };
+  }, first);
+  if (parity) {
+    process.stdout.write(`[typing-lag-browser] composer ${where}measure and textarea: ${parity.compared} text properties compared, ${parity.differing.length} differ\n`);
+    for (const difference of parity.differing) failures.push(`composer ${where}measure differs from the textarea in ${difference}`);
+  }
+  const windowErrors = await page.evaluate(() => window.__windowErrors);
+  for (const message of [...errors, ...windowErrors]) failures.push(`composer ${where}page error: ${message}`);
+  // Over every painted frame of this page: no frame with lines of the draft
+  // out of view in a textarea that could not be scrolled by hand.
+  const framesOf = async (label, least) => {
+    const facts = await page.evaluate(() => window.__composerFrameFacts);
+    process.stdout.write(
+      `[typing-lag-browser] composer ${where}${label}: ${facts.painted} painted frames read, ` +
+        `${facts.cut} with lines out of view and no way to scroll\n`,
+    );
+    if (facts.cut > 0) failures.push(`composer ${where}${label}: ${facts.cut} painted frame(s) had lines of the draft out of view and no way to scroll`);
+    if (facts.painted < least) failures.push(`composer ${where}${label}: only ${facts.painted} painted frames were read`);
+  };
+  await framesOf("every frame so far", 200);
+  if (panes === 1) {
+    // A draft the console saved, restored when the page is loaded again: the
+    // input is as tall as the draft in the first frame that shows it. Seven
+    // lines, which fit, and twelve, which scroll in an input of ten.
+    for (const [count, word, tall] of [[7, "saved", 7], [12, "long", 10]]) {
+      const name = `a saved draft of ${count} lines`;
+      await page.goto(`${baseUrl}/?turns=60${count === 7 ? "" : "&keep=1"}`);
+      await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+      await page.click(first);
+      await clear();
+      for (let line = 1; line <= count; line += 1) {
+        if (line > 1) await newline();
+        await page.keyboard.type(`${word} ${line}`);
+      }
+      // The console saves a draft once the typing has paused, in the tab's
+      // session storage. Wait for the saved draft itself, not for a time by
+      // which it should have been saved.
+      const saved = await page
+        .waitForFunction((last) => {
+          const storage = window.sessionStorage;
+          for (let index = 0; index < storage.length; index += 1) {
+            if ((storage.getItem(storage.key(index)) ?? "").includes(last)) return true;
+          }
+          return false;
+        }, `${word} ${count}`, { timeout: 15_000 })
+        .then(() => true, () => false);
+      if (!saved) failures.push(`composer ${name}: the console did not save the draft within 15 s`);
+      await page.goto(`${baseUrl}/?turns=60&keep=1`);
+      await page.waitForFunction(() => document.querySelectorAll("[data-chat-turn-index]").length > 0, null, { timeout: 120_000 });
+      await page.waitForFunction((sel) => (document.querySelector(sel)?.value.length ?? 0) > 0, first, { timeout: 15_000 }).catch(() => {});
+      const restored = await composerState(page, first);
+      failures.push(...judgeComposer(`${name}, the page loaded again`, restored, restored.offEdge));
+      if (restored.breaks !== count) failures.push(`composer ${name}: the page loaded again holds ${restored.breaks} line(s) of the ${count} saved`);
+      const shown = await page.evaluate(() => window.__composerFrames.filter((frame) => frame.chars > 0));
+      const other = shown.filter((frame) => Math.abs(frame.rows - tall) > 0.05).length;
+      process.stdout.write(
+        `[typing-lag-browser] composer ${name}: ${shown.length} frames showed it, the first with the input ` +
+          `${shown.length ? fmt2(shown[0].rows) : "?"} line(s) tall, ${other} with another height than ${tall} lines\n`,
+      );
+      if (shown.length === 0) failures.push(`composer ${name}: no frame showed the saved draft`);
+      else if (Math.abs(shown[0].rows - tall) > 0.05) failures.push(`composer ${name}: the first frame that showed it painted the input ${fmt2(shown[0].rows)} lines tall`);
+      await framesOf(`${name}, every frame of the page loaded again`, 1);
+      const laterErrors = await page.evaluate(() => window.__windowErrors);
+      for (const message of laterErrors) failures.push(`composer ${name}, page error: ${message}`);
+    }
+  }
+  await context.close();
+  return failures;
+}
+
 async function main() {
   await buildHarness();
   const server = await serve();
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: !HEADED, args: EQUIVALENCE ? PIXEL_STABLE_TEXT : [] });
+  // The composer check keeps the browser's scrollbars: one that takes width
+  // from a draft wraps it, which a browser that hides them cannot show.
+  const browser = await chromium.launch({
+    headless: !HEADED,
+    args: EQUIVALENCE ? PIXEL_STABLE_TEXT : [],
+    ...(COMPOSER_ROWS ? { ignoreDefaultArgs: ["--hide-scrollbars"] } : {}),
+  });
+  if (COMPOSER_ROWS) {
+    try {
+      const failures = [];
+      for (const panes of [1, 2]) failures.push(...await composerRowsCheck(browser, baseUrl, panes));
+      for (const failure of failures) process.stdout.write(`[typing-lag-browser] FAIL ${failure}\n`);
+      if (failures.length) process.exitCode = 1;
+      else process.stdout.write("[typing-lag-browser] the composer is as tall as its draft, from two lines to ten, in one chat and in two\n");
+    } finally {
+      await browser.close();
+      server.close();
+    }
+    return;
+  }
   if (EQUIVALENCE) {
     try {
       const failures = [];

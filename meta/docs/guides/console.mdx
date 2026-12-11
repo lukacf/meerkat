@@ -840,6 +840,12 @@ The center area is a multi-panel tabbed workspace. Each panel contains a `Conver
 
 **Composer** at the bottom of each panel:
 - Textarea with `Message {agent}...` placeholder
+- The textarea is two lines tall, and one line taller for each further line
+  of the draft, up to ten lines; a longer draft scrolls inside it. A line that
+  wraps at the textarea's width counts as one that a line break starts. The
+  height follows the draft as it is typed, pasted and deleted, and is two
+  lines again once a send has emptied it. Every chat panel has this composer:
+  a docked chat, each panel of a split and a side chat.
 - Send button (↑) — also supports Enter to send, Shift+Enter for newline
 - Footer shows: target agent, member ID, profile, and status
 
@@ -1678,8 +1684,8 @@ A reader that has a stored place in its mob's journal reads on from it: a
 kickoff the mob recorded while no reader ran, and one the reader had not
 reached, have their frames after the restart. Two kinds of record have
 none. One is a record the reader had passed whose frame the Console log had
-not stored when the process ended: the reader hands a record on and then
-stores its place, and the log stores the frame after that. The other is a
+not stored when the process ended: the reader hands a record on and stores
+its place without waiting for the log to store the frame. The other is a
 kickoff the mob recorded before a stored place: a gateway that ran an
 earlier release writes frames for the kickoffs recorded from its first start
 on this one. A reader with no place

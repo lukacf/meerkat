@@ -544,6 +544,10 @@ pub(in crate::runtime) struct DormantSeatCandidate {
     /// exempt one is recorded in MobMachine in the seat's (or rotation's)
     /// own step and journaled with its `MemberSpawned` row.
     pub(in crate::runtime) definition_wiring: crate::DefinitionWiring,
+    /// The host's choice of whether the seated member's kickoff phases are
+    /// told to its wired peers, journaled with its `MemberSpawned` row (a
+    /// rotation's next incarnation keeps the member's).
+    pub(in crate::runtime) kickoff_notices: crate::KickoffNotices,
     /// Whether the seat acts for the identity entry of its name: its spawn
     /// ladder's open carries it, and the seat's step records the member an
     /// entry. A rotation of a seated identity keeps the identity's standing

@@ -461,6 +461,14 @@ them.
   it. A session that is no member's, and a member's session that is not
   archived, are answered as before.
 
+- WorkGraph tools of a mob member: a member's work graph call names the
+  member by the binding its mob seated it with, and a session resolver the
+  host installed (`WorkGraphService::with_attention_realm_resolver`) is no
+  longer asked for it (see Fixed). An embedder's own resolver is still asked
+  for the sessions that are not mob members. The stock resolver's answer for
+  a member's session is the same key, so with it no answer of a call
+  changes.
+
 - Event stream: `request_reasoning_lowered` for a model-fallback attempt is
   published after that fallback's `model_fallback_committed`, and an
   attempt that is skipped before its request reports nothing. Earlier
@@ -958,6 +966,32 @@ them.
   session as before. A member bound under its own session is reloaded and
   retired as before. 0.9.22 has this defect.
 
+- A mob member's work graph call no longer waits on a read of the member's
+  own session. A work graph tool call whose answer depends on its caller
+  (every write, such as `workgraph_create`, `workgraph_update`,
+  `workgraph_add_evidence` and `workgraph_close`, and `workgraph_events`
+  with `exclude_own`) resolved that caller in the dispatch by asking the
+  host's session resolver, which for a mob reads the member's session
+  through the session service. While the member's own run was in a lap that
+  read could stay unanswered, and the write waited until the tool timeout;
+  `workgraph_get`, `workgraph_list`, `workgraph_ready` and
+  `workgraph_snapshot`, which depend on no caller, were answered
+  throughout. On a host that uses named audiences those four resolve the
+  caller too and could wait the same way. A member's work graph tools are
+  built by its mob for the member it seats, so the mob now states the
+  member on that tool surface and each call is bound to the member's key
+  directly: no resolver is asked and no session is read for a member's work
+  graph call, a write or a read. The key is the one the member's binding
+  lowers to, which is what the stock resolver answered for the member's
+  session, so the `actor` of a write's event, the audiences a call is
+  judged by and the event feed without the caller's own events are
+  unchanged. For an embedder that builds a tool surface for one agent,
+  `WorkGraphToolSurface::with_caller` states its caller and
+  `WorkGraphService::for_caller_in_session` binds a call to a caller the
+  host states. Not covered: on the JSON-RPC server a standalone session's
+  work graph call still resolves its caller by a read of the session.
+  0.9.20 to 0.9.22 have this defect.
+
 - A run no longer fails when the model asks `tool_catalog_load` for a tool
   that its source brought while the model was writing that answer. The load
   reads the tool sources as they stand at the call, and a session backs the
@@ -1143,6 +1177,22 @@ them.
   when the user speaks again after such a gap (the voice model said nothing in
   between) do not join the request either, because a turn joins a request
   whole or not at all.
+
+- On a GPT Live voice channel, a user turn that was open when the member's
+  runtime stopped no longer blocks the channel after the member resumes. The
+  channel stays open across a stop. The end of the turn that was open arrives
+  while the runtime is stopped, is refused, and is not sent again, so after
+  the resume the channel still recorded that turn as open and refused the
+  start of every later user turn: nothing the user said afterwards on that
+  channel became a turn or a request, until the channel was closed and opened
+  again. Now the start of a new turn on a channel that still records an
+  earlier turn as open takes that turn's place, whatever kept its end from
+  arriving: the earlier turn is abandoned, its end is refused if it still
+  arrives, and the channel goes on taking turns. One warning in the log names
+  the channel when this happens. Earlier releases with the GPT Live channel
+  are affected. Not covered: an earlier turn that had already handed off a
+  request is not replaced, and while it is recorded as open the start of a
+  later turn is still refused as before.
 
 - A job's end is no longer told to the operations registry of a
   registration its session no longer has, and that registry no longer

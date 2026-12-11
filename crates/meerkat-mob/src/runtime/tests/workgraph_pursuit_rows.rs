@@ -4622,3 +4622,513 @@ async fn a_mob_that_stops_and_runs_again_under_a_bound_pursuit_loses_nothing_and
     );
     pursued.mob.handle.shutdown().await.expect("shutdown");
 }
+
+// ---- A member's WorkGraph call and the host's answer about its session ----
+
+/// The host's answer about a session, which a row can hold. A read of the
+/// session that does not come back looks like this to a WorkGraph tool call
+/// that waits for it. It counts the questions it was asked, held or not.
+struct HeldAnswer {
+    held: tokio::sync::watch::Sender<bool>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl HeldAnswer {
+    fn new() -> Arc<Self> {
+        let (held, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            held,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// From now on no question is answered.
+    fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// One question: counted, and answered only while nothing is held.
+    async fn asked_once(&self) {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut held = self.held.subscribe();
+        while *held.borrow_and_update() {
+            if held.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A host's resolver that names no member for any session, and can be held.
+/// A call bound by its answer is bound as the session itself.
+#[async_trait]
+impl meerkat::AttentionTargetRealmResolver for HeldAnswer {
+    async fn member_owner_key_for_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<Option<meerkat::WorkOwnerKey>, meerkat::WorkGraphError> {
+        self.asked_once().await;
+        Ok(None)
+    }
+}
+
+/// A session service of which only the read of a session is used: it can
+/// be held, and it knows no session.
+struct HeldSessionReads {
+    answer: Arc<HeldAnswer>,
+}
+
+fn held_session_reads_unused() -> SessionError {
+    SessionError::Unsupported("held session reads fixture".into())
+}
+
+#[async_trait]
+impl SessionService for HeldSessionReads {
+    async fn create_session(&self, _req: CreateSessionRequest) -> Result<RunResult, SessionError> {
+        Err(held_session_reads_unused())
+    }
+
+    async fn start_turn(
+        &self,
+        _id: &SessionId,
+        _req: meerkat_core::service::StartTurnRequest,
+    ) -> Result<RunResult, SessionError> {
+        Err(held_session_reads_unused())
+    }
+
+    async fn interrupt(&self, _id: &SessionId) -> Result<(), SessionError> {
+        Err(held_session_reads_unused())
+    }
+
+    async fn read(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::service::SessionView, SessionError> {
+        self.answer.asked_once().await;
+        Err(SessionError::NotFound { id: id.clone() })
+    }
+
+    async fn list(
+        &self,
+        _query: meerkat_core::service::SessionQuery,
+    ) -> Result<Vec<meerkat_core::service::SessionSummary>, SessionError> {
+        Err(held_session_reads_unused())
+    }
+
+    async fn archive(&self, _id: &SessionId) -> Result<(), SessionError> {
+        Err(held_session_reads_unused())
+    }
+}
+
+/// A host's WorkGraph service over a store of its own, in `realm`.
+fn member_caller_host(realm: &str) -> meerkat::WorkGraphService {
+    meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        realm,
+        meerkat::WorkNamespace::new("goals").expect("namespace"),
+    )
+}
+
+/// The WorkGraph tools the build of the mob's newest member was given.
+fn newest_members_tools(mob: &ProbeMob) -> Arc<dyn meerkat_core::AgentToolDispatcher> {
+    mob.kept_tools
+        .lock()
+        .expect("kept tools")
+        .last()
+        .cloned()
+        .expect("the member's build was given WorkGraph tools")
+}
+
+/// One call of a member's WorkGraph tools, dispatched as the agent loop
+/// dispatches it: with the member's session as the session of the call.
+/// `None` when the call is not answered within two seconds.
+async fn call_as_the_session(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    session: &SessionId,
+    name: &str,
+    args: serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    let raw = RawValue::from_string(args.to_string()).expect("raw arguments");
+    let context =
+        meerkat_core::ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+    let call = tools.dispatch_with_context(
+        ToolCallView {
+            id: "member-call",
+            name,
+            args: &raw,
+        },
+        &context,
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(2), call).await {
+        Err(_) => None,
+        Ok(Ok(outcome)) => Some(Ok(
+            serde_json::from_str(&outcome.result.text_content()).expect("tool result json")
+        )),
+        Ok(Err(error)) => Some(Err(format!("{error:?}"))),
+    }
+}
+
+/// The id and the revision of the item a write's answer names: its receipt,
+/// or the whole item where the call asked for it.
+fn written_item(answer: &serde_json::Value) -> (String, u64) {
+    let item = if answer["receipt"].is_object() {
+        &answer["receipt"]
+    } else {
+        &answer["item"]
+    };
+    (
+        item["id"].as_str().expect("the item's id").to_string(),
+        item["revision"].as_u64().expect("the item's revision"),
+    )
+}
+
+/// A member's WorkGraph write does not wait for the host's answer about the
+/// member's session. The member's tools are the member's own: the mob built
+/// them for the member it seated, so whose call it is needs no question.
+///
+/// The host's resolver is held, as a read of the session is that does not
+/// come back while the member's own run is in a lap. A read that does not
+/// depend on its caller is answered all the same. So is the member's
+/// write, within two seconds, and the host was asked nothing for either.
+#[tokio::test]
+async fn a_members_workgraph_write_does_not_wait_for_the_hosts_answer_about_its_session() {
+    let answer = HeldAnswer::new();
+    let host = member_caller_host("member-caller-held-realm")
+        .with_attention_realm_resolver(answer.clone());
+    let mob = ProbeMob::new("member-caller-held", &host).await;
+    let (_member, session) = mob.spawn("writer").await;
+    let tools = newest_members_tools(&mob);
+    let made = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_create",
+        serde_json::json!({ "title": "made before the hold" }),
+    )
+    .await
+    .expect("a create is answered while the host answers at once")
+    .expect("the member creates an item");
+    let (id, revision) = written_item(&made);
+
+    answer.hold();
+    let asked_before = answer.asked();
+    let read = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_get",
+        serde_json::json!({ "id": id }),
+    )
+    .await;
+    assert!(
+        matches!(read, Some(Ok(_))),
+        "a read that does not depend on its caller is answered while the host's answer is \
+         held: {read:?}"
+    );
+    let written = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_update",
+        serde_json::json!({
+            "id": id,
+            "expected_revision": revision,
+            "title": "retitled during the hold",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(written, Some(Ok(_))),
+        "a member's write is answered within two seconds while the host's answer about its \
+         session is held: {written:?}"
+    );
+    assert_eq!(
+        answer.asked(),
+        asked_before,
+        "the host is asked nothing about the session of a member's call"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// The same on the path a deployment runs: the resolver is the one a mob
+/// installs, which reads the session through the session service, and that
+/// read is held. The member's write through the tools its build was given
+/// is answered within two seconds, and the session was not read for it.
+#[tokio::test]
+async fn a_members_workgraph_write_does_not_wait_for_a_read_of_its_session() {
+    let answer = HeldAnswer::new();
+    let sessions: Arc<dyn meerkat_core::SessionService> = Arc::new(HeldSessionReads {
+        answer: answer.clone(),
+    });
+    let host =
+        member_caller_host("member-caller-read-realm").with_attention_realm_resolver(Arc::new(
+            meerkat::surface::SessionServiceAttentionRealmResolver::new(sessions),
+        ));
+    let mob = ProbeMob::new("member-caller-read-held", &host).await;
+    let (_member, session) = mob.spawn("writer").await;
+    let tools = newest_members_tools(&mob);
+
+    answer.hold();
+    let asked_before = answer.asked();
+    let written = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_create",
+        serde_json::json!({ "title": "made while the read is held" }),
+    )
+    .await;
+    assert!(
+        matches!(written, Some(Ok(_))),
+        "a member's write is answered within two seconds while the read of its session is \
+         held: {written:?}"
+    );
+    assert_eq!(
+        answer.asked(),
+        asked_before,
+        "the member's session is not read for the member's call"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// What a member's call is bound as is the member, whatever the host's
+/// resolver would answer for its session. The resolver of this row names
+/// no member for any session, so a call bound by its answer would be the
+/// session's. The member's write names the member's key as its actor, and
+/// the event feed without the caller's own events leaves that write out.
+#[tokio::test]
+async fn a_members_workgraph_write_names_the_member_whatever_the_host_answers_for_its_session() {
+    let answer = HeldAnswer::new();
+    let host = member_caller_host("member-caller-actor-realm")
+        .with_attention_realm_resolver(answer.clone());
+    let mob = ProbeMob::new("member-caller-actor", &host).await;
+    let (member, session) = mob.spawn("writer").await;
+    let tools = newest_members_tools(&mob);
+    let members_key = serde_json::to_value(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &member)
+            .expect("the member's key"),
+    )
+    .expect("owner key json");
+
+    let made = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_create",
+        serde_json::json!({ "title": "made by the member" }),
+    )
+    .await
+    .expect("the create is answered")
+    .expect("the member creates an item");
+    let (id, _revision) = written_item(&made);
+
+    let feed = call_as_the_session(&tools, &session, "workgraph_events", serde_json::json!({}))
+        .await
+        .expect("the feed is answered")
+        .expect("the member reads the feed");
+    let actors: Vec<serde_json::Value> = feed["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .map(|event| event["actor"].clone())
+        .collect();
+    assert_eq!(
+        actors,
+        vec![members_key],
+        "the event of the member's write names the member's key as its actor: {feed}"
+    );
+
+    let without_own = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_events",
+        serde_json::json!({ "exclude_own": true }),
+    )
+    .await
+    .expect("the feed is answered")
+    .expect("the member reads the feed without its own events");
+    let left: Vec<&serde_json::Value> = without_own["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the feed without the caller's own events leaves the member's write out: {left:?}"
+    );
+    assert_eq!(
+        answer.asked(),
+        0,
+        "the host is asked nothing about the session of a member's call"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// The key a member's call is bound as is the key the mob's own resolver
+/// answers for the member's session, so no answer says anything else than
+/// it did. The host of this row installs no resolver: the mob installs its
+/// own, which reads the labels of the member's session, and nothing is
+/// held. The event of the member's write names the member's key as its
+/// actor, and the feed without the caller's own events leaves that write
+/// out: what the rows above require of a call that asks no resolver.
+#[tokio::test]
+async fn a_members_workgraph_write_names_the_member_as_the_mobs_own_resolver_names_it() {
+    let host = member_caller_host("member-caller-own-resolver-realm");
+    let mob = ProbeMob::new("member-caller-own-resolver", &host).await;
+    let (member, session) = mob.spawn("writer").await;
+    let tools = newest_members_tools(&mob);
+    let members_key = serde_json::to_value(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &member)
+            .expect("the member's key"),
+    )
+    .expect("owner key json");
+
+    let made = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_create",
+        serde_json::json!({ "title": "made by the member" }),
+    )
+    .await
+    .expect("the create is answered")
+    .expect("the member creates an item");
+    let (id, _revision) = written_item(&made);
+
+    let feed = call_as_the_session(&tools, &session, "workgraph_events", serde_json::json!({}))
+        .await
+        .expect("the feed is answered")
+        .expect("the member reads the feed");
+    let actors: Vec<serde_json::Value> = feed["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .map(|event| event["actor"].clone())
+        .collect();
+    assert_eq!(
+        actors,
+        vec![members_key],
+        "the event of the member's write names the member's key as its actor: {feed}"
+    );
+
+    let without_own = call_as_the_session(
+        &tools,
+        &session,
+        "workgraph_events",
+        serde_json::json!({ "exclude_own": true }),
+    )
+    .await
+    .expect("the feed is answered")
+    .expect("the member reads the feed without its own events");
+    let left: Vec<&serde_json::Value> = without_own["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["item_id"] == serde_json::json!(id))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the feed without the caller's own events leaves the member's write out: {left:?}"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// On a host that uses named audiences every answer depends on its caller,
+/// the four item reads included, so each of them is bound to a caller too.
+/// A member's read is bound as the member without a question about its
+/// session: with the host's answer held, each of the four reads of two
+/// members is answered within two seconds, and each is judged as the member
+/// that asks. The member the host's source admits to the audience is given
+/// the item kept for it; the other member is given nothing of it.
+#[tokio::test]
+async fn a_members_workgraph_reads_under_audiences_are_judged_as_the_member_without_a_question() {
+    const TITLE: &str = "kept for the reviewers";
+    let (host, _directories) = opted_in_host_service().await;
+    host.store()
+        .opt_into_named_audiences()
+        .await
+        .expect("enable audiences");
+    let audience = meerkat::WorkAudience::new("reviewers").expect("valid audience");
+    let membership = Arc::new(ReviewAudience {
+        reader: Default::default(),
+        audience: audience.clone(),
+    });
+    let answer = HeldAnswer::new();
+    let host = host
+        .with_audience_membership(membership.clone())
+        .with_attention_realm_resolver(answer.clone());
+    let mob = ProbeMob::new("member-caller-audience", &host).await;
+    let (inside, inside_session) = mob.spawn("inside").await;
+    let inside_tools = newest_members_tools(&mob);
+    let (_outside, outside_session) = mob.spawn("outside").await;
+    let outside_tools = newest_members_tools(&mob);
+    *membership.reader.lock().expect("reader") = Some(
+        crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &inside).expect("member key"),
+    );
+
+    // The item is made while the host answers, and the host keeps it for
+    // the audience.
+    let made = call_as_the_session(
+        &inside_tools,
+        &inside_session,
+        "workgraph_create",
+        serde_json::json!({ "title": TITLE }),
+    )
+    .await
+    .expect("a create is answered while the host answers at once")
+    .expect("a member creates an item");
+    let (id, revision) = written_item(&made);
+    mob.workgraph
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host().assigning([audience.clone()]))
+        .set_audience(
+            None,
+            None,
+            meerkat::WorkItemId::new(id.clone()).expect("the item's id"),
+            revision,
+            Some(audience.clone()),
+        )
+        .await
+        .expect("the host keeps the item for the audience");
+
+    answer.hold();
+    let asked_before = answer.asked();
+    let reads = [
+        ("workgraph_get", serde_json::json!({ "id": id })),
+        ("workgraph_list", serde_json::json!({})),
+        ("workgraph_ready", serde_json::json!({})),
+        ("workgraph_snapshot", serde_json::json!({})),
+    ];
+    for (name, args) in &reads {
+        let given = call_as_the_session(&inside_tools, &inside_session, name, args.clone()).await;
+        let Some(Ok(given)) = given else {
+            panic!(
+                "{name} of the member in the audience is answered within two seconds while \
+                 the host's answer about its session is held: {given:?}"
+            );
+        };
+        assert!(
+            given.to_string().contains(TITLE),
+            "{name} gives the member in the audience the item kept for it: {given}"
+        );
+        let withheld =
+            call_as_the_session(&outside_tools, &outside_session, name, args.clone()).await;
+        let Some(withheld) = withheld else {
+            panic!(
+                "{name} of the member outside the audience is answered within two seconds \
+                 while the host's answer about its session is held"
+            );
+        };
+        assert!(
+            !format!("{withheld:?}").contains(TITLE),
+            "{name} gives the member outside the audience nothing of the item: {withheld:?}"
+        );
+    }
+    assert_eq!(
+        answer.asked(),
+        asked_before,
+        "the host is asked nothing about the session of a member's read"
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}

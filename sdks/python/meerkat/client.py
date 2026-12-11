@@ -49,7 +49,13 @@ else:
 from . import _release_archive, _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
-from .events import RealtimeMessageOrigin, Usage, _parse_usage
+from .events import (
+    RealtimeMessageOrigin,
+    Usage,
+    _parse_skill_key,
+    _parse_skill_resolution_failure_reason,
+    _parse_usage,
+)
 from .guidance import SessionGuidanceStatus, parse_session_guidance_status
 from .instructions import (
     InstructionTarget,
@@ -232,6 +238,7 @@ from .generated.types import (
     WireMemberLaunchMode,
     WireMemberProgressSnapshot,
     WireMobBackendKind,
+    WireMobKickoffNotices,
     WireMobProfile,
     WireMobRuntimeMode,
     WireProjectionProvenance,
@@ -371,6 +378,7 @@ from .types import (
     SessionTranscriptRewriteResult,
     SkillQuarantineDiagnostic,
     SkillRef,
+    SkillResolutionFailure,
     SkillRuntimeDiagnostics,
     SourceHealthSnapshot,
     StoredMobProfile,
@@ -4448,7 +4456,18 @@ class MeerkatClient:
         override_profile: WireMobProfile | dict[str, Any] | None = None,
         model_override: str | None = None,
         auth_binding: WireAuthBindingRef | dict[str, str] | None = None,
+        kickoff_notices: WireMobKickoffNotices | None = None,
     ) -> MobSpawnResult:
+        """Spawn a member of a mob.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers: ``"wired_peers"`` (what a spawn that
+        leaves it ``None`` does, as before) or ``"off"``. With ``"off"`` no
+        peer is sent a kickoff notice; the first message is still recorded
+        with the membership and run once, and the member's own status holds
+        the kickoff's phase. A server older than this member refuses a
+        request that states it.
+        """
         params: dict[str, Any] = {
             "mob_id": mob_id,
             "profile": profile,
@@ -4471,6 +4490,7 @@ class MeerkatClient:
             "override_profile": override_profile,
             "model_override": model_override,
             "auth_binding": auth_binding,
+            "kickoff_notices": kickoff_notices,
         }.items():
             if value is not None:
                 params[key] = _wire_value(value)
@@ -10357,7 +10377,40 @@ class MeerkatClient:
             skill_diagnostics=MeerkatClient._parse_skill_diagnostics(
                 data.get("skill_diagnostics")
             ),
+            skill_resolution_failures=MeerkatClient._parse_skill_resolution_failures(
+                data.get("skill_resolution_failures"), context
+            ),
         )
+
+    @staticmethod
+    def _parse_skill_resolution_failures(
+        raw: Any, context: str
+    ) -> list[SkillResolutionFailure] | None:
+        """The skills an answer says its session's build left out.
+
+        The answer names them in ``skill_resolution_failures``, beside the
+        run result, on a call that did not take the turn's events.  ``None``
+        when the answer has no such member: nothing was reported.
+        """
+        if raw is None:
+            return None
+        rows = MeerkatClient._require_list_field(
+            {"skill_resolution_failures": raw}, "skill_resolution_failures", context
+        )
+        failures: list[SkillResolutionFailure] = []
+        for index, row in enumerate(rows):
+            entry = MeerkatClient._require_dict(
+                row, f"skill_resolution_failures[{index}]", context
+            )
+            # The two members of the `skill_resolution_failed` event, read
+            # as the event's own parser reads them.
+            failures.append(
+                SkillResolutionFailure(
+                    skill_key=_parse_skill_key(entry.get("skill_key")),
+                    reason=_parse_skill_resolution_failure_reason(entry.get("reason")),
+                )
+            )
+        return failures or None
 
     @staticmethod
     def _parse_session_history(data: Any) -> SessionHistory:

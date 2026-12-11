@@ -885,7 +885,7 @@ give `null`, while an empty list means the model or route accepts no level.
 #### A Copilot account that needs a new sign-in
 
 When a GitHub Copilot device sign-in has to be renewed, `rkat run` tells you
-to sign in again in one of two ways. `rkat run` builds its session's client
+to sign in again in one of three ways. `rkat run` builds its session's client
 in its own process, before any level is judged, so which one you see depends
 on when the sign-in is found to need renewing.
 
@@ -951,11 +951,21 @@ ends "Sign in again before making a new request.", and the document is:
 }
 ```
 
-A request of such a run that is sent fails on authentication instead, and
-the command exits 1. As a failed turn its document is `PROVIDER_ERROR`, with
-`details.error.reason.reason_type` `llm_auth_error` and
-`details.error.retryable` `false`; a turn that ends abandoned for it prints
-`INTERNAL_ERROR` with no details.
+**At a request that is sent**: a request of such a run that is sent fails on
+authentication instead, and the command exits 1. As a failed turn its
+document is `PROVIDER_ERROR`, with
+`details.error.retryable` `false` and a `details.error.reason` that names
+the binding to sign in to: `reason_type` `auth_reauth_required`,
+`binding_key` (`global/copilot_openai` here) and `message` (earlier
+releases answered `reason_type` `llm_auth_error`; a credential the provider
+refuses while Meerkat still holds it as usable keeps that reason). After
+the `Error:` line stderr shows one more line:
+
+```text
+Sign-in required for binding global/copilot_openai. Run `rkat auth login` for its provider, then run this command again.
+```
+
+A turn that ends abandoned for it prints `INTERNAL_ERROR` with no details.
 
 **Every other state names no cause.** A level refused while the list is only
 not loaded yet, or on a route that uses an operator token

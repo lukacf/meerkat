@@ -10369,6 +10369,17 @@ where
         } else {
             crate::TurnErrorMetadata::from_agent_error(error)
         };
+        // A credential the provider refused: when the AuthMachine's own
+        // verdict on the session's credential is that a new sign-in is
+        // required, the turn error names the session's binding in place of
+        // the bare refusal. Read before the terminal is committed, so the
+        // witness and every surface's answer carry the one reason; a read
+        // that gives nothing leaves the reason of the LLM failure.
+        if let Some(reason) = self.required_sign_in_reason(error)
+            && let Some(metadata) = self.terminal_error_metadata.as_mut()
+        {
+            metadata.reason = Some(reason);
+        }
         let transition = self.apply_turn_input(TurnExecutionInput::FatalFailure {
             run_id: ctx.run_id.clone(),
             failure,
@@ -10378,6 +10389,32 @@ where
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
+    }
+
+    /// The reason `auth_reauth_required` for `error`, a turn-ending LLM
+    /// failure, when the provider refused the credential and the
+    /// AuthMachine's verdict on the session's credential is that a new
+    /// sign-in is required
+    /// ([`super::sign_in_reason::required_sign_in_reason`]). It names the
+    /// binding the session records. `None` for any other failure, and for a
+    /// session whose metadata cannot be read or names no binding.
+    /// Synchronous and kept out of line: the session-metadata decode and its
+    /// temporaries never sit in the turn loop's poll frame.
+    #[inline(never)]
+    fn required_sign_in_reason(
+        &self,
+        error: &AgentError,
+    ) -> Option<crate::event::AgentErrorReason> {
+        if !super::sign_in_reason::failed_on_authentication(error) {
+            return None;
+        }
+        let metadata = self.session.try_session_metadata().ok().flatten()?;
+        super::sign_in_reason::required_sign_in_reason(
+            self.auth_lease_handle.as_ref(),
+            self.auth_credential_identity.as_ref(),
+            metadata.auth_binding.as_ref(),
+            metadata.provider,
+        )
     }
 
     /// Anchor the projection of the next request's input on the request the
@@ -33891,6 +33928,44 @@ mod tests {
             witness.detail.as_deref(),
             Some(durable_run_failed_detail.as_str()),
             "the runtime witness must match the exact RunFailed error-report detail"
+        );
+    }
+
+    /// Control. A runtime turn that fails on a refused credential while the
+    /// agent holds no auth lease handle: nothing says that a new sign-in is
+    /// required, so the witness keeps the auth reason, although the session
+    /// names a credential.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason() {
+        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
+        agent.config.max_turns = Some(1);
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent.auth_credential_identity = Some(crate::AuthCredentialIdentity::from_auth_binding(
+            &crate::AuthBindingRef {
+                realm: crate::RealmId::parse("team").expect("a valid realm"),
+                binding: crate::BindingId::parse("sign_in").expect("a valid binding"),
+                profile: None,
+                origin: crate::BindingOrigin::Configured,
+            },
+        ));
+        assert!(
+            agent.auth_lease_handle.is_none(),
+            "control: the agent holds no lease handle"
+        );
+
+        agent
+            .run("runtime prompt".to_string().into())
+            .await
+            .expect_err("a refused credential fails the turn");
+        let witness = agent
+            .take_runtime_terminal_failure_witness()
+            .expect("runtime witness projection should succeed")
+            .expect("the failed turn carries a witness");
+        assert_eq!(witness.kind, crate::TurnTerminalCauseKind::LlmFailure);
+        assert_eq!(
+            witness.reason,
+            Some(crate::event::AgentErrorReason::LlmAuthError)
         );
     }
 

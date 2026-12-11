@@ -416,8 +416,11 @@ impl Gateway {
         let ended = Arc::clone(&stderr_ended);
         thread::spawn(move || {
             for line in BufReader::new(child_stderr).lines() {
-                let Ok(line) = line else { break };
-                let Ok(mut sink) = sink.lock() else { break };
+                // A line that cannot be read ends the reading without the
+                // mark below: the lines held are then not all the process
+                // wrote.
+                let Ok(line) = line else { return };
+                let Ok(mut sink) = sink.lock() else { return };
                 if sink.len() < STDERR_LINES_KEPT {
                     sink.push(line);
                 }
@@ -526,15 +529,17 @@ impl Gateway {
     /// Every line of the gateway's standard error that holds `needle`, read
     /// after the stream has ended, so the lines are all the process wrote.
     /// The stream ends when the process has ended: call it after
-    /// [`Self::shutdown_and_reap`]. Panics when the stream has not ended
-    /// within `deadline`, and when as many lines were kept as are kept at
-    /// most: the process may then have written lines that were dropped.
+    /// [`Self::shutdown_and_reap`]. Panics when the stream has not been read
+    /// to its end within `deadline`, and when as many lines were kept as are
+    /// kept at most: the process may then have written lines that were
+    /// dropped.
     pub fn whole_stderr_lines_with(&self, needle: &str, deadline: Duration) -> Vec<String> {
         let start = Instant::now();
         while !self.stderr_ended.load(Ordering::Acquire) {
             assert!(
                 start.elapsed() < deadline,
-                "[{}] the gateway's standard error did not end within {deadline:?}\n{}",
+                "[{}] the gateway's standard error did not end within {deadline:?}, or a line \
+                 of it could not be read\n{}",
                 self.label,
                 self.stderr_tail()
             );

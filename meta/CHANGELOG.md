@@ -599,8 +599,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - built a mob that a member's session created, when it loaded one, as the
     mob of a launch that speaks, whose actor reconciled an identity intent
     left in the child's store and wrote a status row for it;
-  - removed the files of an empty mob store, where the launch runs over a
-    declared store, the store configuration of a gateway;
+  - removed the files of an empty mob store, over an opened store and over
+    a declared store (the store configuration of a gateway) alike;
   - and started the forked-participant sweeper and the sweep over the
     dormant mob stores, whose loads also tear down a child mob whose owner
     session is archived and finish a destroy a mob's history left open

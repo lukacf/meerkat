@@ -672,6 +672,8 @@ retired (earlier releases retired them with retire's process-tree
 semantics), and a successor minted after the capture (a reset, a delete, a
 respawn) is never released through the old scope. The host's retirement hook
 hears of the registration the release ended, with the unchanged generation.
+For a member placed on another host the hook's `registration` is none: this
+gateway observed no registration of it.
 Meta holds no lease for the call and writes no continuity record; scoped
 dispatch compares the same Core facts.
 

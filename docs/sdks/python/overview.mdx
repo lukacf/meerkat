@@ -440,6 +440,12 @@ JSON-RPC SDK surface. They are intentionally not exposed as agent-callable mob
 tools. The agent-callable spawn wire also cannot declare the Rust-only
 `resume_from_role` durable role-migration authority.
 
+The stock server (`rkat-rpc`) binds hosts and places no member itself: every
+mob it builds carries tools of its own, and a spawn with a `placement` in
+such a mob is refused with code `-32602` and `NonPortableMobDefaultExternalTools`
+in the message. See "Not every host places a member" under
+[Multi-Host Placement](/guides/mobs#multi-host-placement).
+
 ### Realm profile CRUD
 
 - `await client.create_mob_profile(name, profile)`
@@ -458,6 +464,8 @@ nothing. It is left out when it is not set. A server of an earlier release
 refuses a definition or a spawn's profile that states it and does not keep
 it on a realm profile. See
 [Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+The key matters on a host that places members; the stock server places
+none.
 
 ### Additional wrappers
 

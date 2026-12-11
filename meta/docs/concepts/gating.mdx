@@ -12,6 +12,8 @@ Gating does not perform the proposed action. The caller must enforce the returne
 
 There is no gating module or gating MCP tool. The runtime implements the evaluate, pending, decide, withdraw, and audit contracts directly.
 
+An agent placed on a [member host](/api/rpc#an-agent-placed-on-a-member-host) is outside this service for now. The callers that submit for an agent are tools of the gateway's host process, and a placed agent is offered none of them: the risk policy, the "Needs you" inbox and the audit do not see a placed agent's tool calls. What those may do is decided on its member host. A limit of this release, not the design.
+
 <Note>
 With Console access control enabled, `gating.view` controls access to pending approvals and audit records, while `gating.decide` controls submission of a gating decision. No console permission withdraws a request: withdrawal is the embedding host's. These permissions do not grant access to the underlying tool, account or recipient.
 

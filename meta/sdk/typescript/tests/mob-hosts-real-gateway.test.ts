@@ -1506,49 +1506,54 @@ interface TurnRequest {
 }
 
 /**
- * What tells an agent on the stand-in model to accept a work order: the
- * order's id, the version that was read, and the key of the input.
+ * What a row tells an agent on the stand-in model to do with an order tool:
+ * `PENDING-ORDERS key=..`, `GET-ORDER id=.. key=..` and
+ * `ACCEPT-ORDER id=.. version=.. key=..`. The key names the one call.
  */
-const ACCEPT_ORDER = /ACCEPT-ORDER id=([A-Za-z0-9_:.-]+) version=(\d+) key=([a-z0-9-]+)/g;
-const ORDER_ACCEPT_TOOL = "workgraph_order_accept";
+const ORDER_CALL =
+  /(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)/g;
 
 /**
  * A chat-completions endpoint on a loopback port that answers every request
  * with fixed text and keeps, of every request, the messages, as text, and
  * the names of the tools it offers.
  *
- * One answer is a tool call: a request that offers `workgraph_order_accept`
- * and whose messages hold `ACCEPT-ORDER id=.. version=.. key=..` is answered,
- * once for each key, with a call of that tool for that order, under the call
- * id `call-<key>`. The request that carries the call's result is answered
- * with the fixed text again, which ends the turn.
+ * One answer is a tool call: a request whose messages end in one of the
+ * three order commands, and which offers that command's tool, is answered,
+ * once for each key, with a call of it under the call id `call-<key>`:
+ * `workgraph_order_pending`, `workgraph_order_get` with the order's id, or
+ * `workgraph_order_accept` with the id, the version and the key. The request
+ * that carries the call's result is answered with the fixed text again,
+ * which ends the turn.
  */
 class StandInModel {
   readonly requests: TurnRequest[] = [];
-  /** The keys of the accepts the model called for already. */
-  private readonly accepted = new Set<string>();
+  /** The keys of the order calls the model made already. */
+  private readonly called = new Set<string>();
 
   private constructor(private readonly server: HttpServer) {}
 
-  /** The tool call that answers a request, when it is told of an order to accept. */
-  private acceptCall(request: TurnRequest): Record<string, unknown> | null {
-    if (!request.tools.includes(ORDER_ACCEPT_TOOL)) return null;
-    const told = [...request.text.matchAll(ACCEPT_ORDER)];
+  /** The tool call that answers a request, when its last order command is a new one. */
+  private orderCall(request: TurnRequest): Record<string, unknown> | null {
+    const told = [...request.text.matchAll(ORDER_CALL)];
     if (told.length === 0) return null;
-    const [, orderId, version, key] = told[told.length - 1];
-    if (this.accepted.has(key)) return null;
-    this.accepted.add(key);
+    const [, command, orderId, version, key] = told[told.length - 1];
+    const [name, args]: [string, Record<string, unknown>] =
+      command === "PENDING-ORDERS"
+        ? ["workgraph_order_pending", {}]
+        : command === "GET-ORDER"
+          ? ["workgraph_order_get", { order_id: orderId }]
+          : [
+              "workgraph_order_accept",
+              { order_id: orderId, expected_version: Number(version), input_key: key },
+            ];
+    if (!request.tools.includes(name)) return null;
+    if (this.called.has(key)) return null;
+    this.called.add(key);
     return {
       id: `call-${key}`,
       type: "function",
-      function: {
-        name: ORDER_ACCEPT_TOOL,
-        arguments: JSON.stringify({
-          order_id: orderId,
-          expected_version: Number(version),
-          input_key: key,
-        }),
-      },
+      function: { name, arguments: JSON.stringify(args) },
     };
   }
 
@@ -1569,7 +1574,7 @@ class StandInModel {
           tools: (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
         };
         model.requests.push(asked);
-        const call = model.acceptCall(asked);
+        const call = model.orderCall(asked);
         const message =
           call === null
             ? { role: "assistant", content: "observed" }
@@ -2101,13 +2106,43 @@ describe("a work order for an agent placed on a bound member host", () => {
           assert.equal(before.state, "offered", JSON.stringify(before));
           assert.notEqual(before.version, null, JSON.stringify(before));
 
-          // Told of the order, the placed agent's own turn accepts it: its
-          // model calls `workgraph_order_accept` on the member host, and the
-          // call's answer says the accept committed.
+          // The placed agent reads its orders with its own tools, on the
+          // member host: its pending list holds the offer and nothing else,
+          // and a get reads the order whole, with the agent as its acceptor.
+          await runtime.send(PLACED, "PENDING-ORDERS key=outpost-lists-1");
+          const pending = JSON.parse(await model.theResultOf("call-outpost-lists-1")) as {
+            rows: Array<{ id?: unknown; state?: unknown }>;
+          };
+          assert.deepEqual(
+            pending.rows.map((row) => [row.id, row.state]),
+            [[orderId, "offered"]],
+            JSON.stringify(pending),
+          );
+          await runtime.send(PLACED, `GET-ORDER id=${orderId} key=outpost-reads-1`);
+          const read = (
+            JSON.parse(await model.theResultOf("call-outpost-reads-1")) as {
+              order: {
+                id?: unknown;
+                state?: unknown;
+                version?: unknown;
+                acceptor?: { key?: { id?: unknown } };
+              };
+            }
+          ).order;
+          assert.deepEqual(
+            [read.id, read.state, read.version],
+            [orderId, "offered", before.version],
+            JSON.stringify(read),
+          );
+          assert.match(String(read.acceptor?.key?.id), new RegExp(`/agent/${PLACED}$`));
+
+          // Told to, the placed agent's own turn accepts the order at the
+          // version it read: its model calls `workgraph_order_accept` on the
+          // member host, and the call's answer says the accept committed.
           const key = "outpost-accepts-1";
           await runtime.send(
             PLACED,
-            `ACCEPT-ORDER id=${orderId} version=${before.version} key=${key}`,
+            `ACCEPT-ORDER id=${orderId} version=${String(read.version)} key=${key}`,
           );
           const answered = await model.theResultOf(`call-${key}`);
           const answer = JSON.parse(answered) as Record<string, unknown>;

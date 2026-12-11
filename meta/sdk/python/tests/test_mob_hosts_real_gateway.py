@@ -1507,19 +1507,27 @@ acceptor_mob = "{_MOB_ID}"
 acceptor_member = "{_PLACED}"
 """
 
-_ACCEPT_ORDER = re.compile(r"ACCEPT-ORDER id=([A-Za-z0-9_:.-]+) version=(\d+) key=([a-z0-9-]+)")
+# What a row tells the placed agent's stand-in model to do with an order tool:
+# ``PENDING-ORDERS key=..``, ``GET-ORDER id=.. key=..`` and
+# ``ACCEPT-ORDER id=.. version=.. key=..``. The key names the one call.
+_ORDER_CALL = re.compile(
+    r"(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)"
+    r"(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)"
+)
 
 
 class _ModelThatAcceptsOrders(_ModelThatKeepsTools):
     """The stand-in model of the work order rows. A request whose messages
-    hold ``ACCEPT-ORDER id=.. version=.. key=..`` is answered, once per key,
-    with one call of ``workgraph_order_accept`` (call id ``call-<key>``);
-    every other request, the one that carries that call's result included,
+    end in one of the three order commands is answered, once per key, with
+    one call of that command's tool (call id ``call-<key>``):
+    ``workgraph_order_pending``, ``workgraph_order_get`` with the order's
+    id, or ``workgraph_order_accept`` with the id, the version and the key.
+    Every other request, the one that carries that call's result included,
     is answered with the fixed text, so the turn ends. It keeps the result
     of every tool call a request carries, by call id."""
 
     def __init__(self) -> None:
-        self._accepted: set[str] = set()
+        self._called: set[str] = set()
         self.results: dict[str, str] = {}
         super().__init__()
 
@@ -1529,7 +1537,7 @@ class _ModelThatAcceptsOrders(_ModelThatKeepsTools):
         names = frozenset(
             tool.get("function", {}).get("name", "") for tool in body.get("tools") or []
         )
-        told = _ACCEPT_ORDER.findall(text)
+        told = _ORDER_CALL.findall(text)
         with self._lock:
             self.offered.append((text, names))
             for message in messages:
@@ -1538,22 +1546,26 @@ class _ModelThatAcceptsOrders(_ModelThatKeepsTools):
                     self.results[message["tool_call_id"]] = (
                         content if isinstance(content, str) else json.dumps(content)
                     )
-            fresh = bool(told) and told[-1][2] not in self._accepted
+            fresh = bool(told) and told[-1][3] not in self._called
             if fresh:
-                self._accepted.add(told[-1][2])
+                self._called.add(told[-1][3])
         if not fresh:
             return _FakeModel.answer(self, body)
-        order_id, version, key = told[-1]
+        command, order_id, version, key = told[-1]
+        if command == "PENDING-ORDERS":
+            name, arguments = "workgraph_order_pending", {}
+        elif command == "GET-ORDER":
+            name, arguments = "workgraph_order_get", {"order_id": order_id}
+        else:
+            name, arguments = (
+                "workgraph_order_accept",
+                {"order_id": order_id, "expected_version": int(version), "input_key": key},
+            )
         call = {
             "index": 0,
             "id": f"call-{key}",
             "type": "function",
-            "function": {
-                "name": "workgraph_order_accept",
-                "arguments": json.dumps(
-                    {"order_id": order_id, "expected_version": int(version), "input_key": key}
-                ),
-            },
+            "function": {"name": name, "arguments": json.dumps(arguments)},
         }
         chunk = {"id": "fake", "object": "chat.completion.chunk", "created": 1, "model": _MODEL}
         return [
@@ -1658,12 +1670,29 @@ async def test_a_placed_agent_accepts_a_work_order_through_its_own_turn(scratch)
         before = await mob.workgraph_orders_get(order_id)
         assert before.state == "offered", before
 
-        # Told of the order, the placed agent's own turn accepts it: its
-        # model calls `workgraph_order_accept` on the member host, and the
-        # call's answer says the accept committed.
+        # The placed agent reads its orders with its own tools, on the member
+        # host: its pending list holds the offer and nothing else, and a get
+        # reads the order whole, with the agent as its acceptor.
+        await runtime.send(_PLACED, "PENDING-ORDERS key=outpost-lists-1")
+        pending = json.loads(await _the_result_of(fake, "call-outpost-lists-1", host.log))
+        assert [(row["id"], row["state"]) for row in pending["rows"]] == [
+            (order_id, "offered")
+        ], pending
+        await runtime.send(_PLACED, f"GET-ORDER id={order_id} key=outpost-reads-1")
+        read = json.loads(await _the_result_of(fake, "call-outpost-reads-1", host.log))["order"]
+        assert (read["id"], read["state"], read["version"]) == (
+            order_id,
+            "offered",
+            before.version,
+        ), read
+        assert read["acceptor"]["key"]["id"].endswith(f"/agent/{_PLACED}"), read
+
+        # Told to, the placed agent's own turn accepts the order at the
+        # version it read: its model calls `workgraph_order_accept` on the
+        # member host, and the call's answer says the accept committed.
         key = "outpost-accepts-1"
         await runtime.send(
-            _PLACED, f"ACCEPT-ORDER id={order_id} version={before.version} key={key}"
+            _PLACED, f"ACCEPT-ORDER id={order_id} version={read['version']} key={key}"
         )
         answer = json.loads(await _the_result_of(fake, f"call-{key}", host.log))
         assert answer["outcome"] == "committed", answer

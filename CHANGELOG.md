@@ -2919,11 +2919,11 @@ them.
   Azure OpenAI, where a session that names no model keeps running
   `gpt-6-astra`; name `gpt-6.3-astra` there to run it where the account
   offers it. After going back to 0.9.22 the default is `gpt-6-astra` on
-  every route again; a session created on 0.9.23 without a named model has
-  recorded `gpt-6.3-astra`, which 0.9.22's catalog does not list. (The
-  routes' defaults and the precedence are pinned by rows; going back was
-  read from the source, not run on a stored realm.) See "The OpenAI default
-  model on the API route" in `docs/guides/upgrading.mdx`.
+  every route again; a session created on 0.9.23 on the API route without a
+  named model has recorded `gpt-6.3-astra`, which 0.9.22's catalog does not
+  list. (The routes' defaults and the precedence are pinned by rows; going
+  back was read from the source, not run on a stored realm.) See "The OpenAI
+  default model on the API route" in `docs/guides/upgrading.mdx`.
 
 ### Known issues
 

@@ -686,10 +686,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - An event that names a session its member has left (a retained event
     replayed when a runtime registers or after a lag, or work still in
     flight when a member is reset or spawned again) no longer starts the
-    first pass over the session the member holds now. That session is
-    asked for by its own first event, by the next sweep, by a run's end or
-    by a read of its timeline. The same holds for an event whose member's
-    name is found in another runtime registered for the default mob.
+    first pass over the session the member holds now, once the session it
+    names has itself been asked for; before that it still does. The
+    session the member holds now is asked for by its own first event, by
+    the next sweep, by a run's end or by a read of its timeline. The same
+    holds for an event whose member's name is found in another runtime
+    registered for the default mob.
 
 - Console log: a runtime's position among its console events is written when
   its projection has caught up, not with every event. The live projection of
@@ -1570,7 +1572,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of the runtime, and read the mob's wiring for each of them, to find the
   one member's session. Only then did it ask whether a pass over that
   session's history had already been asked for, and after a session's
-  first event it always had. It has done so since 0.6.23. An event that
+  first event it always had. It has done so since 0.6.22. An event that
   names a session already asked for now starts no such lookup, so a
   streamed answer and the events of a tool call of such a session cost no
   listing of the mob, whatever its size. The start of a turn still looks

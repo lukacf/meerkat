@@ -55,6 +55,15 @@ const MISSING_TOOL_RULE: &str = "A tool named here that your tool list does not 
      available to you: do not call it. A call your policy refuses stays refused: do not retry \
      it; say in your reply what you could not do.";
 
+/// The comms tools each skill of this crate tells its reader to use.
+const NAMED_COMMS_TOOLS: [&str; 5] = [
+    "peers",
+    "reply_to_peer",
+    "send_message",
+    "send_request",
+    "send_response",
+];
+
 /// The words `mob-communication` puts in backticks that are no tool: the
 /// arguments and values of the comms tools it describes.
 const MOB_COMMUNICATION_ARGUMENT_WORDS: [&str; 9] = [
@@ -69,19 +78,21 @@ const MOB_COMMUNICATION_ARGUMENT_WORDS: [&str; 9] = [
     "sender_taint",
 ];
 
-/// The text held against the comms tools this crate defines: every word it
-/// puts in backticks is one of those tools or one of the argument words
-/// above, so a tool name the family does not have fails here. And the text
-/// says what a tool that is not offered, or a refused call, means for the
-/// reader: a member is given this text whatever its allow and deny lists
-/// leave it.
-#[tokio::test]
-async fn mob_communication_names_comms_tools_only_and_says_what_a_missing_one_means() {
+/// The words `multi-agent-comms` puts in backticks that are no tool: the
+/// two session options it describes and one argument of the comms tools.
+const MULTI_AGENT_COMMS_ARGUMENT_WORDS: [&str; 3] = ["comms_name", "keep_alive", "peer_id"];
+
+/// One skill of this crate held against the comms tools the crate defines:
+/// every word the text puts in backticks is one of those tools or one of
+/// `argument_words`, so a tool name the family does not have fails here; the
+/// tools it names are the five above; and the text says what a tool that is
+/// not offered, or a refused call, means for the reader.
+async fn assert_held_against_the_comms_tools(slug: &str, argument_words: &[&str]) {
     meerkat_comms::link_embedded_skill_registrations();
     let body = EmbeddedSkillSource::new()
-        .load(&builtin_skill_key("mob-communication"))
+        .load(&builtin_skill_key(slug))
         .await
-        .expect("mob-communication must be registered by meerkat-comms")
+        .expect("the skill must be registered by meerkat-comms")
         .body;
 
     let comms_tools: std::collections::BTreeSet<String> = meerkat_comms::comms_tool_defs()
@@ -94,27 +105,37 @@ async fn mob_communication_names_comms_tools_only_and_says_what_a_missing_one_me
             named.insert(word);
         } else {
             assert!(
-                MOB_COMMUNICATION_ARGUMENT_WORDS.contains(&word),
-                "mob-communication puts {word:?} in backticks: it is no comms tool and no \
-                 known argument word"
+                argument_words.contains(&word),
+                "{slug} puts {word:?} in backticks: it is no comms tool and no known argument \
+                 word"
             );
         }
     }
     assert_eq!(
         named,
-        std::collections::BTreeSet::from([
-            "peers",
-            "reply_to_peer",
-            "send_message",
-            "send_request",
-            "send_response",
-        ]),
-        "the comms tools mob-communication names"
+        std::collections::BTreeSet::from(NAMED_COMMS_TOOLS),
+        "the comms tools {slug} names"
     );
 
     let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         text.contains(MISSING_TOOL_RULE),
-        "mob-communication must say what a tool that is not offered, or a refused call, means"
+        "{slug} must say what a tool that is not offered, or a refused call, means"
     );
+}
+
+/// A mob member is given this text whatever its allow and deny lists leave
+/// it.
+#[tokio::test]
+async fn mob_communication_names_comms_tools_only_and_says_what_a_missing_one_means() {
+    assert_held_against_the_comms_tools("mob-communication", &MOB_COMMUNICATION_ARGUMENT_WORDS)
+        .await;
+}
+
+/// A session with comms is listed this text and handed it by key, whatever
+/// its allow and deny lists leave it.
+#[tokio::test]
+async fn multi_agent_comms_names_comms_tools_only_and_says_what_a_missing_one_means() {
+    assert_held_against_the_comms_tools("multi-agent-comms", &MULTI_AGENT_COMMS_ARGUMENT_WORDS)
+        .await;
 }

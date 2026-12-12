@@ -414,7 +414,8 @@ mod tests {
 
     /// What a stock text that names comms tools tells a session whose tool
     /// list does not show one of them, or whose policy refuses a call. The
-    /// mob communication skills of `meerkat-comms` carry the same sentence.
+    /// two comms skills of `meerkat-comms` (`mob-communication` and
+    /// `multi-agent-comms`) carry the same sentence.
     const MISSING_TOOL_RULE: &str = "A tool named here that your tool list does not show is not \
          available to you: do not call it. A call your policy refuses stays refused: do not \
          retry it; say in your reply what you could not do.";
@@ -494,8 +495,8 @@ mod tests {
         }
     }
 
-    /// A session's allow and deny lists, or a read-only profile, take tools
-    /// from it that the text names: the text says what that means.
+    /// A session's allow and deny lists hide tools the text names, and a
+    /// read-only profile refuses their calls: the text says what that means.
     #[test]
     fn the_usage_text_says_what_a_missing_tool_or_a_refused_call_means() {
         assert!(

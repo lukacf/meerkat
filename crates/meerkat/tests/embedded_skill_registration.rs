@@ -291,10 +291,11 @@ async fn the_workgraph_workflow_names_another_familys_tools_only_under_a_conditi
     );
 }
 
-/// The stock texts that name comms tools tell a session one and the same
-/// thing about a tool its list does not show and a call its policy refuses.
-/// Each owning crate holds its own text to the sentence; this row holds the
-/// texts to each other.
+/// The stock texts that tell a session to use comms tools (the two comms
+/// skills and the comms tool usage text) say one and the same thing about a
+/// tool its list does not show and a call its policy refuses. Each owning
+/// crate holds its own text to the sentence; this row holds the texts to
+/// each other.
 #[cfg(feature = "comms")]
 #[tokio::test]
 async fn the_texts_that_name_comms_tools_share_one_rule_for_a_missing_tool() {
@@ -303,19 +304,17 @@ async fn the_texts_that_name_comms_tools_share_one_rule_for_a_missing_tool() {
          say in your reply what you could not do.";
     let _ = meerkat::SESSION_VERSION;
 
-    let mob_communication = EmbeddedSkillSource::new()
-        .load(&builtin_skill_key("mob-communication"))
-        .await
-        .expect("mob-communication should load from the builtin source")
-        .body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert_eq!(
-        mob_communication.matches(RULE).count(),
-        1,
-        "mob-communication states the rule once"
-    );
+    for slug in ["mob-communication", "multi-agent-comms"] {
+        let text = EmbeddedSkillSource::new()
+            .load(&builtin_skill_key(slug))
+            .await
+            .expect("a comms skill should load from the builtin source")
+            .body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text.matches(RULE).count(), 1, "{slug} states the rule once");
+    }
     assert_eq!(
         meerkat::CommsToolSurface::usage_instructions()
             .matches(RULE)

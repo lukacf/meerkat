@@ -397,7 +397,11 @@ export function ruleCoverage(rule: ConsoleAccessRule, rules: readonly ConsoleAcc
   }
   const deniedBy = rules
     .filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule))
-    .map((other) => ({ rule: other, actions: own.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) }))
+    .map((other) => {
+      // Expand a deny pattern against the catalog once per overlap.
+      const denied = ruleActions(other, catalog);
+      return { rule: other, actions: own.filter(action => denied.includes(action) && denyTakes(other, rule, action)) };
+    })
     .filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
   return { shadowed: own.length > 0 && own.every((action) => denied.has(action)), deniedBy, overrides: [] };

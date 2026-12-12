@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 
 import { AccessPanel, type AccessPreviewResult } from "./AccessPanel";
+import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { familiesFor } from "./access-model";
 import type { ConsoleAccessConfig } from "../types";
 
@@ -252,6 +253,62 @@ describe("rules, groups and the rule editor", () => {
     expect(screen.getByTestId("access-rule-unknown-actions").textContent).toBe("This runtime does not list custom.retired.action. Remove it to save the rule.");
     fireEvent.click(screen.getByTestId("access-rule-action:custom.retired.action"));
     expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("finds remote targets and people by name, keeps the full rule in the editor and restores focus", async () => {
+    const agents = Array.from({ length: 520 }, (_, i) => "worker-" + (i + 1));
+    const directory = createAgentDirectory(agents.map((id, i) => ({ id, label: "Logistics " + (i + 1) })));
+    const subjects = agents.map(id => id + "@example.test");
+    const wide = { id: "wide", agents, subjects, actions: ["agent.view"], effect: "allow" as const };
+    const rules = [...agents.map(id => ({ id, agents: [id], actions: ["agent.send"], effect: "deny" as const })), wide];
+    const options = props({ config: { ...CONFIG, rules } });
+    render(<AgentDirectoryProvider directory={directory}><AccessPanel {...options} /></AgentDirectoryProvider>);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    const search = screen.getByTestId("access-rules-search") as HTMLInputElement;
+    expect(screen.getAllByTestId(/^access-rule:/)).toHaveLength(12);
+    expect(screen.queryByTestId("access-rule:wide")).toBeNull();
+    fireEvent.change(search, { target: { value: "Logistics 520" } });
+    const card = within(screen.getByTestId("access-rule:wide"));
+    expect(card.getByText("Logistics 520")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Browse 520 targets for wide" }));
+    expect(card.getByText("Logistics 12")).toBeTruthy();
+    fireEvent.change(card.getByLabelText("Select range of targets for wide"), { target: { value: "43" } });
+    expect(card.getByText("Logistics 520")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "worker-511@example.test view agents" } });
+    expect(card.getByText("worker-511@example.test")).toBeTruthy();
+    expect(screen.getAllByTestId(/^access-rule:/)).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("access-rule-edit:wide"));
+    const description = screen.getByTestId("access-rule-description");
+    expect(document.activeElement).toBe(description);
+    fireEvent.change(description, { target: { value: "Saved description" } });
+    fireEvent.change(search, { target: { value: "worker-1 deny" } });
+    expect(screen.queryByTestId("access-rule-edit:worker-1")).toBeNull();
+    expect(screen.getByTestId("access-rule-description")).toBe(description);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(options.onUpsertRule).toHaveBeenCalledWith({ ...wide, description: "Saved description" }, expect.anything());
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("checks filtered cards against all rules and pages long explanations on read-only connections", () => {
+    const rules = [
+      { id: "base", effect: "allow" as const, actions: ["agent.view"] },
+      ...Array.from({ length: 26 }, (_, i) => ({
+        id: "block-" + i, description: "Block number " + i, actions: ["agent.view"], effect: "deny" as const,
+      })),
+    ];
+    render(<AccessPanel {...props({ config: { ...CONFIG, rules }, readOnly: true })} />);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    const search = screen.getByTestId("access-rules-search");
+    expect(search.matches(":disabled")).toBe(false);
+    fireEvent.change(search, { target: { value: "base" } });
+    const coverage = within(screen.getByTestId("access-rule-coverage:base"));
+    expect(coverage.getByText("Grants nothing")).toBeTruthy();
+    fireEvent.click(coverage.getByRole("button", { name: "26 deny rules" }));
+    expect(coverage.getAllByRole("listitem")).toHaveLength(6);
+    fireEvent.change(coverage.getByLabelText("Select range of deny rules for base"), { target: { value: "4" } });
+    expect(coverage.getByText(/Block number 25/)).toBeTruthy();
+    expect(screen.queryByTestId("access-rule-new")).toBeNull();
+    expect(screen.queryByTestId("access-rule-edit:base")).toBeNull();
   });
 
   it("finds members across ranges and edits the full group without losing the filter or the draft", async () => {

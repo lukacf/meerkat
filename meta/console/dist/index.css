@@ -22810,8 +22810,38 @@ button.agent-connections__peer:focus-visible {
   color: var(--ink-meta);
   font-variant-numeric: tabular-nums;
 }
-.access-panel__toolbar {
-  padding-bottom: 0;
+.access-rules .record-pages__filters,
+.access-groups .record-pages__filters {
+  gap: 8px;
+}
+.access-panel .record-pages__filters .cc-filterbar__search {
+  flex-basis: 110px;
+}
+.access-panel .record-pages__filters > .cc-btn {
+  flex: none;
+}
+@container access-workspace (max-width: 419px) {
+  .access-panel .record-pages__filters:has(> .cc-btn) .cc-filterbar__search {
+    flex-basis: 100%;
+  }
+  .access-panel .record-pages__filters:has(> .cc-btn) :is(.cc-pages, .record-pages__count) {
+    margin-left: 0;
+    margin-right: auto;
+  }
+  .access-panel .record-pages__filters:has(> .cc-btn) ~ * :is(button, summary, select) {
+    scroll-margin-block-start: 94px;
+  }
+}
+.access-panel__coverage-list details {
+  margin-bottom: 4px;
+}
+.access-panel__coverage-list summary {
+  cursor: pointer;
+  color: var(--ink);
+  width: fit-content;
+}
+.access-panel__coverage-list summary:hover {
+  text-decoration: underline;
 }
 .access-panel__rules {
   display: grid;
@@ -22867,6 +22897,51 @@ button.agent-connections__peer:focus-visible {
   gap: 6px;
   margin-top: auto;
   padding-top: 4px;
+}
+.access-rules .access-panel__rule {
+  scroll-margin-block-start: 62px;
+}
+.access-panel__rule .cc-kv .cc-chip {
+  height: auto;
+  border-radius: var(--r-md);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.access-panel__rule .cc-kv__row {
+  align-items: start;
+}
+.access-panel__rule .cc-kv dt {
+  line-height: 20px;
+}
+.access-panel__coverage-list {
+  color: var(--ink-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.45;
+}
+.access-panel__coverage-list ul {
+  margin: 0;
+  padding-left: 1.3em;
+  overflow-wrap: anywhere;
+}
+.access-scope {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+.access-scope__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.access-scope .cc-chips {
+  max-width: 100%;
+}
+.access-panel__rules:has(.access-panel__rule--editor) {
+  padding-bottom: 12px;
 }
 .access-panel__result {
   margin-top: 12px;

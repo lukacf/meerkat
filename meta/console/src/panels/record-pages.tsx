@@ -1,5 +1,5 @@
 import React from "react";
-import { FilterBar, plural } from "../../../packages/console-components/src/panel-kit";
+import { FilterBar, Toolbar, plural } from "../../../packages/console-components/src/panel-kit";
 import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 
 /** Only look at the fields shown or identified in the list. Never search a
@@ -17,8 +17,9 @@ export function filterWords<T>(items: readonly T[], query: string, describe: (it
  * also contain unrelated notices or decisions above and below that list. */
 export function useRecordPages<T>(
   items: readonly T[], describe: (item: T) => string,
-  { size, label, testId, placeholder, searchable }: {
+  { size, label, testId, placeholder, searchable, action }: {
     size: number; label: string; testId: string; placeholder?: string; searchable?: boolean;
+    action?: React.ReactNode;
   },
 ) {
   const [query, setQuery] = React.useState("");
@@ -55,8 +56,9 @@ export function useRecordPages<T>(
           {query ? plural(matches.length, "match", "matches") : `${matches.length} ${label}`}
         </span>
       )}
+      {action}
     </FilterBar>
-  ) : null;
+  ) : action ? <Toolbar>{action}</Toolbar> : null;
   const visible = React.useMemo(() => matches.slice(range.start, range.end), [matches, range.start, range.end]);
   return { section, filters, range, reveal, matches, visible, query, goToPage: setPage };
 }

@@ -10,13 +10,14 @@ import type {
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
 import { AccessGroupCard, AdminList, ApproverList, MEMBER_PAGE_SIZE, describeGroup, rulesByGroup } from "./access-lists";
+import { RuleScope, hasLargeScope, ruleSearch, ruleTerms } from "./access-rule-scope";
+import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { useRecordPages } from "./record-pages";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
-import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
+import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
   Button,
-  Chip,
   DetailDrawer,
   DrawerLayout,
   DrawerSection,
@@ -36,8 +37,6 @@ import {
   StatusPill,
   TechnicalDetails,
   TechnicalId,
-  Toolbar,
-  agentDisplayName,
   cx,
   joinMeta,
   plural,
@@ -108,7 +107,7 @@ export function formatListInput(values: string[] | undefined): string {
 }
 
 // A row per name makes a bulk edit easier to scan, select and paste.
-function formatMemberInput(values: string[] | undefined): string {
+function formatListDraft(values: string[] | undefined): string {
   return values && values.length > MEMBER_PAGE_SIZE ? values.join("\n") : formatListInput(values);
 }
 
@@ -271,14 +270,14 @@ function draftFromRule(rule: ConsoleAccessRule): RuleDraft {
     id: rule.id,
     description: rule.description || "",
     effect: rule.effect === "deny" ? "deny" : "allow",
-    subjects: formatListInput(rule.subjects),
-    groups: formatListInput(rule.groups),
+    subjects: formatListDraft(rule.subjects),
+    groups: formatListDraft(rule.groups),
     actions: rulePermissions(rule),
-    agents: formatListInput(rule.agents),
-    roles: formatListInput(rule.roles),
+    agents: formatListDraft(rule.agents),
+    roles: formatListDraft(rule.roles),
     matchLabels: formatLabelSelectorInput(rule.match_labels),
     mobs: [...(rule.mobs ?? [])],
-    units: deniesEveryTool ? "" : formatListInput(ruleUnits(rule)),
+    units: deniesEveryTool ? "" : formatListDraft(ruleUnits(rule)),
   };
 }
 
@@ -414,7 +413,10 @@ function TextField({
  * permissions from, or a deny rule that overrides allow rules. Nothing when
  * no rule overlaps it. */
 function RuleCoverageLine({ rule, rules, catalog }: { rule: ConsoleAccessRule; rules: readonly ConsoleAccessRule[]; catalog: readonly string[] }): React.JSX.Element | null {
-  const coverage = ruleCoverage(rule, rules, catalog);
+  const coverage = React.useMemo(() => ruleCoverage(rule, rules, catalog), [rule, rules, catalog]);
+  const [page, setPage] = React.useState<number | null>(null);
+  const related = coverage.deniedBy.length ? coverage.deniedBy : coverage.overrides;
+  const range = pageRange(related.length, 6, page ?? 0);
   const names = (overlap: { rule: ConsoleAccessRule }) => `"${ruleTitle(overlap.rule)}"`;
   const actions = (list: readonly string[]) => {
     const words = list.slice(0, 3).map(accessActionLabel);
@@ -422,6 +424,37 @@ function RuleCoverageLine({ rule, rules, catalog }: { rule: ConsoleAccessRule; r
   };
   let tone: Tone;
   let text: string;
+  if (related.length > 3) {
+    const summary = coverage.shadowed ? "Grants nothing" : coverage.deniedBy.length ? "Partly overridden" : "Overrides";
+    const label = coverage.deniedBy.length ? "deny rules" : "allow rules";
+    return (
+      <div className="access-scope access-panel__coverage-list" data-testid={`access-rule-coverage:${rule.id}`}>
+        <div className="access-scope__controls">
+          <StatusMark tone={coverage.deniedBy.length ? "warn" : "info"} />
+          <span>{summary}</span>
+          <Button size="sm" aria-expanded={page !== null} onClick={() => setPage(page === null ? 0 : null)}>
+            {page === null ? related.length + " " + label : "Collapse"}
+          </Button>
+        </div>
+        {page !== null ? (
+          <>
+            <RangePager range={range} label={label + " for " + rule.id} onChange={setPage} />
+            <ul>{related.slice(range.start, range.end).map(overlap => (
+              <li key={overlap.rule.id}>
+                {ruleTitle(overlap.rule)}
+                {overlap.actions.length > 3 ? (
+                  <details>
+                    <summary>{plural(overlap.actions.length, "permission")}</summary>
+                    {overlap.actions.map(accessActionLabel).join(", ")}
+                  </details>
+                ) : " · " + actions(overlap.actions)}
+              </li>
+            ))}</ul>
+          </>
+        ) : null}
+      </div>
+    );
+  }
   if (coverage.shadowed) {
     tone = "warn";
     text = `Shadowed by deny rule ${coverage.deniedBy.map(names).join(" and ")}: it grants nothing.`;
@@ -452,8 +485,10 @@ function RuleCard({
   rules,
   catalog,
   actions,
+  query,
 }: {
   rule: ConsoleAccessRule;
+  query: string;
   rules: readonly ConsoleAccessRule[];
   catalog: readonly string[];
   actions?: React.ReactNode;
@@ -462,37 +497,17 @@ function RuleCard({
   const deny = rule.effect === "deny";
   const description = rule.description?.trim() || "";
   const title = ruleTitle(rule);
-  const groups = rule.groups ?? [];
-  const subjects = rule.subjects ?? [];
-  const agents = rule.agents ?? [];
-  const roles = rule.roles ?? [];
-  const labels = Object.entries(rule.match_labels ?? {});
-  const mobs = rule.mobs ?? [];
-  const who = groups.length || subjects.length ? (
-    <span className="cc-chips">
-      {groups.map((group) => <Chip key={`group:${group}`} title={`Group ${group}`}>{`${group} group`}</Chip>)}
-      {subjects.map((subject) => <Chip key={`subject:${subject}`} title={subject}>{subject === "*" ? "Anyone signed in" : subject}</Chip>)}
-    </span>
-  ) : "Everyone";
-  // The permissions the rule names, in words. A tool the rule lists is no
-  // permission of its own: the permission it is of is said once, and the
-  // Tools row says the tools.
-  const permissions = rulePermissions(rule);
-  const what = permissions.length ? (
-    <span className="cc-chips">
-      {permissions.map((action) => (
-        <Chip key={action} mono={!isKnownAccessAction(action)} title={action}>{accessActionLabel(action)}</Chip>
-      ))}
-    </span>
-  ) : "No actions";
-  const on = agents.length || roles.length || labels.length || mobs.length ? (
-    <span className="cc-chips">
-      {agents.map((agent) => <Chip key={`agent:${agent}`} title={agent}>{agent === "*" ? "Any agent" : agentDisplayName(agent, directory)}</Chip>)}
-      {roles.map((role) => <Chip key={`role:${role}`} title={`Role ${role}`}>{`${role} role`}</Chip>)}
-      {labels.map(([key, value]) => <Chip key={`label:${key}`} mono title={`Label ${key}=${value}`}>{`${key}=${value}`}</Chip>)}
-      {mobs.map((mob) => <Chip key={`mob:${mob}`} title={mob === "*" ? "Every team" : `Team ${mob}`}>{mob === "*" ? "Every team" : `${mob} team`}</Chip>)}
-    </span>
-  ) : "All agents";
+  const terms = React.useMemo(() => ruleTerms(rule, directory), [rule, directory]);
+  const permissions = terms.what.map(term => term.title);
+  const scope = (key: keyof typeof terms, label: string, empty: string) => terms[key].length
+    ? <RuleScope key={query} terms={terms[key]} label={label + " for " + rule.id} query={query} />
+    : empty;
+  const tools = terms.tools.length > 6 ? (
+    <>
+      {deny ? ruleNamesToolsAssign(rule) ? "Denies adding every tool. Also lists" : "Denies adding" : "Allows adding"}
+      {scope("tools", "tools", "")}
+    </>
+  ) : ruleUnitsWords(rule);
   return (
     <div className="access-panel__rule" data-effect={deny ? "deny" : "allow"} data-testid={`access-rule:${rule.id}`}>
       <div className="access-panel__rule-head">
@@ -502,13 +517,13 @@ function RuleCard({
       <TechnicalId value={rule.id} label="Rule ID" copy={false} className="access-panel__rule-id" />
       <KeyValueList
         items={[
-          { label: "Who", value: who },
-          { label: "What", value: what },
-          { label: "On", value: on },
+          { label: "Who", value: scope("who", "people and groups", "Everyone") },
+          { label: "What", value: scope("what", "permissions", "No actions") },
+          { label: "On", value: scope("on", "targets", "All agents") },
           // What the rule says of adding single tools, where it lists tools, or names that permission and the runtime
           // lists it. What else adding a tool needs is the row's hint.
-          ...(ruleUnits(rule).length || (catalog.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(rule))
-            ? [{ label: "Tools", value: <span data-testid={`access-rule-units:${rule.id}`} title={TOOL_HAND_BACK_NOTE}>{ruleUnitsWords(rule)}</span> }]
+          ...(terms.tools.length || (catalog.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(rule))
+            ? [{ label: "Tools", value: <div data-testid={`access-rule-units:${rule.id}`} title={TOOL_HAND_BACK_NOTE}>{tools}</div> }]
             : []),
         ]}
       />
@@ -1091,12 +1106,11 @@ export function AccessPanel({
     }
   }, [tab]);
   const rules = config?.rules || [];
+  const directory = useAgentDirectory();
+  const describeRule = React.useMemo(() => ruleSearch(directory), [directory]);
   const groups = React.useMemo(() => Object.entries(config?.groups ?? {}), [config?.groups]);
   const byGroup = React.useMemo(() => rulesByGroup(config?.rules ?? []), [config?.rules]);
   const largeGroups = groups.length > 8 || groups.some(([, group]) => (group.members?.length ?? 0) > MEMBER_PAGE_SIZE);
-  const groupList = useRecordPages(groups, describeGroup, {
-    size: 8, label: "groups", testId: "access-groups-search", placeholder: "Group or member", searchable: largeGroups,
-  });
   const admins = config?.admins || [];
   const approvers = React.useMemo(() => accessApprovers(config), [config]);
   const focusEditor = React.useRef<string | null>(null);
@@ -1118,6 +1132,24 @@ export function AccessPanel({
   // base; owner, revision and capability failures need an explicit review.
   const requiresReview = saveFailure !== null && saveFailure.kind !== "failed" && saveFailure.kind !== "invalid";
   const canEdit = canReview && !requiresReview;
+  const groupList = useRecordPages(groups, describeGroup, {
+    size: 8, label: "groups", testId: "access-groups-search", placeholder: "Group or member", searchable: largeGroups,
+    action: canEdit && !groupBase && largeGroups ? (
+      <Button variant="primary" data-testid="access-group-new" onClick={() => startGroupEdit(null)}>New group</Button>
+    ) : null,
+  });
+  const ruleList = useRecordPages(rules, describeRule, {
+    size: 12, label: "rules", testId: "access-rules-search", placeholder: "Search rules",
+    searchable: rules.length <= 8 && rules.some(hasLargeScope),
+    action: canEdit && !ruleDraft ? (
+      <Button variant="primary" data-testid="access-rule-new" onClick={() => {
+        focusEditor.current = "access-rule-id";
+        setRuleBase(captureBase());
+        setEditingRuleId(null);
+        setRuleDraft({ ...emptyRuleDraft(), actions: actions.slice(0, 1) });
+      }}>New rule</Button>
+    ) : null,
+  });
   // Do not rebase an open confirmation onto a change the operator never
   // reviewed. A refresh, permission change or new owner closes it.
   if (confirmation && (!canEdit || editScope !== scope || status?.revision !== confirmation.base.revision
@@ -1169,7 +1201,7 @@ export function AccessPanel({
     setGroupBase(captureBase());
     setEditingGroup(name);
     setGroupNameDraft(name ?? "");
-    setGroupMembersDraft(formatMemberInput(members));
+    setGroupMembersDraft(formatListDraft(members));
   }
 
   function closeGroupEditor() {
@@ -1181,6 +1213,7 @@ export function AccessPanel({
   }
 
   function closeRuleEditor() {
+    focusEditor.current = editingRuleId ? `access-rule-edit:${editingRuleId}` : "access-rule-new";
     setRuleDraft(null); setEditingRuleId(null); setRuleBase(null);
   }
 
@@ -1287,7 +1320,6 @@ export function AccessPanel({
   const alertText = error || (saveFailure ? accessSaveNotice(saveFailure, saveFailure.edit) : null);
   const groupFormShown = canEdit || groupBase !== null;
   const groupAtTop = largeGroups || editingGroup !== null;
-  const ruleEditedInPlace = ruleDraft !== null && editingRuleId !== null && rules.some((rule) => rule.id === editingRuleId);
   // The rule the editor was opened on, as it is stored: what a save's tool entries are compared with.
   const ruleUnitsRewritten = ruleDraft !== null && editingRuleId !== null
     ? ruleUnitsRewrittenWords((ruleBase?.config.rules ?? rules).find((rule) => rule.id === editingRuleId), ruleFromDraft(ruleDraft))
@@ -1371,6 +1403,7 @@ export function AccessPanel({
         />
         <TextField
           label="Description"
+          testId="access-rule-description"
           value={ruleDraft.description}
           onChange={(value) => setRuleDraft({ ...ruleDraft, description: value })}
           placeholder="Ops can see every agent"
@@ -1572,7 +1605,7 @@ export function AccessPanel({
           />
         </PanelSection>
       ) : null}
-      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : tab === "rules" ? !canEdit : false}>
+      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : false}>
         {tab === "overview" ? (
           <>
             <PanelSection
@@ -1581,7 +1614,7 @@ export function AccessPanel({
               action={canEdit && adminsDraft === null ? (
                 <Button
                   data-testid="access-edit-admins"
-                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatMemberInput(config?.admins)); }}
+                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatListDraft(config?.admins)); }}
                 >
                   Edit admins
                 </Button>
@@ -1644,11 +1677,7 @@ export function AccessPanel({
                 body="Groups gather people so one rule can cover all of them. Create a group, then use it in a rule."
               />
             ) : null}
-            {groupAtTop && groupFormShown ? groupBase ? groupForm : (
-              <Toolbar className="access-panel__toolbar">
-                <Button variant="primary" data-testid="access-group-new" onClick={() => startGroupEdit(null)}>New group</Button>
-              </Toolbar>
-            ) : null}
+            {groupAtTop && groupBase ? groupForm : null}
             <div className="record-pages access-groups" ref={groupList.section}>
               {groupList.filters}
               {groups.length && !groupList.matches.length ? <EmptyState inline title="No matching groups or members" /> : null}
@@ -1665,41 +1694,38 @@ export function AccessPanel({
 
         {tab === "rules" ? (
           <>
-            {canEdit && !ruleDraft ? (
-              <Toolbar className="access-panel__toolbar">
-                <Button
-                  variant="primary"
-                  data-testid="access-rule-new"
-                  onClick={() => { setRuleBase(captureBase()); setEditingRuleId(null); setRuleDraft({ ...emptyRuleDraft(), actions: actions.slice(0, 1) }); }}
-                >
-                  New rule
-                </Button>
-              </Toolbar>
-            ) : null}
             {rules.length === 0 && !ruleDraft ? (
               <EmptyState
                 title="No rules yet"
                 body="While enforcement is on, only admins can see or do anything until a rule grants access."
               />
             ) : null}
-            {ruleDraft || rules.length ? (
-              <div className="access-panel__rules">
-                {ruleEditedInPlace ? null : ruleEditor}
-                {rules.map((rule) =>
-                  ruleEditedInPlace && rule.id === editingRuleId ? (
-                    <React.Fragment key={rule.id}>{ruleEditor}</React.Fragment>
-                  ) : (
+            {ruleEditor ? (
+              <fieldset className="access-panel__fieldset access-panel__rules" disabled={!canEdit}>{ruleEditor}</fieldset>
+            ) : null}
+            <div className="record-pages access-rules" ref={ruleList.section}>
+              {ruleList.filters}
+              {rules.length && !ruleList.matches.length ? <EmptyState inline title="No matching rules" /> : null}
+              {ruleList.visible.length ? (
+                <div className="access-panel__rules">
+                  {ruleList.visible.map(rule => rule.id === editingRuleId ? null : (
                     <RuleCard
                       key={rule.id}
                       rule={rule}
                       rules={rules}
+                      query={ruleList.query}
                       catalog={actions}
-                      actions={canEdit ? (
+                      actions={canEdit && !ruleDraft ? (
                         <>
                           <Button
                             size="sm"
                             data-testid={`access-rule-edit:${rule.id}`}
-                            onClick={() => { setRuleBase(captureBase()); setEditingRuleId(rule.id); setRuleDraft(draftFromRule(rule)); }}
+                            onClick={() => {
+                              focusEditor.current = "access-rule-description";
+                              setRuleBase(captureBase());
+                              setEditingRuleId(rule.id);
+                              setRuleDraft(draftFromRule(rule));
+                            }}
                           >
                             Edit
                           </Button>
@@ -1714,10 +1740,10 @@ export function AccessPanel({
                         </>
                       ) : null}
                     />
-                  ),
-                )}
-              </div>
-            ) : null}
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </>
         ) : null}
 

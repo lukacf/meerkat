@@ -16,7 +16,7 @@ interface Choice {
 }
 
 type Props = {
-  noun: "agent" | "group" | "gateway" | "holder" | "label";
+  noun: "agent" | "group" | "gateway" | "holder" | "label" | "linked item";
   label: string;
   caption: string;
   /** Omit for a finder that opens a result without filtering. */

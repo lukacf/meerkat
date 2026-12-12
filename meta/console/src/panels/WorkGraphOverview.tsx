@@ -4,8 +4,9 @@ import { NumberedName } from "../../../packages/console-components/src/panel-kit
 import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import type { VizRelation } from "../../../packages/console-components/src/viz";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
-import { workGraphEdgeWord, workGraphStatusWord } from "../lib/workgraph-layout";
-import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
+import { WorkGraphLinks } from "./WorkGraphLinks";
+import { workGraphStatusWord } from "../lib/workgraph-layout";
+import type { WorkGraphModel, WorkGraphModelItem } from "../lib/workgraph-layout";
 import {
   buildWorkGraphOverview, groupBreakdown, orderedGroupItems, workState, workStateLabel,
 } from "../lib/workgraph-overview";
@@ -24,20 +25,6 @@ type WorkGraphOverviewProps = {
   returnTarget: React.MutableRefObject<HTMLButtonElement | null>;
 };
 
-/** Size in readable cards. Keep links between real endpoints, even if a link
- * crosses goals. A group is a way into the ledger, never a made-up edge. */
-function Connector({ link, critical }: { link: WorkGraphModelLink; critical: boolean }) {
-  const directed = link.relation === "blocks" || link.kind === "supersedes" || link.kind === "derived_from";
-  return (
-    <span className="work-map__line" data-critical={critical || undefined} data-directed={directed || undefined}>
-      <span>{workGraphEdgeWord(link.kind)}</span>
-      <svg width="8" height="12" viewBox="0 0 8 12" aria-hidden="true">
-        {directed ? <path d="M1 1L6 6L1 11" fill="none" stroke="currentColor" strokeWidth="1.6" />
-          : <circle cx="5" cy="6" r="2.5" fill="currentColor" />}
-      </svg>
-    </span>
-  );
-}
 
 function GroupCard({ group, onOpen }: { group: WorkGroup; onOpen: () => void }) {
   const breakdown = groupBreakdown(group);
@@ -118,7 +105,6 @@ export function WorkGraphOverview({
     }} />;
     return { ...range, controls };
   };
-  const links = page("links", map.links.length, 3, "links");
   const goals = page("goals", map.goals.length, 12, "goals");
   const other = page(by, map[by].length, 24, by === "status" ? "statuses" : "holders");
   const detail = page("items", items.length, 24, "group items");
@@ -191,19 +177,8 @@ export function WorkGraphOverview({
         ) : (
           <>
             {map.links.length ? (
-              <section data-section="links">
-                <div className="work-map__head">
-                  <h4>Linked work <small>{plural(map.links.length, "link")}</small></h4>
-                  {links.controls}
-                </div>
-                {map.links.slice(links.start, links.end).map(link => (
-                  <div key={link.id} className="work-map__pair" data-testid="workgraph-overview-link">
-                    {card(model.items.get(link.from)!)}
-                    <Connector link={link} critical={highlightCriticalPath && map.critical.has(link.id)} />
-                    {card(model.items.get(link.to)!)}
-                  </div>
-                ))}
-              </section>
+              <WorkGraphLinks model={model} links={map.links} critical={map.critical}
+                highlightCriticalPath={highlightCriticalPath} card={card} />
             ) : null}
             {map.goals.length ? (
               <section data-section="goals">

@@ -110,3 +110,44 @@ export function orderedGroupItems(group: WorkGroup) {
   const rank = (item: WorkGraphModelItem) => item.isGoal ? -1 : states.indexOf(workState(item));
   return [...group.items].sort((a, b) => rank(a) - rank(b));
 }
+
+export interface WorkNeighbors {
+  id: string;
+  before: WorkGraphModelLink[];
+  after: WorkGraphModelLink[];
+}
+
+/** Index each visible link at both ends. This lets a large fan or a long
+ * chain be explored in either direction without rebuilding its layout.
+ * The critical path is navigable only when every step is present. */
+export function indexWorkGraphLinks(links: readonly WorkGraphModelLink[], model: WorkGraphModel) {
+  const neighbors = new Map<string, WorkNeighbors>();
+  const row = (id: string) => {
+    let entry = neighbors.get(id);
+    if (!entry) {
+      entry = { id, before: [], after: [] };
+      neighbors.set(id, entry);
+    }
+    return entry;
+  };
+  const path = new Set(model.criticalPath.edgeIds);
+  for (const link of links) {
+    row(link.from).after.push(link);
+    row(link.to).before.push(link);
+    path.delete(link.id);
+  }
+  const route = path.size === 0 && model.criticalPath.itemIds.length > 2 ? model.criticalPath.itemIds : [];
+  // Prefer an item with work on both sides. A highly connected hub wins
+  // over a short path, including a hub with links on just one side.
+  let start: WorkNeighbors | undefined;
+  let best = -1;
+  for (const item of neighbors.values()) {
+    const score = item.after.length + item.before.length + (item.before.length && item.after.length ? 1 : 0);
+    if (score > best) {
+      best = score;
+      start = item;
+    }
+  }
+  if (route.length && best < 10) start = neighbors.get(route[1]!);
+  return { neighbors, start, route, hasBranches: best > 1 };
+}

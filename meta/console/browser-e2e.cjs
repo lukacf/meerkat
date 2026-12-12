@@ -1872,6 +1872,55 @@ async function runLargeWorkGraphProof() {
         document.elementFromPoint(bounds.left + 2, bounds.top + 2) === el;
     }));
   }, { hasTouch: true });
+
+  // One long chain, a fan out to all the later tasks, and lateral links.
+  const dense = items.slice(1).flatMap((target, i) => [
+    { kind: "blocks", from_id: items[i].id, to_id: target.id },
+    ...(i ? [{ kind: "blocks", from_id: items[0].id, to_id: target.id }] : []),
+    ...(i > 4 ? [{ kind: "related", from_id: items[i - 4].id, to_id: target.id }] : []),
+  ]);
+  await withWorkbench({ width: 1620, height: 940 }, {
+    sidebarAgents: agents, holdTimelineStream: true,
+    workGraphSnapshot: { items, edges: dense, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 0 },
+  }, async page => {
+    const id = name => page.getByTestId(name);
+    await id("nav:workgraph").click();
+    await id("workgraph-view-toggle:graph").click();
+    const center = id("workgraph-trace-center").locator(".work-map__item");
+    const active = () => center.getAttribute("data-item-id");
+    const map = id("workgraph-overview");
+    await map.waitFor();
+    assert.equal(await active(), "task-1");
+    assert.ok(await map.locator("*").count() < 700, "DOM must not grow with all the edges or pages");
+    const slider = map.getByRole("slider");
+    await slider.press("End");
+    assert.equal(await active(), "task-520");
+    await slider.press("ArrowLeft");
+    assert.equal(await active(), "task-519");
+    const jump = map.getByLabel("Jump to step");
+    await jump.fill("312");
+    await jump.press("Enter");
+    assert.equal(await active(), "task-312");
+    const follow = map.locator('[data-neighbor-id="task-313"] .cc-btn');
+    await follow.press("Enter");
+    assert.equal(await active(), "task-313");
+    assert.ok(await center.evaluate(el => document.activeElement === el));
+    await id("workgraph-trace-back").click();
+    assert.equal(await active(), "task-312");
+    await id("workgraph-trace-find").click();
+    const search = page.getByRole("combobox", { name: "Search linked items" });
+    await search.fill("task-487");
+    await search.press("Enter");
+    assert.equal(await active(), "task-487");
+    await page.setViewportSize({ width: 390, height: 810 });
+    await page.waitForFunction(() => document.querySelectorAll(".work-links__row").length === 2);
+    assert.ok(await map.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.equal(await active(), "task-487");
+    await map.getByRole("button", { name: "List", exact: true }).tap();
+    assert.equal(await id("workgraph-overview-link").count(), 6);
+    await map.getByRole("button", { name: "Trace", exact: true }).tap();
+    assert.equal(await active(), "task-487");
+  }, { hasTouch: true });
 }
 
 async function runLargeColonyProof() {

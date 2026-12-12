@@ -108,7 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that its id names, before the offer is decided: a name by the name rule,
   and a string that begins with `mk--` as a member id. A member's tool
   reads the key in the member's own mob. Where the name names a member, the
-  order is stored under the member's own key, with its seat, and the member
+  offer is decided as an offer by the member's own key is:
+  where the member can take it, the order is stored under the
+  member's own key, with its seat, and the member
   finds it pending and can accept it. Where no member of the mob holds the
   name, the offer is refused `authority_not_live`, as an offer that names
   nobody in any other spelling is, where it was answered `committed`. A
@@ -151,6 +153,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that text. Two things are as they were: the members of `offerer_members`
   are read as written, and an order from another mob reaches only an
   accepting member that its row names by member id. See Upgrade notes.
+
+- **Build callback options (behavior change):** the gateway takes what it
+  states about a build in the options of `callback/build_agent`
+  (`SessionAgentBuilder.build_agent` in Python,
+  `SessionAgentBuilder.buildAgent` in TypeScript) from the build itself, and
+  a label of the same name no longer sets it.
+  - `profile_name` is the role of the build's typed member binding, which a
+    mob gives its member's build. A build that is no mob member's is handed
+    none (`None`, `null`). Earlier releases took it from a `profile_name`
+    label, else a `role` label, of the build.
+  - `session_id` is the id of the session the build is seated on, and none
+    (`None`, `null`) where the build carries no session. Earlier releases took
+    it first from a label named `session_id`. `resume_session_id` is
+    unchanged.
+  - Among `labels`, the five labels a mob states for its member (`mob_id`,
+    `role`, `profile_name`, `meerkat_id`, `agent_identity`) are handed on
+    from a member's build alone, as its mob stamped them. On a build that is
+    no member's they are not handed on, and neither is a label whose key
+    differs from one of them only by letter case, on any build. Every other
+    label arrives as written, a label named `session_id` included.
+  - A mob member's build is handed the same profile name and member labels
+    as before, and the same session id unless a label named `session_id`
+    was written on the member: its builder is then handed the member's own
+    session id, where earlier releases handed on the label's value. What
+    changes besides is a session that is no mob member's and carries such
+    labels: its builder is handed no profile name and none of the five
+    labels, at its first build and at every later one, a session built by
+    an earlier release included. A builder that selects by one of them for
+    such a session reads a label of its own instead.
+
+- **Readers of `meta/query_events` on a gateway that keeps its event log in
+  memory (behavior change):** a gateway's in-memory event log is bounded
+  unless its launch says otherwise. A launch with `runtime_options.event_log =
+  {"storage": "memory"}` and no further key (`event_log.memory()`,
+  `eventLog.memory()`) kept every event until the gateway stopped; it now
+  keeps the newest 50,000 events within 64 MiB. Two things change for a reader
+  of `meta/query_events` on such a gateway. A reader that pages with
+  `after_seq` and falls behind the rows kept is refused with `-32063` until it
+  reads on from the oldest row kept (`resume_after_seq`), where it was
+  answered every row before. And a request without a cursor is answered the
+  rows kept, not every row since the gateway started: once the log has passed
+  a limit that answer is short, and nothing in it says so unless the request
+  asks with `require_complete`. The Python and TypeScript SDKs of earlier
+  releases do not know `-32063`: they raise their plain `RpcError` with the
+  `code` and the `data`, so a reader that fell behind fails where it was
+  answered before, and must catch that error and read on from
+  `data.resume_after_seq`. Their `query_events` cannot send `require_complete`
+  either: a reader on an earlier SDK that needs every row declares the log in
+  the raw form, `{"storage": "memory", "unbounded": true}`, or upgrades. To
+  keep the earlier behaviour on this release's gateway, launch with
+  `"unbounded": true` (`event_log.memory(unbounded=True)`, `eventLog.memory({
+  unbounded: true })`). An earlier gateway keeps every event without the key,
+  and the SDKs refuse the key against it (see Added).
+
+- **Readers of `meta/query_events` that kept a cursor across a gateway restart
+  (behavior change):** `meta/query_events` refuses a request whose `after_seq`
+  is greater than the `seq` of the newest row (`-32063`,
+  `event_log_cursor_ahead`), on a bounded and on an unbounded log; it answered
+  no row before. A reader that kept a cursor across a gateway restart was
+  answered no row until the new log had grown past its cursor, and then rows
+  of the new log as if they followed the old ones. It is still answered that
+  way once the new log is longer than the old cursor: compare `source_epoch`,
+  which the payload of an agent event carries beside its `session_id`, to
+  notice a restart. An earlier SDK raises its plain `RpcError` for this
+  refusal too, where it returned an empty list.
 
 ### Added
 
@@ -272,9 +339,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on either SDK could send the key only from a hand-built `meta/init`
   payload. It matters for a state directory that moves to another machine:
   a restored member's comms endpoint must match the one its state recorded,
-  and a start that does not find the key pairs brings every restored member
-  up broken. The option's row in the configuration reference is new as
-  well. An empty path is refused by both builders before anything is sent.
+  and a start that does not find the key pairs brings every restored member up
+  broken. Turning it on, or changing it, for members whose key pairs are
+  elsewhere brings each of them up broken at the next start: copy their
+  per-session directories into `<path>/.rkat/session_comms_identity` first.
+  The option's row in the configuration reference is new as well. An empty
+  path is refused by both builders before anything is sent.
 - Python and TypeScript SDKs: a host can observe the gateway's startup
   phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
   (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
@@ -626,6 +696,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway, which a browser sends across sites only where third-party
   cookies are allowed. See the console guide, "Several gateways in one
   console".
+- Python and TypeScript SDKs: an agent's display group by a member of its own.
+  `AgentSpec.display_group` and `AgentSet.display_group` (`displayGroup` in
+  TypeScript) write the label `group`, `clear_display_group`
+  (`clearDisplayGroup`) takes it off, and `AgentRecord.display_group`
+  (`displayGroup`) reads it back. The value is trimmed and checked in the SDK
+  before anything is sent; no request member is new. A host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too.
+- TypeScript SDK: `rt.listIdentities()`, the roster as the Console lists it
+  (`meta/console/list_identities`), which the Python SDK has as
+  `list_identities()`. Only a Console the host opened answers it; one that
+  requires a signed-in caller refuses it with the gateway's `RpcError`
+  (`-32600`, kind `unauthenticated`), where the Python call raises
+  `TransportError`.
 
 ### Changed
 
@@ -702,39 +786,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is as it was: a Forge package is cut from a commit whose Meta SDK is
   unchanged since the guide's Meta release, and none is cut with this
   change.
-- A gateway's in-memory event log is bounded unless its launch says
-  otherwise. A launch with `runtime_options.event_log = {"storage":
-  "memory"}` and no further key (`event_log.memory()`,
-  `eventLog.memory()`) kept every event until the gateway stopped; it now
-  keeps the newest 50,000 events within 64 MiB. Two things change for a
-  reader of `meta/query_events` on such a gateway. A reader that pages with
-  `after_seq` and falls behind the rows kept is refused with `-32063`
-  until it reads on from the oldest row kept (`resume_after_seq`), where
-  it was answered every row before. And a request without a cursor is
-  answered the rows kept, not every row since the gateway started: once
-  the log has passed a limit that answer is short, and nothing in it says
-  so unless the request asks with `require_complete`. The Python and
-  TypeScript SDKs of earlier releases do not know `-32063`: they raise
-  their plain `RpcError` with the `code` and the `data`, so a reader that
-  fell behind fails where it was answered before, and must catch that
-  error and read on from `data.resume_after_seq`. Their `query_events`
-  cannot send `require_complete` either: a reader on an earlier SDK that
-  needs every row declares the log in the raw form,
-  `{"storage": "memory", "unbounded": true}`, or upgrades. To keep the
-  earlier behaviour on this release's gateway, launch with
-  `"unbounded": true` (`event_log.memory(unbounded=True)`,
-  `eventLog.memory({ unbounded: true })`). An earlier gateway keeps every
-  event without the key, and the SDKs refuse the key against it (see
-  Added).
-- `meta/query_events` refuses a request whose `after_seq` is greater than
-  the `seq` of the newest row (`-32063`, `event_log_cursor_ahead`), on a
-  bounded and on an unbounded log; it answered no row before. A reader
-  that kept a cursor across a gateway restart was answered no row until
-  the new log had grown past its cursor, and then rows of the new log as
-  if they followed the old ones. It is still answered that way once the
-  new log is longer than the old cursor: compare `source_epoch` to notice
-  a restart. An earlier SDK raises its plain `RpcError` for this refusal
-  too, where it returned an empty list.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm
@@ -860,41 +911,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   select the guide of another Meta release with both releases named. See
   "The package and its runtimes do not match" in Forge's troubleshooting
   page.
-- **Build callback options (behavior change):** the gateway takes what it
-  states about a build in the options of `callback/build_agent`
-  (`SessionAgentBuilder.build_agent` in both SDKs) from the build itself, and
-  a label of the same name no longer sets it.
-  - `profile_name` is the role of the build's typed member binding, which a
-    mob gives its member's build. A build that is no mob member's is handed
-    none (`None`, `null`). Earlier releases took it from a `profile_name`
-    label, else a `role` label, of the build.
-  - `session_id` is the id of the session the build is seated on, and is
-    absent where the build carries no session. Earlier releases took it
-    first from a label named `session_id`. `resume_session_id` is unchanged.
-  - Among `labels`, the five labels a mob states for its member (`mob_id`,
-    `role`, `profile_name`, `meerkat_id`, `agent_identity`) are handed on
-    from a member's build alone, as its mob stamped them. On a build that is
-    no member's they are not handed on, and neither is a label whose key
-    differs from one of them only by letter case, on any build. Every other
-    label arrives as written, a label named `session_id` included.
-  - A mob member's build is handed the same profile name and member labels
-    as before, and the same session id unless a label named `session_id`
-    was written on the member: its builder is then handed the member's own
-    session id, where earlier releases handed on the label's value. What
-    changes besides is a session that is no mob member's and carries such
-    labels: its builder is handed no profile name and none of the five
-    labels, at its first build and at every later one, a session built by
-    an earlier release included. A builder that selects by one of them for
-    such a session reads a label of its own instead.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
   TypeScript `DecisionPresentation | Record<string, unknown>`). Passing a
   mapping is unchanged, and nothing changes at run time. Code that reads
   `presentation` back from a `DecisionAttestation` it built narrows the type
-  first (`isinstance(presentation, DecisionPresentation)` in Python,
-  `presentation instanceof DecisionPresentation` in TypeScript): without
-  that a type checker reports the read of a mapping member.
+  first (for example `isinstance(attestation.presentation, dict)` in Python,
+  `presentation instanceof DecisionPresentation` in TypeScript): without that
+  a type checker reports the read of a mapping member.
+- Shutdown waits for the event log's last flush until the end of its event
+  drain window (`drain_timeout`, 30 seconds by default): a stop over a store
+  that does not answer takes the rest of that window, where it returned at
+  once. The log's first flush comes one flush interval after the log starts,
+  not at the start. The lines of a refused flush have new words (see Fixed).
+- `meta/compact_member`: an admission refused for certain answers
+  `compact_member_admission_failed` at stage `profile_restored`, where it
+  answered stage `dispatch`. Taking the temporary threshold off seats the
+  member once more: its generation advances, a run in flight ends as at a
+  respawn, and the host's `customize_build` is asked for that seat (see
+  Fixed).
+- A candidate launch of a host built with `extension-state` that registers a
+  tool bundle refuses a mob create that the extension checks, where it
+  admitted it, lists each mob it binds in `extension_mob_quarantines` as
+  `Unverifiable`, and reports the `extension-state` slot as `unverified` in
+  the storage census (see Fixed).
 
 ### Fixed
 
@@ -945,17 +986,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   colon, a dot or a non-ASCII letter in it, or a digit first) is seated
   under the member id the mob's name rule gives the name (`team:alice`
   under `mk--team_calice`). A host whose members are all named in the shape
-  of a member id was not affected. 0.9.21 and 0.9.22 answered an offer that
-  named such a member by its name `authority_not_live`, as for a name no
-  member holds: at the order door (`meta/workgraph/orders/offer` with
-  `acceptor: {kind: "member", member}`, the form the SDKs'
-  `work_order_member` and `workOrderMember` send) and at a member's own
-  `workgraph_order_offer` with the name in the acceptor's key. Only the
-  member id was admitted. The door and a member's offer tool now read the
-  acceptor's member before the offer is decided: a name by the name rule,
-  and a member id (a string that begins with `mk--`) as written, so an
-  offer by the member id is admitted as before. A name that itself begins
-  with `mk--` is read as a member id, as it was. The order is stored under
+  of a member id, none with `mk--` first, was not affected. 0.9.21 and
+  0.9.22 answered an offer that named such a member by its name
+  `authority_not_live`, as for a name no member holds: at the order door
+  (`meta/workgraph/orders/offer` with `acceptor: {kind: "member", member}`,
+  the form the SDKs' `work_order_member` and `workOrderMember` send) and at a
+  member's own `workgraph_order_offer` with the name in the member part of the
+  acceptor's key (`mob/<mob_id>/agent/<name>`; an agent key that holds the
+  name alone was answered `committed` and reached nobody, see Breaking). Only
+  an offer by the member id in one of those two forms reached the member. The
+  door and a member's offer tool now read the acceptor's member before the
+  offer is decided: a name by the name rule, and a member id (a string that
+  begins with `mk--`) as written, so an offer by the member id is admitted as
+  before. A name that itself begins with `mk--` is read as a member id, as it
+  was: a member named so is seated under the id the name rule gives the name
+  and is offered work by that id, not by its name. The order is stored under
   the member's own key, and the member finds it pending and can accept it.
   The door reads a name inside Core's own designation
   (`{kind: "local", key}`) the same way. A name no member holds is still
@@ -1235,7 +1280,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   message) and nothing is sent to the member host; an agent of that profile
   that is not placed is built as before. `meta/identity/warm` answers
   `-32603` for a placed agent (it is built on its host when it is
-  declared), a profile with WorkGraph tools is refused at the build
+  declared), a profile that sets `tools.workgraph` is refused at the build
   (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
   agent customizer set a compaction curator (Meerkat refuses one on a
   placed spawn). Held by a row of the gateway's own suite and five rows in
@@ -1428,8 +1473,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `id`. The gateway's own ingestion sends a row again only after an append
   failed, and this store's appends did not fail, so no reader of a stock
   gateway saw an event twice. The store now keeps a row once, and it is run
-  against the published store conformance chapter for event logs, whose
-  first step it failed.
+  against the event log chapter of Meta's store conformance suite
+  (`meta-store-conformance`), whose first step it failed.
 - A candidate launch (`mob_composition.authority = "candidate"`; for a host
   that builds the runtime itself, a mob spec with
   `CompositionAuthority::NonAuthoritative`) no longer opens the extension
@@ -1815,16 +1860,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Member hosts bound by a 0.9.22 gateway. Such a bind gave the mob
   no owner of its placed agents' operations, and the mob's state holds the
   host without one: an agent placed on it stays refused. Call `bind_host`
-  (`meta/mob_hosts/bind`) for the mob once more, with the descriptor the
-  host holds now: the mob is given its owner before the bind, whatever the
-  bind then answers. What an agent placed on the host does not get yet:
-  agent memory, the tools a build callback registers, the stock tools
-  `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
-  reconcile answers such an agent `refused`). Parity with a local agent is
-  the aim; plan a placed agent without them for now, and read the list
-  under "An agent placed on a member host" on the RPC page before you place
-  one: it names more, the status read, gating, the Console and a wire to a
-  local agent among it.
+  (`bindHost` in TypeScript; `meta/mob_hosts/bind`) for the mob once more,
+  with the descriptor the host holds now, while the mob runs and no stop,
+  complete or reset of it is under way: the mob is then given its owner before
+  the bind, whatever the bind answers. At any other time it is given none.
+  What an agent placed on the host does not get yet: agent memory, the tools a
+  build callback registers, the stock tools `ask_user` and `alert_user`, and a
+  profile that sets `tools.mob` (the reconcile answers such an agent
+  `refused`). Parity with a local agent is the aim; plan a placed agent
+  without them for now, and read the list under "An agent placed on a member
+  host" on the RPC page before you place one: it names more, the status read,
+  gating, the Console and a wire to a local agent among it.
 - Gateways that give a profile's placed agents the work order tools
   (`placed_work_orders` in a mob's definition). Both the gateway and the
   member host run this release: a member host of an earlier release never
@@ -1840,12 +1886,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   option. A gateway of this release started on the same state binds the
   host. Such a gateway also takes a definition that has the key and places
   the profile's agents without the tools; by source, a 0.9.22 gateway reports
-  the key as an unknown key of the tool table, as a warning, and resumes a
+  the key in a TOML definition as an unknown key of the tool table, as a
+  warning, ignores it without a word in a `definition.json`, and resumes a
   stored definition that has the key without it. Before a gateway or a
-  member host goes back to an earlier release, retire the placed agents that
-  were given the tools while their host can be reached: each host keeps such
-  an agent's spec in its stored record, and an earlier release refuses a
-  spec that states the tools. A member host's own declaration is recorded
+  member host goes back to an earlier release, take the placed agents that
+  were given the tools out of the roster and reconcile it while their host can
+  be reached, which retires them (`meta/reconcile_identity`; `meta/retire`
+  does not release a placed agent): each host keeps such an agent's spec in
+  its stored record, and an earlier release refuses a spec that states the
+  tools. A member host's own declaration is recorded
   apart from the agents, in its stored binding record: before such a host
   goes back, start it once on this release without the option, then revoke
   it and bind it again through the gateway (`meta/mob_hosts/revoke`,
@@ -1907,7 +1956,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mob holds the name, or the member has no seat, the order door and a
   member's own `workgraph_order_offer` now refuse the offer
   `authority_not_live`, and a member private to a person is refused as by
-  its own key (see Breaking). Name a member of the mob that can take the
+  its own key (see Breaking). Until an apply in this load of its mob
+  (`meta/workgraph/exchanges/apply`) has pinned its seat, a member that a
+  work order exchange declaration names as an acceptor is refused
+  `authority_not_live` too, as an offer by the member's own key is.
+  Name a member of the mob that can take the
   order: its name or its member id in such a key, or
   `{kind: "member", member}` at the order door.
 
@@ -1923,6 +1976,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and confirms the seat the member has now, and `exchanges/get` then shows
   the member `pinned`. A host that does not mean to hold the member takes
   the row out of its declaration.
+
+- A member that 0.9.22 or an earlier release left with the temporary
+  compaction threshold keeps it through the upgrade: no record of it was
+  written, so nothing at a start takes it off. A `meta/compact_member` for it
+  that completes does.
+
+- Console log: a gateway of this release writes three frames for nearly every
+  spawn of an `autonomous_host` member, so whatever counts a member's Console
+  events counts them, and at its first start it walks the old end of a log
+  that declares a retention once more (see Added).
+
+- A host that checks the params of `callback/call_tool` against a closed set
+  of names must allow `dedupe_key` before the upgrade: the gateway sends it
+  with every call of a run's tool round.
 
 ## [0.9.22] - 2026-12-10
 

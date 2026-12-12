@@ -44,11 +44,13 @@
   limit. The options type is exported as `eventLog.MemoryEventLogOptions`,
   and the raw form `eventLog({ storage: "memory", max_events: ... })`
   sends the keys too.
-  - The declaration sends only what was named: `unbounded: false` sends
+  - The typed declaration sends only what was named: `unbounded: false` sends
     nothing, as leaving it out does.
-  - A limit that is not a positive safe integer, an `unbounded` that is
-    not a boolean, and `unbounded: true` beside a limit throw when the
+  - A limit that is not a positive safe integer, an `unbounded` that is not a
+    boolean, and `unbounded: true` beside a limit throw when the typed
     declaration is made.
+  - The raw form sends its keys as they are written, and the SDK checks none
+    of them: `unbounded: false` is sent there, and names the key.
   - A gateway reads the three keys when it lists the `event_log_retention`
     feature capability (`EVENT_LOG_RETENTION`, `supportsEventLogRetention`).
     An earlier gateway ignores them and keeps every event, so a start that
@@ -89,11 +91,14 @@
   as before. The gateway already takes the option, and the Rust builder sets
   it; the TypeScript builder had no setter, so a host could send the key
   only from a hand-built `meta/init` payload. A host that keeps its state
-  directory on storage that moves between machines can now keep the key
-  pairs with it: a restored member's comms endpoint must match the one its
-  state recorded, and a start that does not find the key pairs brings every
-  restored member up broken. An empty path throws. The Python builder has
-  the same method, `session_identity_config_root(path)`.
+  directory on storage that moves between machines can now keep the key pairs
+  with it: a restored member's comms endpoint must match the one its state
+  recorded, and a start that does not find the key pairs brings every restored
+  member up broken. Turning it on, or changing it, for members whose key pairs
+  are elsewhere brings each of them up broken at the next start: copy their
+  per-session directories into `<path>/.rkat/session_comms_identity` first. An
+  empty path throws. The Python builder has the same method,
+  `session_identity_config_root(path)`.
 - `AgentSpec.displayGroup` and `AgentSet.displayGroup`: an agent's display
   group, the section the Console lists it in, named by a member of its own
   on a create and on an update. `AgentSet.clearDisplayGroup` takes it off,
@@ -228,6 +233,18 @@
   its rules, and only while access control is on. A gateway older than the
   option refuses the launch as an unsupported runtime option.
   `MetaBuilderConfig.consoleAllowedOrigins` is a new optional member.
+- `StatusResult.retryingMembers`, with `RetryingMember` (`memberId`, `kind`):
+  the members whose last wake ended for a cause that clears on its own and
+  that have not come up since, as `meta/status` names them. Such a member is
+  not broken; it serves nothing until a wake of it ends live. The member is
+  absent when the gateway names none, and for a gateway that predates the
+  field. `kind` is the kind of the failure, never its text
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved), and a later gateway may name another
+  kind. `StatusResult.retryingMembersError`, optional, is the gateway's text
+  when it could not list them: an error text beside an absent list means the
+  list is unknown, not empty. The Python SDK has the same two members as
+  `retrying_members` and `retrying_members_error`.
 
 ### Changed
 
@@ -255,13 +272,13 @@
   sent.
 - `initDeadline(ms)` no longer fails an init that the gateway settled while
   the process's event loop was busy. The deadline is noticed on that loop.
-  Held by blocking work in an I/O callback or what follows one (or by an
-  `onInitProgress` handler), the loop noticed it late, after the settlement
-  line had arrived, and `connect()` still rejected with
-  `InitOutcomeUnknownError` and asked the gateway to shut down. A settlement
-  that is waiting to be read when the deadline is noticed is now reported as
-  it settled, `ready` or `failed`. Work that held the thread from a timer
-  callback did not show the old behaviour.
+  Held by blocking work in an I/O callback or what follows one, the loop
+  noticed it late, after the settlement line had arrived, and `connect()`
+  still rejected with `InitOutcomeUnknownError` and asked the gateway to shut
+  down. A settlement that is waiting to be read when the deadline is noticed
+  is now reported as it settled, `ready` or `failed`, also when an
+  `onInitProgress` handler holds the loop. Work that held the thread from a
+  timer callback did not show the old behaviour.
 
 ## 0.9.22
 

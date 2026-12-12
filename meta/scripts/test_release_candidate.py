@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -254,6 +255,7 @@ class CandidateProtocolTests(unittest.TestCase):
             "RELEASE_MODE": "candidate", "SOURCE_SHA": SHA,
             "RELEASE_SHA": SHA, "RELEASE_VERSION": VERSION, "RELEASE_TAG": TAG,
             "ARTIFACT_SELECTION": "", "ARTIFACT_SELECTION_FILE": "",
+            "TRAILING_CANDIDATE_RUN": "", "TRAILING_CANDIDATE_ATTEMPT": "",
             "PUBLISH_RELEASE_PACKAGES": "false", "REGISTRY_DRY_RUN": "false",
             "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
             "GH_TOKEN": "fixture-workflow-token", "GITHUB_API_TOKEN": "fixture-local-token",
@@ -740,6 +742,426 @@ class CandidateProtocolTests(unittest.TestCase):
         self.save()
         os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
         self.command("verify-published", success=False)
+
+    def named_attempt(self, run_id, manifest_aid, **changes):
+        """A candidate attempt as a promotion that names it reads it: the
+        attempt's own record, and the run's artifact listing with that
+        attempt's manifest artifact. Returns the record's endpoint."""
+        api = self.state["api"]
+        endpoint = attempt_endpoint(run_id, ATTEMPT)
+        api[endpoint].update(changes)
+        listing = api[helper.repo_endpoint(f"actions/runs/{run_id}/artifacts?per_page=100")][0]["artifacts"]
+        if all(item["id"] != manifest_aid for item in listing):
+            listing.append(copy.deepcopy(api[helper.repo_endpoint(f"actions/artifacts/{manifest_aid}")]))
+        self.state["calls"] = []
+        self.save()
+        return endpoint
+
+    def trailing_promotion(self, **changes):
+        """A published core tier, a collected trailing candidate, and a
+        promotion told that candidate's run and attempt. Returns the
+        selection the candidate printed and the endpoint of the attempt's
+        own record."""
+        self.promote_core()
+        trailing, _ = self.tier_candidate("trailing", TRAILING_RUN, 301)
+        endpoint = self.named_attempt(TRAILING_RUN, 301, **changes)
+        os.environ.update(RELEASE_MODE="promote", TRAILING_CANDIDATE_RUN=str(TRAILING_RUN),
+                          TRAILING_CANDIDATE_ATTEMPT=str(ATTEMPT))
+        self.step_files()
+        return trailing, endpoint
+
+    def add_trailing(self, *argv, success=True):
+        """add-trailing with its sleeps counted, not slept: the output, the
+        sleeps, and how often it asked what the named attempt is doing."""
+        with mock.patch.object(helper.time, "sleep") as sleep, mock.patch.object(
+                helper, "trailing_candidate_state", wraps=helper.trailing_candidate_state) as state:
+            stdout, stderr = self.command("add-trailing", *argv, success=success)
+        return stdout, stderr, sleep, state.call_count
+
+    def api_reads(self):
+        return [call["args"][1] for call in self.state["calls"] if call["args"][0] == "api"]
+
+    def assert_tier_left_to_recovery(self, stdout, reason, run_id=TRAILING_RUN):
+        """The report of a tier that was not added: a warning and a summary
+        that name the run and attempt it looked at, the time it gave up, why,
+        and the recovery command."""
+        url = f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/{ATTEMPT}"
+        command = f"make -C meta release-assets-recover RELEASE_TAG={TAG} ARTIFACT_SELECTION="
+        warning = next(line for line in stdout.splitlines() if line.startswith("::warning "))
+        self.assertRegex(warning, rf"^::warning title=Trailing tier not added::looked at candidate run {run_id} "
+                                  rf"attempt {ATTEMPT}, gave up at 20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ: ")
+        self.assertIn(reason, warning)
+        self.assertIn(command, warning)
+        summary = self.summary()
+        self.assertIn("## Trailing tier not added", summary)
+        self.assertRegex(summary, rf"Looked at candidate run {run_id} attempt {ATTEMPT} \({re.escape(url)}\) "
+                                  r"and gave up at 20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ: ")
+        self.assertIn(reason, summary)
+        self.assertIn(command, summary)
+
+    def test_a_promotion_told_its_trailing_candidate_adds_the_tier_by_the_selection_that_attempt_printed(self):
+        trailing, _ = self.trailing_promotion()
+        before = self.release_files()
+        stdout, _, sleep, reads = self.add_trailing()
+        sleep.assert_not_called()
+        self.assertEqual(reads, 1)
+        # It reads the named attempt's own record, never the run's, which
+        # answers the run's latest attempt.
+        self.assertNotIn(helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}"), self.api_reads())
+        self.assertIn(attempt_endpoint(TRAILING_RUN, ATTEMPT), self.api_reads())
+        after = self.release_files()
+        self.assertEqual(set(after), set(before) | helper.tier_file_names(VERSION, "trailing"))
+        for name, (asset_id, content) in before.items():
+            self.assertEqual(after[name], (asset_id, content), name)
+        # The receipt it bound is the selection the candidate printed: formed
+        # from the run, it names the same run, attempt, manifest artifact and
+        # manifest hash.
+        self.assertEqual(json.loads(after["candidate-selection-trailing.json"][1]), trailing)
+        uploads = [Path(call["args"][3]).name for call in self.writes()]
+        self.assertTrue(all(call["args"][1] == "upload" for call in self.writes()))
+        self.assertEqual(uploads[0], "candidate-selection-trailing.json")
+        self.assertEqual(set(uploads[-2:]), {"index-trailing.json", "checksums-trailing.sha256"})
+        self.assertIn(f"added the trailing tier of {TAG} from candidate run {TRAILING_RUN}/{ATTEMPT}", stdout)
+        self.assertNotIn("::warning", stdout)
+        summary = self.summary()
+        self.assertIn("## Trailing tier added", summary)
+        self.assertIn(f"https://github.com/{REPO}/actions/runs/{TRAILING_RUN}/attempts/{ATTEMPT}", summary)
+        self.assertEqual(json.loads(summary.split("```json\n")[1].split("```")[0]), trailing)
+        # Run again (a re-run of the promotion), it adds nothing.
+        self.state["calls"] = []
+        self.save()
+        self.add_trailing()
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), after)
+        os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
+        stdout, _ = self.command("verify-published")
+        self.assertIn("verified the trailing tier", stdout)
+
+    def test_add_trailing_waits_for_a_candidate_that_is_still_running(self):
+        """The candidate was queued, then GitHub answered 502, then it ran,
+        then it was green: read every 30 seconds, never slept otherwise."""
+        trailing, endpoint = self.trailing_promotion(status="queued", conclusion=None)
+        self.state["api_script"] = {endpoint: [
+            {}, {"fail": "gh: HTTP 502: Bad Gateway"}, {"update": {"status": "in_progress"}},
+            {"update": {"status": "completed", "conclusion": "success"}}]}
+        self.save()
+        stdout, stderr, sleep, reads = self.add_trailing()
+        self.assertEqual(reads, 4)
+        self.assertEqual(sleep.call_args_list, [mock.call(helper.TRAILING_POLL_SECONDS)] * 3)
+        self.assertIn(f"run {TRAILING_RUN} attempt {ATTEMPT}: read 1/41: it is queued", stderr)
+        self.assertIn("read 2/41: the attempt could not be read", stderr)
+        self.assertIn("read 3/41: it is in_progress", stderr)
+        self.assertIn("added the trailing tier", stdout)
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+
+    def test_add_trailing_forms_the_selection_again_after_a_transient_failure(self):
+        """The attempt is green and GitHub answers 502, then drops the
+        connection, for its artifact listing: the selection is formed again
+        after each re-read delay and the tier is added. A failure that is not
+        transient is not read again and leaves the tier to recovery."""
+        trailing, _ = self.trailing_promotion()
+        listing = helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")
+        self.state["api_script"] = {listing: [
+            {"fail": "gh: HTTP 502: Bad Gateway"}, {"fail": "read: connection reset by peer"}]}
+        self.save()
+        stdout, stderr, sleep, reads = self.add_trailing()
+        self.assertEqual(reads, 1, "the attempt was green at its first read")
+        self.assertEqual(sleep.call_args_list, [mock.call(helper.RUN_REREAD_DELAY)] * 2)
+        self.assertEqual(self.api_reads().count(listing), 3)
+        self.assertIn(f"trailing candidate run {TRAILING_RUN} selection: read 1/{helper.RUN_REREAD_ATTEMPTS} missed",
+                      stderr)
+        self.assertEqual(stderr.count("transient API failure"), 2)
+        self.assertIn(f"added the trailing tier of {TAG} from candidate run {TRAILING_RUN}/{ATTEMPT}", stdout)
+        self.assertNotIn("::warning", stdout)
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+
+    def test_add_trailing_does_not_form_the_selection_again_after_a_refusal_that_is_not_transient(self):
+        self.trailing_promotion()
+        before = self.release_files()
+        listing = helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")
+        self.state["api_script"] = {listing: [{"fail": "gh: HTTP 404: Not Found"}]}
+        self.save()
+        stdout, _, sleep, reads = self.add_trailing()
+        self.assertEqual(reads, 1)
+        sleep.assert_not_called()
+        self.assertEqual(self.api_reads().count(listing), 1)
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(stdout, "HTTP 404")
+
+    def test_each_try_at_the_selection_starts_in_an_empty_workspace_of_its_own(self):
+        """What a try wrote before it failed is not there for the next one,
+        and no try's workspace outlives it."""
+        given, empty = [], []
+
+        def selection(_run_id, _attempt, _sha, work):
+            given.append(work)
+            empty.append(not any(work.iterdir()))
+            (work / "written-before-the-failure").write_text("half a download")
+            if len(given) < 3:
+                raise helper.ProtocolError("gh api failed: gh: HTTP 502: Bad Gateway")
+            return {"kind": "accepted-candidate"}
+
+        with mock.patch.object(helper.time, "sleep") as sleep, mock.patch.object(
+                helper, "trailing_candidate_state", return_value=("green", "it completed successfully")), \
+                mock.patch.object(helper, "trailing_selection", side_effect=selection), \
+                contextlib.redirect_stderr(io.StringIO()):
+            answer = helper.wait_for_trailing(TRAILING_RUN, ATTEMPT, SHA, helper.TRAILING_WAIT_MINUTES)
+        self.assertEqual(answer, ({"kind": "accepted-candidate"}, None))
+        self.assertEqual(sleep.call_args_list, [mock.call(helper.RUN_REREAD_DELAY)] * 2)
+        self.assertEqual(empty, [True] * 3, "a try was given what an earlier one wrote")
+        self.assertFalse([work for work in given if work.exists()], "a try's workspace outlived it")
+
+    def test_add_trailing_gives_up_at_its_bound_and_recovery_stays_as_it_was(self):
+        trailing, endpoint = self.trailing_promotion(status="in_progress", conclusion=None)
+        before = self.release_files()
+        stdout, _, sleep, reads = self.add_trailing()
+        # 20 minutes of 30-second sleeps between 41 reads, and no more.
+        self.assertEqual((helper.TRAILING_WAIT_MINUTES, helper.TRAILING_POLL_SECONDS), (20, 30))
+        self.assertEqual(reads, 41)
+        self.assertEqual(sleep.call_args_list, [mock.call(30)] * 40)
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(stdout, "it was not green within 20 minutes: it is in_progress")
+        self.assertIn("The selection is in the candidate run's own summary.", self.summary())
+        # A shorter wait reads less; none at all reads once.
+        for minutes, expected in (("1", 3), ("0", 1)):
+            with self.subTest(minutes=minutes):
+                self.state["calls"] = []
+                self.save()
+                _, _, sleep, reads = self.add_trailing("--wait-minutes", minutes)
+                self.assertEqual((reads, sleep.call_count), (expected, expected - 1))
+                self.assertFalse(self.writes())
+        # The second run adds the tier exactly as before this job existed.
+        self.state["api"][endpoint].update(status="completed", conclusion="success")
+        self.save()
+        self.assets_mode(trailing)
+        self.command("recover")
+        self.assertEqual(set(self.release_files()), set(before) | helper.tier_file_names(VERSION, "trailing"))
+
+    def test_add_trailing_gives_up_at_once_on_an_attempt_that_cannot_be_this_releases_green_candidate(self):
+        _, endpoint = self.trailing_promotion()
+        before = self.release_files()
+        green = copy.deepcopy(self.state["api"][endpoint])
+        at_commit = f"it is not a dispatch of {helper.WORKFLOW} on main at the release commit {SHA}"
+        cases = {
+            "failed": ({"conclusion": "failure"}, "it concluded failure"),
+            "cancelled": ({"conclusion": "cancelled"}, "it concluded cancelled"),
+            "another commit": ({"head_sha": OTHER_SHA}, at_commit),
+            "another branch": ({"head_branch": "feature"}, at_commit),
+            "another workflow": ({"path": ".github/workflows/ci.yml"}, at_commit),
+            "a tag push": ({"event": "push"}, at_commit),
+            "a fork": ({"head_repository": {"full_name": "someone/meerkat", "id": 43}}, at_commit),
+            "another run": ({"id": TRAILING_RUN + 1}, "run identity/attempt changed"),
+            "another attempt": ({"run_attempt": ATTEMPT + 1}, "run identity/attempt changed"),
+        }
+        for label, (changes, reason) in cases.items():
+            with self.subTest(label):
+                self.state["api"][endpoint] = {**green, **changes}
+                self.state["calls"] = []
+                self.save()
+                self.step_files()
+                stdout, _, sleep, reads = self.add_trailing()
+                sleep.assert_not_called()
+                self.assertEqual(reads, 1)
+                self.assertFalse(self.writes())
+                self.assertEqual(self.release_files(), before)
+                self.assert_tier_left_to_recovery(stdout, reason)
+        # A read that fails for good is no reason to wait either.
+        self.state["api"][endpoint] = green
+        self.state["fail_endpoints"] = [endpoint]
+        self.state["calls"] = []
+        self.save()
+        self.step_files()
+        stdout, _, sleep, reads = self.add_trailing()
+        sleep.assert_not_called()
+        self.assertEqual(reads, 1)
+        self.assertFalse(self.writes())
+        self.assert_tier_left_to_recovery(stdout, "HTTP 403")
+
+    def rerun(self, state, *, status="completed", conclusion="success"):
+        """The trailing candidate's run re-run after the promotion named its
+        attempt: a newer attempt with a manifest artifact of its own."""
+        api = state["api"]
+        api[attempt_endpoint(TRAILING_RUN, ATTEMPT + 1)] = dict(
+            api[attempt_endpoint(TRAILING_RUN, ATTEMPT)], run_attempt=ATTEMPT + 1, status=status, conclusion=conclusion)
+        newer = dict(api[helper.repo_endpoint("actions/artifacts/301")], id=303,
+                     name=f"meta-candidate-manifest-{ATTEMPT + 1}", digest="sha256:" + "9" * 64)
+        api[helper.repo_endpoint("actions/artifacts/303")] = newer
+        api[helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")][0]["artifacts"].append(
+            copy.deepcopy(newer))
+
+    def assert_newer_attempt_never_read(self):
+        reads = self.api_reads()
+        self.assertNotIn(attempt_endpoint(TRAILING_RUN, ATTEMPT + 1), reads)
+        self.assertFalse([read for read in reads if "/actions/artifacts/303" in read])
+
+    def test_a_re_run_after_the_dispatch_is_never_read_and_its_bytes_are_never_added(self):
+        """Only the attempt the dispatch named is read. A re-run makes a
+        newer attempt: green or not, with a manifest of its own or not, the
+        job neither reads it nor adds from it."""
+        trailing, endpoint = self.trailing_promotion()
+        before = self.release_files()
+        pristine = copy.deepcopy(self.state)
+        # The named attempt had failed and its re-run is green: nothing is added.
+        self.state["api"][endpoint].update(conclusion="failure")
+        self.rerun(self.state)
+        self.save()
+        stdout, _, sleep, reads = self.add_trailing()
+        sleep.assert_not_called()
+        self.assertEqual(reads, 1)
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(stdout, "it concluded failure")
+        self.assert_newer_attempt_never_read()
+        # The named attempt was green and the re-run removed its artifacts:
+        # nothing is added, and the newer attempt's manifest is not taken.
+        self.state = copy.deepcopy(pristine)
+        self.rerun(self.state)
+        listing = self.state["api"][helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")]
+        listing[0]["artifacts"] = [item for item in listing[0]["artifacts"] if item["id"] != 301]
+        self.state["calls"] = []
+        self.save()
+        self.step_files()
+        stdout, _, _, _ = self.add_trailing()
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(
+            stdout, f"run {TRAILING_RUN} attempt {ATTEMPT} has no single manifest artifact meta-candidate-manifest-{ATTEMPT}")
+        self.assert_newer_attempt_never_read()
+        # The named attempt is green and still holds its manifest while a
+        # re-run is under way: the named attempt's bytes are added, as named.
+        self.state = copy.deepcopy(pristine)
+        self.rerun(self.state, status="in_progress", conclusion=None)
+        self.state["calls"] = []
+        self.save()
+        self.step_files()
+        stdout, _, sleep, reads = self.add_trailing()
+        sleep.assert_not_called()
+        self.assertEqual(reads, 1)
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+        self.assertIn(f"from candidate run {TRAILING_RUN}/{ATTEMPT}", stdout)
+        self.assert_newer_attempt_never_read()
+
+    def test_add_trailing_adds_nothing_from_a_green_attempt_that_is_not_a_verifiable_trailing_candidate(self):
+        trailing, _ = self.trailing_promotion()
+        before = self.release_files()
+        listing = helper.repo_endpoint(f"actions/runs/{TRAILING_RUN}/artifacts?per_page=100")
+        manifest_artifact = helper.repo_endpoint("actions/artifacts/301")
+        pristine = copy.deepcopy(self.state)
+
+        def refused(label, reason, change):
+            with self.subTest(label):
+                self.state = copy.deepcopy(pristine)
+                change(self.state)
+                self.state["calls"] = []
+                self.save()
+                self.step_files()
+                stdout, _, sleep, _ = self.add_trailing()
+                sleep.assert_not_called()
+                self.assertFalse(self.writes())
+                self.assertEqual(self.release_files(), before)
+                self.assert_tier_left_to_recovery(stdout, reason)
+
+        def without_manifest(state):
+            state["api"][listing][0]["artifacts"] = [
+                item for item in state["api"][listing][0]["artifacts"] if item["id"] != 301]
+
+        def two_manifests(state):
+            state["api"][listing][0]["artifacts"].append(
+                dict(state["api"][manifest_artifact], id=302))
+
+        def other_digest(state):
+            next(item for item in state["api"][listing][0]["artifacts"] if item["id"] == 301)["digest"] = (
+                "sha256:" + "0" * 64)
+
+        def expired(state):
+            state["api"][manifest_artifact]["expired"] = True
+
+        def unattested(state):
+            # The attempt holds a manifest, and no attestation of it verifies.
+            del state["verification"]["candidate-manifest-trailing.json"]
+
+        def foreign_manifest(state):
+            # The attempt's manifest artifact holds a manifest that names another run.
+            folder = self.fresh("foreign")
+            with zipfile.ZipFile(state["api"][manifest_artifact + "/zip"]["bytes_file"]) as archive:
+                archive.extractall(folder)
+            path = folder / "candidate-manifest-trailing.json"
+            path.write_bytes(helper.json_bytes(dict(helper.read_json(path), run_id=TRAILING_RUN + 7)))
+            packed = self.fresh("foreign-zip")
+            self.pack(packed, folder, sorted(member.name for member in folder.iterdir()))
+            changed = "sha256:" + helper.assets.sha256(packed)
+            state["api"][manifest_artifact + "/zip"] = {"bytes_file": str(packed)}
+            state["api"][manifest_artifact]["digest"] = changed
+            next(item for item in state["api"][listing][0]["artifacts"] if item["id"] == 301)["digest"] = changed
+
+        refused("no manifest artifact", "has no single manifest artifact", without_manifest)
+        refused("two manifest artifacts", "has no single manifest artifact", two_manifests)
+        refused("another ZIP digest", "artifact API ZIP digest mismatch", other_digest)
+        refused("expired", "expired", expired)
+        refused("no valid attestation", "missing original verified attestation fixture", unattested)
+        refused("a manifest of another run", "the manifest names another run or attempt than the run that holds it",
+                foreign_manifest)
+        # The core candidate's run, named by mistake, is green and attested,
+        # and is not a trailing candidate.
+        self.state = copy.deepcopy(pristine)
+        self.save()
+        self.named_attempt(RUN, 300)
+        os.environ["TRAILING_CANDIDATE_RUN"] = str(RUN)
+        self.step_files()
+        stdout, _, sleep, _ = self.add_trailing()
+        sleep.assert_not_called()
+        self.assertFalse(self.writes())
+        self.assertEqual(self.release_files(), before)
+        self.assert_tier_left_to_recovery(stdout, f"run {RUN} attempt {ATTEMPT} is not a trailing candidate", run_id=RUN)
+        # Nothing above cost the tier anything: the trailing candidate still adds it.
+        os.environ["TRAILING_CANDIDATE_RUN"] = str(TRAILING_RUN)
+        self.add_trailing()
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+
+    def test_an_interrupted_addition_is_reported_with_its_selection_and_completed_by_recovery(self):
+        trailing, _ = self.trailing_promotion()
+        before = self.release_files()
+        self.state["fail_upload"] = f"meta-gateway-{VERSION}-x86_64-apple-darwin.tar.gz"
+        self.save()
+        stdout, _, _, _ = self.add_trailing()
+        self.assert_tier_left_to_recovery(stdout, "upload interrupted")
+        # Bound first, so the release says which candidate the tier is from,
+        # and the report carries the selection for the recovery's file.
+        self.assertEqual(json.loads(self.release_files()["candidate-selection-trailing.json"][1]), trailing)
+        summary = self.summary()
+        self.assertIn("The selection this job formed, the one that attempt printed:", summary)
+        self.assertEqual(json.loads(summary.split("```json\n")[1].split("```")[0]), trailing)
+        self.state.pop("fail_upload")
+        self.save()
+        self.assets_mode(trailing)
+        self.command("recover")
+        after = self.release_files()
+        self.assertEqual(set(after), set(before) | helper.tier_file_names(VERSION, "trailing"))
+        for name, (asset_id, content) in before.items():
+            self.assertEqual(after[name], (asset_id, content), name)
+
+    def test_add_trailing_is_a_real_promotions_step_and_needs_its_run_and_attempt(self):
+        self.trailing_promotion()
+        named = "requires the trailing candidate's run id and attempt"
+        for label, changes, argv, message in (
+            ("assets mode", {"RELEASE_MODE": "assets"}, (), "add-trailing requires real promote mode"),
+            ("candidate mode", {"RELEASE_MODE": "candidate"}, (), "add-trailing requires real promote mode"),
+            ("rehearsal", {"REGISTRY_DRY_RUN": "true"}, (), "add-trailing requires real promote mode"),
+            ("no run", {"TRAILING_CANDIDATE_RUN": ""}, (), named),
+            ("no id", {"TRAILING_CANDIDATE_RUN": "latest"}, (), named),
+            ("no attempt", {"TRAILING_CANDIDATE_ATTEMPT": ""}, (), named),
+            ("no attempt number", {"TRAILING_CANDIDATE_ATTEMPT": "0"}, (), named),
+            ("longer wait", {}, ("--wait-minutes", "21"), "waits at most 20 minutes"),
+            ("negative wait", {}, ("--wait-minutes", "-1"), "waits at most 20 minutes"),
+        ):
+            with self.subTest(label), mock.patch.dict(os.environ, changes):
+                _, error, sleep, reads = self.add_trailing(*argv, success=False)
+                self.assertIn(message, error)
+                sleep.assert_not_called()
+                self.assertEqual(reads, 0)
+                self.assertFalse(self.state["calls"])
 
     def append_release_asset(self, path, *, asset_id):
         content = path.read_bytes()
@@ -2590,6 +3012,53 @@ class CandidateProtocolTests(unittest.TestCase):
         os.environ.update(RELEASE_MODE="existing", GITHUB_EVENT_NAME="schedule")
         self.command("resolve", success=False)
 
+    def test_resolver_takes_a_trailing_candidate_only_for_a_promotion_and_names_its_attempt(self):
+        selected, _ = self.candidate()
+        named = ("trailing_candidate_run", "trailing_candidate_attempt")
+
+        def resolved():
+            value = json.loads(self.command("resolve")[0])
+            return tuple(value[key] for key in named)
+
+        # Unset, every mode resolves both empty: add_trailing_tier then skips.
+        self.assertEqual(resolved(), ("", ""))
+        # A run named alone names its first attempt; an attempt is named with its run.
+        os.environ["TRAILING_CANDIDATE_RUN"] = str(TRAILING_RUN)
+        self.step_files()
+        self.assertEqual(resolved(), (str(TRAILING_RUN), "1"))
+        self.assertEqual(tuple(self.outputs()[key] for key in named), (str(TRAILING_RUN), "1"))
+        with mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_ATTEMPT": "3"}):
+            self.assertEqual(resolved(), (str(TRAILING_RUN), "3"))
+        for run in ("0", "latest", "102 103", "-102", "1.5", "0102", "1" * 20, f"{TRAILING_RUN}\n"):
+            with self.subTest(run=run), mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_RUN": run}):
+                _, error = self.command("resolve", success=False)
+                self.assertIn("a trailing candidate run must be a run id", error)
+        for attempt in ("0", "first", "1 2", "-1", "1.5", "01", "12345", "2\n"):
+            with self.subTest(attempt=attempt), mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_ATTEMPT": attempt}):
+                _, error = self.command("resolve", success=False)
+                self.assertIn("a trailing candidate attempt must be an attempt number", error)
+        with mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_RUN": "", "TRAILING_CANDIDATE_ATTEMPT": "2"}):
+            _, error = self.command("resolve", success=False)
+            self.assertIn("a trailing candidate attempt names an attempt of a trailing candidate run", error)
+        for mode, changes in (
+            ("assets", {"ARTIFACT_SELECTION": json.dumps(selected), "PUBLISH_RELEASE_PACKAGES": "false"}),
+            ("existing", {"ARTIFACT_SELECTION": ""}),
+            ("candidate", {"ARTIFACT_SELECTION": "", "RELEASE_TAG": "", "SOURCE_SHA": SHA, "RELEASE_TIER": "core"}),
+        ):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, {"RELEASE_MODE": mode, **changes}):
+                for given in ({}, {"TRAILING_CANDIDATE_RUN": "", "TRAILING_CANDIDATE_ATTEMPT": "2"}):
+                    with mock.patch.dict(os.environ, given):
+                        _, error = self.command("resolve", success=False)
+                        self.assertIn("a trailing candidate run is only valid for promote", error)
+                with mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_RUN": ""}):
+                    self.assertEqual(resolved(), ("", ""))
+        # A tag push ignores both with every other dispatch input.
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/" + TAG,
+                                          "TRAILING_CANDIDATE_ATTEMPT": "2"}):
+            value = json.loads(self.command("resolve")[0])
+        self.assertEqual((value["mode"], *(value[key] for key in named)), ("tag", "", ""))
+        self.assertFalse(self.writes())
+
     def test_dispatch_real_cli_uses_json_stdin_main_owner_auth_no_tag_write(self):
         os.environ.update(RELEASE_TAG="", ARTIFACT_SELECTION="", RELEASE_TIER="trailing")
         result = subprocess.run([sys.executable, str(SCRIPT), "dispatch", "--mode", "candidate"],
@@ -2640,11 +3109,53 @@ class CandidateProtocolTests(unittest.TestCase):
         self.command("dispatch", "--mode", "existing")
         self.assertEqual(self.state["calls"][-1]["inputs"]["artifact_selection"], "")
 
+    def test_dispatch_names_the_trailing_candidate_only_for_a_promotion(self):
+        selected, _ = self.candidate()
+        file = self.root / "accepted.json"
+        file.write_text(json.dumps(selected))
+        os.environ.update(ARTIFACT_SELECTION_FILE=str(file), SOURCE_SHA="", PUBLISH_RELEASE_PACKAGES="true")
+        named = ("trailing_candidate_run", "trailing_candidate_attempt")
+        # Not named, the dispatch carries no such input, as before.
+        self.command("dispatch", "--mode", "promote")
+        for key in named:
+            self.assertNotIn(key, self.state["calls"][-1]["inputs"])
+        # Named, it carries the run and the one attempt to read: the first
+        # unless the attempt is named too.
+        os.environ["TRAILING_CANDIDATE_RUN"] = str(TRAILING_RUN)
+        self.command("dispatch", "--mode", "promote")
+        self.assertEqual(tuple(self.state["calls"][-1]["inputs"][key] for key in named), (str(TRAILING_RUN), "1"))
+        with mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_ATTEMPT": "2"}):
+            self.command("dispatch", "--mode", "promote")
+        self.assertEqual(tuple(self.state["calls"][-1]["inputs"][key] for key in named), (str(TRAILING_RUN), "2"))
+        dispatched = len(self.state["calls"])
+        for run in ("0", "latest", "102 103", "-102"):
+            with self.subTest(run=run), mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_RUN": run}):
+                _, error = self.command("dispatch", "--mode", "promote", success=False)
+                self.assertIn("TRAILING_CANDIDATE_RUN must be a run id", error)
+        for attempt in ("0", "first", "-1", "12345"):
+            with self.subTest(attempt=attempt), mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_ATTEMPT": attempt}):
+                _, error = self.command("dispatch", "--mode", "promote", success=False)
+                self.assertIn("TRAILING_CANDIDATE_ATTEMPT must be an attempt number", error)
+        with mock.patch.dict(os.environ, {"TRAILING_CANDIDATE_RUN": "", "TRAILING_CANDIDATE_ATTEMPT": "2"}):
+            _, error = self.command("dispatch", "--mode", "promote", success=False)
+            self.assertIn("TRAILING_CANDIDATE_ATTEMPT names an attempt of TRAILING_CANDIDATE_RUN", error)
+        for mode, changes in (
+            ("assets", {"PUBLISH_RELEASE_PACKAGES": "false"}),
+            ("existing", {"ARTIFACT_SELECTION_FILE": ""}),
+            ("candidate", {"ARTIFACT_SELECTION_FILE": "", "RELEASE_TAG": "", "SOURCE_SHA": SHA,
+                           "RELEASE_TIER": "core", "PUBLISH_RELEASE_PACKAGES": "false"}),
+        ):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, changes):
+                _, error = self.command("dispatch", "--mode", mode, success=False)
+                self.assertIn("TRAILING_CANDIDATE_RUN is only valid for promote", error)
+        self.assertEqual(len(self.state["calls"]), dispatched)
+
     def make_command(self, target, *variables, success=True):
         env = os.environ.copy()
         for key in ("RELEASE_MODE", "SOURCE_SHA", "RELEASE_TAG", "ARTIFACT_SELECTION",
                     "ARTIFACT_SELECTION_FILE", "PUBLISH_RELEASE_PACKAGES", "REGISTRY_DRY_RUN",
-                    "RELEASE_TIER", "TIER", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"):
+                    "RELEASE_TIER", "TIER", "TRAILING_CANDIDATE_RUN", "TRAILING_CANDIDATE_ATTEMPT",
+                    "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"):
             env.pop(key, None)
         result = subprocess.run(["make", "--no-print-directory", target, *variables],
                                 cwd=SCRIPT.resolve().parent.parent, env=env,
@@ -2738,6 +3249,41 @@ class CandidateProtocolTests(unittest.TestCase):
                                            f"ARTIFACT_SELECTION={path}", f"TIER={tier}", success=False)
                 self.assertIn("TIER is only valid for candidate", result.stdout + result.stderr)
                 self.assertFalse(self.state["calls"])
+
+    def test_make_promote_names_the_trailing_candidate_and_no_other_target_takes_it(self):
+        accepted = {
+            "schema_version": 1, "kind": "accepted-candidate", "repository": REPO,
+            "run_id": RUN, "run_attempt": ATTEMPT,
+            "manifest_artifact": {"id": 300, "digest": "a" * 64, "manifest_sha256": "b" * 64},
+        }
+        path = self.root / "accepted.json"
+        path.write_text(json.dumps(accepted))
+        promote = ("release-promote", f"RELEASE_TAG={TAG}", f"ARTIFACT_SELECTION={path}")
+        named = f"TRAILING_CANDIDATE_RUN={TRAILING_RUN}"
+        self.make_command(*promote, named)
+        inputs = self.state["calls"][-1]["inputs"]
+        self.assertEqual((inputs["release_mode"], inputs["trailing_candidate_run"], inputs["trailing_candidate_attempt"]),
+                         ("promote", str(TRAILING_RUN), "1"))
+        self.make_command(*promote, named, "TRAILING_CANDIDATE_ATTEMPT=2")
+        self.assertEqual(self.state["calls"][-1]["inputs"]["trailing_candidate_attempt"], "2")
+        self.make_command(*promote)
+        self.assertNotIn("trailing_candidate_run", self.state["calls"][-1]["inputs"])
+        self.assertNotIn("trailing_candidate_attempt", self.state["calls"][-1]["inputs"])
+        dispatched = len(self.state["calls"])
+        result = self.make_command(*promote, "TRAILING_CANDIDATE_RUN=latest", success=False)
+        self.assertIn("TRAILING_CANDIDATE_RUN must be a run id", result.stdout + result.stderr)
+        result = self.make_command(*promote, "TRAILING_CANDIDATE_ATTEMPT=2", success=False)
+        self.assertIn("TRAILING_CANDIDATE_ATTEMPT names an attempt of TRAILING_CANDIDATE_RUN",
+                      result.stdout + result.stderr)
+        for target, variables in (
+            ("release-assets-recover", [f"RELEASE_TAG={TAG}", f"ARTIFACT_SELECTION={path}"]),
+            ("release-registry-retry", [f"RELEASE_TAG={TAG}"]),
+            ("release-candidate", [f"SOURCE_SHA={SHA}", "TIER=trailing"]),
+        ):
+            with self.subTest(target=target):
+                result = self.make_command(target, *variables, named, success=False)
+                self.assertIn("TRAILING_CANDIDATE_RUN is only valid for promote", result.stdout + result.stderr)
+        self.assertEqual(len(self.state["calls"]), dispatched)
 
     def test_make_assets_facade_accepts_explicit_original_selection_and_help_warns(self):
         target = "x86_64-unknown-linux-gnu"

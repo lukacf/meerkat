@@ -274,9 +274,11 @@ release-candidate: ## Build one tier's immutable candidate on main (SOURCE_SHA, 
 release-promote: export RELEASE_TAG := $(RELEASE_TAG)
 release-promote: export RELEASE_TIER := $(TIER)
 release-promote: export ARTIFACT_SELECTION_FILE = $(ARTIFACT_SELECTION)
+release-promote: export TRAILING_CANDIDATE_RUN := $(TRAILING_CANDIDATE_RUN)
+release-promote: export TRAILING_CANDIDATE_ATTEMPT := $(TRAILING_CANDIDATE_ATTEMPT)
 release-promote: export PUBLISH_RELEASE_PACKAGES ?= true
 release-promote: export REGISTRY_DRY_RUN ?= false
-release-promote: ## Promote accepted original bytes (RELEASE_TAG, ARTIFACT_SELECTION required; no TIER)
+release-promote: ## Promote accepted original bytes (RELEASE_TAG, ARTIFACT_SELECTION required; no TIER; TRAILING_CANDIDATE_RUN=<run id> [TRAILING_CANDIDATE_ATTEMPT=<n>, default 1] also adds the trailing tier once that attempt is green)
 	@python3 scripts/release-candidate.py dispatch --mode promote
 
 release-registry-retry: export RELEASE_TAG := $(RELEASE_TAG)

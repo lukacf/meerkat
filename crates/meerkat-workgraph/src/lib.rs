@@ -687,4 +687,99 @@ mod workgraph_workflow_skill_tests {
             "skill must say how a blocked item is closed"
         );
     }
+
+    /// The words the skill puts in backticks, in the order it uses them.
+    fn backticked() -> Vec<&'static str> {
+        SKILL_BODY.split('`').skip(1).step_by(2).collect()
+    }
+
+    #[test]
+    fn skill_names_only_workgraph_tools_this_crate_provides() {
+        // The text held against the crate's own name lists: a tool that was
+        // renamed, or a `workgraph_` name no list holds, fails here and not
+        // in a member's turn.
+        let provided: std::collections::BTreeSet<&str> = crate::workgraph_tool_names()
+            .into_iter()
+            .chain(crate::workgraph_hosted_tool_names())
+            .collect();
+        let named: std::collections::BTreeSet<&str> = backticked()
+            .into_iter()
+            .filter(|word| word.starts_with("workgraph_"))
+            .collect();
+        assert!(
+            named.contains("workgraph_claim"),
+            "the skill names WorkGraph tools in backticks: {named:?}"
+        );
+        let unknown: Vec<&str> = named.difference(&provided).copied().collect();
+        assert!(
+            unknown.is_empty(),
+            "the skill names WorkGraph tools this crate does not provide: {unknown:?}"
+        );
+    }
+
+    // The three rules of the Boundaries section that name another family's
+    // tools, each beginning with its condition. A member that holds WorkGraph
+    // tools is given this skill whatever else it holds, and never the task
+    // workflow, so each rule must hold for a member without the tools it
+    // names. This crate cannot see the other families' name lists: the
+    // facade holds the names against them, these rows hold the sentences.
+    const TASK_RULE: &str = "If your tools include the builtin `task_*` tools, use them for \
+         private, local, lightweight scratch tracking.";
+    const SCHEDULE_RULE: &str = "If your tools include the `meerkat_schedule_*` tools, use them \
+         for time-based wakeups and recurrence.";
+    const MEMORY_RULE: &str = "If your tools include `memory_search`, use it for knowledge \
+         retrieval and historical context.";
+
+    #[test]
+    fn skill_names_the_builtin_task_tools_only_for_a_session_that_has_them() {
+        let text = skill_text();
+        assert!(
+            text.contains(TASK_RULE),
+            "skill must name the builtin task tools under a condition"
+        );
+        assert!(
+            !text.contains("Use builtin `task_*` tools"),
+            "skill must not tell every reader to use the builtin task tools"
+        );
+        assert!(
+            !text.replace(TASK_RULE, "").contains("task_"),
+            "skill must name the task tools in their conditional rule and nowhere else"
+        );
+    }
+
+    #[test]
+    fn skill_names_the_schedule_tools_only_for_a_session_that_has_them() {
+        let text = skill_text();
+        assert!(
+            text.contains(SCHEDULE_RULE),
+            "skill must name the schedule tools under a condition"
+        );
+        assert!(
+            !text.contains("Use Schedule for"),
+            "skill must not tell every reader to use Schedule"
+        );
+        assert!(
+            !text
+                .replace(SCHEDULE_RULE, "")
+                .contains("meerkat_schedule_"),
+            "skill must name the schedule tools in their conditional rule and nowhere else"
+        );
+    }
+
+    #[test]
+    fn skill_names_the_memory_tool_only_for_a_session_that_has_it() {
+        let text = skill_text();
+        assert!(
+            text.contains(MEMORY_RULE),
+            "skill must name the memory tool under a condition"
+        );
+        assert!(
+            !text.contains("Use memory for"),
+            "skill must not tell every reader to use memory"
+        );
+        assert!(
+            !text.replace(MEMORY_RULE, "").contains("memory_search"),
+            "skill must name the memory tool in its conditional rule and nowhere else"
+        );
+    }
 }

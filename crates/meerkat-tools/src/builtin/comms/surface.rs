@@ -123,7 +123,9 @@ You can communicate with other agents using these tools:
 - **acknowledge_arrival**: Record that you have seen an arrival, by the `Delivery ID` its notice shows, when no reply is needed. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
 - **send_status**: Read what became of something you sent, by the `envelope_id` its send returned: still queued at the peer (and for how long), taken by a run, finished, failed, or ended without a run. It is a read of your own send and sends the peer nothing.
 
-Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message."#
+Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message.
+
+A tool named here that your tool list does not show is not available to you: do not call it. A call your policy refuses stays refused: do not retry it; say in your reply what you could not do."#
     }
 }
 
@@ -408,6 +410,100 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         assert_eq!(defined, crate::builtin::COMMS_TOOL_NAMES);
+    }
+
+    /// What a stock text that names comms tools tells a session whose tool
+    /// list does not show one of them, or whose policy refuses a call. The
+    /// three comms skills of `meerkat-comms` (`mob-communication`,
+    /// `mob-communication-core` and `multi-agent-comms`) carry the same
+    /// sentence.
+    const MISSING_TOOL_RULE: &str = "A tool named here that your tool list does not show is not \
+         available to you: do not call it. A call your policy refuses stays refused: do not \
+         retry it; say in your reply what you could not do.";
+
+    /// The words the usage text puts in backticks that are no tool: the
+    /// arguments and values of the comms tools it describes.
+    const USAGE_TEXT_ARGUMENT_WORDS: [&str; 6] = [
+        "handling_mode",
+        "\"queue\"",
+        "\"steer\"",
+        "reply_to",
+        "Delivery ID",
+        "envelope_id",
+    ];
+
+    /// The usage text's bullets: the tool each `- **name**:` line names, and
+    /// what the line says of it.
+    fn usage_text_bullets() -> Vec<(&'static str, &'static str)> {
+        CommsToolSurface::usage_instructions()
+            .lines()
+            .filter_map(|line| line.strip_prefix("- **")?.split_once("**:"))
+            .collect()
+    }
+
+    /// The usage text held against the comms tools: one bullet for each tool
+    /// of the family, in the family's order, and every word in backticks is
+    /// one of those tools or one of the argument words above. A tool the
+    /// family does not have fails here, in a bullet or in the prose.
+    #[test]
+    fn the_usage_text_names_the_comms_tools_and_no_other() {
+        let bulleted: Vec<&str> = usage_text_bullets()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(bulleted, crate::builtin::COMMS_TOOL_NAMES);
+
+        for word in CommsToolSurface::usage_instructions()
+            .split('`')
+            .skip(1)
+            .step_by(2)
+        {
+            assert!(
+                crate::builtin::COMMS_TOOL_NAMES.contains(&word)
+                    || USAGE_TEXT_ARGUMENT_WORDS.contains(&word),
+                "the usage text puts {word:?} in backticks: it is no comms tool and no known \
+                 argument word"
+            );
+        }
+    }
+
+    /// The usage text held against the tools offered: the text goes to every
+    /// session a build composes comms for, and such a surface (a runtime, and
+    /// a session's authority only where its host attaches one) does not
+    /// offer every tool. A tool it may not offer says so in its own bullet,
+    /// and no other bullet claims a condition.
+    #[test]
+    fn a_tool_the_composed_surface_may_not_offer_states_its_condition_in_its_bullet() {
+        let (router, trusted_peers) = make_tool_context();
+        let composed = CommsToolSurface::new_with_runtime(router, trusted_peers, quiet_runtime());
+        let offers = offered(&composed);
+        let conditional: Vec<&str> = crate::builtin::COMMS_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !offers.iter().any(|tool| tool == name))
+            .collect();
+        assert_eq!(
+            conditional,
+            ["acknowledge_arrival"],
+            "the tools a surface with a runtime and no session authority does not offer"
+        );
+        for (name, says) in usage_text_bullets() {
+            assert_eq!(
+                says.contains("Offered only where"),
+                conditional.contains(&name),
+                "the bullet of {name} and whether the tool is offered only under a condition"
+            );
+        }
+    }
+
+    /// A session's allow and deny lists hide tools the text names, and a
+    /// read-only profile refuses their calls: the text says what that means.
+    #[test]
+    fn the_usage_text_says_what_a_missing_tool_or_a_refused_call_means() {
+        assert!(
+            CommsToolSurface::usage_instructions().contains(MISSING_TOOL_RULE),
+            "the usage text must say what a tool that is not offered, or a refused call, means"
+        );
     }
 
     /// The session's answers reach the port one to one, the time as RFC 3339

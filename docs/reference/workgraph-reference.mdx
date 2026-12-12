@@ -3860,6 +3860,8 @@ not pass `--all-namespaces`.
 
 `workgraph-workflow` is an embedded builtin companion skill gated by the
 `work_graph` capability. It teaches agents how to use the WorkGraph tool family.
-Mob members whose profile sets `tools.workgraph = true` receive it preloaded;
+Mob members that hold a WorkGraph tool (their profile sets `tools.workgraph =
+true` and their allow and deny lists and any inherited tool filter leave at
+least one WorkGraph tool) receive it preloaded;
 on other surfaces it is discoverable through the normal skills inventory and is
 not automatically preloaded.

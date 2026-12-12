@@ -295,8 +295,9 @@ capability is listed by name, no built-in is listed that the source does not
 register, and the project skill is listed. On `rkat-rpc`, the server the SDKs
 start, it also spawns one mob member (on a self-hosted model served by a
 loopback port the check itself holds, with auth method `none`: no secret, and
-no request leaves the runner) and requires the built-in `mob-communication`
-skill in the member's stored prompt: a member build drops a skill it cannot
+no request leaves the runner) and requires the built-in `mob-communication-core`
+skill (the member's profile enables comms only, so it holds no WorkGraph tool)
+in the member's stored prompt: a member build drops a skill it cannot
 resolve and goes on, so a binary without registrations spawns members that
 work without their mob instructions and nothing fails. The other three
 binaries get no member spawn: they link the same crates in the same lane, and

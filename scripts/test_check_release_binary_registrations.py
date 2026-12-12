@@ -136,14 +136,15 @@ inventory::submit! {
 }
 """
 
-# The skill every mob member build preloads, registered with a body file.
+# The skill the check's comms-only mob member is preloaded, registered with a
+# body file.
 COMMS_LIB_RS = """\
 inventory::submit! {
     meerkat_skills::SkillRegistration {
-        id: "mob-communication",
+        id: "mob-communication-core",
         name: "Mob Communication",
         requires_capabilities: &["comms"],
-        body: include_str!("../skills/mob-communication/SKILL.md"),
+        body: include_str!("../skills/mob-communication-core/SKILL.md"),
         extensions: &[],
     }
 }
@@ -319,7 +320,7 @@ def write_source(root: Path, extra_tools: str = "", member_skill: bool = True) -
     }
     if member_skill:
         crates["meerkat-comms"] = {"lib.rs": COMMS_LIB_RS}
-        skill = root / "crates" / "meerkat-comms" / "skills" / "mob-communication"
+        skill = root / "crates" / "meerkat-comms" / "skills" / "mob-communication-core"
         skill.mkdir(parents=True, exist_ok=True)
         (skill / "SKILL.md").write_text(MOB_SKILL_MD, encoding="utf-8")
     for crate, files in crates.items():
@@ -335,7 +336,7 @@ def write_stub(
     directory: Path, name: str, capabilities: list[str], builtin: list[str], member: bool | None = None
 ) -> Path:
     """A stub release binary. `member`: whether a mob member it spawns carries
-    the mob-communication body (default: when it has any built-in skill)."""
+    the mob-communication-core body (default: when it has any built-in skill)."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
     carries = bool(builtin) if member is None else member
@@ -630,30 +631,30 @@ def main() -> int:
         unregistered = work / "unregistered" / "rkat"
         # (d): the mob member rkat-rpc spawns.
         expect(
-            "rkat-rpc: the spawned mob member carries mob-communication",
+            "rkat-rpc: the spawned mob member carries mob-communication-core",
             run(work / "good" / "rkat-rpc", source),
             0,
-            "the mob member it spawned carries the `mob-communication` skill",
+            "the mob member it spawned carries the `mob-communication-core` skill",
         )
         expect(
-            "rkat-rpc: no constructor ran, so the member has no mob-communication",
+            "rkat-rpc: no constructor ran, so the member has no mob-communication-core",
             run(work / "unregistered" / "rkat-rpc", source),
             1,
-            "(d) the mob member it spawned was built without the built-in `mob-communication` skill",
+            "(d) the mob member it spawned was built without the built-in `mob-communication-core` skill",
             f"heading `{MEMBER_HEADING}` (crates/meerkat-comms/src/lib.rs)",
         )
         expect(
-            "rkat-rpc: lists are whole, the member alone lacks mob-communication",
+            "rkat-rpc: lists are whole, the member alone lacks mob-communication-core",
             run(write_stub(work / "member-without", "rkat-rpc", CAPABILITIES, healthy, member=False), source),
             1,
-            "RUN: (d) the mob member it spawned was built without the built-in `mob-communication` skill",
+            "RUN: (d) the mob member it spawned was built without the built-in `mob-communication-core` skill",
         )
         no_member_skill = write_source(work / "source-no-member-skill", member_skill=False)
         expect(
             "rkat-rpc: a source that registers no mob-communication body cannot be checked",
             run(work / "good" / "rkat-rpc", no_member_skill),
             2,
-            "the source registers no `mob-communication` skill with a body file",
+            "the source registers no `mob-communication-core` skill with a body file",
         )
         expect(
             "rkat: no mob member is spawned on the other binaries",
@@ -863,7 +864,7 @@ def main() -> int:
                 f"{job}: the check runs on a tree made of exactly the files its sparse list selects",
                 on_sparse_tree,
                 0,
-                "the mob member it spawned carries the `mob-communication` skill",
+                "the mob member it spawned carries the `mob-communication-core` skill",
             )
             if read_here is None:
                 covered = subprocess.CompletedProcess([], 1, "", unreadable)

@@ -391,18 +391,8 @@ pub(crate) async fn build_agent_config_reading(
         None => {}
     }
 
-    // Mob comms and task/work coordination instructions are delivered as
-    // embedded skills via preload_skills. The `skills` feature is required on
-    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
-    // always available. Skills are appended as extra_sections in prompt
-    // assembly, which survives per-request system_prompt overrides.
-    let mut preload_skills = vec![builtin_skill_key("mob-communication")];
-    if profile.tools.workgraph {
-        preload_skills.push(builtin_skill_key("workgraph-workflow"));
-    } else if profile.tools.builtins {
-        preload_skills.push(builtin_skill_key("task-workflow"));
-    }
-    config.preload_skills = Some(preload_skills);
+    // The member's preloaded skills are chosen at the end of this build, from
+    // the tools it holds (see `MemberToolHolding`).
 
     // Mob lifecycle notifications are typed at peer ingress. Do not rely on
     // silent_comms_intents string matching for canonical routing.
@@ -628,7 +618,93 @@ pub(crate) async fn build_agent_config_reading(
     };
     config.declared_tool_restriction = (!restriction.is_unrestricted()).then_some(restriction);
 
+    // Mob comms and task/work coordination instructions are delivered as
+    // embedded skills via preload_skills. The `skills` feature is required on
+    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
+    // always available. Skills are appended as extra_sections in prompt
+    // assembly, which survives per-request system_prompt overrides.
+    //
+    // What a member is preloaded follows the tools it holds after its
+    // profile's switches and the allow and deny lists the factory gates on
+    // (read below, once the restriction above and the launch policy are
+    // set): a member that holds a WorkGraph tool is given the full mob
+    // communication text and the WorkGraph workflow; any other member the
+    // text without its WorkGraph passages and, when it holds a task tool,
+    // the task workflow.
+    let (holds_workgraph, holds_tasks) = {
+        let holds = MemberToolHolding::of(&config);
+        (
+            holds.family(profile.tools.workgraph, "workgraph"),
+            holds.family(profile.tools.builtins, "tasks"),
+        )
+    };
+    let mut preload_skills = vec![builtin_skill_key(if holds_workgraph {
+        "mob-communication"
+    } else {
+        "mob-communication-core"
+    })];
+    if holds_workgraph {
+        preload_skills.push(builtin_skill_key("workgraph-workflow"));
+    } else if holds_tasks {
+        preload_skills.push(builtin_skill_key("task-workflow"));
+    }
+    config.preload_skills = Some(preload_skills);
+
     Ok(config)
+}
+
+/// Which tools of a built-in tool family a member holds, as its build sees
+/// them: the names that the access policy the factory gates on (the profile's
+/// declared restriction conjoined with the launch policy) and the inherited
+/// tool filter, composed as the tool scope composes them
+/// ([`meerkat_core::ToolScope::compose`]), leave visible.
+///
+/// Read-only intent decides per call on each dispatcher's declaration, so it
+/// leaves every name visible here. A tool grant gate is not read: a family
+/// whose switch is off counts as not held even where the gate mounts it
+/// closed for a later grant, and a family whose switch is on counts as held
+/// although the gate keeps it closed. Whether the host serves a family at all
+/// is decided later, in the factory, and is not seen here.
+struct MemberToolHolding {
+    visible: meerkat_core::ComposedToolFilter,
+}
+
+impl MemberToolHolding {
+    fn of(config: &AgentBuildConfig) -> Self {
+        let launch = config.tool_access_policy.clone();
+        let effective = match &config.declared_tool_restriction {
+            Some(restriction) => restriction.conjoin_with_launch_policy(launch),
+            None => Ok(launch),
+        };
+        // A policy that does not compose or resolve fails the member's build
+        // in the factory with its own typed error; the preload choice then
+        // reads the switches and the inherited filter alone.
+        let policy = effective
+            .ok()
+            .flatten()
+            .and_then(|policy| meerkat_core::ToolExecutionPolicy::resolve(policy).ok())
+            .map(|policy| policy.static_visibility_filter())
+            .unwrap_or_default();
+        let inherited = config
+            .initial_tool_visibility_state
+            .as_ref()
+            .map(|authority| authority.filter().clone())
+            .unwrap_or_default();
+        Self {
+            visible: meerkat_core::ToolScope::compose(&[policy, inherited]),
+        }
+    }
+
+    /// Whether the family's switch is on and at least one name of the
+    /// family's own typed name list ([`meerkat::tool_family_switch_names`])
+    /// is visible to the member.
+    fn family(&self, switch_on: bool, family: &str) -> bool {
+        switch_on
+            && meerkat::tool_family_switch_names(family)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|name| self.visible.allows(name))
+    }
 }
 
 /// A member's tool discovery choice as its build takes it: the role's
@@ -4406,6 +4482,470 @@ pub(crate) mod tests {
                 .iter()
                 .any(|id| id.skill_name.as_str() == "workgraph-workflow"),
             "WorkGraph-capable profiles should preload WorkGraph operating rules"
+        );
+    }
+
+    fn preloaded_skill_names(config: &AgentBuildConfig) -> Vec<String> {
+        config
+            .preload_skills
+            .as_ref()
+            .expect("preload_skills should be set")
+            .iter()
+            .map(|key| key.skill_name.as_str().to_string())
+            .collect()
+    }
+
+    /// The skills preloaded for a member of `profile` (role "lead") spawned
+    /// with `launch` as its tool access policy.
+    async fn preloads_for(
+        profile: &Profile,
+        launch: Option<meerkat_core::ops::ToolAccessPolicy>,
+    ) -> Vec<String> {
+        let def = sample_definition();
+        let config = build_agent_config(BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
+            profile,
+            definition: &def,
+            realm_profile_store: None,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: launch,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        })
+        .await
+        .expect("build_agent_config");
+        preloaded_skill_names(&config)
+    }
+
+    fn family_names(family: &str) -> Vec<String> {
+        meerkat::tool_family_switch_names(family)
+            .expect("a built-in tool family")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn lead_profile_with(workgraph: bool, builtins: bool, deny: Vec<String>) -> Profile {
+        let def = sample_definition();
+        let mut profile = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        profile.tools.workgraph = workgraph;
+        profile.tools.builtins = builtins;
+        profile.tools.deny = deny;
+        profile
+    }
+
+    /// R5: a member whose built-in tools are on but whose every task tool is
+    /// denied by name holds no task tool: it is given no task workflow text.
+    #[tokio::test]
+    async fn test_every_task_tool_denied_preloads_no_task_workflow() {
+        let profile = lead_profile_with(false, true, family_names("tasks"));
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec!["mob-communication-core".to_string()],
+        );
+    }
+
+    /// R6: a member whose WorkGraph switch is on but whose every WorkGraph
+    /// tool is denied, by its profile or by its spawn's policy, holds no
+    /// WorkGraph tool: the core text, and no WorkGraph workflow text.
+    #[tokio::test]
+    async fn test_every_workgraph_tool_denied_preloads_the_core_text() {
+        let denied_by_profile = lead_profile_with(true, false, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&denied_by_profile, None).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the profile"
+        );
+
+        let open = lead_profile_with(true, false, Vec::new());
+        let deny_launch = meerkat_core::ops::ToolAccessPolicy::DenyList(
+            family_names("workgraph")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(deny_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the spawn's deny list"
+        );
+
+        let allow_launch = meerkat_core::ops::ToolAccessPolicy::AllowList(
+            family_names("comms")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(allow_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "left out of the spawn's allow list"
+        );
+
+        let with_task_tools = lead_profile_with(true, true, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&with_task_tools, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "WorkGraph denied, task tools held"
+        );
+    }
+
+    /// A read-only member counts as a holder: read-only intent is decided per
+    /// call on each dispatcher's declaration, so a member whose WorkGraph
+    /// switch is on and whose profile is read-only is given the WorkGraph
+    /// texts, although every WorkGraph call it makes is refused: the
+    /// WorkGraph tools declare none of their calls read-only. This
+    /// pins what such a member is given; it is a stated limit, not a cure.
+    #[tokio::test]
+    async fn test_a_read_only_member_is_given_the_workgraph_texts() {
+        let mut profile = lead_profile_with(true, false, Vec::new());
+        profile.tools.read_only = true;
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
+    /// The launch form of the row above: a member whose WorkGraph switch is
+    /// on and whose spawn carries a read-only tool access policy is given the
+    /// WorkGraph texts too.
+    #[tokio::test]
+    async fn test_a_read_only_launch_policy_member_is_given_the_workgraph_texts() {
+        let profile = lead_profile_with(true, false, Vec::new());
+        assert_eq!(
+            preloads_for(
+                &profile,
+                Some(meerkat_core::ops::ToolAccessPolicy::ReadOnly)
+            )
+            .await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
+    /// The limit above, by a run: under a read-only policy a WorkGraph READ
+    /// is refused with the access refusal, because the WorkGraph tools
+    /// declare none of their calls read-only; without the policy the same
+    /// call is taken.
+    #[tokio::test]
+    async fn test_a_read_only_policy_refuses_a_workgraph_read() {
+        let grant = meerkat::WorkGraphNamespaceGrant::new("mob.test-mob", "default")
+            .expect("test WorkGraph grant must match the mob realm");
+        let tools = test_workgraph_tools(grant);
+        let args =
+            serde_json::value::RawValue::from_string("{}".to_string()).expect("empty arguments");
+        let call = || meerkat_core::ToolCallView {
+            id: "call-1",
+            name: "workgraph_list",
+            args: &args,
+        };
+
+        let taken = tools
+            .dispatch(call())
+            .await
+            .expect("without a policy the read is taken");
+        assert!(
+            !taken.result.is_error,
+            "without a policy the read answers without a tool error: {taken:?}"
+        );
+
+        let gated = meerkat_core::ExecutionPolicyGatedDispatcher::new(
+            Arc::clone(&tools),
+            meerkat_core::ToolExecutionPolicy::resolve(
+                meerkat_core::ops::ToolAccessPolicy::ReadOnly,
+            )
+            .expect("read-only resolves"),
+        );
+        let err = meerkat_core::AgentToolDispatcher::dispatch(&gated, call())
+            .await
+            .expect_err("a read-only policy refuses the WorkGraph read");
+        assert_eq!(
+            err,
+            meerkat_core::ToolError::access_denied("workgraph_list")
+        );
+    }
+
+    /// R7: an inherited tool filter is read too: an inherited allow list
+    /// without a WorkGraph name gives the core text; with one WorkGraph name
+    /// the full text and the WorkGraph workflow.
+    #[tokio::test]
+    async fn test_an_inherited_filter_decides_what_a_member_holds() {
+        let def = sample_definition();
+        // A spawn that inherits its parent's tools opens every category
+        // first; the inherited filter then decides alone.
+        let mut profile = lead_profile_with(true, true, Vec::new());
+        open_profile_tool_categories_for_inherited_filter(&mut profile);
+        let workgraph = family_names("workgraph");
+        let kept = workgraph.first().expect("a WorkGraph tool").clone();
+        let task_tool = family_names("tasks").first().expect("a task tool").clone();
+        let comms = family_names("comms");
+        let comms_tool = comms.first().expect("a comms tool").clone();
+        for (allowed, expected) in [
+            (
+                vec![comms_tool.clone()],
+                vec!["mob-communication-core".to_string()],
+            ),
+            (
+                vec![comms_tool.clone(), kept.clone()],
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string(),
+                ],
+            ),
+            (
+                vec![comms_tool.clone(), task_tool.clone()],
+                vec![
+                    "mob-communication-core".to_string(),
+                    "task-workflow".to_string(),
+                ],
+            ),
+        ] {
+            let names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            let inherited = witnessed_filter(
+                meerkat_core::tool_scope::ToolFilter::Allow(allowed.iter().cloned().collect()),
+                &names,
+            )
+            .await;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &profile,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: Some(inherited),
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+            assert_eq!(
+                preloaded_skill_names(&config),
+                expected,
+                "an inherited allow list of {allowed:?}"
+            );
+        }
+    }
+
+    /// Controls: a member that still holds one tool of the family keeps the
+    /// texts it is given today.
+    #[tokio::test]
+    async fn test_a_member_holding_one_tool_of_the_family_keeps_its_texts() {
+        let mut workgraph = family_names("workgraph");
+        let kept = workgraph.pop().expect("a WorkGraph tool");
+        let profile = lead_profile_with(true, true, workgraph);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let mut tasks = family_names("tasks");
+        let kept = tasks.pop().expect("a task tool");
+        let profile = lead_profile_with(false, true, tasks);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let profile = lead_profile_with(true, true, vec!["task_create".to_string()]);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "a deny outside the family changes nothing"
+        );
+    }
+
+    /// R1: a member without WorkGraph tools is given the mob communication
+    /// text without its WorkGraph passages, and not the full text.
+    #[tokio::test]
+    async fn test_build_agent_config_without_workgraph_preloads_mob_communication_core() {
+        let def = sample_definition();
+        for profile_name in ["lead", "worker"] {
+            let mut profile = def.profiles[&ProfileName::from(profile_name)]
+                .as_inline()
+                .unwrap()
+                .clone();
+            profile.tools.workgraph = false;
+            for builtins in [false, true] {
+                profile.tools.builtins = builtins;
+                let config = build_agent_config(BuildAgentConfigParams {
+                    mob_id: &def.id,
+                    profile_name: &ProfileName::from(profile_name),
+                    agent_identity: &AgentIdentity::from("member-1"),
+                    profile: &profile,
+                    definition: &def,
+                    realm_profile_store: None,
+                    external_tools: None,
+                    compaction_curator_override: None,
+                    context: None,
+                    labels: None,
+                    additional_instructions: None,
+                    shell_env: None,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                    tool_access_policy: None,
+                    inherited_tool_filter: None,
+                    system_prompt_override: None,
+                })
+                .await
+                .expect("build_agent_config");
+
+                let names = preloaded_skill_names(&config);
+                assert_eq!(
+                    names.first().map(String::as_str),
+                    Some("mob-communication-core"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must be \
+                     given the core mob communication text first: {names:?}"
+                );
+                assert!(
+                    !names.iter().any(|name| name == "mob-communication"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must not be \
+                     given the WorkGraph-naming mob communication text: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// R2: a member with WorkGraph tools is given exactly the skill keys it
+    /// was given before the core text existed (the full text's file is not
+    /// changed, so its rendered section is byte-equal).
+    #[tokio::test]
+    async fn test_build_agent_config_with_workgraph_keeps_the_full_mob_communication_text() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = true;
+        for builtins in [false, true] {
+            lead.tools.builtins = builtins;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+
+            assert_eq!(
+                preloaded_skill_names(&config),
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string()
+                ],
+                "a WorkGraph member's preloaded skills must be unchanged (builtins {builtins})"
+            );
+        }
+    }
+
+    /// R3: a resumed member keeps the skill keys it was built with: a member
+    /// built before the core text existed keeps the full text's key.
+    #[tokio::test]
+    async fn test_build_resumed_agent_config_keeps_the_recorded_mob_communication_key() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = false;
+        let session_id = SessionId::new();
+        let mut resumed_session = resumed_session_with_metadata(session_id.clone());
+        let mut metadata = resumed_session
+            .session_metadata()
+            .expect("fixture session metadata");
+        let recorded = vec![
+            builtin_skill_key("mob-communication"),
+            builtin_skill_key("task-workflow"),
+        ];
+        metadata.tooling.active_skills = Some(recorded.clone());
+        resumed_session
+            .set_session_metadata(metadata)
+            .expect("session metadata");
+
+        let config = build_resumed_agent_config(BuildResumedAgentConfigParams {
+            base: BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            },
+            expected_session_id: &session_id,
+            resume_from_role: None,
+            resumed_session,
+        })
+        .await
+        .expect("build_resumed_agent_config");
+
+        assert_eq!(
+            config.preload_skills,
+            Some(recorded),
+            "a resumed member keeps the skill keys recorded at its build"
         );
     }
 

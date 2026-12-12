@@ -409,6 +409,30 @@ export function countRunsBetween(plans: readonly ScheduleRunPlan[], from: number
   return count;
 }
 
+/** Exact counts in adjacent six-hour windows starting now. Reuse planned
+ * timestamps when complete. Only a truncated repeat needs arithmetic
+ * over the entire window, regardless of how often the schedule fires. */
+export function scheduleRunBars(plans: readonly ScheduleRunPlan[], now: number): number[] {
+  const size = 6 * 3_600_000;
+  const values = new Array<number>(SCHEDULE_RUN_WINDOW_MS / size).fill(0);
+  for (const plan of plans) {
+    if (plan.schedule.phase !== "active") continue;
+    if (plan.truncated) {
+      for (let index = 0; index < values.length; index += 1) {
+        const start = now + index * size;
+        values[index] += countRuns(plan.schedule.trigger, start, start + size);
+      }
+    } else {
+      for (const t of plan.runs) {
+        // countRuns includes the end of each window, excluding the start.
+        const index = Math.ceil((t - now) / size) - 1;
+        if (index >= 0 && index < values.length) values[index] += 1;
+      }
+    }
+  }
+  return values;
+}
+
 /** Local midnight (the viewer's clock) at or before `at`. */
 export function localDayStart(at: number): number {
   const date = new Date(at);

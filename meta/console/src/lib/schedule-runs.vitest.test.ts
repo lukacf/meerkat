@@ -14,6 +14,7 @@ import {
   nextPlannedRun,
   planScheduleRuns,
   runsPerHour,
+  scheduleRunBars,
   scheduleKind,
   scheduleKindWords,
   shortIntervalWords,
@@ -299,6 +300,22 @@ describe("schedule plans", () => {
     expect(rows[1].hours[14]).toBe(1);
     expect(rows.slice(1).every((row) => row.hours[23] === 1)).toBe(true);
     expect(rows.reduce((sum, row) => sum + row.hours.reduce((a, b) => a + b, 0), 0)).toBe(14);
+  });
+
+  it("counts the entire seven-day window once across six-hour boundaries", () => {
+    const plans = [
+      schedule({ type: "interval", start_at_utc: "2026-05-04T00:00:00Z", every_seconds: 600 }),
+      schedule({ type: "once", due_at_utc: new Date(now + 6 * HOUR).toISOString() }),
+      schedule({ type: "once", due_at_utc: new Date(now + 6 * HOUR + 1).toISOString() }),
+      schedule({ type: "once", due_at_utc: new Date(now + 7 * DAY).toISOString() }),
+      schedule(calendar("UTC", 12, 0), { phase: "paused" }),
+    ].map(entry => planScheduleRuns(entry, now));
+    const counts = scheduleRunBars(plans, now);
+    expect(counts).toHaveLength(28);
+    expect(counts.slice(0, 3)).toEqual([37, 37, 36]);
+    expect(counts.at(-1)).toBe(37);
+    expect(counts.reduce((sum, value) => sum + value, 0)).toBe(1011);
+    expect(countRunsBetween(plans, now, now + 7 * DAY)).toBe(1011);
   });
 
   it("counts a dense repeat beyond the drawing cap", () => {

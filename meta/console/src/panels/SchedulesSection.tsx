@@ -1,4 +1,5 @@
 import React from "react";
+import { useRecordPages } from "./record-pages";
 
 import { AUTOMATIC, isConsoleMobNotLoaded, type ConsoleRequestBy } from "../../../packages/console-core/src/mob-door";
 import {
@@ -36,10 +37,12 @@ import {
   formatRunTime,
   nextPlannedRun,
   planScheduleRuns,
+  scheduleRunBars,
   type ScheduleKind,
   type ScheduleRunPlan,
 } from "../lib/schedule-runs";
 import {
+  ActivityBars,
   Button,
   Chip,
   Countdown,
@@ -48,6 +51,7 @@ import {
   KitGlyph,
   LoadingState,
   Notice,
+  plural,
   useAgentDirectory,
   type DotShape,
   type DotStripItem,
@@ -147,6 +151,8 @@ export interface ScheduleFormProps {
   onSubmit: (event: React.FormEvent) => void;
   onCancel: () => void;
   formatTime?: (iso: string) => string;
+  /** A form in agent details takes focus and handles its own Escape. */
+  inline?: boolean;
   /** Fields before the message (the Schedules panel's agent choice). */
   lead?: React.ReactNode;
   /** A question for the viewer above the form's buttons (a takeover to confirm). */
@@ -172,6 +178,7 @@ export function ScheduleForm({
   onToggleWeekday,
   onSubmit,
   onCancel,
+  inline = false,
   formatTime = formatScheduleTime,
   lead,
   notice,
@@ -183,12 +190,19 @@ export function ScheduleForm({
       data-testid={`schedule-form:${identity}`}
       aria-label={schedule ? "Edit schedule" : "New schedule"}
       onSubmit={onSubmit}
+      onKeyDown={inline ? event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || saving) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel();
+      } : undefined}
     >
       {lead}
       <label className="console-schedules__field">
         Name (optional)
         <input
           className="cc-input"
+          autoFocus={inline}
           data-testid="schedule-form-name"
           value={draft.name}
           onChange={(event) => change({ name: event.target.value })}
@@ -454,6 +468,37 @@ export function scheduleStripItems(plans: readonly ScheduleRunPlan[]): DotStripI
   return items;
 }
 
+/** Draw distinct runs when they fit. Crowded schedules need the actual
+ * volume per time window, including runs beyond the individual mark cap. */
+function forecast(plans: readonly ScheduleRunPlan[], now: number, width: number) {
+  const capacity = Math.max(1, Math.floor(width / 7));
+  const times: number[] = [];
+  let dense = false;
+  for (const plan of plans) {
+    if (plan.truncated || times.length + plan.runs.length > capacity) {
+      dense = true;
+      break;
+    }
+    times.push(...plan.runs);
+  }
+  if (!dense) {
+    times.sort((a, b) => a - b);
+    const spacing = SCHEDULE_RUN_WINDOW_MS / capacity;
+    dense = times.some((t, i) => i > 0 && t - times[i - 1] < spacing);
+  }
+  if (dense) {
+    const bars = scheduleRunBars(plans, now);
+    return { bars, total: bars.reduce((sum, value) => sum + value, 0) };
+  }
+  const marks = scheduleStripItems(plans);
+  return { marks, total: marks.filter(mark => !mark.faint).length };
+}
+
+function scheduleWords(schedule: ConsoleSchedule) {
+  return [schedule.name || "Untitled schedule", schedule.scheduleId,
+    schedule.content, describeSchedulePhase(schedule.phase)].join(" ");
+}
+
 export interface SchedulesSectionProps {
   /** The agent whose schedules the section lists. */
   identity: string;
@@ -496,7 +541,12 @@ interface ScheduleFormState {
  * anyone else sees the list read-only. The gateway judges every change.
  * Above the list, the next run and a strip of the next seven days.
  */
-export function SchedulesSection({
+export function SchedulesSection(props: SchedulesSectionProps): React.JSX.Element {
+  // A reused details pane must not carry a pending edit to a new owner.
+  return <AgentSchedules key={props.identity} {...props} />;
+}
+
+function AgentSchedules({
   identity,
   editing,
   run,
@@ -523,6 +573,16 @@ export function SchedulesSection({
   // A change held back until the viewer confirms taking the schedule over.
   const [takeover, setTakeover] = React.useState<PendingScheduleTakeover | null>(null);
   const [stripRef, stripWidth] = useMeasuredWidth<HTMLDivElement>(480);
+  const pages = useRecordPages(schedules, scheduleWords, { size: 12, label: "schedules", testId: "agent-schedules-search" });
+  React.useEffect(() => { setConfirmingDelete(null); }, [pages.range.index, pages.matches]);
+  const opener = React.useRef<HTMLButtonElement | null>(null);
+  const create = React.useRef<HTMLButtonElement>(null);
+  React.useLayoutEffect(() => {
+    if (form || !opener.current) return;
+    const target = opener.current.isConnected ? opener.current : create.current;
+    opener.current = null;
+    target?.focus();
+  }, [form]);
   const runRef = React.useRef(run);
   runRef.current = run;
   const nowRef = React.useRef(now);
@@ -603,7 +663,9 @@ export function SchedulesSection({
     [schedules, nowMinute],
   );
   const next = nextPlannedRun(plans);
-  const stripItems = React.useMemo(() => scheduleStripItems(plans), [plans]);
+  const strip = React.useMemo(() => forecast(plans, nowMinute, stripWidth), [plans, nowMinute, stripWidth]);
+  const planned = plural(strip.total, "planned run");
+  const stripLabel = `Next 7 days, ${planned}`;
 
   async function write(
     command: ConsoleScheduleCommand,
@@ -633,8 +695,8 @@ export function SchedulesSection({
         }
       }
     }
+    if (alive.current) await load();
     if (alive.current) setBusy(null);
-    await load();
     return done;
   }
 
@@ -648,14 +710,16 @@ export function SchedulesSection({
     });
   }
 
-  function openNew() {
+  function openNew(event: React.MouseEvent<HTMLButtonElement>) {
+    opener.current = event.currentTarget;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
     setForm({ schedule: null, draft: emptyScheduleDraft(now(), timezone ?? viewerTimeZone()), error: null });
   }
 
-  function openEdit(schedule: ConsoleSchedule) {
+  function openEdit(schedule: ConsoleSchedule, button: HTMLButtonElement) {
+    opener.current = button;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
@@ -745,6 +809,8 @@ export function SchedulesSection({
               type="button"
               className="cc-btn cc-btn--sm"
               data-testid={`schedules-new:${identity}`}
+              ref={create}
+              disabled={busy !== null}
               onClick={openNew}
             >
               New schedule
@@ -789,24 +855,38 @@ export function SchedulesSection({
             )}
           </p>
           <div className="console-schedules__strip">
-            <span className="console-schedules__strip-label" aria-hidden="true">Next 7 days</span>
-            <DotStrip
-              items={stripItems}
-              start={nowMinute}
-              end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
-              width={Math.max(160, stripWidth)}
-              height={18}
-              axis
-              label={`Next 7 days: ${stripItems.filter((item) => !item.faint).length} planned runs`}
-              testIdPrefix={`schedule-run:${identity}`}
-              testId={`schedules-strip:${identity}`}
-            />
+            <span className="console-schedules__strip-label" aria-hidden="true">
+              Next 7 days · {planned}
+            </span>
+            {strip.bars ? (
+              <ActivityBars
+                values={strip.bars}
+                span={SCHEDULE_RUN_WINDOW_MS}
+                end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
+                width={stripWidth} height={48}
+                label={stripLabel} upcoming unit="runs"
+                testId={`schedules-strip:${identity}`}
+              />
+            ) : (
+              <DotStrip
+                items={strip.marks}
+                start={nowMinute}
+                end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
+                width={stripWidth}
+                height={18}
+                axis
+                label={stripLabel}
+                testIdPrefix={`schedule-run:${identity}`}
+                testId={`schedules-strip:${identity}`}
+              />
+            )}
           </div>
         </div>
       ) : null}
       {form && editing.canChange ? (
         <ScheduleForm
-          identity={identity}
+          key={form.schedule?.scheduleId ?? null}
+          inline identity={identity}
           agentName={agentName}
           schedule={form.schedule}
           draft={form.draft}
@@ -829,9 +909,14 @@ export function SchedulesSection({
         <EmptyState inline title="No schedules for this agent." testId={`schedules-empty:${identity}`} />
       ) : null}
       {schedules.length > 0 ? (
-        <ul className="console-schedules__list">
-          {schedules.map(renderSchedule)}
-        </ul>
+        <div className="record-pages" ref={pages.section}>
+          {pages.filters}
+          {pages.visible.length ? (
+            <ul className="console-schedules__list">
+              {pages.visible.map(renderSchedule)}
+            </ul>
+          ) : <EmptyState inline kind="filtered" title="No matching schedules" />}
+        </div>
       ) : null}
     </section>
   );
@@ -894,7 +979,7 @@ export function SchedulesSection({
               aria-label={`Edit ${label}`}
               data-testid={`schedule-edit:${id}`}
               disabled={working}
-              onClick={() => openEdit(schedule)}
+              onClick={event => openEdit(schedule, event.currentTarget)}
             >
               Edit
             </button>

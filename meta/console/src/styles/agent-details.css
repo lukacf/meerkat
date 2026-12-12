@@ -11,6 +11,16 @@
   letter-spacing: -0.01em;
 }
 .agent-details__head .cc-panel-head__lead { align-self: center; }
+/* Keep the avatar next to the name when the header actions wrap.
+   A separate avatar line displaces an entire detail row on a phone. */
+@container cc-panel (max-width: 479px) {
+  .agent-details__head.cc-panel-head--v2 {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 5px 9px;
+  }
+  .agent-details__head .cc-panel-head__actions { grid-column: 2; justify-content: flex-start; margin-left: 0; }
+}
 .agent-details__confirm { padding: 12px var(--_cc-panel-pad-x) 0; }
 
 /* ── Micro-label parts inside a section (never headings) ───── */

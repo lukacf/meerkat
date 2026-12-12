@@ -116,6 +116,46 @@ function section(
 }
 
 describe("SchedulesSection", () => {
+  it("pages a busy list and counts dense repeats beyond the drawing limit", async () => {
+    const { run } = gateway(Array.from({ length: 25 }, (_, i) => item({
+      name: `Schedule ${i}`, schedule_id: `s-${i}`, content: `Send message ${i}`,
+      trigger: { type: "interval", start_at_utc: "2029-01-01T00:00:00Z", every_seconds: 600 },
+    })));
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:s-0")).toBe(true));
+    expect(view.container.querySelectorAll(".console-schedules__item")).toHaveLength(12);
+    const strip = view.getByTestId("schedules-strip:alpha");
+    const bars = strip.querySelector("svg")!;
+    expect(bars.querySelectorAll("rect").length).toBe(28);
+    expect(bars.getAttribute("aria-label")).toBe(`Next 7 days, ${(25 * 1008).toLocaleString()} planned runs`);
+    fireEvent.focus(bars);
+    expect(strip.querySelector(".cc-chart-tip")?.textContent?.startsWith("900 runs")).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of schedules"), { target: { value: "2" } });
+    expect(view.container.querySelectorAll(".console-schedules__item")).toHaveLength(1);
+    expect(present(view, "schedule:s-24")).toBe(true);
+    fireEvent.change(view.getByTestId("agent-schedules-search"), { target: { value: "message 17" } });
+    const opener = view.getByTestId("schedule-edit:s-17");
+    fireEvent.click(opener);
+    const name = view.getByTestId("schedule-form-name");
+    expect(document.activeElement === name).toBe(true);
+    fireEvent.keyDown(name, { key: "Escape", isComposing: true });
+    expect(present(view, "schedule-form:alpha")).toBe(true);
+    fireEvent.keyDown(name, { key: "Escape" });
+    expect(document.activeElement === opener).toBe(true);
+    expect(present(view, "schedule-form:alpha")).toBe(false);
+  });
+
+  it("clears the previous owner's edit, list and actions on an identity change", async () => {
+    const { run } = gateway([item()]);
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:sch_1")).toBe(true));
+    fireEvent.click(view.getByTestId("schedule-edit:sch_1"));
+    const pending = () => new Promise<unknown>(() => {});
+    view.rerender(<SchedulesSection identity="beta" editing={{ canChange: true, note: null }} run={pending} />);
+    expect(present(view, "schedule-form:beta")).toBe(false);
+    expect(present(view, "schedule:sch_1")).toBe(false);
+  });
+
   it("lists an agent's schedules read-only for a viewer who may not change them", async () => {
     const { run, state } = gateway([
       item(),

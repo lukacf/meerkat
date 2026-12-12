@@ -34165,6 +34165,7 @@ function ActivityBars({
   label: label2,
   ticks = true,
   unit = "events",
+  upcoming = false,
   className,
   testId
 }) {
@@ -34172,7 +34173,9 @@ function ActivityBars({
   const n2 = values.length;
   const stop = end ?? Date.now();
   const start2 = stop - span2;
-  const endsNow = end === void 0 || Math.abs(Date.now() - stop) <= span2 / Math.max(1, n2);
+  const endsNow = !upcoming && (end === void 0 || Math.abs(Date.now() - stop) <= span2 / Math.max(1, n2));
+  const multiDay = span2 > 48 * HOUR4;
+  const initial = upcoming ? 0 : n2 - 1;
   const tickH = ticks ? 12 : 0;
   const plotH = Math.max(4, height - tickH - 1);
   const baseline = plotH + 0.5;
@@ -34180,9 +34183,9 @@ function ActivityBars({
   const barW = n2 > 0 ? Math.max(0.5, (width - gap * (n2 - 1)) / n2) : 0;
   const max = values.reduce((acc, value) => Math.max(acc, Number.isFinite(value) ? value : 0), 0);
   const scale = createTimeScale({ start: start2, end: stop, range: [0, width] });
-  const nowLabel = ticks && endsNow ? placeAxisLabel(width, "now", width) : null;
-  const hourTicks = ticks ? placeTickLabels(
-    scale.ticks({ step: 6 * HOUR4, format: "hour" }).filter((tick) => tick.x >= 0 && tick.x <= width),
+  const nowLabel = ticks && (endsNow || upcoming) ? placeAxisLabel(upcoming ? 0 : width, "now", width) : null;
+  const axis = ticks ? placeTickLabels(
+    scale.ticks(multiDay ? { step: 24 * HOUR4, format: "day" } : { step: 6 * HOUR4, format: "hour" }).filter((tick) => tick.x >= 0 && tick.x <= width),
     width,
     { avoid: nowLabel ? [nowLabel] : [] }
   ) : [];
@@ -34195,10 +34198,18 @@ function ActivityBars({
   const onKeyDown = (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || n2 === 0) return;
     event.preventDefault();
-    const current = hover ?? n2 - 1;
+    const current = hover ?? initial;
     setHover(event.key === "Home" ? 0 : event.key === "End" ? n2 - 1 : event.key === "ArrowLeft" ? Math.max(0, current - 1) : Math.min(n2 - 1, current + 1));
   };
-  const tip = hover !== null && hover < n2 ? "".concat(values[hover] ?? 0, " ").concat(unit, " \xB7 ").concat(formatTimeTick(binStart(hover), "clock"), "-").concat(formatTimeTick(binStart(hover + 1), "clock")) : null;
+  function rangeTip(index3) {
+    const from = binStart(index3);
+    const to = binStart(index3 + 1);
+    const day = multiDay ? formatTimeTick(from, "day") : "";
+    const endDay = multiDay ? formatTimeTick(to, "day") : "";
+    const name2 = values[index3] === 1 && unit === "runs" ? "run" : unit;
+    return "".concat((values[index3] ?? 0).toLocaleString(), " ").concat(name2, " \xB7 ").concat(day && day + " ").concat(formatTimeTick(from, "clock"), "\u2013") + "".concat(endDay === day ? "" : endDay + " ").concat(formatTimeTick(to, "clock"));
+  }
+  const tip = hover !== null && hover < n2 ? rangeTip(hover) : null;
   return /* @__PURE__ */ (0, import_jsx_runtime44.jsxs)("span", { className: cx("cc-activity", className), "data-testid": testId, style: { width, height }, children: [
     /* @__PURE__ */ (0, import_jsx_runtime44.jsxs)(
       "svg",
@@ -34209,11 +34220,11 @@ function ActivityBars({
         style: { width, height },
         viewBox: "0 0 ".concat(width, " ").concat(height),
         role: "img",
-        "aria-label": label2,
+        "aria-label": tip ? "".concat(label2, ". ").concat(tip) : label2,
         tabIndex: n2 > 0 ? 0 : void 0,
         onPointerMove: (event) => n2 > 0 && setHover(pick2(event.clientX, event.currentTarget)),
         onPointerLeave: () => setHover(null),
-        onFocus: () => setHover((current) => current ?? (n2 > 0 ? n2 - 1 : null)),
+        onFocus: () => setHover((current) => current ?? (n2 > 0 ? initial : null)),
         onBlur: () => setHover(null),
         onKeyDown,
         children: [
@@ -34226,7 +34237,7 @@ function ActivityBars({
             return /* @__PURE__ */ (0, import_jsx_runtime44.jsx)(
               "rect",
               {
-                className: cx("cc-activity__bar", live && index3 === n2 - 1 && "is-live", hover === index3 && "is-hover"),
+                className: cx("cc-activity__bar", live && index3 === initial && "is-live", hover === index3 && "is-hover"),
                 x: x3,
                 y: plotH - h2,
                 width: barW,
@@ -34236,7 +34247,7 @@ function ActivityBars({
               index3
             );
           }),
-          hourTicks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: height - 1, textAnchor: "middle", children: tick.label }, tick.t)),
+          axis.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: height - 1, textAnchor: "middle", children: tick.label }, tick.t)),
           nowLabel ? /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("text", { className: "cc-viz-tick", x: nowLabel.labelX, y: height - 1, textAnchor: "middle", children: "now" }) : null
         ]
       }
@@ -90597,7 +90608,7 @@ function AgentDetailsPanel({
       {
         className: "agent-details__head",
         lead: /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(AgentAvatar, { name: name2, size: 36, live: working }),
-        title: /* @__PURE__ */ (0, import_jsx_runtime124.jsx)("span", { title: identity, children: name2 }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime124.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(NumberedName, { children: name2 }) }),
         summary,
         summaryTestId: "inspect-summary:".concat(identity),
         actions: /* @__PURE__ */ (0, import_jsx_runtime124.jsxs)(import_jsx_runtime124.Fragment, { children: [
@@ -91690,6 +91701,25 @@ function countRunsBetween(plans, from, until) {
   }
   return count3;
 }
+function scheduleRunBars(plans, now3) {
+  const size = 6 * 36e5;
+  const values = new Array(SCHEDULE_RUN_WINDOW_MS / size).fill(0);
+  for (const plan of plans) {
+    if (plan.schedule.phase !== "active") continue;
+    if (plan.truncated) {
+      for (let index3 = 0; index3 < values.length; index3 += 1) {
+        const start2 = now3 + index3 * size;
+        values[index3] += countRuns(plan.schedule.trigger, start2, start2 + size);
+      }
+    } else {
+      for (const t of plan.runs) {
+        const index3 = Math.ceil((t - now3) / size) - 1;
+        if (index3 >= 0 && index3 < values.length) values[index3] += 1;
+      }
+    }
+  }
+  return values;
+}
 function localDayStart2(at) {
   const date6 = new Date(at);
   return new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
@@ -91828,6 +91858,7 @@ function ScheduleForm({
   onToggleWeekday,
   onSubmit,
   onCancel,
+  inline = false,
   formatTime: formatTime2 = formatScheduleTime,
   lead,
   notice,
@@ -91840,6 +91871,12 @@ function ScheduleForm({
       "data-testid": "schedule-form:".concat(identity),
       "aria-label": schedule ? "Edit schedule" : "New schedule",
       onSubmit,
+      onKeyDown: inline ? (event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || saving) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel();
+      } : void 0,
       children: [
         lead,
         /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("label", { className: "console-schedules__field", children: [
@@ -91848,6 +91885,7 @@ function ScheduleForm({
             "input",
             {
               className: "cc-input",
+              autoFocus: inline,
               "data-testid": "schedule-form-name",
               value: draft.name,
               onChange: (event) => change({ name: event.target.value })
@@ -92089,7 +92127,41 @@ function scheduleStripItems(plans) {
   }
   return items;
 }
-function SchedulesSection({
+function forecast(plans, now3, width) {
+  const capacity = Math.max(1, Math.floor(width / 7));
+  const times = [];
+  let dense = false;
+  for (const plan of plans) {
+    if (plan.truncated || times.length + plan.runs.length > capacity) {
+      dense = true;
+      break;
+    }
+    times.push(...plan.runs);
+  }
+  if (!dense) {
+    times.sort((a2, b2) => a2 - b2);
+    const spacing = SCHEDULE_RUN_WINDOW_MS / capacity;
+    dense = times.some((t, i2) => i2 > 0 && t - times[i2 - 1] < spacing);
+  }
+  if (dense) {
+    const bars = scheduleRunBars(plans, now3);
+    return { bars, total: bars.reduce((sum, value) => sum + value, 0) };
+  }
+  const marks = scheduleStripItems(plans);
+  return { marks, total: marks.filter((mark2) => !mark2.faint).length };
+}
+function scheduleWords(schedule) {
+  return [
+    schedule.name || "Untitled schedule",
+    schedule.scheduleId,
+    schedule.content,
+    describeSchedulePhase(schedule.phase)
+  ].join(" ");
+}
+function SchedulesSection(props) {
+  return /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(AgentSchedules, { ...props }, props.identity);
+}
+function AgentSchedules({
   identity,
   editing,
   run,
@@ -92112,6 +92184,18 @@ function SchedulesSection({
   const [form, setForm] = import_react101.default.useState(null);
   const [takeover, setTakeover] = import_react101.default.useState(null);
   const [stripRef, stripWidth] = useMeasuredWidth3(480);
+  const pages = useRecordPages(schedules, scheduleWords, { size: 12, label: "schedules", testId: "agent-schedules-search" });
+  import_react101.default.useEffect(() => {
+    setConfirmingDelete(null);
+  }, [pages.range.index, pages.matches]);
+  const opener = import_react101.default.useRef(null);
+  const create2 = import_react101.default.useRef(null);
+  import_react101.default.useLayoutEffect(() => {
+    if (form || !opener.current) return;
+    const target = opener.current.isConnected ? opener.current : create2.current;
+    opener.current = null;
+    target?.focus();
+  }, [form]);
   const runRef = import_react101.default.useRef(run);
   runRef.current = run;
   const nowRef = import_react101.default.useRef(now3);
@@ -92177,7 +92261,9 @@ function SchedulesSection({
     [schedules, nowMinute]
   );
   const next = nextPlannedRun(plans);
-  const stripItems2 = import_react101.default.useMemo(() => scheduleStripItems(plans), [plans]);
+  const strip = import_react101.default.useMemo(() => forecast(plans, nowMinute, stripWidth), [plans, nowMinute, stripWidth]);
+  const planned = plural(strip.total, "planned run");
+  const stripLabel = "Next 7 days, ".concat(planned);
   async function write(command, params, key) {
     setBusy(key);
     setActionError(null);
@@ -92200,8 +92286,8 @@ function SchedulesSection({
         }
       }
     }
+    if (alive.current) await load();
     if (alive.current) setBusy(null);
-    await load();
     return done;
   }
   function confirmTakeover() {
@@ -92211,13 +92297,15 @@ function SchedulesSection({
       if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setForm(null);
     });
   }
-  function openNew() {
+  function openNew(event) {
+    opener.current = event.currentTarget;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
     setForm({ schedule: null, draft: emptyScheduleDraft(now3(), timezone ?? viewerTimeZone()), error: null });
   }
-  function openEdit(schedule) {
+  function openEdit(schedule, button) {
+    opener.current = button;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
@@ -92300,6 +92388,8 @@ function SchedulesSection({
                 type: "button",
                 className: "cc-btn cc-btn--sm",
                 "data-testid": "schedules-new:".concat(identity),
+                ref: create2,
+                disabled: busy !== null,
                 onClick: openNew,
                 children: "New schedule"
               }
@@ -92318,17 +92408,33 @@ function SchedulesSection({
             /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(Countdown, { to: next.at, now: nowMs })
           ] }) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "console-schedules__next-label", children: "No run planned" }) }),
           /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "console-schedules__strip", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "console-schedules__strip-label", "aria-hidden": "true", children: "Next 7 days" }),
-            /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("span", { className: "console-schedules__strip-label", "aria-hidden": "true", children: [
+              "Next 7 days \xB7 ",
+              planned
+            ] }),
+            strip.bars ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+              ActivityBars,
+              {
+                values: strip.bars,
+                span: SCHEDULE_RUN_WINDOW_MS,
+                end: nowMinute + SCHEDULE_RUN_WINDOW_MS,
+                width: stripWidth,
+                height: 48,
+                label: stripLabel,
+                upcoming: true,
+                unit: "runs",
+                testId: "schedules-strip:".concat(identity)
+              }
+            ) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
               DotStrip,
               {
-                items: stripItems2,
+                items: strip.marks,
                 start: nowMinute,
                 end: nowMinute + SCHEDULE_RUN_WINDOW_MS,
-                width: Math.max(160, stripWidth),
+                width: stripWidth,
                 height: 18,
                 axis: true,
-                label: "Next 7 days: ".concat(stripItems2.filter((item) => !item.faint).length, " planned runs"),
+                label: stripLabel,
                 testIdPrefix: "schedule-run:".concat(identity),
                 testId: "schedules-strip:".concat(identity)
               }
@@ -92338,6 +92444,7 @@ function SchedulesSection({
         form && editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
           ScheduleForm,
           {
+            inline: true,
             identity,
             agentName,
             schedule: form.schedule,
@@ -92354,11 +92461,15 @@ function SchedulesSection({
             },
             formatTime: formatTime2,
             notice: takeoverInForm ? takeoverNotice : null
-          }
+          },
+          form.schedule?.scheduleId ?? null
         ) : null,
         status === "loading" && schedules.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(LoadingState, { label: "Loading schedules", rows: 2 }) : null,
         status === "ready" && schedules.length === 0 && !notLoaded ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(EmptyState, { inline: true, title: "No schedules for this agent.", testId: "schedules-empty:".concat(identity) }) : null,
-        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("ul", { className: "console-schedules__list", children: schedules.map(renderSchedule) }) : null
+        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
+          pages.filters,
+          pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("ul", { className: "console-schedules__list", children: pages.visible.map(renderSchedule) }) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(EmptyState, { inline: true, kind: "filtered", title: "No matching schedules" })
+        ] }) : null
       ]
     }
   );
@@ -92412,7 +92523,7 @@ function SchedulesSection({
             "aria-label": "Edit ".concat(label2),
             "data-testid": "schedule-edit:".concat(id),
             disabled: working,
-            onClick: () => openEdit(schedule),
+            onClick: (event) => openEdit(schedule, event.currentTarget),
             children: "Edit"
           }
         ),
@@ -109460,7 +109571,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c3327cd7d22e".trim() : "";
+  const named = true ? "88a34b4d58f1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

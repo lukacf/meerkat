@@ -19134,6 +19134,18 @@ button.signal__event:hover .signal__event-label {
 .agent-details__head .cc-panel-head__lead {
   align-self: center;
 }
+@container cc-panel (max-width: 479px) {
+  .agent-details__head.cc-panel-head--v2 {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 5px 9px;
+  }
+  .agent-details__head .cc-panel-head__actions {
+    grid-column: 2;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+}
 .agent-details__confirm {
   padding: 12px var(--_cc-panel-pad-x) 0;
 }
@@ -19890,6 +19902,8 @@ button.signal__event:hover .signal__event-label {
   color: var(--_cc-foreground-meta);
 }
 .console-schedules__next-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-weight: 500;
 }
 .console-schedules__strip {
@@ -19901,6 +19915,13 @@ button.signal__event:hover .signal__event-label {
 .console-schedules__strip-label {
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
+}
+.console-schedules .record-pages__filters {
+  padding-inline: 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.console-schedules .record-pages__filters + .console-schedules__list {
+  border-top: 0;
 }
 .console-schedules__list {
   list-style: none;
@@ -19924,9 +19945,7 @@ button.signal__event:hover .signal__event-label {
 }
 .console-schedules__row strong {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 500;
   color: var(--_cc-foreground);
@@ -19939,6 +19958,7 @@ button.signal__event:hover .signal__event-label {
   overflow-wrap: anywhere;
 }
 .console-schedules__meta {
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 11.5px;
   color: var(--_cc-foreground-meta);

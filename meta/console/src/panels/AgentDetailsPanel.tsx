@@ -1,4 +1,5 @@
 import React from "react";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import type { IdentityInspectViewState } from "@console-core";
 import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
@@ -384,7 +385,7 @@ export function AgentDetailsPanel({
       <PanelHeader
         className="agent-details__head"
         lead={<AgentAvatar name={name} size={36} live={working} />}
-        title={<span title={identity}>{name}</span>}
+        title={<span title={identity}><NumberedName>{name}</NumberedName></span>}
         summary={summary}
         summaryTestId={`inspect-summary:${identity}`}
         actions={

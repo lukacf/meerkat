@@ -81683,12 +81683,36 @@ function dreamDecisions(sheets) {
   }
   return totals;
 }
+function groupDreamBars(bars, width) {
+  const groups = [];
+  const hit = Math.min(54, width);
+  const mark2 = Math.min(8, width);
+  for (const bar of bars) {
+    const start2 = Math.min(width - mark2, Math.max(0, bar.x0 * width));
+    const end = Math.min(width, Math.max(start2 + mark2, bar.x1 * width));
+    const left = Math.max(0, Math.min(start2, (start2 + end - hit) / 2, width - hit));
+    const right = Math.max(end, left + hit);
+    const previous3 = groups.at(-1);
+    if (previous3 && left < previous3.right + 4) {
+      previous3.right = Math.max(previous3.right, right);
+      previous3.inkRight = Math.max(previous3.inkRight, end);
+      previous3.bars.push(bar);
+    } else {
+      groups.push({ left, right, inkLeft: start2, inkRight: end, bars: [bar] });
+    }
+  }
+  return groups;
+}
+function dreamKey(realm, runId) {
+  return JSON.stringify([realm, runId]);
+}
 function dreamTimeline(sheets, runs, now3, days = 7) {
   const start2 = now3 - days * DAY_MS4;
   const span2 = Math.max(1, now3 - start2);
   const byRun = /* @__PURE__ */ new Map();
   for (const sheet of sheets) {
-    byRun.set(sheet.run_id, {
+    byRun.set(dreamKey(sheet.realm, sheet.run_id), {
+      runId: sheet.run_id,
       realm: sheet.realm,
       partition: sheet.partition,
       start: sheet.started_at_ms,
@@ -81699,7 +81723,8 @@ function dreamTimeline(sheets, runs, now3, days = 7) {
     });
   }
   for (const run of runs) {
-    const merged = byRun.get(run.run_id);
+    const key = dreamKey(run.realm, run.run_id);
+    const merged = byRun.get(key);
     const first = run.first_op_at_ms;
     const last = run.last_op_at_ms;
     if (merged) {
@@ -81708,7 +81733,8 @@ function dreamTimeline(sheets, runs, now3, days = 7) {
       if (merged.ops === null && typeof run.ops === "number") merged.ops = run.ops;
       merged.quarantined = run.quarantined_ops ?? 0;
     } else {
-      byRun.set(run.run_id, {
+      byRun.set(key, {
+        runId: run.run_id,
         realm: run.realm,
         start: first,
         end: last,
@@ -81720,7 +81746,7 @@ function dreamTimeline(sheets, runs, now3, days = 7) {
   }
   const rows2 = /* @__PURE__ */ new Map();
   let older = 0;
-  for (const [runId, run] of byRun) {
+  for (const run of byRun.values()) {
     const runStart = Number.isFinite(run.start ?? NaN) ? run.start : run.end;
     const runEnd = Number.isFinite(run.end ?? NaN) && run.end > 0 ? run.end : runStart;
     if (!runStart || !runEnd) continue;
@@ -81734,12 +81760,12 @@ function dreamTimeline(sheets, runs, now3, days = 7) {
       rows2.set(run.realm, row);
     }
     row.bars.push({
-      runId,
+      runId: run.runId,
       realm: run.realm,
       partition: run.partition,
       start: runStart,
       end: Math.max(runStart, runEnd),
-      x0: Math.max(0, (runStart - start2) / span2),
+      x0: Math.min(1, Math.max(0, (runStart - start2) / span2)),
       x1: Math.min(1, (Math.max(runStart, runEnd) - start2) / span2),
       ops: run.ops,
       quarantined: run.quarantined,
@@ -82749,6 +82775,81 @@ function dayTicks(start2, end, width) {
   }
   return ticks;
 }
+function DreamMark({ group, now: now3, onOpenRun }) {
+  const nameOf = useNameOf();
+  const anchor = import_react82.default.useRef(null);
+  const [open, setOpen] = import_react82.default.useState(false);
+  const id = import_react82.default.useId();
+  const { bars, left, right, inkLeft, inkRight } = group;
+  const first = bars[0];
+  const grouped = bars.length > 1;
+  const quarantined = bars.reduce((sum, bar) => sum + bar.quarantined, 0);
+  const title = (bar) => {
+    const who = partitionName(bar.partition, nameOf);
+    return who ? "Dream for ".concat(who) : "Dream run";
+  };
+  const details = (bar) => joinMeta(
+    formatRelativeTime2(bar.end, now3),
+    bar.ops !== null ? plural(bar.ops, "change") : null,
+    bar.quarantined > 0 ? "".concat(bar.quarantined, " quarantined") : null
+  );
+  const summary = grouped ? joinMeta(plural(bars.length, "run"), quarantined > 0 ? "".concat(quarantined, " quarantined") : null) : joinMeta(title(first), details(first));
+  const label2 = joinMeta(summary, realmSpaceName(first.realm));
+  return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)(import_jsx_runtime109.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)(
+      "button",
+      {
+        ref: anchor,
+        type: "button",
+        className: "memory-week__bar",
+        style: { left, width: right - left },
+        "data-testid": grouped ? "memory-dreams-group:".concat(first.runId) : "memory-dreams-bar:".concat(first.runId),
+        "aria-label": label2,
+        title: label2,
+        "data-edge": inkLeft - left > right - inkRight + 10 ? "end" : right - inkRight > inkLeft - left + 10 ? "start" : void 0,
+        "aria-haspopup": grouped ? "dialog" : void 0,
+        "aria-controls": open ? id : void 0,
+        "aria-expanded": grouped ? open : void 0,
+        onClick: () => grouped ? setOpen((current) => !current) : onOpenRun(first),
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__bar-label", "aria-hidden": "true", children: grouped ? plural(bars.length, "run") : first.ops === null ? "" : first.ops > 99999 ? "99k+" : first.ops }),
+          /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__ink", style: { left: inkLeft - left, width: inkRight - inkLeft }, children: quarantined > 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__bar-q", "aria-hidden": "true" }) : null })
+        ]
+      }
+    ),
+    grouped && open ? /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)(
+      Popover,
+      {
+        id,
+        open: true,
+        anchorRef: anchor,
+        onClose: () => setOpen(false),
+        role: "dialog",
+        ariaLabel: label2,
+        width: 340,
+        className: "memory-week__runs",
+        testId: "memory-dream-choices",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(SectionHeader, { label: realmSpaceName(first.realm), count: bars.length }),
+          /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RowList, { children: bars.slice().reverse().map((bar) => /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
+            ListRow,
+            {
+              title: title(bar),
+              subtitle: details(bar),
+              titleAttr: joinMeta(formatAbsoluteTime(bar.end), bar.runId),
+              testId: "memory-dreams-choice:".concat(bar.runId),
+              onActivate: () => {
+                setOpen(false);
+                onOpenRun(bar);
+              }
+            },
+            bar.runId
+          )) })
+        ]
+      }
+    ) : null
+  ] });
+}
 function DreamsTimeline({
   sheets,
   runs,
@@ -82757,9 +82858,13 @@ function DreamsTimeline({
   withheld,
   onOpenRun
 }) {
-  const nameOf = useNameOf();
   const timeline = import_react82.default.useMemo(() => dreamTimeline(sheets, runs, now3, WEEK2), [sheets, runs, now3]);
   const [axisRef, axisWidth] = useMeasuredWidth(640);
+  const spaces = useRecordPages(timeline.rows, (row) => row.realm, {
+    label: "spaces",
+    size: 8,
+    testId: "memory-dream-spaces-search"
+  });
   const ticks = import_react82.default.useMemo(() => dayTicks(timeline.start, timeline.end, axisWidth), [timeline.start, timeline.end, axisWidth]);
   const count3 = timeline.rows.reduce((sum, row) => sum + row.bars.length, 0);
   return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("section", { className: "memory-block memory-dreams-timeline", "data-testid": "memory-dreams-timeline", "aria-labelledby": "memory-dreams-week-head", children: [
@@ -82772,7 +82877,9 @@ function DreamsTimeline({
         action: timeline.older > 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-block__meta", children: "".concat(plural(timeline.older, "earlier run"), " below") }) : void 0
       }
     ),
-    count3 === 0 && withheld ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dreams-week-withheld" }) : count3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No dream ran this week.", body: "The memory steward dreams on its schedule; runs show here as bars." }) : /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week", children: [
+    count3 === 0 && withheld ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dreams-week-withheld" }) : count3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No dream ran this week.", body: "The memory steward dreams on its schedule; runs show here as bars." }) : /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week record-pages", ref: spaces.section, children: [
+      spaces.filters,
+      !spaces.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No matching spaces." }) : null,
       /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week__axis", "aria-hidden": "true", children: [
         /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__axis-label" }),
         /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("span", { className: "memory-week__axis-days", ref: axisRef, children: [
@@ -82782,41 +82889,15 @@ function DreamsTimeline({
           /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__now", children: "now" })
         ] })
       ] }),
-      timeline.rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week__row", children: [
+      spaces.visible.map((row) => /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week__row", children: [
         /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__row-label", title: multiRealm ? "Realm ".concat(row.realm) : void 0, children: multiRealm ? realmSpaceName(row.realm) : "Dreams" }),
-        /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("span", { className: "memory-week__track", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week__track", children: [
           ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__gridline", style: { left: "".concat(tick.x * 100, "%") }, "aria-hidden": "true" }, tick.key)),
-          row.bars.map((bar) => {
-            const who = partitionName(bar.partition, nameOf);
-            const when = formatRelativeTime2(bar.end, now3);
-            const label2 = joinMeta(
-              who ? "Dream for ".concat(who) : "Dream",
-              bar.ops !== null ? plural(bar.ops, "change") : null,
-              bar.quarantined > 0 ? "".concat(bar.quarantined, " quarantined") : null,
-              when
-            );
-            return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)(
-              "button",
-              {
-                type: "button",
-                className: cx("memory-week__bar", bar.quarantined > 0 && "has-quarantine"),
-                style: { left: "".concat(bar.x0 * 100, "%"), width: "max(6px, ".concat((bar.x1 - bar.x0) * 100, "%)") },
-                "data-testid": "memory-dreams-bar:".concat(bar.runId),
-                "aria-label": label2,
-                title: label2,
-                onClick: () => onOpenRun(bar),
-                children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__bar-label", "aria-hidden": "true", children: bar.ops !== null ? bar.ops : "" }),
-                  bar.quarantined > 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-week__bar-q", "aria-hidden": "true" }) : null
-                ]
-              },
-              bar.runId
-            );
-          })
+          groupDreamBars(row.bars, axisWidth).map((group) => /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(DreamMark, { group, now: now3, onOpenRun }, group.bars[0].runId))
         ] })
       ] }, row.realm)),
       /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-week__foot", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-legend", "data-part": "active", children: "a run, with the changes it committed" }),
+        /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-legend", "data-part": "active", children: "changes per run" }),
         /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-legend", "data-part": "quarantined", children: "quarantined changes" })
       ] })
     ] })
@@ -82824,6 +82905,7 @@ function DreamsTimeline({
 }
 function PhaseStrip({ phases }) {
   if (phases.length === 0) return null;
+  if (phases.length > 5) return /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-count", children: plural(phases.length, "phase") });
   return /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-phase-strip", "aria-label": "Phases: ".concat(phases.map(([name2]) => humanizeEnum(name2).toLowerCase()).join(", ")), role: "img", children: phases.map(([name2], index3) => /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)(import_react82.default.Fragment, { children: [
     index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-phase-strip__line" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "memory-phase-strip__dot", title: humanizeEnum(name2) })
@@ -82831,6 +82913,7 @@ function PhaseStrip({ phases }) {
 }
 function DreamRunRow({
   run,
+  multiRealm,
   expanded,
   onToggle
 }) {
@@ -82840,7 +82923,7 @@ function DreamRunRow({
   const at = run.completed_at_ms || run.started_at_ms;
   const duration3 = run.started_at_ms && run.completed_at_ms ? formatDuration(run.completed_at_ms - run.started_at_ms) : "";
   const chips = dreamVerdictChips(detail.verdicts);
-  return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: cx("memory-dream-run", expanded && "is-open"), "data-testid": "memory-dream-run:".concat(run.run_id), id: "memory-dream-run-".concat(run.run_id), children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: cx("memory-dream-run", expanded && "is-open"), "data-testid": "memory-dream-run:".concat(run.run_id), children: [
     /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
       ListRow,
       {
@@ -82854,6 +82937,7 @@ function DreamRunRow({
           MetaLine,
           {
             parts: [
+              multiRealm ? realmSpaceName(run.realm) : null,
               at ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RelativeTime, { value: at }) : null,
               duration3,
               typeof run.ops_committed === "number" ? plural(run.ops_committed, "change") : null
@@ -82892,6 +82976,7 @@ function DreamRunRow({
 }
 function AuditRunRow({
   run,
+  multiRealm,
   partition,
   recordTitles,
   onOpenRecord
@@ -82913,6 +82998,7 @@ function AuditRunRow({
         MetaLine,
         {
           parts: [
+            multiRealm ? realmSpaceName(run.realm) : null,
             at ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RelativeTime, { value: at }) : null,
             span2,
             typeof run.ops === "number" ? plural(run.ops, "change") : null,
@@ -82967,21 +83053,49 @@ function DreamsTab({
   now: now3,
   onSelectRecord
 }) {
+  const nameOf = useNameOf();
   const [expandedRuns, setExpandedRuns] = import_react82.default.useState({});
-  const rootRef = import_react82.default.useRef(null);
+  const [jump, setJump] = import_react82.default.useState(null);
+  const target = import_react82.default.useRef(null);
+  const keyOf2 = (run) => dreamKey(run.realm, run.run_id);
+  const sheets = useRecordPages(dreamSheets, (run) => [
+    run.run_id,
+    run.realm,
+    run.partition,
+    partitionName(run.partition, nameOf),
+    ...dreamVerdictChips(normalizeDreamRunDetail(run.detail).verdicts).map((chip) => chip.label)
+  ].join(" "), { size: 10, label: "dream runs", testId: "memory-dream-runs-search" });
+  const audit = useRecordPages(dreams, (run) => [
+    run.run_id,
+    run.realm,
+    partitionName(sheetPartitions.get(keyOf2(run)), nameOf),
+    dreamOpKindsDisplay(run.op_kinds),
+    run.quarantined_ops ? "quarantined" : "",
+    ...run.rationales ?? [],
+    ...(run.memory_ids ?? []).map((id) => "".concat(id, " ").concat(recordTitles.get(id) ?? ""))
+  ].join(" "), { size: 10, label: "audit entries", testId: "memory-dream-audit-search" });
   const openRun = (bar) => {
-    if (bar.sheet) setExpandedRuns((current) => ({ ...current, [bar.runId]: true }));
-    const target = rootRef.current?.querySelector(
-      bar.sheet ? '[data-testid="memory-dream-run:'.concat(CSS.escape(bar.runId), '"]') : '[data-testid="memory-dream:'.concat(CSS.escape(bar.runId), '"]')
-    );
-    target?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    const key = dreamKey(bar.realm, bar.runId);
+    const index3 = (bar.sheet ? dreamSheets : dreams).findIndex((run) => keyOf2(run) === key);
+    if (index3 < 0) return;
+    if (bar.sheet) setExpandedRuns((current) => ({ ...current, [key]: true }));
+    (bar.sheet ? sheets : audit).reveal(index3);
+    setJump({ key, sheet: bar.sheet });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-tab memory-dreams", ref: rootRef, children: [
+  import_react82.default.useLayoutEffect(() => {
+    if (!jump) return;
+    const row = target.current;
+    const toggle = jump.sheet ? row?.querySelector("button") : null;
+    (toggle ?? row)?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: "start" });
+    setJump(null);
+  }, [jump]);
+  return /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "memory-tab memory-dreams", children: [
     dreamRunsDenied && dreamsDenied ? null : /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
       DreamsTimeline,
       {
         sheets: dreamRunsDenied ? [] : dreamSheets,
-        runs: dreams,
+        runs: dreamsDenied ? [] : dreams,
         now: now3,
         multiRealm,
         withheld: dreamsWithheld || dreamRunsWithheld,
@@ -82997,35 +83111,58 @@ function DreamsTab({
           count: !dreamRunsDenied && dreamSheets.length > 0 ? dreamSheets.length : null
         }
       ),
-      dreamRunsDenied ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Dream runs: no access." }) : dreamSheets.length === 0 && dreamRunsWithheld ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dream-runs-withheld" }) : dreamSheets.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No dream run is recorded yet.", body: "Older runs may still appear in the audit log below." }) : /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RowList, { children: dreamSheets.map((run) => /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
-        DreamRunRow,
-        {
-          run,
-          expanded: expandedRuns[run.run_id] === true,
-          onToggle: () => setExpandedRuns((current) => ({ ...current, [run.run_id]: !current[run.run_id] }))
-        },
-        run.run_id
-      )) })
+      dreamRunsDenied ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Dream runs: no access." }) : dreamSheets.length === 0 && dreamRunsWithheld ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dream-runs-withheld" }) : dreamSheets.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No dream run is recorded yet.", body: "Older runs may still appear in the audit log below." }) : /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "record-pages", ref: sheets.section, children: [
+        sheets.filters,
+        !sheets.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No matching dream runs." }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RowList, { children: sheets.visible.map((run) => {
+          const key = keyOf2(run);
+          return /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("div", { tabIndex: -1, ref: jump?.sheet && jump.key === key ? target : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
+            DreamRunRow,
+            {
+              run,
+              multiRealm,
+              expanded: expandedRuns[key] === true,
+              onToggle: () => setExpandedRuns((current) => ({ ...current, [key]: !current[key] }))
+            }
+          ) }, key);
+        }) })
+      ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("section", { className: "memory-block", "aria-labelledby": "memory-audit-runs-head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(SectionHeader, { id: "memory-audit-runs-head", label: "Earlier runs, from the audit log", count: dreams.length > 0 ? dreams.length : null }),
-      dreams.length === 0 && dreamsWithheld && !dreamsDenied ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dreams-withheld" }) : dreams.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(SectionHeader, { id: "memory-audit-runs-head", label: "Dream audit log", count: !dreamsDenied && dreams.length > 0 ? dreams.length : null }),
+      dreams.length === 0 && dreamsWithheld && !dreamsDenied ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(WithheldState, { testId: "memory-dreams-withheld" }) : dreamsDenied || dreams.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
         EmptyState,
         {
           inline: true,
           kind: dreamsDenied ? "no-access" : "empty",
           title: dreamsDenied ? "Dream audit: no access." : "No dream runs recorded yet."
         }
-      ) : /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RowList, { children: dreams.map((run) => /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
-        AuditRunRow,
-        {
-          run,
-          partition: sheetPartitions.get(run.run_id),
-          recordTitles,
-          onOpenRecord: onSelectRecord
-        },
-        run.run_id
-      )) })
+      ) : /* @__PURE__ */ (0, import_jsx_runtime109.jsxs)("div", { className: "record-pages", ref: audit.section, children: [
+        audit.filters,
+        !audit.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(EmptyState, { inline: true, title: "No matching audit entries." }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RowList, { children: audit.visible.map((run) => {
+          const key = keyOf2(run);
+          return /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
+            "div",
+            {
+              tabIndex: -1,
+              className: "memory-dream-audit-entry",
+              ref: jump && !jump.sheet && jump.key === key ? target : void 0,
+              children: /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(
+                AuditRunRow,
+                {
+                  run,
+                  multiRealm,
+                  partition: sheetPartitions.get(key),
+                  recordTitles,
+                  onOpenRecord: onSelectRecord
+                }
+              )
+            },
+            key
+          );
+        }) })
+      ] })
     ] })
   ] });
 }
@@ -85117,7 +85254,7 @@ function MemoryPanel({
   }, [readRecords, detail]);
   const annotatedInjections = import_react91.default.useMemo(() => annotateInjectionDups(injections), [injections]);
   const dreamSheets = import_react91.default.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
-  const sheetPartitions = import_react91.default.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
+  const sheetPartitions = import_react91.default.useMemo(() => new Map(dreamRuns.map((run) => [dreamKey(run.realm, run.run_id), run.partition])), [dreamRuns]);
   const dedupedVerdicts = import_react91.default.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
   const identities = import_react91.default.useMemo(
     () => recordsDenied ? [] : identityOptions(readRecords, overviewScopes),
@@ -110051,7 +110188,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "22798038c023".trim() : "";
+  const named = true ? "7cd1725bc18e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

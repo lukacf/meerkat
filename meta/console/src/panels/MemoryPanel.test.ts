@@ -2109,6 +2109,26 @@ test("the dream week puts each run on its day; sheets and audit runs of one run 
   assert.equal(week.rows[1].bars[0].sheet, false);
 });
 
+test("dream run targets stay within the measured axis and keep every run accessible", () => {
+  const now = 1_800_000_000_000;
+  const sheets = Array.from({ length: 61 }, (_, i) => ({
+    run_id: String(i), realm: "ops", started_at_ms: now - (i - 1) * 2 * 3600000,
+    completed_at_ms: now - (i - 2) * 2 * 3600000,
+  }));
+  const bars = v2.dreamTimeline(sheets, [], now).rows[0].bars;
+  for (const width of [112, 288, 640, 1220]) {
+    const groups = v2.groupDreamBars(bars, width);
+    assert.deepEqual(groups.flatMap(group => group.bars), bars);
+    let next = 0;
+    for (const { left, right, inkLeft, inkRight } of groups) {
+      assert.ok(left >= next && right <= width);
+      assert.ok(left <= inkLeft && inkLeft < inkRight && inkRight <= right);
+      assert.ok(right - left >= 53);
+      next = right + 4;
+    }
+  }
+});
+
 test("records refine by text over titles, descriptions and tags, by kind and by trust", () => {
   const scope = { scope: "realm" as const, realm: "default" };
   const all = [

@@ -482,6 +482,39 @@ describe("Memory panel v2", () => {
     expect(view.queryByTestId("memory-proposal:p-team") === null).toBe(false);
   });
 
+  it("opens a crowded run even when its sheet is on another page and hidden by search", () => {
+    const dreamRuns = Array.from({ length: 20 }, (_, i) => ({
+      realm: "ops", run_id: `run-${i}`, partition: "team", started_at_ms: NOW - HOUR - i * 1000, ops_committed: i + 1,
+    }));
+    const view = renderPanel({ dreamRuns });
+    fireEvent.click(view.getByTestId("memory-tab:dreams"));
+    expect(view.container.querySelectorAll(".memory-week__bar").length).toBe(1);
+    expect(view.container.querySelectorAll(".memory-dream-run").length).toBe(10);
+    fireEvent.change(view.getByTestId("memory-dream-runs-search"), { target: { value: "nonexistent" } });
+    expect(view.container.querySelectorAll(".memory-dream-run").length).toBe(0);
+    fireEvent.click(view.getByTestId("memory-dreams-group:run-19"));
+    fireEvent.click(view.getByTestId("memory-dreams-choice:run-19"));
+    expect(view.queryByTestId("memory-dream-run-detail:run-19") === null).toBe(false);
+    expect(view.getByTestId("memory-dream-run:run-19").contains(document.activeElement)).toBe(true);
+    expect(view.queryByTestId("memory-dream-choices") === null).toBe(true);
+  });
+
+  it("keeps an audit-only run separate from a sheet with the same id in a different space", () => {
+    const view = renderPanel({
+      realms: ["ops", "lab"],
+      dreams: [{ realm: "lab", run_id: "r", first_op_at_ms: NOW - HOUR, ops: 1 }],
+      dreamRuns: [{ realm: "ops", run_id: "r", partition: "team", started_at_ms: NOW - HOUR, ops_committed: 2 }],
+    });
+    fireEvent.click(view.getByTestId("memory-tab:dreams"));
+    const bars = view.getAllByTestId("memory-dreams-bar:r");
+    expect(bars.length).toBe(2);
+    fireEvent.click(bars.find(bar => bar.getAttribute("aria-label")?.includes("lab space"))!);
+    expect(view.queryByTestId("memory-dream-run-detail:r") === null).toBe(true);
+    expect(document.activeElement?.contains(view.getByTestId("memory-dream:r"))).toBe(true);
+    expect(text(view, "memory-dream:r")).toContain("lab space");
+    expect(text(view, "memory-dream:r")).not.toContain("the team");
+  });
+
   it("draws the week of dream runs as bars that open their run", () => {
     const dreams: MemoryDreamRun[] = [
       { realm: "ops", run_id: "run-7", first_op_at_ms: NOW - 3 * HOUR, last_op_at_ms: NOW - 3 * HOUR + 60_000, ops: 4, quarantined_ops: 1 },

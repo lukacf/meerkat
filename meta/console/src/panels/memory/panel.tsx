@@ -88,6 +88,7 @@ import { RecordsTab, type RecordsView } from "./records";
 import {
   NO_REFINEMENT,
   dreamDecisions,
+  dreamKey,
   loadedTotals,
   mergeReadRecords,
   storeTotals,
@@ -486,7 +487,7 @@ export function MemoryPanel({
   }, [readRecords, detail]);
   const annotatedInjections = React.useMemo(() => annotateInjectionDups(injections), [injections]);
   const dreamSheets = React.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
-  const sheetPartitions = React.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
+  const sheetPartitions = React.useMemo(() => new Map(dreamRuns.map((run) => [dreamKey(run.realm, run.run_id), run.partition])), [dreamRuns]);
   const dedupedVerdicts = React.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
   const identities = React.useMemo(
     () => recordsDenied ? [] : identityOptions(readRecords, overviewScopes),

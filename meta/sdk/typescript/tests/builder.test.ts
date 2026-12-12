@@ -320,6 +320,36 @@ describe("MetaBuilder chainable methods", () => {
     assert.equal(builder._config.consoleReadOnly, true);
   });
 
+  it("consoleAllowedOrigins() keeps the host's strings as given, in a copy of its own, and returns this", () => {
+    const builder = Meta.builder();
+    assert.equal(builder._config.consoleAllowedOrigins, null);
+    // The gateway is the one parser: nothing is rewritten here.
+    const origins = ["https://console.example.test", "HTTPS://Other.example.test:443"];
+    const result = builder.consoleAllowedOrigins(origins);
+    assert.equal(result, builder);
+    assert.deepEqual(builder._config.consoleAllowedOrigins, origins);
+    origins.push("https://later.example.test");
+    assert.deepEqual(builder._config.consoleAllowedOrigins, [
+      "https://console.example.test",
+      "HTTPS://Other.example.test:443",
+    ]);
+  });
+
+  it("consoleAllowedOrigins() refuses one string for the list and an entry that is no origin string", () => {
+    const builder = Meta.builder();
+    assert.throws(
+      () => builder.consoleAllowedOrigins("https://console.example.test" as unknown as string[]),
+      /a list of origin strings/,
+    );
+    for (const entry of ["", null, 443, ["https://console.example.test"]]) {
+      assert.throws(
+        () => builder.consoleAllowedOrigins(["https://console.example.test", entry as unknown as string]),
+        /non-empty origin strings/,
+      );
+    }
+    assert.equal(builder._config.consoleAllowedOrigins, null);
+  });
+
   it("consoleListNestedMobs() sets consoleListNestedMobs and returns this", () => {
     const builder = Meta.builder();
     const result = builder.consoleListNestedMobs(false);

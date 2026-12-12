@@ -2511,6 +2511,9 @@ export class MetaRuntime {
     if (this._config.consoleReadOnly !== null) {
       runtimeOptions.console_read_only = this._config.consoleReadOnly;
     }
+    if (this._config.consoleAllowedOrigins && this._config.consoleAllowedOrigins.length > 0) {
+      runtimeOptions.console_allowed_origins = [...this._config.consoleAllowedOrigins];
+    }
     if (this._config.consoleListNestedMobs !== null) {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;

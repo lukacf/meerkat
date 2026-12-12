@@ -556,6 +556,13 @@ pub struct UnifiedRuntimeCore {
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
 
+    // The origins of other gateways' Console pages that the console routers
+    // this runtime builds answer cross-origin, and the other gateways this
+    // runtime's own Console page reads (`crate::console_listed_gateways`).
+    // Both are empty unless the launch declares them.
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
+
     // The runtime's durable decisions: the decision owner of its persistent
     // state directory, the decision ingresses its launch declares, and its
     // record of attested decide events. A runtime without a persistent
@@ -1328,6 +1335,8 @@ impl UnifiedRuntime {
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
                 start_missing_trust: Arc::new(std::sync::OnceLock::new()),
                 access_controller: None,
+                console_allowed_origins: Default::default(),
+                console_listed_gateways: Default::default(),
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
                 ),
@@ -2605,6 +2614,45 @@ impl UnifiedRuntime {
         ));
         self.other_mobs().keep_access_controller(&controller);
         self.access_controller = Some(controller);
+    }
+
+    /// Keep what a gateway launch lists for its console: the origins of
+    /// other gateways' Console pages that may read this runtime's Console
+    /// routes, and the other gateways its own Console page reads. A launch
+    /// composes both before it builds a console router
+    /// ([`crate::gateway_composition::GatewayRuntimeBootstrapPlan`]); a Rust
+    /// host gives them to its builder. Neither changes while the runtime
+    /// serves.
+    pub(crate) fn keep_console_listings(
+        &mut self,
+        origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+        gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    ) {
+        self.console_allowed_origins = origins;
+        self.console_listed_gateways = gateways;
+    }
+
+    /// The origins of other gateways' Console pages that the console
+    /// routers this runtime builds answer cross-origin
+    /// (`console_allowed_origins`). They answer the browser's cross-origin
+    /// checks for exactly these origins, and refuse a request from one
+    /// while access control is off; with no listed origin, the default,
+    /// every route answers as it did before the list existed.
+    pub fn console_allowed_origins(
+        &self,
+    ) -> &crate::console_listed_gateways::ConsoleAllowedOrigins {
+        &self.console_allowed_origins
+    }
+
+    /// The other gateways this runtime's Console page reads, which the
+    /// console routers it builds serve as the `gateways` key of the
+    /// experience document; with no listed gateway, the default, the
+    /// document has no such key. The list grants nothing: each listed
+    /// gateway decides what it answers.
+    pub fn console_listed_gateways(
+        &self,
+    ) -> &crate::console_listed_gateways::ConsoleListedGateways {
+        &self.console_listed_gateways
     }
 
     /// Install the Console's session fence record, conventionally

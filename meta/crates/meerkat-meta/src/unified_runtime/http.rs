@@ -691,6 +691,8 @@ impl UnifiedRuntime {
             self.durable_decisions().clone(),
             self.console_audit_log(),
             self.console_attention(),
+            self.console_allowed_origins().clone(),
+            self.console_listed_gateways().clone(),
         )
         // The console's request doors resolve the mob a request addresses
         // with this resolver: they hold no runtime.
@@ -1638,6 +1640,125 @@ model = "gpt-5.5"
             .store();
         assert!(Arc::ptr_eq(&first, &second));
         runtime.shutdown().await;
+    }
+
+    /// A Rust host lists, on the builder, the origins of other gateways'
+    /// Console pages that its console answers and the other gateways its
+    /// own Console page reads. The runtime keeps both, and the console
+    /// router it builds answers a listed origin's preflight and serves the
+    /// list as the experience document's `gateways`. A builder that lists
+    /// neither builds a console that does neither.
+    #[tokio::test]
+    async fn the_builder_lists_what_its_console_answers_and_reads() {
+        use crate::console_listed_gateways::{
+            ConsoleAllowedOrigins, ConsoleListedGateways, ListedGateway,
+        };
+        use tower::ServiceExt;
+
+        const LISTED: &str = "https://console.example.com";
+        let builder = |mob: &str| {
+            let definition = MobDefinition::from_toml(&format!(
+                "[mob]\nid = \"{mob}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n"
+            ))
+            .expect("definition");
+            UnifiedRuntimeBuilder::default()
+                .definition(definition)
+                .default_llm_client(Arc::new(TestClient::default()))
+        };
+        let origins = ConsoleAllowedOrigins::parse([LISTED]).expect("a listed origin");
+        let gateways = ConsoleListedGateways::new([ListedGateway::new(
+            "west",
+            "West region",
+            "https://west.example.com",
+        )
+        .expect("a listed gateway")])
+        .expect("a list of one gateway");
+        let listing = builder("console-listing-builder")
+            .console_allowed_origins(origins.clone())
+            .console_listed_gateways(gateways.clone())
+            .build()
+            .await
+            .expect("runtime");
+        let plain = builder("console-plain-builder")
+            .build()
+            .await
+            .expect("runtime");
+        assert_eq!(
+            (
+                listing.console_allowed_origins(),
+                listing.console_listed_gateways()
+            ),
+            (&origins, &gateways)
+        );
+        assert!(
+            plain.console_allowed_origins().is_empty()
+                && plain.console_listed_gateways().is_empty()
+        );
+
+        let decisions = crate::runtime::RuntimeDecisionState::local_console(
+            crate::ConsolePolicy {
+                require_app_auth: false,
+                ..Default::default()
+            },
+            None,
+        );
+        for (runtime, lists) in [(&listing, true), (&plain, false)] {
+            let router = runtime.build_console_json_router(decisions.clone());
+            let preflight = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("OPTIONS")
+                        .uri("/console/experience")
+                        .header(header::ORIGIN, LISTED)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(axum::body::Body::empty())
+                        .expect("preflight"),
+                )
+                .await
+                .expect("preflight answer");
+            let allowed = preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok());
+            if lists {
+                assert_eq!(
+                    (preflight.status(), allowed),
+                    (axum::http::StatusCode::NO_CONTENT, Some(LISTED))
+                );
+            } else {
+                assert_eq!(
+                    (preflight.status(), allowed),
+                    (axum::http::StatusCode::METHOD_NOT_ALLOWED, None)
+                );
+            }
+
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/console/experience")
+                        .body(axum::body::Body::empty())
+                        .expect("experience request"),
+                )
+                .await
+                .expect("experience answer");
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("experience body");
+            let experience: serde_json::Value =
+                serde_json::from_slice(&body).expect("experience json");
+            let listed = lists.then(|| {
+                serde_json::json!([{
+                    "id": "west",
+                    "name": "West region",
+                    "base_url": "https://west.example.com",
+                }])
+            });
+            assert_eq!(experience.get("gateways"), listed.as_ref());
+        }
+        listing.shutdown().await;
+        plain.shutdown().await;
     }
 
     #[tokio::test]

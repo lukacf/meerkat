@@ -435,6 +435,47 @@ class TestBuilderChain:
 
         assert params["runtime_options"]["console_config_path"] == str(console_toml)
 
+    def test_console_allowed_origins_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "console_allowed_origins" not in params["runtime_options"]
+
+    def test_console_allowed_origins_sets_runtime_option_as_given(self):
+        # The gateway is the one parser: the strings travel as the host wrote
+        # them, in the host's order.
+        origins = ["https://console.example.test", "HTTPS://Other.example.test:443"]
+        b = Meta.builder().console_allowed_origins(origins)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_allowed_origins"] == origins
+
+    def test_console_allowed_origins_takes_any_iterable_and_keeps_its_own_copy(self):
+        origins = ["https://console.example.test"]
+        b = Meta.builder().console_allowed_origins(iter(origins))
+        origins.append("https://later.example.test")
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_allowed_origins"] == [
+            "https://console.example.test"
+        ]
+
+    def test_console_allowed_origins_empty_lists_no_origin(self):
+        b = Meta.builder().console_allowed_origins([])
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert "console_allowed_origins" not in params["runtime_options"]
+
+    def test_console_allowed_origins_refuses_one_string_for_the_list(self):
+        with pytest.raises(ValueError, match="a list of origin strings"):
+            Meta.builder().console_allowed_origins("https://console.example.test")
+        with pytest.raises(ValueError, match="a list of origin strings"):
+            Meta.builder().console_allowed_origins(b"https://console.example.test")
+
+    @pytest.mark.parametrize("entry", ["", None, 443, ["https://console.example.test"]])
+    def test_console_allowed_origins_refuses_an_entry_that_is_no_origin_string(self, entry):
+        with pytest.raises(ValueError, match="non-empty origin strings"):
+            Meta.builder().console_allowed_origins(["https://console.example.test", entry])
+
     def test_http_exposure_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
 

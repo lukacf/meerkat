@@ -10,6 +10,7 @@ import {
   type MemberDoor,
 } from "../../../packages/console-core/src/mob-door";
 import type { ConsoleTimelineSubscriptionOptions, ConsoleTransportState } from "../../../packages/console-core/src/timeline-subscription";
+import { experienceOfListedGateway } from "../../../packages/console-core/src/listed-gateways";
 import {
   type ConsoleTopologyControlCapabilities,
   type ConsoleWorkbenchTarget,
@@ -733,9 +734,14 @@ export interface ConsoleTimelineController {
 export function createHttpConsoleTransport({
   baseUrl,
   fetchTimeoutMs,
+  listedGateway,
 }: {
   baseUrl: string;
   fetchTimeoutMs?: number | (() => number);
+  /// The transport of a gateway the host lists beside its own (see
+  /// listed-gateways): its experience document is taken without the members
+  /// that are particular to that gateway's own page.
+  listedGateway?: boolean;
 }): MetaConsoleTransport {
   const timeout = () => typeof fetchTimeoutMs === "function" ? fetchTimeoutMs() : fetchTimeoutMs;
   // Who this transport acts as: the caller of its first answered
@@ -785,11 +791,12 @@ export function createHttpConsoleTransport({
   return {
     loadExperience: async () => {
       const asked = mobs.enabled;
-      const experience = await fetchJson<ConsoleExperience>(
+      const answered = await fetchJson<ConsoleExperience>(
         baseUrl,
         `${CONSOLE_REST_PATHS.experience}${asked ? `?${CONSOLE_MOBS_SELECTOR_PARAM}=${CONSOLE_MOBS_SELECTOR_EVERY}` : ""}`,
         timeout(),
       );
+      const experience = listedGateway ? experienceOfListedGateway(answered) : answered;
       // An answer to a read made before the capability was known lists the
       // launch mob alone: it never replaces the doors of a later answer.
       if (asked === mobs.enabled) {

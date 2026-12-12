@@ -6,6 +6,12 @@ import test from "node:test";
 import {
   CONSOLE_CONTRACT_VERSION,
   CONSOLE_BLOB_PATH_PREFIX,
+  CONSOLE_CROSS_ORIGIN_METHODS,
+  CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS,
+  CONSOLE_GATEWAY_FIELDS,
+  CONSOLE_GATEWAYS_FIELD,
+  CONSOLE_GATEWAYS_LIMIT,
+  CONSOLE_REMOTE_REACH_REFUSAL,
   CONSOLE_HOST_SCOPED_RPC_METHODS,
   CONSOLE_PER_MOB_RPC_METHODS,
   CONSOLE_LISTED_MOB_FIELDS,
@@ -1750,4 +1756,105 @@ test("contract v0.6.0 names the member of each entry of the listing of identitie
     (CONSOLE_PER_MOB_RPC_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.inspectIdentity),
     "the inspection of an identity is served for the mob a request names",
   );
+});
+
+// ---------------------------------------------------------------------------
+// Contract v0.6.0: other gateways one page reads (listed_gateways).
+// ---------------------------------------------------------------------------
+
+type ListedGateways = {
+  note: string;
+  list: {
+    path: string;
+    presence: string;
+    source: string;
+    members: Record<string, string>;
+    limit: number;
+    refused_at_start: string;
+  };
+  cross_origin: {
+    option: string;
+    option_value: string;
+    routes: string;
+    request_classes: Record<string, string>;
+    preflight: { when: string; status: number; headers: Record<string, string>; note: string };
+    answer: { when: string; headers: Record<string, string>; note: string };
+  };
+  refusal: {
+    when: string;
+    status: number;
+    shape: { error: string; reason: string; message: string };
+    headers: string;
+    order: string;
+    rpc: string;
+    streams: string;
+  };
+};
+
+function readListedGateways(): ListedGateways {
+  const schema = JSON.parse(readFileSync(resolve(process.cwd(), CONTRACT_V6_PATH), "utf8")) as { listed_gateways: ListedGateways };
+  return schema.listed_gateways;
+}
+
+test("console contract constants for the gateways a host lists equal contract v0.6.0", () => {
+  const listed = readListedGateways();
+
+  assert.equal(listed.list.path, `GET ${CONSOLE_REST_PATHS.experience}: ${CONSOLE_GATEWAYS_FIELD}[]`);
+  assert.deepEqual([...CONSOLE_GATEWAY_FIELDS], Object.keys(listed.list.members));
+  assert.equal(CONSOLE_GATEWAYS_LIMIT, listed.list.limit);
+
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.status, listed.refusal.status);
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.error, listed.refusal.shape.error);
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.reason, listed.refusal.shape.reason);
+  assert.deepEqual(Object.keys(listed.refusal.shape), ["error", "reason", "message"]);
+
+  assert.equal(CONSOLE_CROSS_ORIGIN_METHODS.join(", "), listed.cross_origin.preflight.headers["Access-Control-Allow-Methods"]);
+  assert.equal(
+    CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS.join(", "),
+    listed.cross_origin.preflight.headers["Access-Control-Allow-Headers"],
+  );
+});
+
+test("contract v0.6.0 answers a listed origin with credentials and its own name, and never the wildcard or a bearer header", () => {
+  const { preflight, answer, request_classes: classes } = readListedGateways().cross_origin;
+
+  assert.deepEqual(Object.keys(classes), ["no_origin", "own_origin", "listed_origin", "unlisted_origin"]);
+  for (const unchanged of ["no_origin", "own_origin", "unlisted_origin"]) {
+    assert.match(classes[unchanged], /answered as before/, `${unchanged} is answered as before`);
+  }
+  assert.equal(preflight.status, 204);
+  assert.deepEqual(Object.keys(preflight.headers), [
+    "Access-Control-Allow-Origin",
+    "Access-Control-Allow-Credentials",
+    "Access-Control-Allow-Methods",
+    "Access-Control-Allow-Headers",
+    "Access-Control-Max-Age",
+    "Vary",
+  ]);
+  assert.deepEqual(Object.keys(answer.headers), ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"]);
+  for (const headers of [preflight.headers, answer.headers]) {
+    assert.equal(headers["Access-Control-Allow-Origin"], "the request's Origin");
+    assert.equal(headers["Access-Control-Allow-Credentials"], "true");
+    assert.match(headers.Vary, /^Origin\b/);
+    for (const value of Object.values(headers)) assert.doesNotMatch(value, /\*/, "no wildcard in an answered header");
+  }
+  // The page holds no credential of its own, so it sends no Authorization
+  // header and the answer does not allow one.
+  assert.doesNotMatch(preflight.headers["Access-Control-Allow-Headers"], /authorization/i);
+  // A preflight carries no credential: it is answered in either state.
+  assert.match(preflight.note, /on or off/);
+});
+
+test("contract v0.6.0 refuses a listed origin before the route while access control is off, on every route in one form", () => {
+  const { refusal, cross_origin: crossOrigin } = readListedGateways();
+
+  assert.match(refusal.when, /while access control is off/);
+  assert.match(crossOrigin.answer.when, /while access control is on/);
+  assert.match(refusal.order, /^Before the route and before its 401/);
+  assert.match(refusal.order, /nothing is read or written/);
+  assert.match(refusal.rpc, new RegExp(`POST ${CONSOLE_RPC_PATHS.jsonRpc} and POST ${CONSOLE_RPC_PATHS.multipartJsonRpc}`));
+  assert.match(refusal.rpc, /not a JSON-RPC error/);
+  assert.equal(refusal.headers.startsWith("#/listed_gateways/cross_origin/answer/headers"), true);
+  // No new event: the stream ends, and its reopening is answered the refusal.
+  assert.match(refusal.streams, /ends when access control is switched off/);
 });

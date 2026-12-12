@@ -394,6 +394,67 @@
       "answer": "meta/console/inspect_identity names the member it resolved in result.identity by the three values of its row (#/mob_addressing/row_key/row_members): mob_id, member_mob_id and member_name, whichever form the request named it by, and for the mob the request names. Each entry of meta/console/list_identities (result.identities[]) and of GET /console/identities (identities[]) names its member by the same three values, mob_id being the launch mob's id: three fields added to each entry, nothing removed. A reader of contract v0.5.0 ignores them."
     }
   },
+  "listed_gateways": {
+    "note": "One Console page can read other gateways that its host lists. The page asks each listed gateway directly, with the credentials the browser holds for that gateway; the gateways do not speak to each other, and neither learns the other's credentials. A gateway that lists no origin answers every request as before, and nothing here changes a request with no Origin header or with the Origin of the gateway's own page.",
+    "list": {
+      "path": "GET /console/experience: gateways[]",
+      "presence": "Absent when the host declares no gateway. The list is the host's declaration, the same for every caller the route answers. It tells the page where to ask and grants nothing: each listed gateway decides what it answers.",
+      "source": "The [[gateways]] tables of the console configuration file, read when the gateway starts.",
+      "members": {
+        "id": "string: 1 to 32 characters of a-z, 0-9 and '-', the first a letter or a digit; unique in the list. A key of the page only: no request carries it.",
+        "name": "string: 1 to 80 characters, the name a person reads.",
+        "base_url": "string: an http or https origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash; not the serving gateway's own origin."
+      },
+      "limit": 16,
+      "refused_at_start": "A list with a repeated id or a repeated base_url, a member outside its form, more members than the limit, or the gateway's own origin fails the start, as an invalid console configuration does."
+    },
+    "cross_origin": {
+      "option": "console_allowed_origins",
+      "option_value": "A list of at most 32 origins, each an http or https origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash; a wildcard and null are no origin. Absent, null or empty lists no origin. A value outside the form fails the start. The gateway's own origin is not refused here: its page stays the own page of #/listed_gateways/cross_origin/request_classes/own_origin where the gateway can tell it.",
+      "routes": "Every route of #/surfaces: the ten of #/surfaces/rest (the blob route among them), the two RPC endpoints and the three streams of #/surfaces/sse. The live WebSocket route is not one of them and answers as before.",
+      "request_classes": {
+        "no_origin": "The request carries no Origin header: answered as before.",
+        "own_origin": "The Origin's host and port are those of the request's Host header, where a Host that names no port has the default port of the Origin's scheme; or the Origin is the origin of the public base URL the launch declares, on a listener that knows it: answered as before, whatever the launch lists and whether access control is on or off.",
+        "listed_origin": "The Origin equals a listed origin, compared as text with the listed origin in its serialized form (scheme and host in lower case, a default port left out).",
+        "unlisted_origin": "Any other Origin, null included: answered as before, with none of the headers below."
+      },
+      "preflight": {
+        "when": "listed_origin, method OPTIONS, with an Access-Control-Request-Method header.",
+        "status": 204,
+        "headers": {
+          "Access-Control-Allow-Origin": "the request's Origin",
+          "Access-Control-Allow-Credentials": "true",
+          "Access-Control-Allow-Methods": "GET, POST",
+          "Access-Control-Allow-Headers": "content-type, last-event-id",
+          "Access-Control-Max-Age": "600",
+          "Vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        },
+        "note": "Answered whether access control is on or off: a preflight carries no credential, and no route runs for it. The headers above are the ones this answer adds: the Allow header a route gives every method it does not serve stays on the answer beside them."
+      },
+      "answer": {
+        "when": "listed_origin, any request that is not a preflight, while access control is on.",
+        "headers": {
+          "Access-Control-Allow-Origin": "the request's Origin",
+          "Access-Control-Allow-Credentials": "true",
+          "Vary": "Origin, beside any Vary the route sets"
+        },
+        "note": "The route answers as it answers its own page: the caller is whoever the request's credential names at this gateway, and this gateway's access rules decide each read and each write. Every answer carries the headers, a route's own refusal included: its 401 for a request that names no caller, its 403, its 404. A page of a listed origin reads those as it reads them from its own gateway. The wildcard origin is never sent."
+      }
+    },
+    "refusal": {
+      "when": "listed_origin, any request that is not a preflight, while access control is off: the gateway has no access controller, or its controller is disabled.",
+      "status": 403,
+      "shape": {
+        "error": "remote_reach_refused",
+        "reason": "access_control_off",
+        "message": "string"
+      },
+      "headers": "#/listed_gateways/cross_origin/answer/headers, so that the asking page can read the refusal.",
+      "order": "Before the route and before its 401: no route runs, and nothing is read or written for the request. Decided from the gateway's access state when the request arrives.",
+      "rpc": "POST /console/rpc and POST /console/rpc/multipart answer this form too, not a JSON-RPC error.",
+      "streams": "A stream opened from a listed origin ends when access control is switched off. The request that opens it again is answered this refusal."
+    }
+  },
   "surfaces": {
     "rest": {
       "experience": {

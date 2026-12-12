@@ -1315,6 +1315,7 @@ mod tests {
         ProviderImageGenerationRequest,
         provider_runtime::{ProviderRuntimeCatalog, binding::DynamicLease},
     };
+    use serde_json::Value;
     use std::sync::Mutex;
     use tokio::net::TcpListener;
 
@@ -1596,6 +1597,95 @@ mod tests {
                 None,
                 "openai:azure",
             )),
+        }
+    }
+
+    pub(super) const RESPONSES_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[derive(Clone)]
+    struct CaptureState {
+        bodies: Arc<Mutex<Vec<Value>>>,
+        payload: &'static str,
+    }
+
+    async fn capture(
+        State(state): State<CaptureState>,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        state.bodies.lock().expect("capture lock").push(body);
+        ([("content-type", "text/event-stream")], state.payload)
+    }
+
+    pub(super) async fn capture_requests(
+        path: &str,
+        payload: &'static str,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(path, post(capture))
+            .with_state(CaptureState {
+                bodies: Arc::clone(&bodies),
+                payload,
+            });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (format!("http://{addr}"), bodies, server)
+    }
+
+    #[tokio::test]
+    async fn explicit_gpt_6_3_astra_reaches_openai_chatgpt_and_azure() {
+        use futures::StreamExt;
+        use meerkat_core::{Config, ModelRegistry, SessionLlmIdentity};
+        use meerkat_llm_core::LlmRequest;
+
+        const MODEL: &str = "gpt-6.3-astra";
+        let registry = ModelRegistry::from_config(&Config::default(), meerkat_models::canonical())
+            .expect("registry");
+        for (mut connection, path) in [
+            (resolved_openai_connection(), "/v1/responses"),
+            (
+                resolved_chatgpt_connection(AuthMetadata::default(), None),
+                "/responses",
+            ),
+            (
+                resolved_azure_connection(serde_json::Value::Null),
+                "/openai/v1/responses",
+            ),
+        ] {
+            let (base, bodies, server) = capture_requests(path, RESPONSES_SSE).await;
+            Arc::make_mut(&mut connection.backend_profile).base_url = Some(base);
+
+            let identity = SessionLlmIdentity {
+                model: MODEL.to_owned(),
+                provider: Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                auth_binding: Some(auth_binding()),
+            };
+            let profile = registry
+                .profile_witness_for_provider(Provider::OpenAI, MODEL)
+                .expect("catalog profile");
+            let target = ResolvedTextTarget::new(identity, profile, connection).expect("target");
+            let client = OpenAiProviderRuntime
+                .build_text_client(target)
+                .expect("text client");
+            let request = LlmRequest::new(MODEL, vec![Message::User(UserMessage::text("hello"))]);
+            let mut stream = client.stream(&request);
+            while let Some(event) = stream.next().await {
+                event.unwrap_or_else(|error| panic!("{path}: {error}"));
+            }
+            server.abort();
+            let bodies = bodies.lock().expect("capture");
+            assert_eq!(bodies.len(), 1, "{path}");
+            assert_eq!(bodies[0]["model"], MODEL, "{path}");
         }
     }
 
@@ -2548,27 +2638,20 @@ fn ce_stale_refresh_remains_stale_credential() {
 #[cfg(all(test, feature = "copilot", not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod copilot_wire_model_tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
+    use super::tests::{RESPONSES_SSE, capture_requests};
     use futures::StreamExt;
     use meerkat_copilot::{CopilotChatCompletionsClientFactory, CopilotEndpoint};
     use meerkat_core::{Message, Provider, UserMessage};
     use meerkat_llm_core::{LlmClient, LlmRequest};
     use serde_json::Value;
-    use tokio::net::TcpListener;
 
     use super::{
         CopilotOpenAiRouteTarget, OpenAiCopilotChatCompletionsClientFactory,
         copilot_openai_route_client,
     };
 
-    const RESPONSES_SSE: &str = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
-        "\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}\n\n",
-        "data: [DONE]\n\n",
-    );
     const CHAT_SSE: &str = concat!(
         "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},",
         "\"finish_reason\":null}]}\n\n",
@@ -2576,20 +2659,6 @@ mod copilot_wire_model_tests {
         "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\n",
         "data: [DONE]\n\n",
     );
-
-    #[derive(Clone)]
-    struct CaptureState {
-        bodies: Arc<Mutex<Vec<Value>>>,
-        payload: &'static str,
-    }
-
-    async fn capture(
-        State(state): State<CaptureState>,
-        Json(body): Json<Value>,
-    ) -> impl IntoResponse {
-        state.bodies.lock().expect("capture lock").push(body);
-        ([("content-type", "text/event-stream")], state.payload)
-    }
 
     struct CopilotLabelledAuthorizer;
 
@@ -2622,19 +2691,8 @@ mod copilot_wire_model_tests {
             CopilotEndpoint::Responses => ("/responses", RESPONSES_SSE),
             _ => ("/chat/completions", CHAT_SSE),
         };
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let app = Router::new()
-            .route(path, post(capture))
-            .with_state(CaptureState {
-                bodies: Arc::clone(&bodies),
-                payload,
-            });
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
-        });
-        let client = build(format!("http://{addr}"));
+        let (base, bodies, server) = capture_requests(path, payload).await;
+        let client = build(base);
         let request = LlmRequest::new(model, vec![Message::User(UserMessage::text("hello"))]);
         let mut stream = client.stream(&request);
         while let Some(event) = stream.next().await {
@@ -2734,6 +2792,12 @@ mod copilot_wire_model_tests {
     /// Responses and Chat Completions clients are the real ones.
     #[tokio::test]
     async fn a_session_on_the_openai_copilot_routes_sends_the_accounts_id() {
+        assert_copilot_session_model("gpt-5.5", "gpt-5-5").await;
+        assert_copilot_session_model("gpt-6.3-astra", "gpt-6.3-astra").await;
+        assert_copilot_session_model("gpt-6.3-astra", "gpt-6-3-astra").await;
+    }
+
+    async fn assert_copilot_session_model(model: &str, account_id: &str) {
         use meerkat_core::{
             AuthBindingRef, AuthCredentialIdentity, AuthMetadata, BackendProfile, BindingId,
             BindingOrigin, Config, CredentialAccountId, CredentialAccountRef, ModelRegistry,
@@ -2745,9 +2809,6 @@ mod copilot_wire_model_tests {
         };
         use meerkat_llm_core::provider_runtime::runtime::ProviderRuntime;
 
-        const MODEL: &str = "gpt-5.5";
-        const ACCOUNT_ID: &str = "gpt-5-5";
-
         for (endpoint, path, payload) in [
             (CopilotEndpoint::Responses, "/responses", RESPONSES_SSE),
             (
@@ -2756,19 +2817,7 @@ mod copilot_wire_model_tests {
                 CHAT_SSE,
             ),
         ] {
-            let bodies = Arc::new(Mutex::new(Vec::new()));
-            let app = Router::new()
-                .route(path, post(capture))
-                .with_state(CaptureState {
-                    bodies: Arc::clone(&bodies),
-                    payload,
-                });
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let addr = listener.local_addr().expect("local addr");
-            let server = tokio::spawn(async move {
-                axum::serve(listener, app).await.expect("serve");
-            });
-
+            let (base, bodies, server) = capture_requests(path, payload).await;
             let persistence_id = meerkat_core::auth::ProviderAuthPersistence::new(
                 Arc::new(meerkat_auth_core::auth_store::EphemeralTokenStore::new()),
                 Arc::new(meerkat_auth_core::auth_store::InMemoryCoordinator::new()),
@@ -2781,20 +2830,15 @@ mod copilot_wire_model_tests {
             let copilot = Arc::new(meerkat_copilot::CopilotRuntime::new());
             let listed: meerkat_copilot::CopilotModelsEnvelope =
                 serde_json::from_value(serde_json::json!({
-                    "data": [{"id": ACCOUNT_ID, "supported_endpoints": [path]}]
+                    "data": [{"id": account_id, "supported_endpoints": [path]}]
                 }))
                 .expect("the account's list");
             let _seated = copilot
-                .seat_account_for_tests(
-                    persistence_id,
-                    &account,
-                    &format!("http://{addr}"),
-                    listed.data,
-                )
+                .seat_account_for_tests(persistence_id, &account, &base, listed.data)
                 .expect("the account is seated");
 
             let identity = SessionLlmIdentity {
-                model: MODEL.to_string(),
+                model: model.to_string(),
                 provider: Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,
@@ -2808,7 +2852,7 @@ mod copilot_wire_model_tests {
             let profile =
                 ModelRegistry::from_config(&Config::default(), meerkat_models::canonical())
                     .expect("registry")
-                    .profile_witness_for_provider(Provider::OpenAI, MODEL)
+                    .profile_witness_for_provider(Provider::OpenAI, model)
                     .expect("a catalog row");
             let connection = ResolvedConnection {
                 provider: Provider::OpenAI,
@@ -2858,7 +2902,7 @@ mod copilot_wire_model_tests {
                 .project_replay_request(&messages)
                 .expect("the route projects the request");
             let prepared =
-                PreparedLlmRequest::from_projection(LlmRequest::new(MODEL, messages), projection);
+                PreparedLlmRequest::from_projection(LlmRequest::new(model, messages), projection);
             let mut stream = client.stream_prepared(&prepared);
             while let Some(event) = stream.next().await {
                 event.unwrap_or_else(|error| panic!("{endpoint:?}: the turn streams: {error}"));
@@ -2869,7 +2913,7 @@ mod copilot_wire_model_tests {
             let bodies = bodies.lock().expect("capture lock");
             assert_eq!(bodies.len(), 1, "{endpoint:?}: one request sent");
             assert_eq!(
-                bodies[0]["model"], ACCOUNT_ID,
+                bodies[0]["model"], account_id,
                 "{endpoint:?}: the request names the account's id"
             );
         }

@@ -14126,6 +14126,67 @@ svg[data-svg=fit],
   border-bottom: 1px solid var(--line);
   font-size: 12px;
 }
+.meta-gateway-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 6px 14px;
+  background: var(--_cc-surface-card);
+  color: var(--_cc-foreground);
+  border-bottom: 1px solid var(--_cc-border-soft);
+  font-size: 12px;
+  overflow-x: auto;
+}
+.meta-gateway-strip__entry {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.meta-gateway-strip__entry:hover {
+  border-color: var(--_cc-border-soft);
+}
+.meta-gateway-strip__entry[aria-current=true] {
+  background: var(--_cc-surface-canvas);
+  border-color: var(--_cc-border-strong);
+  font-weight: 600;
+}
+.meta-gateway-strip__state {
+  color: var(--_cc-foreground-muted);
+  font-weight: 400;
+}
+.console-gateway-state {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.console-gateway-state > .console-sign-in {
+  flex: 1;
+  min-height: 0;
+}
+.console-gateway-state__loading {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-height: 0;
+  background: var(--_cc-surface-canvas);
+  color: var(--_cc-foreground);
+}
+.console-gateway-state__detail {
+  font-family: var(--_cc-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .console-sign-in {
   display: flex;
   flex-direction: column;

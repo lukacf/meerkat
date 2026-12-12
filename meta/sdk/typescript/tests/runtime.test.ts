@@ -371,6 +371,22 @@ describe("MetaRuntime", () => {
     assert.equal(params.runtime_options.console_read_only, true);
   });
 
+  it("builds console_allowed_origins runtime option only for a list that names an origin", () => {
+    const unset = createMockRuntime();
+    assert.equal("console_allowed_origins" in (unset.rt as any)._buildInitParams().runtime_options, false);
+
+    const empty = createMockRuntime();
+    (empty.rt as any)._config.consoleAllowedOrigins = [];
+    assert.equal("console_allowed_origins" in (empty.rt as any)._buildInitParams().runtime_options, false);
+
+    const { rt } = createMockRuntime();
+    const origins = ["https://console.example.test", "http://127.0.0.1:8443"];
+    (rt as any)._config.consoleAllowedOrigins = origins;
+    const params = (rt as any)._buildInitParams();
+    assert.deepEqual(params.runtime_options.console_allowed_origins, origins);
+    assert.notEqual(params.runtime_options.console_allowed_origins, origins);
+  });
+
   it("builds console_list_nested_mobs runtime option only when set", () => {
     const { rt } = createMockRuntime();
 

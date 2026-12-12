@@ -18,8 +18,9 @@ use meerkat_core::lifecycle::run_primitive::{OpenAiPromptCacheOptions, Reasoning
 use meerkat_core::model_profile::capabilities::{
     OpenAiPromptCacheMode, OpenAiPromptCacheTtl, OpenAiReasoningContext, OpenAiReasoningMode,
 };
+use meerkat_core::provider_matrix::OpenAiBackendKind;
 use meerkat_core::{Message, OutputSchema, SystemMessage, ToolChoice, ToolDef, UserMessage};
-use meerkat_llm_core::{LlmError, LlmRequest};
+use meerkat_llm_core::{LlmError, LlmRequest, ToolChoiceRefusal};
 use serde_json::{Value, json};
 
 use crate::OpenAiClient;
@@ -101,18 +102,21 @@ fn requests(model: &str) -> Vec<LlmRequest> {
     requests
 }
 
-fn build(request: &LlmRequest) -> Result<Value, LlmError> {
-    OpenAiClient::new("unused".to_string()).build_request_body(request)
-}
-
 fn body(request: &LlmRequest) -> Value {
-    build(request).expect("the row accepts the request")
+    OpenAiClient::new("unused".to_string())
+        .build_request_body(request)
+        .expect("the row accepts the request")
 }
 
-fn refusal(request: &LlmRequest) -> String {
-    match build(request) {
-        Err(LlmError::InvalidRequest { message }) => message,
-        other => panic!("expected a refusal before the provider is asked, got {other:?}"),
+fn assert_refusal(request: &LlmRequest, expected: &str) {
+    for &backend in OpenAiBackendKind::ALL {
+        let client = crate::reasoning_route_tests::responses_client(backend);
+        match client.build_request_body(request) {
+            Err(LlmError::InvalidRequest { message }) => {
+                assert_eq!(message, expected, "{backend:?}");
+            }
+            other => panic!("{backend:?} expected a refusal, got {other:?}"),
+        }
     }
 }
 
@@ -155,16 +159,42 @@ fn forced_tool_request_body_is_compared_whole() {
     );
 }
 
-/// Every request shape lowers to the body of the same request on
-/// `gpt-6-astra` and on `gpt-6.2-astra`, apart from the model id.
+/// Compare within each Responses route so route-specific transformations
+/// (such as ChatGPT instructions) must agree across Astra versions.
 #[test]
 fn every_request_body_is_the_astra_body_under_the_rows_own_id() {
-    for previous in ["gpt-6-astra", "gpt-6.2-astra"] {
-        for (request, earlier) in requests(MODEL).iter().zip(requests(previous).iter()) {
-            let mut expected = body(earlier);
-            assert_eq!(expected["model"], previous);
-            expected["model"] = json!(MODEL);
-            assert_eq!(body(request), expected, "against {previous}");
+    for &backend in OpenAiBackendKind::ALL {
+        let client = crate::reasoning_route_tests::responses_client(backend);
+        for mut request in requests(MODEL) {
+            // ChatGPT fixes tool choice to auto. Check the refusal first,
+            // then compare the permitted tool request at the same effort.
+            if backend == OpenAiBackendKind::ChatGptBackend
+                && matches!(request.tool_choice, ToolChoice::Tool { .. })
+            {
+                for model in [MODEL, "gpt-6-astra", "gpt-6.2-astra"] {
+                    request.model = model.to_owned();
+                    assert!(
+                        matches!(
+                            client.build_request_body(&request),
+                            Err(LlmError::ToolChoiceUnsupported {
+                                reason: ToolChoiceRefusal::BackendFixesToolChoice,
+                                ..
+                            })
+                        ),
+                        "{model}"
+                    );
+                }
+                request.model = MODEL.to_owned();
+                request.tool_choice = ToolChoice::Auto;
+            }
+            let actual = client.build_request_body(&request).expect("GPT-6.3 Astra");
+            for previous in ["gpt-6-astra", "gpt-6.2-astra"] {
+                request.model = previous.to_owned();
+                let mut expected = client.build_request_body(&request).expect(previous);
+                assert_eq!(expected["model"], previous, "{backend:?}");
+                expected["model"] = json!(MODEL);
+                assert_eq!(actual, expected, "{backend:?} against {previous}");
+            }
         }
     }
 }
@@ -212,24 +242,24 @@ fn request_body_carries_the_effort_and_cache_options_and_no_unoffered_member() {
 fn unlisted_effort_mode_and_context_are_refused_before_the_provider_is_asked() {
     let none = plain(MODEL)
         .with_openai_tag_merge(|tag| tag.reasoning_effort = Some(ReasoningEffort::None));
-    assert_eq!(
-        refusal(&none),
-        "OpenAI model 'gpt-6.3-astra' does not support reasoning effort 'none'"
+    assert_refusal(
+        &none,
+        "OpenAI model 'gpt-6.3-astra' does not support reasoning effort 'none'",
     );
     for (mode, wire) in [
         (OpenAiReasoningMode::Pro, "pro"),
         (OpenAiReasoningMode::Standard, "standard"),
     ] {
         let request = plain(MODEL).with_openai_tag_merge(|tag| tag.reasoning_mode = Some(mode));
-        assert_eq!(
-            refusal(&request),
-            format!("OpenAI model 'gpt-6.3-astra' does not support reasoning mode '{wire}'")
+        assert_refusal(
+            &request,
+            &format!("OpenAI model 'gpt-6.3-astra' does not support reasoning mode '{wire}'"),
         );
     }
     let context = plain(MODEL)
         .with_openai_tag_merge(|tag| tag.reasoning_context = Some(OpenAiReasoningContext::Auto));
-    assert_eq!(
-        refusal(&context),
-        "OpenAI model 'gpt-6.3-astra' does not support reasoning context 'auto'"
+    assert_refusal(
+        &context,
+        "OpenAI model 'gpt-6.3-astra' does not support reasoning context 'auto'",
     );
 }

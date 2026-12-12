@@ -1925,6 +1925,90 @@ SpawnMemberSpec::new(
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |
 
+## Several gateways in one console
+
+From 0.9.23, one console page can show more than one gateway. The gateway
+the page is loaded from names the others in its console configuration file:
+
+```toml
+[[gateways]]
+id = "east"
+name = "East operations"
+base_url = "https://east.ops.example.com"
+```
+
+Each listed gateway stays a gateway of its own, with its own mobs, its own
+sign-in and its own access rules. The gateways do not speak to each other:
+the page asks each one directly from the browser, and it can read a listed
+gateway only when that gateway's own host lists this console's origin with
+`console_allowed_origins`. [Listed gateways](/reference/configuration#listed-gateways)
+has the keys and the limits, and
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway)
+says what each gateway, and the sign-in in front of it, must be set up to
+do. Run the gateways of one console on one Meta release, each under a host
+name of its own on one site.
+
+With a gateway listed, a strip above the console names the page's own
+gateway first (by its console `title`, or **This gateway**), then each
+listed gateway with what the page knows of it:
+
+| The strip says | Meaning |
+|----------------|---------|
+| *N* agents | You are signed in there, and that gateway shows you this many agents. |
+| Sign in | That gateway asks for a sign-in. |
+| Access control is off there | That gateway answers another gateway's console only while its access control is on. |
+| Cannot be read | The browser got no answer the page may read: the gateway is unreachable, or the sign-in in front of it answered in a way a page of another origin is not shown. |
+
+The page reads each listed gateway when the console loads, once a minute
+while the tab is visible, and when you come back to the tab. It reads them
+for the person signed in at the page's own gateway: once that sign-in has
+ended, the page shows its sign-in state and reads no listed gateway until
+someone signs in again. While a listed gateway is shown the page asks its
+own gateway nothing: it finds out that its own sign-in has ended, or that
+its host's list has changed, when you choose the first entry again.
+
+Choose an entry to show that gateway. The whole console is then that
+gateway's, as it shows itself to you: its roster and topology, its chats,
+timeline and logs, its approvals, schedules and work. Every request goes to
+that gateway with what your browser holds for it. The page does not only
+read there: what you do is done at that gateway, as the person signed in
+there and within its rules, be it a message, a decision on a held action, a
+schedule, a change to an agent or, for an administrator, a change to its
+access configuration. Choose the first entry to go back. One gateway is
+shown at a time: there is no roster, topology or timeline across gateways.
+The choice lasts while the page stays loaded, and a reload shows the page's
+own gateway.
+
+A listed gateway that asks for a sign-in offers **Sign in at** its name,
+which opens that gateway's own console in a new tab. Sign in there and come
+back: the page reads the gateway again. This page never holds another
+gateway's credentials and signs nobody in. A gateway that cannot be read
+offers the same new tab and **Try again**, and one whose access control is
+off says so and shows nothing of it. A listed gateway whose access control
+is switched off while the page shows it ends the page's stream; the page
+says so at once and, once it is switched on, shows it again when you ask or
+come back to the tab.
+
+What this browser keeps for a gateway (queued messages, drafts, the
+arrangement of its agent list) is kept under that gateway and that person,
+apart from the page's own. It stays in the browser while that gateway
+refuses the page: a draft you left there is back once the gateway answers
+again and you show it. The page's look is the page's: theme, style,
+density and motion are the choices kept for the page's own gateway, or,
+while a person has chosen none, the defaults that gateway's `appearance`
+sets. A listed gateway, and each state the page shows for one, is shown in
+them, and a choice made while a listed gateway is shown is kept there too.
+The `appearance` a listed gateway sets for its own console is not applied in
+another gateway's page.
+
+Some things of a listed gateway are not offered in another gateway's page,
+because they name a script or a page of that gateway and would run as this
+page: voice conversations, custom panels, inline MCP Apps, host-provided
+attention items, the sign-out, the brand's logo, and sidebar buttons that
+dock a host page or link without an address of their own. A listed
+gateway's own list of gateways is not followed either. Open that gateway's
+own console for those.
+
 ## Console configuration
 
 The stock console can be shaped by `config/console.toml` in the conventional workspace layout. `meta_gateway` loads that file automatically; `rpc_gateway` accepts `runtime_options.console_config_path`, and the TypeScript builder exposes `.consoleConfig("config/console.toml")`.
@@ -2424,7 +2508,10 @@ page that rebinds its own name to the console's address cannot drive it. If a
 host proxy converts console auth into cookies
 or another browser-ambient credential, that host must add origin and CSRF
 protection before exposing mutation routes such as `/console/rpc`,
-`/console/rpc/multipart`, or `/console/send`.
+`/console/rpc/multipart`, or `/console/send`. A console that shows
+[several gateways](#several-gateways-in-one-console) relies on such a proxy
+in front of each listed gateway; the origins that proxy must admit are in
+[A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway).
 
 ### Who the console acts as
 

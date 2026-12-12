@@ -1,5 +1,6 @@
 import { consumeSseResponse } from "../../../packages/console-core/src/sse-reader";
 import { createTimelineSubscription, type ConsoleTimelineSubscription, type ConsoleTimelineSubscriptionOptions, type ConsoleStreamFailure } from "../../../packages/console-core/src/timeline-subscription";
+import { consolePageOrigin, consoleRequestCredentials, consoleRequestUrl, isRemoteReachRefusal } from "../../../packages/console-core/src/listed-gateways";
 import {
   displayableImageMediaType,
   normalizeConsoleInteractionRejectedError,
@@ -264,12 +265,17 @@ async function fetchWithConsoleTimeout<T>(
   try {
     let response: Response;
     try {
+      // A gateway the host lists, of another origin than the page's, is
+      // asked with the credentials the browser holds for it. Every other
+      // request keeps what its caller set.
+      const credentials = consoleRequestCredentials(consoleRequestUrl(input), consolePageOrigin());
       response = await fetch(input, {
         // A front that wants the browser to sign in answers with a redirect
         // to its login page; following it would read that page as the
         // gateway's answer. Kept unfollowed, it is an opaque redirect.
         redirect: "manual",
         ...init,
+        ...(credentials ? { credentials } : {}),
         signal: fetchSignal,
       });
     } catch (error) {
@@ -315,6 +321,9 @@ export interface ConsoleTransportFailure extends Error {
    * `data.kind: "unauthenticated"`). Kept apart from `rpcError`, which marks
    * an answered 200 JSON-RPC error. */
   responseRpcError?: { code?: unknown; message?: unknown; data?: unknown };
+  /** A gateway the host lists refused this page while its access control is
+   * off (`remote_reach_refused`, read from the answer's status and body). */
+  remoteReachRefused?: boolean;
 }
 
 /** A console request met a redirect (kept unfollowed, so opaque): the
@@ -350,6 +359,7 @@ async function consoleResponseFailure(label: string, response: Response): Promis
   failure.httpStatus = response.status;
   const responseRpcError = jsonRpcErrorFromText(text);
   if (responseRpcError) failure.responseRpcError = responseRpcError;
+  if (isRemoteReachRefusal(response.status, text)) failure.remoteReachRefused = true;
   return failure;
 }
 
@@ -365,11 +375,6 @@ async function consoleResponseJson(label: string, response: Response): Promise<a
     failure.transportFailure = "invalid_response";
     throw failure;
   }
-}
-
-async function responseErrorPreview(response: Response): Promise<string> {
-  const text = await response.text();
-  return responseTextErrorPreview(text);
 }
 
 function responseTextErrorPreview(text: string): string {
@@ -417,9 +422,11 @@ export async function fetchJson<T>(
     timeoutMs,
   );
   if (!response.ok) {
-    const preview = await responseErrorPreview(response);
+    const text = await response.text();
+    const preview = responseTextErrorPreview(text);
     const failure = new Error(`Request failed ${response.status} for ${path}${preview ? `: ${preview}` : ""}`) as ConsoleTransportFailure;
     failure.httpStatus = response.status;
+    if (isRemoteReachRefusal(response.status, text)) failure.remoteReachRefused = true;
     throw failure;
   }
   return response.json() as Promise<T>;
@@ -649,9 +656,11 @@ export async function uploadConsoleBlobMultipart(
 
 /// Reads a stored blob for display: a same-origin GET carrying the browser's
 /// own credentials, like every request of this transport, so a session cookie
-/// or an authenticating front for `/blobs/{id}` applies to it. No token is put
-/// in the URL. Only displayable image bytes are returned. The timeout covers
-/// reading the body as well as the headers.
+/// or an authenticating front for `/blobs/{id}` applies to it. A blob of a
+/// gateway the host lists is read with the browser's credentials for that
+/// gateway, as every request to it is. No token is put in the URL. Only
+/// displayable image bytes are returned. The timeout covers reading the body
+/// as well as the headers.
 export async function readConsoleBlob(
   baseUrl: string,
   blobId: string,
@@ -761,6 +770,7 @@ async function streamFramesFromResponse(
     const preview = responseTextErrorPreview(text);
     const error = new Error(`interaction stream request failed ${response.status}${preview ? `: ${preview}` : ""}`) as ConsoleStreamFailure;
     error.httpStatus = response.status;
+    if (isRemoteReachRefusal(response.status, text)) error.remoteReachRefused = true;
     throw error;
   }
   const readerOptions = {
@@ -923,8 +933,12 @@ export function subscribeTimelineEvents(
     async open(signal, after, connected, deliver) {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (after) headers["Last-Event-ID"] = after;
-      const response = await fetchImpl(`${baseUrl}${timelineStreamPath(target)}`, {
-        method: "GET", headers, signal, redirect: "manual",
+      const url = `${baseUrl}${timelineStreamPath(target)}`;
+      // As every request: a listed gateway is asked with the browser's own
+      // credentials for it.
+      const credentials = consoleRequestCredentials(url, consolePageOrigin());
+      const response = await fetchImpl(url, {
+        method: "GET", headers, signal, redirect: "manual", ...(credentials ? { credentials } : {}),
       });
       if (response.type === "opaqueredirect") {
         // A front sent the browser to sign in: the stream needs a sign-in,

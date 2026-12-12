@@ -125,10 +125,10 @@ export function orderRanks(
     (succs.get(lo) ?? succs.set(lo, []).get(lo)!).push(hi);
   }
   const position = new Map<string, number>();
-  const index = () => {
-    for (const layer of layers) layer.forEach((node, i) => position.set(node.id, i / Math.max(1, layer.length)));
+  const index = (layer: LayoutNode[]) => {
+    layer.forEach((node, i) => position.set(node.id, i / layer.length));
   };
-  index();
+  layers.forEach(index);
   const sweep = (layer: LayoutNode[], neighbours: Map<string, string[]>) => {
     const keyed = layer.map((node, i) => {
       const list = neighbours.get(node.id) ?? [];
@@ -141,12 +141,14 @@ export function orderRanks(
     return keyed.map((entry) => entry.node);
   };
   for (let r = 1; r < layers.length; r += 1) {
+    if (layers[r].length < 2) continue;
     layers[r] = sweep(layers[r], preds);
-    index();
+    index(layers[r]);
   }
   for (let r = layers.length - 2; r >= 0; r -= 1) {
+    if (layers[r].length < 2) continue;
     layers[r] = sweep(layers[r], succs);
-    index();
+    index(layers[r]);
   }
   return layers.map((layer) => layer.map((node) => node.id));
 }
@@ -165,8 +167,9 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
   const layers = orderRanks(items, edges, rank);
   const byId = new Map(items.map((node) => [node.id, node]));
   const preds = new Map<string, string[]>();
-  /** For each rank, the lower ends of the links that pass over it. */
-  const passing = new Map<number, string[]>();
+  // All links leaving one card reserve the same row. Record only the
+  // furthest destination, even when a link crosses hundreds of columns.
+  const furthest = new Map<string, number>();
   for (const edge of edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to) || edge.from === edge.to) continue;
     const a = rank.get(edge.from) ?? 0;
@@ -174,20 +177,13 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
     if (a === b) continue;
     const [lo, hi] = a < b ? [edge.from, edge.to] : [edge.to, edge.from];
     (preds.get(hi) ?? preds.set(hi, []).get(hi)!).push(lo);
-    if (!clearSkips) continue;
-    for (let between = Math.min(a, b) + 1; between < Math.max(a, b); between += 1) {
-      (passing.get(between) ?? passing.set(between, []).get(between)!).push(lo);
-    }
+    if (clearSkips && Math.abs(a - b) > 1) furthest.set(lo, Math.max(a, b, furthest.get(lo) ?? 0));
   }
   // Rows: follow the mean row of the predecessors (of the ones furthest
   // back, when links that skip ranks are kept clear), keeping the rank's order.
   const row = new Map<string, number>();
+  const reservedUntil = new Map<number, number>();
   layers.forEach((layer, r) => {
-    const reserved = new Set<number>();
-    for (const lo of passing.get(r) ?? []) {
-      const value = row.get(lo);
-      if (value !== undefined) reserved.add(value);
-    }
     let previous = -1;
     for (const id of layer) {
       let placed = (preds.get(id) ?? []).filter((pred) => row.has(pred));
@@ -200,8 +196,10 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
         ? Math.round(placed.reduce((sum, pred) => sum + row.get(pred)!, 0) / placed.length)
         : previous + 1;
       let value = Math.max(desired, previous + 1);
-      while (reserved.has(value)) value += 1;
+      while ((reservedUntil.get(value) ?? 0) > r) value += 1;
       row.set(id, value);
+      const until = furthest.get(id);
+      if (until !== undefined) reservedUntil.set(value, until);
       previous = value;
     }
   });
@@ -286,6 +284,7 @@ interface FrameTree {
   depth: number;
   children: FrameTree[];
   items: LayoutNode[];
+  edges: LayoutEdge[];
 }
 
 interface FrameBox {
@@ -359,32 +358,33 @@ export function layoutLayered(
     const parent = inputs.get(id)?.parent;
     return parent !== undefined && parent !== id && inputs.has(parent) ? parent : undefined;
   };
-  /** The parent, unless following parents comes back to `id` (a cycle makes it a root). */
-  const parentOf = (id: string): string | undefined => {
-    const parent = declaredParent(id);
-    const seen = new Set([id]);
-    for (let current = parent; current !== undefined; current = declaredParent(current)) {
-      if (seen.has(current)) return current === id ? undefined : parent;
-      seen.add(current);
+  // Resolve each chain once. A cycle makes each of its members a
+  // root, while a child entering the cycle keeps its declared parent.
+  const placements = new Map<string, { drawn: string; depth: number }>();
+  for (const start of inputs.keys()) {
+    if (placements.has(start)) continue;
+    const path: string[] = [];
+    const visited = new Map<string, number>();
+    let id: string | undefined = start;
+    while (id !== undefined && !placements.has(id)) {
+      const cycle = visited.get(id);
+      if (cycle !== undefined) {
+        for (const root of path.splice(cycle)) placements.set(root, { drawn: root, depth: 1 });
+        break;
+      }
+      visited.set(id, path.length);
+      path.push(id);
+      id = declaredParent(id);
     }
-    return parent;
-  };
-  const chainOf = (id: string): string[] => {
-    const chain = [id];
-    const seen = new Set(chain);
-    let current = parentOf(id);
-    while (current !== undefined && !seen.has(current)) {
-      chain.push(current);
-      seen.add(current);
-      current = parentOf(current);
+    let previous = id === undefined ? undefined : placements.get(id);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const current = path[i];
+      if (!previous || previous.depth < LAYERED.maxDepth) {
+        previous = { drawn: current, depth: (previous?.depth ?? 0) + 1 };
+      }
+      placements.set(current, previous);
     }
-    return chain.reverse();
-  };
-  /** The drawn frame an id resolves to (itself, or its depth-2 ancestor). */
-  const drawnFrame = (id: string): string => {
-    const chain = chainOf(id);
-    return chain[Math.min(chain.length, LAYERED.maxDepth) - 1];
-  };
+  }
   const trees = new Map<string, FrameTree>();
   const roots: FrameTree[] = [];
   const sortFrames = (a: FrameTree, b: FrameTree) => {
@@ -394,38 +394,38 @@ export function layoutLayered(
     return frameIndex.get(a.frame.id)! - frameIndex.get(b.frame.id)!;
   };
   for (const id of inputs.keys()) {
-    if (drawnFrame(id) !== id) continue;
-    trees.set(id, { frame: inputs.get(id)!, depth: chainOf(id).length, children: [], items: [] });
+    const { drawn, depth } = placements.get(id)!;
+    if (drawn === id) trees.set(id, { frame: inputs.get(id)!, depth, children: [], items: [], edges: [] });
   }
   for (const tree of trees.values()) {
-    const parent = parentOf(tree.frame.id);
-    const parentTree = parent !== undefined ? trees.get(parent) : undefined;
-    if (parentTree && tree.depth > 1) parentTree.children.push(tree);
-    else {
-      tree.depth = 1;
-      roots.push(tree);
-    }
+    if (tree.depth > 1) trees.get(tree.frame.parent!)!.children.push(tree);
+    else roots.push(tree);
   }
-  const fixDepth = (tree: FrameTree, depth: number) => {
-    tree.depth = depth;
-    tree.children.sort(sortFrames);
-    for (const child of tree.children) fixDepth(child, depth + 1);
-  };
   roots.sort(sortFrames);
-  for (const tree of roots) fixDepth(tree, 1);
+  for (const tree of trees.values()) tree.children.sort(sortFrames);
 
   // Items: goal nodes are frame headers; everything else sits in its frame.
   const rootItems: LayoutNode[] = [];
+  const rootEdges: LayoutEdge[] = [];
+  const frameOf = new Map<string, FrameTree>();
   const headers = new Map<string, LayoutNode>();
   for (const node of nodes) {
     if (node.kind === "goal" && trees.has(node.id)) {
       headers.set(node.id, node);
       continue;
     }
-    const frameId = node.frame !== undefined && inputs.has(node.frame) ? drawnFrame(node.frame) : undefined;
+    const frameId = node.frame !== undefined ? placements.get(node.frame)?.drawn : undefined;
     const tree = frameId !== undefined ? trees.get(frameId) : undefined;
-    if (tree) tree.items.push(node);
-    else rootItems.push(node);
+    if (tree) {
+      tree.items.push(node);
+      frameOf.set(node.id, tree);
+    } else rootItems.push(node);
+  }
+  // Cross-frame edges are routed after placement. Each block needs
+  // only its own edges to decide which cards connect and which wrap.
+  for (const edge of edges) {
+    const frame = frameOf.get(edge.from);
+    if (frame === frameOf.get(edge.to)) (frame?.edges ?? rootEdges).push(edge);
   }
 
   const boxes = new Map<string, VizNodeBox>();
@@ -455,7 +455,7 @@ export function layoutLayered(
             id: tree.frame.id,
             label: tree.frame.label,
             meta: tree.frame.meta,
-            parent: tree.depth > 1 ? parentOf(tree.frame.id) : undefined,
+            parent: tree.depth > 1 ? tree.frame.parent : undefined,
             depth: tree.depth,
             collapsed: true,
             x,
@@ -468,7 +468,7 @@ export function layoutLayered(
         },
       };
     }
-    const block = layoutBlock(tree.items, edges, wrapWidthAt(tree.depth), clearSkips);
+    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips);
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -496,7 +496,7 @@ export function layoutLayered(
           id: tree.frame.id,
           label: tree.frame.label,
           meta: tree.frame.meta,
-          parent: tree.depth > 1 ? parentOf(tree.frame.id) : undefined,
+          parent: tree.depth > 1 ? tree.frame.parent : undefined,
           depth: tree.depth,
           collapsed: false,
           x,
@@ -510,7 +510,7 @@ export function layoutLayered(
     };
   };
 
-  const rootBlock = layoutBlock(rootItems, edges, wrapWidthAt(0), clearSkips);
+  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips);
   const measured = roots.map(measureFrame);
   // Frames fill the width the view gives them (items stay left-aligned in them).
   const width = Math.max(rootBlock.w, ...measured.map((frame) => frame.w), measured.length > 0 && options.width > 0 ? options.width : 0);

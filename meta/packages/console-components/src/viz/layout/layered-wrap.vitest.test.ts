@@ -155,6 +155,34 @@ describe("layered layout, links", () => {
     expect(new Set(["a", "b", "c"].map((id) => plain.nodes.get(id)!.y)).size).toBe(1);
   });
 
+  it("reserves each row through its last crossing, including reverse links, then makes it available again", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    const edges = ids.slice(1).map((id, i) => blocks(ids[i], id));
+    edges.push(related("e", "a"), blocks("a", "c"), related("e", "g"));
+    const layout = computeGraphLayout({
+      layout: "layered", nodes: ids.map(id => card(id)), edges, clearSkippedRows: true,
+    });
+    const row = (id: string) => layout.nodes.get(id)!.y;
+    for (const id of ["b", "c", "d", "f"]) expect(row(id)).not.toBe(row("a"));
+    expect(row("e")).toBe(row("a"));
+    expect(row("g")).toBe(row("a"));
+  });
+
+  it("folds deep descendants into the right frame even when its parent is part of a cycle", () => {
+    const frames: VizFrame[] = Array.from({ length: 1_000 }, (_, i) => ({
+      id: "f" + i, label: "Group " + i, parent: "f" + (i === 999 ? 998 : i + 1),
+    }));
+    const layout = computeGraphLayout({
+      layout: "layered", frames, nodes: [card("deep", "f0"), card("shallow", "f997"), card("other", "f999")],
+      edges: [blocks("deep", "shallow"), blocks("shallow", "other")], wrapLoose: true,
+    });
+    expect(layout.frames.map(f => [f.id, f.depth, f.parent, f.itemCount])).toEqual([
+      ["f998", 1, undefined, 2], ["f999", 1, undefined, 1], ["f997", 2, "f998", 2],
+    ]);
+    expect(layout.nodes.get("deep")!.x).toBeLessThan(layout.nodes.get("shallow")!.x);
+    expect(layout.routes.size).toBe(2);
+  });
+
   it("places every card once with no overlap in a layer, across frames, nested frames, chains and loose cards", () => {
     const nodes: VizNode[] = [goal("g1"), goal("g2"), goal("n1", "g1")];
     const edges: VizEdge[] = [];

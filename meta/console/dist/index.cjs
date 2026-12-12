@@ -54696,10 +54696,10 @@ function orderRanks(items, edges, rank2) {
     (succs.get(lo) ?? succs.set(lo, []).get(lo)).push(hi);
   }
   const position3 = /* @__PURE__ */ new Map();
-  const index3 = () => {
-    for (const layer of layers) layer.forEach((node2, i2) => position3.set(node2.id, i2 / Math.max(1, layer.length)));
+  const index3 = (layer) => {
+    layer.forEach((node2, i2) => position3.set(node2.id, i2 / layer.length));
   };
-  index3();
+  layers.forEach(index3);
   const sweep = (layer, neighbours) => {
     const keyed = layer.map((node2, i2) => {
       const list5 = neighbours.get(node2.id) ?? [];
@@ -54710,12 +54710,14 @@ function orderRanks(items, edges, rank2) {
     return keyed.map((entry) => entry.node);
   };
   for (let r3 = 1; r3 < layers.length; r3 += 1) {
+    if (layers[r3].length < 2) continue;
     layers[r3] = sweep(layers[r3], preds);
-    index3();
+    index3(layers[r3]);
   }
   for (let r3 = layers.length - 2; r3 >= 0; r3 -= 1) {
+    if (layers[r3].length < 2) continue;
     layers[r3] = sweep(layers[r3], succs);
-    index3();
+    index3(layers[r3]);
   }
   return layers.map((layer) => layer.map((node2) => node2.id));
 }
@@ -54726,7 +54728,7 @@ function layoutLinked(items, edges, clearSkips) {
   const layers = orderRanks(items, edges, rank2);
   const byId = new Map(items.map((node2) => [node2.id, node2]));
   const preds = /* @__PURE__ */ new Map();
-  const passing = /* @__PURE__ */ new Map();
+  const furthest = /* @__PURE__ */ new Map();
   for (const edge of edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to) || edge.from === edge.to) continue;
     const a2 = rank2.get(edge.from) ?? 0;
@@ -54734,18 +54736,11 @@ function layoutLinked(items, edges, clearSkips) {
     if (a2 === b2) continue;
     const [lo, hi] = a2 < b2 ? [edge.from, edge.to] : [edge.to, edge.from];
     (preds.get(hi) ?? preds.set(hi, []).get(hi)).push(lo);
-    if (!clearSkips) continue;
-    for (let between = Math.min(a2, b2) + 1; between < Math.max(a2, b2); between += 1) {
-      (passing.get(between) ?? passing.set(between, []).get(between)).push(lo);
-    }
+    if (clearSkips && Math.abs(a2 - b2) > 1) furthest.set(lo, Math.max(a2, b2, furthest.get(lo) ?? 0));
   }
   const row = /* @__PURE__ */ new Map();
+  const reservedUntil = /* @__PURE__ */ new Map();
   layers.forEach((layer, r3) => {
-    const reserved = /* @__PURE__ */ new Set();
-    for (const lo of passing.get(r3) ?? []) {
-      const value = row.get(lo);
-      if (value !== void 0) reserved.add(value);
-    }
     let previous3 = -1;
     for (const id of layer) {
       let placed = (preds.get(id) ?? []).filter((pred) => row.has(pred));
@@ -54756,8 +54751,10 @@ function layoutLinked(items, edges, clearSkips) {
       }
       const desired = placed.length > 0 ? Math.round(placed.reduce((sum, pred) => sum + row.get(pred), 0) / placed.length) : previous3 + 1;
       let value = Math.max(desired, previous3 + 1);
-      while (reserved.has(value)) value += 1;
+      while ((reservedUntil.get(value) ?? 0) > r3) value += 1;
       row.set(id, value);
+      const until = furthest.get(id);
+      if (until !== void 0) reservedUntil.set(value, until);
       previous3 = value;
     }
   });
@@ -54872,30 +54869,31 @@ function layoutLayered(nodes, edges, frames, options) {
     const parent = inputs.get(id)?.parent;
     return parent !== void 0 && parent !== id && inputs.has(parent) ? parent : void 0;
   };
-  const parentOf = (id) => {
-    const parent = declaredParent(id);
-    const seen2 = /* @__PURE__ */ new Set([id]);
-    for (let current = parent; current !== void 0; current = declaredParent(current)) {
-      if (seen2.has(current)) return current === id ? void 0 : parent;
-      seen2.add(current);
+  const placements = /* @__PURE__ */ new Map();
+  for (const start2 of inputs.keys()) {
+    if (placements.has(start2)) continue;
+    const path2 = [];
+    const visited = /* @__PURE__ */ new Map();
+    let id = start2;
+    while (id !== void 0 && !placements.has(id)) {
+      const cycle = visited.get(id);
+      if (cycle !== void 0) {
+        for (const root4 of path2.splice(cycle)) placements.set(root4, { drawn: root4, depth: 1 });
+        break;
+      }
+      visited.set(id, path2.length);
+      path2.push(id);
+      id = declaredParent(id);
     }
-    return parent;
-  };
-  const chainOf = (id) => {
-    const chain = [id];
-    const seen2 = new Set(chain);
-    let current = parentOf(id);
-    while (current !== void 0 && !seen2.has(current)) {
-      chain.push(current);
-      seen2.add(current);
-      current = parentOf(current);
+    let previous3 = id === void 0 ? void 0 : placements.get(id);
+    for (let i2 = path2.length - 1; i2 >= 0; i2--) {
+      const current = path2[i2];
+      if (!previous3 || previous3.depth < LAYERED.maxDepth) {
+        previous3 = { drawn: current, depth: (previous3?.depth ?? 0) + 1 };
+      }
+      placements.set(current, previous3);
     }
-    return chain.reverse();
-  };
-  const drawnFrame = (id) => {
-    const chain = chainOf(id);
-    return chain[Math.min(chain.length, LAYERED.maxDepth) - 1];
-  };
+  }
   const trees = /* @__PURE__ */ new Map();
   const roots = [];
   const sortFrames = (a2, b2) => {
@@ -54905,36 +54903,34 @@ function layoutLayered(nodes, edges, frames, options) {
     return frameIndex.get(a2.frame.id) - frameIndex.get(b2.frame.id);
   };
   for (const id of inputs.keys()) {
-    if (drawnFrame(id) !== id) continue;
-    trees.set(id, { frame: inputs.get(id), depth: chainOf(id).length, children: [], items: [] });
+    const { drawn, depth } = placements.get(id);
+    if (drawn === id) trees.set(id, { frame: inputs.get(id), depth, children: [], items: [], edges: [] });
   }
   for (const tree of trees.values()) {
-    const parent = parentOf(tree.frame.id);
-    const parentTree = parent !== void 0 ? trees.get(parent) : void 0;
-    if (parentTree && tree.depth > 1) parentTree.children.push(tree);
-    else {
-      tree.depth = 1;
-      roots.push(tree);
-    }
+    if (tree.depth > 1) trees.get(tree.frame.parent).children.push(tree);
+    else roots.push(tree);
   }
-  const fixDepth = (tree, depth) => {
-    tree.depth = depth;
-    tree.children.sort(sortFrames);
-    for (const child of tree.children) fixDepth(child, depth + 1);
-  };
   roots.sort(sortFrames);
-  for (const tree of roots) fixDepth(tree, 1);
+  for (const tree of trees.values()) tree.children.sort(sortFrames);
   const rootItems = [];
+  const rootEdges = [];
+  const frameOf = /* @__PURE__ */ new Map();
   const headers = /* @__PURE__ */ new Map();
   for (const node2 of nodes) {
     if (node2.kind === "goal" && trees.has(node2.id)) {
       headers.set(node2.id, node2);
       continue;
     }
-    const frameId = node2.frame !== void 0 && inputs.has(node2.frame) ? drawnFrame(node2.frame) : void 0;
+    const frameId = node2.frame !== void 0 ? placements.get(node2.frame)?.drawn : void 0;
     const tree = frameId !== void 0 ? trees.get(frameId) : void 0;
-    if (tree) tree.items.push(node2);
-    else rootItems.push(node2);
+    if (tree) {
+      tree.items.push(node2);
+      frameOf.set(node2.id, tree);
+    } else rootItems.push(node2);
+  }
+  for (const edge of edges) {
+    const frame2 = frameOf.get(edge.from);
+    if (frame2 === frameOf.get(edge.to)) (frame2?.edges ?? rootEdges).push(edge);
   }
   const boxes = /* @__PURE__ */ new Map();
   const placedFrames = [];
@@ -54959,7 +54955,7 @@ function layoutLayered(nodes, edges, frames, options) {
             id: tree.frame.id,
             label: tree.frame.label,
             meta: tree.frame.meta,
-            parent: tree.depth > 1 ? parentOf(tree.frame.id) : void 0,
+            parent: tree.depth > 1 ? tree.frame.parent : void 0,
             depth: tree.depth,
             collapsed: true,
             x: x3,
@@ -54972,7 +54968,7 @@ function layoutLayered(nodes, edges, frames, options) {
         }
       };
     }
-    const block = layoutBlock(tree.items, edges, wrapWidthAt(tree.depth), clearSkips);
+    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips);
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -55000,7 +54996,7 @@ function layoutLayered(nodes, edges, frames, options) {
           id: tree.frame.id,
           label: tree.frame.label,
           meta: tree.frame.meta,
-          parent: tree.depth > 1 ? parentOf(tree.frame.id) : void 0,
+          parent: tree.depth > 1 ? tree.frame.parent : void 0,
           depth: tree.depth,
           collapsed: false,
           x: x3,
@@ -55013,7 +55009,7 @@ function layoutLayered(nodes, edges, frames, options) {
       }
     };
   };
-  const rootBlock = layoutBlock(rootItems, edges, wrapWidthAt(0), clearSkips);
+  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips);
   const measured2 = roots.map(measureFrame);
   const width = Math.max(rootBlock.w, ...measured2.map((frame2) => frame2.w), measured2.length > 0 && options.width > 0 ? options.width : 0);
   let y4 = LAYERED.pad;
@@ -113345,7 +113341,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7754cb86e2c1".trim() : "";
+  const named = true ? "db686f3db241".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

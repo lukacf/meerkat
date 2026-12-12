@@ -9,6 +9,7 @@ import type {
   ConsoleAccessStatus,
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
   AgentAvatar,
@@ -593,20 +594,25 @@ export const TOOLS_ASSIGN_NOT_CHECKED_WHY = "A check of this permission needs a 
  * and everyone; a column per family of permissions; a mark per cell. One
  * tab stop: the arrow keys, Home and End move between cells, Enter or
  * Space checks the cell. */
-function AccessMatrix({
+interface CheckedCell {
+  row: string;
+  family: string;
+}
+
+const AccessMatrix = React.memo(function AccessMatrix({
   config,
-  catalog,
+  rows,
+  families,
   selected,
   onCheck,
 }: {
   config: ConsoleAccessConfig;
-  catalog: readonly string[];
+  rows: readonly AccessPrincipal[];
+  families: readonly AccessFamily[];
   selected: string | null;
-  onCheck: (row: AccessPrincipal, family: AccessFamily) => void;
+  onCheck: (cell: CheckedCell) => void;
 }): React.JSX.Element {
-  const families = React.useMemo(() => familiesFor(catalog), [catalog]);
   const rules = React.useMemo(() => effectiveRules(config.rules ?? []), [config.rules]);
-  const rows = React.useMemo(() => matrixRows(config), [config]);
   const [focus, setFocus] = React.useState<[number, number]>([0, 0]);
   const tableRef = React.useRef<HTMLTableElement | null>(null);
   const noteId = React.useId();
@@ -682,7 +688,7 @@ function AccessMatrix({
                           tabIndex={focus[0] === rowIndex && focus[1] === columnIndex ? 0 : -1}
                           onFocus={() => setFocus([rowIndex, columnIndex])}
                           onKeyDown={(event) => onKeyDown(event, rowIndex, columnIndex)}
-                          onClick={() => onCheck(row, family)}
+                          onClick={() => onCheck({ row: row.id, family: family.id })}
                         >
                           <CellMark state={verdict.state} />
                         </button>
@@ -708,6 +714,44 @@ function AccessMatrix({
       </div>
     </div>
   );
+});
+
+function AccessAgentField({ agents, value, onChange, testId, className }: {
+  agents: AccessPanelProps["agents"];
+  value: string;
+  onChange: (value: string) => void;
+  testId: string;
+  className?: string;
+}) {
+  const agent = value ? agents.find(entry => entry.identity === value) : null;
+  const missing = value && !agent;
+  const any = "No specific agent";
+  const caption = agent?.label || value || any;
+  const field = cx("access-panel__field", className);
+  return (
+    <div className={cx("cc-field", field)}>
+      {agents.length > 12 ? (
+        <>
+          <span className="cc-field__label">Agent</span>
+          <SearchPicker noun="agent" label="Choose an agent" caption={caption} searchPlaceholder="Search by name or ID"
+            testId={testId} className="access-panel__agent-choice"
+            value={value} onChange={onChange} reset={{ key: "", label: any }}
+            choices={() => agents.map(({ identity, label }) => ({
+              key: identity, label: label || identity, detail: identity,
+              search: (label + " " + identity).toLowerCase(),
+            }))} />
+        </>
+      ) : (
+        <SelectField label="Agent" testId={testId} value={value} onChange={onChange}
+          options={[
+            { value: "", label: any },
+            ...(missing ? [{ value, label: value }] : []),
+            ...agents.map(({ identity, label }) => ({ value: identity, label: label || identity })),
+          ]} />
+      )}
+      {missing ? <span className="access-panel__hint" role="status">This agent is no longer listed. Choose another agent.</span> : null}
+    </div>
+  );
 }
 
 interface CheckAnswer {
@@ -726,6 +770,7 @@ function AccessCheckDrawer({
   row,
   family,
   config,
+  policyKey,
   current,
   agents,
   onPreview,
@@ -734,6 +779,7 @@ function AccessCheckDrawer({
   row: AccessPrincipal;
   family: AccessFamily;
   config: ConsoleAccessConfig;
+  policyKey: string;
   current: boolean;
   agents: { identity: string; label: string }[];
   onPreview: AccessPanelProps["onPreview"];
@@ -745,33 +791,41 @@ function AccessCheckDrawer({
   // A permission allowed on some agents only is checked on one of them.
   const firstNamedAgent = verdict.actions.find((action) => action.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
   const [identity, setIdentity] = React.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
-  const [answers, setAnswers] = React.useState<CheckAnswer[] | null>(null);
-  const [checking, setChecking] = React.useState(false);
-  const version = React.useRef(0);
+  // The host can replace its callback on every chat update or resize.
+  // Only a new check, policy or target calls the runtime. Never display a
+  // previous result against different rules, even for one render.
+  const preview = React.useRef(onPreview);
+  React.useLayoutEffect(() => { preview.current = onPreview; }, [onPreview]);
+  const listed = !identity || agents.some(agent => agent.identity === identity);
+  const request = React.useMemo(() => {
+    if (!as || !listed) return null;
+    return { subject: as.subject ?? "", actions: family.actions, identity: identity || undefined };
+  }, [policyKey, family.actions, as?.subject, listed, identity]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [response, setResponse] = React.useState<{ request: NonNullable<typeof request>; answers: CheckAnswer[] } | null>(null);
+  const answers = current && response && response.request === request ? response.answers : null;
+  const checking = Boolean(current && request && !answers);
+  const last = React.useRef<typeof request>(null);
   const run = React.useCallback(async () => {
-    if (!as || !current) return;
-    const mine = ++version.current;
-    setChecking(true);
-    setAnswers(null);
-    const results = await Promise.all(family.actions.map(async (action): Promise<CheckAnswer> => {
+    if (!request || !current) return;
+    last.current = request;
+    setResponse(null);
+    const results = await Promise.all(request.actions.map(async (action): Promise<CheckAnswer> => {
       // Adding single tools is about a tool, and this check names none.
       if (action === TOOLS_ASSIGN_ACTION) return { action, notChecked: true };
       try {
-        const result = await onPreview(as.subject ?? "", action, identity || undefined);
+        const result = await preview.current(request.subject, action, request.identity);
         if (result?.allowed === true || result?.allowed === false) return { action, allowed: result.allowed, reason: result.reason };
         return { action, error: true };
       } catch {
         return { action, error: true };
       }
     }));
-    if (mine !== version.current) return;
-    setAnswers(results);
-    setChecking(false);
-  }, [as?.subject, current, family.actions, identity, onPreview]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (last.current === request) setResponse({ request, answers: results });
+  }, [request, current]);
   React.useEffect(() => {
-    void run();
-    return () => { version.current += 1; };
-  }, [run]);
+    if (last.current !== request) void run();
+  }, [request, run]);
+  React.useEffect(() => () => { last.current = null; }, []);
   const computedAllows = (action: ActionVerdict) => (identity
     ? action.state === "all" || (action.state === "some" && Boolean(action.rule?.agents?.includes(identity) || action.rule?.agents?.includes("*")))
     : action.state === "all");
@@ -792,7 +846,9 @@ function AccessCheckDrawer({
       <DrawerSection
         label="Checked with the runtime"
         action={as ? (
-          <Button size="sm" variant="ghost" onClick={() => void run()} disabled={!current || checking} data-testid="access-check-run">
+          <Button size="sm" variant="ghost" data-testid="access-check-run"
+            disabled={!current || !request} aria-disabled={checking || undefined}
+            onClick={() => { if (!checking) void run(); }}>
             {checking ? "Checking" : "Check again"}
           </Button>
         ) : null}
@@ -800,17 +856,8 @@ function AccessCheckDrawer({
         {as ? (
           <>
             <p className="access-check__as">{as.note}</p>
-            <SelectField
-              label="Agent"
-              className="access-panel__field access-check__agent"
-              testId="access-check-agent"
-              value={identity}
-              onChange={(value) => setIdentity(value)}
-              options={[
-                { value: "", label: "No specific agent" },
-                ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity })),
-              ]}
-            />
+            <AccessAgentField agents={agents} testId="access-check-agent" className="access-check__agent"
+              value={identity} onChange={setIdentity} />
             {!current ? <Notice tone="locked">Checks wait until Console access has loaded.</Notice> : null}
             {differs ? (
               <Notice tone="warn" testId="access-check-differs">
@@ -921,7 +968,20 @@ export function AccessPanel({
   const [previewFeedback, setPreviewFeedback] = React.useState<{
     scope: string; result?: AccessPreviewResult; error?: string;
   } | null>(null);
-  const [check, setCheck] = React.useState<{ row: AccessPrincipal; family: AccessFamily } | null>(null);
+  const [checkId, setCheck] = React.useState<CheckedCell | null>(null);
+  const workspace = React.useRef<HTMLDivElement>(null);
+  const restoreCell = React.useRef(false);
+  const closeCheck = () => {
+    restoreCell.current = true;
+    setCheck(null);
+  };
+  React.useLayoutEffect(() => {
+    if (checkId || !restoreCell.current) return;
+    restoreCell.current = false;
+    const target = workspace.current?.querySelector<HTMLButtonElement>('button[data-cell][tabindex="0"]');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [checkId]);
   const [density, setDensity] = usePanelDensity("access");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("access");
   const previewSubjectInput = React.useRef<HTMLInputElement>(null);
@@ -943,6 +1003,14 @@ export function AccessPanel({
   const mayView = status?.available === true && status.can_administer === true;
   const current = mayView && !loading && !error && Boolean(config);
   const actionCatalogKey = JSON.stringify(actions);
+  // A refresh can change a person's memberships or the actions in a
+  // family without changing the open cell's address. Resolve it afresh.
+  const families = React.useMemo(() => familiesFor(actions), [actionCatalogKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rows = React.useMemo(() => mayView && config ? matrixRows(config) : [], [mayView, config]);
+  const checkedRow = checkId && rows.find(row => row.id === checkId.row);
+  const checkedFamily = checkId && families.find(family => family.id === checkId.family);
+  const check = checkedRow && checkedFamily ? { row: checkedRow, family: checkedFamily } : null;
+  if (checkId && !check && !loading) setCheck(null);
   const scope = JSON.stringify([status?.subject, status?.available, status?.can_administer]);
   const mutationScope = React.useRef(scope);
   mutationScope.current = scope;
@@ -964,9 +1032,12 @@ export function AccessPanel({
   }, [loading, error, config, status]);
   // Refresh hides the observation until current state is available. An
   // unchanged snapshot must not discard an answer racing that refresh.
-  const previewScope = JSON.stringify([scope, status?.owner_instance, status?.revision, status?.enabled, config,
-    actionCatalogKey, error, readOnly, previewSubject, previewAction, previewIdentity]);
-  const currentPreview = current && previewFeedback?.scope === previewScope ? previewFeedback : null;
+  const policyKey = React.useMemo(() => JSON.stringify([scope, status?.owner_instance, status?.revision,
+    status?.enabled, config, actionCatalogKey]),
+    [scope, status?.owner_instance, status?.revision, status?.enabled, config, actionCatalogKey]);
+  const agentListed = !previewIdentity || agents.some(agent => agent.identity === previewIdentity);
+  const previewScope = policyKey + JSON.stringify([error, readOnly, previewSubject, previewAction, previewIdentity, agentListed]);
+  const currentPreview = current && agentListed && previewFeedback?.scope === previewScope ? previewFeedback : null;
   const previewResult = currentPreview?.result;
   const previewError = currentPreview?.error;
   const latestPreviewScope = React.useRef(previewScope);
@@ -1075,7 +1146,7 @@ export function AccessPanel({
 
   async function runPreview() {
     const subject = previewSubject.trim();
-    if (!current || !subject || !actions.includes(previewAction) || previewPending) return;
+    if (!current || !subject || !agentListed || !actions.includes(previewAction) || previewPending) return;
     const version = ++previewVersion.current;
     const requestedScope = previewScope;
     setPreviewPending(true); setPreviewFeedback(null);
@@ -1652,23 +1723,14 @@ export function AccessPanel({
                 onChange={(value) => setPreviewAction(value)}
                 options={actions.map((action) => ({ value: action, label: accessActionLabel(action) }))}
               />
-              <SelectField
-                label="Agent"
-                className="access-panel__field"
-                testId="access-preview-agent"
-                value={previewIdentity}
-                onChange={(value) => setPreviewIdentity(value)}
-                options={[
-                  { value: "", label: "No specific agent" },
-                  ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity })),
-                ]}
-              />
+              <AccessAgentField agents={agents} testId="access-preview-agent"
+                value={previewIdentity} onChange={setPreviewIdentity} />
             </div>
             <div className="access-panel__form-actions">
               <Button
                 variant="primary"
                 data-testid="access-preview-run"
-                disabled={!current || !previewSubject.trim() || !actions.includes(previewAction) || previewPending}
+                disabled={!current || !previewSubject.trim() || !agentListed || !actions.includes(previewAction) || previewPending}
                 onClick={() => void runPreview()}
               >
                 Evaluate
@@ -1707,9 +1769,10 @@ export function AccessPanel({
         <PanelSection label="Who can do what" testId="access-matrix-section">
           <AccessMatrix
             config={config}
-            catalog={actions}
+            families={families}
+            rows={rows}
             selected={check ? `${check.row.id}:${check.family.id}` : null}
-            onCheck={(row, family) => setCheck({ row, family })}
+            onCheck={setCheck}
           />
         </PanelSection>
       ) : null}
@@ -1773,11 +1836,11 @@ export function AccessPanel({
       {confirmation && (
         <AccessConfirmation change={confirmation.change} onConfirm={confirmChange} onCancel={() => setConfirmation(null)} />
       )}
-      <div className="access-panel__workspace">
+      <div className="access-panel__workspace" ref={workspace}>
         <DrawerLayout
           main={tabBody}
           open={Boolean(check && tab === "overview" && config)}
-          onClose={() => setCheck(null)}
+          onClose={closeCheck}
           persistKey="access"
           backLabel="Who can do what"
           backTestId="access-check-back"
@@ -1786,11 +1849,12 @@ export function AccessPanel({
               key={`${check.row.id}:${check.family.id}`}
               row={check.row}
               family={check.family}
+              policyKey={policyKey}
               config={config}
               current={current}
               agents={agents}
               onPreview={onPreview}
-              onClose={() => setCheck(null)}
+              onClose={closeCheck}
             />
           ) : null}
         />

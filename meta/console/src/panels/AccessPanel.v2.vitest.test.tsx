@@ -66,7 +66,7 @@ describe("the access matrix", () => {
     const first = screen.getByTestId("access-matrix-cell:admins:view");
     expect(first.getAttribute("tabindex")).toBe("0");
     expect(screen.getByTestId("access-matrix-cell:admins:message").getAttribute("tabindex")).toBe("-1");
-    first.focus();
+    act(() => first.focus());
     fireEvent.keyDown(first, { key: "ArrowRight" });
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:admins:message");
     fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
@@ -90,6 +90,67 @@ describe("the access matrix", () => {
     expect(within(drawer).getByText('Denied by "Mobpack deploys run only from the release pipeline"')).toBeTruthy();
     fireEvent.click(within(drawer).getByTestId("access-check-close"));
     expect(screen.queryByTestId("access-check") === null).toBe(true);
+  });
+
+  it("checks once across host renders and uses the latest callback on demand", async () => {
+    const input = props();
+    const view = render(<AccessPanel {...input} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:group:contractors:admin")); });
+    const onPreview = vi.fn(async () => ({ allowed: false }));
+    const next = { ...input, status: { ...input.status!, actions: [...ACTIONS] }, config: { ...CONFIG }, onPreview };
+    view.rerender(<AccessPanel {...next} />);
+    view.rerender(<AccessPanel {...next} loading />);
+    expect(screen.queryAllByText("verified")).toHaveLength(0);
+    view.rerender(<AccessPanel {...next} />);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(input.onPreview).toHaveBeenCalledTimes(3);
+    expect(screen.getAllByText("verified")).toHaveLength(3);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-check-run")); });
+    expect(onPreview).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("access-check-answer:access.admin").getAttribute("data-allowed")).toBe("false");
+  });
+
+  it("rechecks the current group member after a policy update and ignores a late result", async () => {
+    let finish!: (result: AccessPreviewResult) => void;
+    const pending = new Promise<AccessPreviewResult>(resolve => { finish = resolve; });
+    const input = props({ onPreview: vi.fn(() => pending) });
+    const view = render(<AccessPanel {...input} />);
+    fireEvent.click(screen.getByTestId("access-matrix-cell:group:contractors:message"));
+    expect(input.onPreview).toHaveBeenCalledWith("temp1@example.com", "agent.send", undefined);
+    const onPreview = vi.fn(async () => ({ allowed: false }));
+    const next = { ...input, status: { ...input.status!, revision: 6 }, onPreview,
+      config: { ...CONFIG, groups: { contractors: { members: ["reassigned"] } } } };
+    await act(async () => { view.rerender(<AccessPanel {...next} />); });
+    expect(onPreview).toHaveBeenCalledWith("reassigned", "agent.send", undefined);
+    await act(async () => { finish({ allowed: true }); });
+    expect(screen.getByTestId("access-check-answer:agent.send").getAttribute("data-allowed")).toBe("false");
+    view.rerender(<AccessPanel {...next} config={{ ...CONFIG, groups: {} }} />);
+    expect(screen.queryByTestId("access-check")).toBeNull();
+    view.rerender(<AccessPanel {...next} />);
+    expect(screen.queryByTestId("access-check")).toBeNull();
+  });
+
+  it("never shows an agent's answer against a missing or silently reset selection", async () => {
+    const input = props();
+    const view = render(<AccessPanel {...input} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:everyone:message")); });
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("access-check-agent"), { target: { value: "billing" } });
+    });
+    expect(input.onPreview).toHaveBeenLastCalledWith("", "agent.send", "billing");
+    view.rerender(<AccessPanel {...input} agents={[]} />);
+    expect(screen.queryByText("verified")).toBeNull();
+    expect((screen.getByTestId("access-check-agent") as HTMLSelectElement).value).toBe("billing");
+    expect((screen.getByTestId("access-check-run") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("access-tab:preview"));
+    view.rerender(<AccessPanel {...input} />);
+    fireEvent.change(screen.getByTestId("access-preview-subject"), { target: { value: "person" } });
+    fireEvent.change(screen.getByTestId("access-preview-agent"), { target: { value: "billing" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("access-preview-run")); });
+    expect(screen.getByTestId("access-preview-result")).toBeTruthy();
+    view.rerender(<AccessPanel {...input} agents={[]} />);
+    expect(screen.queryByTestId("access-preview-result")).toBeNull();
+    expect((screen.getByTestId("access-preview-run") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("checks the everyone row as someone not signed in", async () => {

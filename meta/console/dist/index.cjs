@@ -79170,15 +79170,14 @@ function partialWords(actions) {
 }
 var TOOLS_ASSIGN_NOT_CHECKED = "Not checked per tool";
 var TOOLS_ASSIGN_NOT_CHECKED_WHY = "A check of this permission needs a tool, and this check names none. The line beside it is computed from the rules.";
-function AccessMatrix({
+var AccessMatrix = import_react78.default.memo(function AccessMatrix2({
   config: config2,
-  catalog,
+  rows: rows2,
+  families,
   selected,
   onCheck
 }) {
-  const families = import_react78.default.useMemo(() => familiesFor(catalog), [catalog]);
   const rules = import_react78.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
-  const rows2 = import_react78.default.useMemo(() => matrixRows(config2), [config2]);
   const [focus, setFocus] = import_react78.default.useState([0, 0]);
   const tableRef = import_react78.default.useRef(null);
   const noteId = import_react78.default.useId();
@@ -79237,7 +79236,7 @@ function AccessMatrix({
                 tabIndex: focus[0] === rowIndex && focus[1] === columnIndex ? 0 : -1,
                 onFocus: () => setFocus([rowIndex, columnIndex]),
                 onKeyDown: (event) => onKeyDown(event, rowIndex, columnIndex),
-                onClick: () => onCheck(row, family),
+                onClick: () => onCheck({ row: row.id, family: family.id }),
                 children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(CellMark, { state: verdict.state })
               }
             ) }, family.id);
@@ -79253,11 +79252,58 @@ function AccessMatrix({
       /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { id: noteId, className: "access-matrix__note", children: "Computed from the rules; click a cell to check it." })
     ] })
   ] });
+});
+function AccessAgentField({ agents, value, onChange, testId, className }) {
+  const agent = value ? agents.find((entry) => entry.identity === value) : null;
+  const missing = value && !agent;
+  const any2 = "No specific agent";
+  const caption = agent?.label || value || any2;
+  const field = cx("access-panel__field", className);
+  return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: cx("cc-field", field), children: [
+    agents.length > 12 ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(import_jsx_runtime105.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "cc-field__label", children: "Agent" }),
+      /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+        SearchPicker,
+        {
+          noun: "agent",
+          label: "Choose an agent",
+          caption,
+          searchPlaceholder: "Search by name or ID",
+          testId,
+          className: "access-panel__agent-choice",
+          value,
+          onChange,
+          reset: { key: "", label: any2 },
+          choices: () => agents.map(({ identity, label: label2 }) => ({
+            key: identity,
+            label: label2 || identity,
+            detail: identity,
+            search: (label2 + " " + identity).toLowerCase()
+          }))
+        }
+      )
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+      SelectField,
+      {
+        label: "Agent",
+        testId,
+        value,
+        onChange,
+        options: [
+          { value: "", label: any2 },
+          ...missing ? [{ value, label: value }] : [],
+          ...agents.map(({ identity, label: label2 }) => ({ value: identity, label: label2 || identity }))
+        ]
+      }
+    ),
+    missing ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-panel__hint", role: "status", children: "This agent is no longer listed. Choose another agent." }) : null
+  ] });
 }
 function AccessCheckDrawer({
   row,
   family,
   config: config2,
+  policyKey,
   current,
   agents,
   onPreview,
@@ -79268,34 +79314,41 @@ function AccessCheckDrawer({
   const as = checkSubject(row, config2);
   const firstNamedAgent = verdict.actions.find((action) => action.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
   const [identity, setIdentity] = import_react78.default.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
-  const [answers, setAnswers] = import_react78.default.useState(null);
-  const [checking, setChecking] = import_react78.default.useState(false);
-  const version2 = import_react78.default.useRef(0);
+  const preview2 = import_react78.default.useRef(onPreview);
+  import_react78.default.useLayoutEffect(() => {
+    preview2.current = onPreview;
+  }, [onPreview]);
+  const listed2 = !identity || agents.some((agent) => agent.identity === identity);
+  const request = import_react78.default.useMemo(() => {
+    if (!as || !listed2) return null;
+    return { subject: as.subject ?? "", actions: family.actions, identity: identity || void 0 };
+  }, [policyKey, family.actions, as?.subject, listed2, identity]);
+  const [response, setResponse] = import_react78.default.useState(null);
+  const answers = current && response && response.request === request ? response.answers : null;
+  const checking = Boolean(current && request && !answers);
+  const last = import_react78.default.useRef(null);
   const run = import_react78.default.useCallback(async () => {
-    if (!as || !current) return;
-    const mine = ++version2.current;
-    setChecking(true);
-    setAnswers(null);
-    const results = await Promise.all(family.actions.map(async (action) => {
+    if (!request || !current) return;
+    last.current = request;
+    setResponse(null);
+    const results = await Promise.all(request.actions.map(async (action) => {
       if (action === TOOLS_ASSIGN_ACTION) return { action, notChecked: true };
       try {
-        const result = await onPreview(as.subject ?? "", action, identity || void 0);
+        const result = await preview2.current(request.subject, action, request.identity);
         if (result?.allowed === true || result?.allowed === false) return { action, allowed: result.allowed, reason: result.reason };
         return { action, error: true };
       } catch {
         return { action, error: true };
       }
     }));
-    if (mine !== version2.current) return;
-    setAnswers(results);
-    setChecking(false);
-  }, [as?.subject, current, family.actions, identity, onPreview]);
+    if (last.current === request) setResponse({ request, answers: results });
+  }, [request, current]);
   import_react78.default.useEffect(() => {
-    void run();
-    return () => {
-      version2.current += 1;
-    };
-  }, [run]);
+    if (last.current !== request) void run();
+  }, [request, run]);
+  import_react78.default.useEffect(() => () => {
+    last.current = null;
+  }, []);
   const computedAllows = (action) => identity ? action.state === "all" || action.state === "some" && Boolean(action.rule?.agents?.includes(identity) || action.rule?.agents?.includes("*")) : action.state === "all";
   const differs = answers?.some((answer, index3) => answer.allowed !== void 0 && verdict.actions[index3]?.state !== "some" && answer.allowed !== computedAllows(verdict.actions[index3]));
   const rowName = row.kind === "group" ? "".concat(row.label, " group") : row.label;
@@ -79315,21 +79368,30 @@ function AccessCheckDrawer({
           DrawerSection,
           {
             label: "Checked with the runtime",
-            action: as ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => void run(), disabled: !current || checking, "data-testid": "access-check-run", children: checking ? "Checking" : "Check again" }) : null,
+            action: as ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+              Button,
+              {
+                size: "sm",
+                variant: "ghost",
+                "data-testid": "access-check-run",
+                disabled: !current || !request,
+                "aria-disabled": checking || void 0,
+                onClick: () => {
+                  if (!checking) void run();
+                },
+                children: checking ? "Checking" : "Check again"
+              }
+            ) : null,
             children: as ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(import_jsx_runtime105.Fragment, { children: [
               /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("p", { className: "access-check__as", children: as.note }),
               /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-                SelectField,
+                AccessAgentField,
                 {
-                  label: "Agent",
-                  className: "access-panel__field access-check__agent",
+                  agents,
                   testId: "access-check-agent",
+                  className: "access-check__agent",
                   value: identity,
-                  onChange: (value) => setIdentity(value),
-                  options: [
-                    { value: "", label: "No specific agent" },
-                    ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity }))
-                  ]
+                  onChange: setIdentity
                 }
               ),
               !current ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(Notice, { tone: "locked", children: "Checks wait until Console access has loaded." }) : null,
@@ -79408,7 +79470,20 @@ function AccessPanel({
   const [previewAction, setPreviewAction] = import_react78.default.useState("agent.view");
   const [previewIdentity, setPreviewIdentity] = import_react78.default.useState("");
   const [previewFeedback, setPreviewFeedback] = import_react78.default.useState(null);
-  const [check2, setCheck] = import_react78.default.useState(null);
+  const [checkId, setCheck] = import_react78.default.useState(null);
+  const workspace = import_react78.default.useRef(null);
+  const restoreCell = import_react78.default.useRef(false);
+  const closeCheck = () => {
+    restoreCell.current = true;
+    setCheck(null);
+  };
+  import_react78.default.useLayoutEffect(() => {
+    if (checkId || !restoreCell.current) return;
+    restoreCell.current = false;
+    const target = workspace.current?.querySelector('button[data-cell][tabindex="0"]');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [checkId]);
   const [density, setDensity] = usePanelDensity("access");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("access");
   const previewSubjectInput = import_react78.default.useRef(null);
@@ -79426,6 +79501,12 @@ function AccessPanel({
   const mayView = status?.available === true && status.can_administer === true;
   const current = mayView && !loading && !error48 && Boolean(config2);
   const actionCatalogKey = JSON.stringify(actions);
+  const families = import_react78.default.useMemo(() => familiesFor(actions), [actionCatalogKey]);
+  const rows2 = import_react78.default.useMemo(() => mayView && config2 ? matrixRows(config2) : [], [mayView, config2]);
+  const checkedRow = checkId && rows2.find((row) => row.id === checkId.row);
+  const checkedFamily = checkId && families.find((family) => family.id === checkId.family);
+  const check2 = checkedRow && checkedFamily ? { row: checkedRow, family: checkedFamily } : null;
+  if (checkId && !check2 && !loading) setCheck(null);
   const scope = JSON.stringify([status?.subject, status?.available, status?.can_administer]);
   const mutationScope = import_react78.default.useRef(scope);
   mutationScope.current = scope;
@@ -79448,20 +79529,20 @@ function AccessPanel({
   import_react78.default.useEffect(() => {
     if (!loading && !error48 && config2 && status) setLoadedAt(Date.now());
   }, [loading, error48, config2, status]);
-  const previewScope = JSON.stringify([
-    scope,
-    status?.owner_instance,
-    status?.revision,
-    status?.enabled,
-    config2,
-    actionCatalogKey,
-    error48,
-    readOnly,
-    previewSubject,
-    previewAction,
-    previewIdentity
-  ]);
-  const currentPreview = current && previewFeedback?.scope === previewScope ? previewFeedback : null;
+  const policyKey = import_react78.default.useMemo(
+    () => JSON.stringify([
+      scope,
+      status?.owner_instance,
+      status?.revision,
+      status?.enabled,
+      config2,
+      actionCatalogKey
+    ]),
+    [scope, status?.owner_instance, status?.revision, status?.enabled, config2, actionCatalogKey]
+  );
+  const agentListed = !previewIdentity || agents.some((agent) => agent.identity === previewIdentity);
+  const previewScope = policyKey + JSON.stringify([error48, readOnly, previewSubject, previewAction, previewIdentity, agentListed]);
+  const currentPreview = current && agentListed && previewFeedback?.scope === previewScope ? previewFeedback : null;
   const previewResult = currentPreview?.result;
   const previewError = currentPreview?.error;
   const latestPreviewScope = import_react78.default.useRef(previewScope);
@@ -79568,7 +79649,7 @@ function AccessPanel({
   }
   async function runPreview() {
     const subject = previewSubject.trim();
-    if (!current || !subject || !actions.includes(previewAction) || previewPending) return;
+    if (!current || !subject || !agentListed || !actions.includes(previewAction) || previewPending) return;
     const version2 = ++previewVersion.current;
     const requestedScope = previewScope;
     setPreviewPending(true);
@@ -80114,17 +80195,12 @@ function AccessPanel({
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-            SelectField,
+            AccessAgentField,
             {
-              label: "Agent",
-              className: "access-panel__field",
+              agents,
               testId: "access-preview-agent",
               value: previewIdentity,
-              onChange: (value) => setPreviewIdentity(value),
-              options: [
-                { value: "", label: "No specific agent" },
-                ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity }))
-              ]
+              onChange: setPreviewIdentity
             }
           )
         ] }),
@@ -80133,7 +80209,7 @@ function AccessPanel({
           {
             variant: "primary",
             "data-testid": "access-preview-run",
-            disabled: !current || !previewSubject.trim() || !actions.includes(previewAction) || previewPending,
+            disabled: !current || !previewSubject.trim() || !agentListed || !actions.includes(previewAction) || previewPending,
             onClick: () => void runPreview(),
             children: "Evaluate"
           }
@@ -80163,9 +80239,10 @@ function AccessPanel({
       AccessMatrix,
       {
         config: config2,
-        catalog: actions,
+        families,
+        rows: rows2,
         selected: check2 ? "".concat(check2.row.id, ":").concat(check2.family.id) : null,
-        onCheck: (row, family) => setCheck({ row, family })
+        onCheck: setCheck
       }
     ) }) : null
   ] });
@@ -80218,12 +80295,12 @@ function AccessPanel({
       ) : null
     ] }) : null,
     confirmation && /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(AccessConfirmation, { change: confirmation.change, onConfirm: confirmChange, onCancel: () => setConfirmation(null) }),
-    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "access-panel__workspace", children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "access-panel__workspace", ref: workspace, children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
       DrawerLayout,
       {
         main: tabBody,
         open: Boolean(check2 && tab2 === "overview" && config2),
-        onClose: () => setCheck(null),
+        onClose: closeCheck,
         persistKey: "access",
         backLabel: "Who can do what",
         backTestId: "access-check-back",
@@ -80232,11 +80309,12 @@ function AccessPanel({
           {
             row: check2.row,
             family: check2.family,
+            policyKey,
             config: config2,
             current,
             agents,
             onPreview,
-            onClose: () => setCheck(null)
+            onClose: closeCheck
           },
           "".concat(check2.row.id, ":").concat(check2.family.id)
         ) : null
@@ -111084,7 +111162,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "df407919799a".trim() : "";
+  const named = true ? "15d870d52b2d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

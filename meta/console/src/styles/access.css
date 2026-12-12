@@ -60,6 +60,16 @@
 .access-panel__field .cc-input { width: 100%; }
 .access-panel__field .cc-select { display: flex; }
 .access-panel__field .cc-select__control { width: 100%; }
+.access-panel__agent-choice.cc-btn {
+  justify-content: space-between;
+  height: 30px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 400;
+  text-align: left;
+}
+.access-panel__agent-choice .cc-search-picker__caption { flex: 1 1 auto; }
 .access-panel__field--wide { grid-column: 1 / -1; }
 .access-panel__hint {
   font-size: 11px;

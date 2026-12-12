@@ -11,6 +11,7 @@ import type {
   MemoryDreamRun,
   MemoryFullRecord,
   MemoryPanelRecord,
+  MemoryPanelRecordsResult,
   MemoryProposalEntry,
   MemoryScopeOverview,
 } from "../../types";
@@ -248,6 +249,49 @@ describe("Memory panel v2", () => {
     expect(agent.value).toBe("billing");
     expect(view.getByTestId("memory-records-kind:procedure").getAttribute("aria-pressed")).toBe("false");
     expect(view.getByTestId("memory-records-view:list").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("ranges over every loaded match without mounting the entire timeline", () => {
+    const many = Array.from({ length: 520 }, (_, i) => record({ id: `memo-${i}`, title: `Shipment ${i}` }));
+    const view = renderPanel({ records: many, quarantineRecords: [] });
+    const mounted = () => view.container.querySelectorAll('[data-testid^="memory-record:"]').length;
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    expect(mounted()).toBe(100);
+    fireEvent.change(view.getByLabelText("Select range of loaded records"), { target: { value: "5" } });
+    expect(mounted()).toBe(20);
+    expect(view.queryByTestId("memory-record:memo-519")).not.toBeNull();
+    fireEvent.change(view.getByTestId("memory-records-search"), { target: { value: "shipment" } });
+    expect(mounted()).toBe(48);
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
+    fireEvent.click(view.getByTestId("memory-records-view:timeline"));
+    expect(mounted()).toBe(48);
+    fireEvent.change(view.getByLabelText("Select range of matching records"), { target: { value: "10" } });
+    expect(mounted()).toBe(40);
+    expect(view.queryByTestId("memory-record:memo-519")).not.toBeNull();
+    fireEvent.change(view.getByTestId("memory-records-search"), { target: { value: "shipment 16" } });
+    expect(mounted()).toBe(11);
+    expect(view.queryByTestId("memory-record:memo-16")).not.toBeNull();
+    expect(view.queryByTestId("memory-records-pages")).toBeNull();
+  });
+
+  it("keeps the previous page visible while appending and reveals the next full range", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => record({ id: `memo-${i}`, title: `Shipment ${i}` }));
+    let finish!: (page: MemoryPanelRecordsResult) => void;
+    const pending = new Promise<MemoryPanelRecordsResult>(resolve => { finish = resolve; });
+    const view = renderPanel({
+      records: many, quarantineRecords: [], nextCursor: "continue",
+      onQueryRecords: params => params.cursor === "continue" ? pending
+        : Promise.resolve({ records: many, realms: ["ops"], next_cursor: null }),
+    });
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    fireEvent.click(view.getByTestId("memory-load-more"));
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
+    expect((view.getByTestId("memory-load-more") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { finish({ records: [tip], next_cursor: null, realms: ["ops"] }); });
+    expect(view.queryByTestId("memory-record:mem-v3")).not.toBeNull();
+    expect(view.queryByTestId("memory-record:memo-0")).toBeNull();
+    fireEvent.change(view.getByLabelText("Select range of loaded records"), { target: { value: "0" } });
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
   });
 
   it("finds loaded records by text in titles, descriptions and tags, highlighted", () => {

@@ -23819,6 +23819,25 @@ button.agent-connections__peer:focus-visible {
   border-bottom: 1px solid var(--_cc-border-soft);
   background: var(--_cc-surface-card);
 }
+.memory-records:has(.memory-records__range) .memory-records__bar {
+  position: relative;
+}
+.memory-records__range {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px var(--_cc-panel-pad-x);
+  border-bottom: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-surface-card);
+}
+.memory-records__range ~ * :is(button, a) {
+  scroll-margin-block-start: 46px;
+}
 .memory-records__row {
   display: flex;
   flex-wrap: wrap;
@@ -23873,7 +23892,15 @@ button.agent-connections__peer:focus-visible {
 }
 .memory-refine .cc-filterbar__chips {
   flex: 1 1 380px;
+  min-width: 0;
   gap: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding-block: 2px;
+}
+.memory-refine .cc-filter-chip {
+  flex: none;
 }
 .memory-refine__trust.is-first {
   position: relative;
@@ -23912,6 +23939,19 @@ button.agent-connections__peer:focus-visible {
 }
 .memory-record-row__sub > * {
   flex: none;
+  max-width: 100%;
+}
+.memory-record-row__scope,
+.memory-record-row__utility,
+.memory-record-row__sub .memory-tag {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.memory-timeline__scope {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .memory-record-row__reason,
 .memory-record-row__hit {
@@ -25323,13 +25363,6 @@ button.memory-flow__hit:focus-visible {
   }
   .memory-refine .cc-filterbar__chips {
     flex: 1 1 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: thin;
-    padding-block: 2px;
-  }
-  .memory-refine .cc-filter-chip {
-    flex: none;
   }
 }
 @container memory-main (max-width: 599px) {
@@ -25361,12 +25394,66 @@ button.memory-flow__hit:focus-visible {
     gap: 7px;
     padding-left: 5px;
   }
+  .memory-record-row.cc-entity--row {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto max-content;
+    gap: 3px 6px;
+    align-items: start;
+    padding-block: 8px;
+  }
+  .memory-record-row .cc-entity__main {
+    display: contents;
+  }
+  .memory-record-row .cc-entity__mark {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 2px;
+  }
+  .memory-record-row .cc-entity__hit {
+    grid-column: 2 / 4;
+    grid-row: 1;
+  }
+  .memory-record-row .cc-entity__status {
+    grid-column: 3 / 5;
+    grid-row: 2;
+    justify-self: end;
+  }
+  .memory-record-row .cc-entity__time {
+    grid-column: 4;
+    grid-row: 1;
+  }
+  .memory-record-row .cc-entity__sub {
+    grid-column: 2 / 5;
+    grid-row: 2;
+  }
+  .memory-record-row:has(.cc-entity__status) .cc-entity__sub {
+    grid-column-end: 3;
+  }
+  .memory-record-row .cc-entity__figures {
+    display: none;
+  }
+  .memory-record-row__sub {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .memory-record-row .cc-entity__title,
+  .memory-timeline__title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .memory-timeline__card {
     grid-template-columns: 18px minmax(0, 1fr);
+    row-gap: 4px;
   }
-  .memory-timeline__time,
-  .memory-timeline__end {
+  .memory-timeline__time {
     display: none;
+  }
+  .memory-timeline__end {
+    grid-column: 2;
+    flex-wrap: wrap;
   }
   .memory-given__axis,
   .memory-given-lane {

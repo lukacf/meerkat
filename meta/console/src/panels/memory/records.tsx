@@ -5,6 +5,7 @@
 // spine, versions linked) and Clusters (one tile per kind).
 
 import React from "react";
+import { RangePager, pageRange } from "../../../../packages/console-components/src/panel-kit/page-controls";
 
 import type { MemoryPanelRecord, MemoryRecordKind } from "../../types";
 import {
@@ -28,6 +29,7 @@ import {
 } from "./kit";
 import {
   DEAD_INJECTION_THRESHOLD,
+  groupRecordsByScope,
   hasActiveFilter,
   realmOfRecord,
   sortRecordsByUtility,
@@ -41,9 +43,8 @@ import { RecordsTimeline } from "./records-timeline";
 import {
   MEMORY_KINDS,
   hasRefinement,
-  mergeReadRecords,
+  recordMatchesText,
   recordChangedAt,
-  refineRecords,
   trustLevel,
   type RecordsRefinement,
 } from "./viz-model";
@@ -80,9 +81,11 @@ const TRUST_STEPS: Array<{ level: number; label: string }> = [
   { level: 5, label: "Operator" },
 ];
 
-/// Rows a refined list renders before "Show more".
-const REFINED_PAGE = 200;
-
+// Keep two ordinary server pages together. The search corpus can be
+// thousands of records deep and timeline cards cost more than list rows.
+const LIST_PAGE = 100;
+const RESULT_PAGE = 48;
+const NO_RECORDS: MemoryPanelRecord[] = [];
 
 export interface RecordsTabProps {
   listView: RecordsListView;
@@ -103,6 +106,8 @@ export interface RecordsTabProps {
   realms: string[];
   loaded: boolean;
   pageLoading: boolean;
+  appending: boolean;
+  readComplete: boolean;
   recordsDenied: boolean;
   canQuery: boolean;
   detail: MemoryRecordDetail | null;
@@ -122,6 +127,8 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
     realms,
     loaded,
     pageLoading,
+    appending,
+    readComplete,
     recordsDenied,
     canQuery,
     detail,
@@ -135,33 +142,35 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
   const filtersId = React.useId();
   const activeFilters = [filter.key, filter.scope, filter.status, filter.realm, sortMode === "utility"].filter(Boolean).length;
   const refined = hasRefinement(refinement);
-  const [shown, setShown] = React.useState(REFINED_PAGE);
-  React.useEffect(() => setShown(REFINED_PAGE), [refinement, filter, sortMode]);
-
-  // The search corpus: the server-filtered page while a server filter is
-  // set; otherwise everything read, so a search reaches past the first page.
-  const corpus = React.useMemo(
-    () => (filtered ? listView.records : mergeReadRecords(listView.records, readRecords)),
-    [filtered, listView.records, readRecords],
-  );
-  const refinedRecords = React.useMemo(() => {
-    const matches = refineRecords(corpus, refinement);
-    return sortMode === "utility"
-      ? sortRecordsByUtility(matches)
-      : [...matches].sort((a, b) => (recordChangedAt(b) ?? 0) - (recordChangedAt(a) ?? 0));
-  }, [corpus, refinement, sortMode]);
-  const kindCounts = React.useMemo(() => {
-    const base = refineRecords(corpus, { ...refinement, kinds: [] });
-    const counts = new Map<MemoryRecordKind, number>();
-    for (const record of base) counts.set(record.kind, (counts.get(record.kind) ?? 0) + 1);
-    return counts;
-  }, [corpus, refinement]);
-  const trustCounts = React.useMemo(() => {
-    const base = refineRecords(corpus, { ...refinement, trust: [] });
-    const counts = new Map<number, number>();
-    for (const record of base) counts.set(trustLevel(record.trust), (counts.get(trustLevel(record.trust)) ?? 0) + 1);
-    return counts;
-  }, [corpus, refinement]);
+  const [page, setPage] = React.useState(0);
+  const root = React.useRef<HTMLDivElement>(null);
+  const toolbar = React.useRef<HTMLDivElement>(null);
+  const advanceAfter = React.useRef<{ count: number; keyboard: boolean } | null>(null);
+  const focusNext = React.useRef(false);
+  // One pass over matching text. Each facet counts what would match if its
+  // own selection was cleared, and Clusters compares all matching kinds.
+  const corpus = recordsDenied ? NO_RECORDS : filtered ? listView.records : readRecords;
+  const { kindCounts, trustCounts, clusterRecords, refinedRecords } = React.useMemo(() => {
+    const kindCounts = new Map<MemoryRecordKind, number>();
+    const trustCounts = new Map<number, number>();
+    const clusterRecords: MemoryPanelRecord[] = [];
+    const matches: MemoryPanelRecord[] = [];
+    for (const record of corpus) {
+      if (!recordMatchesText(record, refinement.text)) continue;
+      const level = trustLevel(record.trust);
+      const kindMatches = !refinement.kinds.length || refinement.kinds.includes(record.kind);
+      const trustMatches = !refinement.trust.length || refinement.trust.includes(level);
+      if (trustMatches) {
+        kindCounts.set(record.kind, (kindCounts.get(record.kind) ?? 0) + 1);
+        clusterRecords.push(record);
+      }
+      if (kindMatches) trustCounts.set(level, (trustCounts.get(level) ?? 0) + 1);
+      if (refined && kindMatches && trustMatches) matches.push(record);
+    }
+    const refinedRecords = sortMode === "utility" ? sortRecordsByUtility(matches)
+      : matches.sort((a, b) => (recordChangedAt(b) ?? 0) - (recordChangedAt(a) ?? 0));
+    return { kindCounts, trustCounts, clusterRecords, refinedRecords };
+  }, [corpus, refinement, refined, sortMode]);
 
   const toggleKind = (kind: MemoryRecordKind) =>
     props.onRefinement({
@@ -175,9 +184,62 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
     });
 
   // The records the Timeline and the flat list show, in display order.
-  const flatRecords = refined ? refinedRecords : listView.records;
+  const flatRecords = recordsDenied ? NO_RECORDS : refined ? refinedRecords : listView.records;
+  const pageSize = refined || view === "timeline" ? RESULT_PAGE : LIST_PAGE;
+  const range = pageRange(flatRecords.length, pageSize, page);
+  const visible = React.useMemo(() => flatRecords.slice(range.start, range.end), [flatRecords, range.start, range.end]);
+  // Group only the visible page, so loading the next page of an unsorted
+  // listing never moves entries on a page the reader already browsed.
+  const groups = React.useMemo(() =>
+    view === "list" && !refined && listView.mode === "grouped"
+      ? range.total > 1 ? groupRecordsByScope(visible) : listView.groups
+      : [], [view, refined, listView, range.total, visible]);
+  const changePage = React.useCallback((next: number) => {
+    setPage(next);
+    const scroller = root.current?.closest(".cc-panel__body");
+    // On a short pane leave the range pinned above the first new row.
+    if (scroller) scroller.scrollTop = toolbar.current?.offsetHeight ?? 0;
+  }, []);
+  React.useLayoutEffect(() => {
+    advanceAfter.current = null;
+    setPage(0);
+    const scroller = root.current?.closest(".cc-panel__body");
+    if (scroller) scroller.scrollTop = 0;
+  }, [refinement, filter, sortMode, view]);
+  function focusRecord(id?: string) {
+    const rows = root.current?.querySelectorAll<HTMLElement>('[data-testid^="memory-record:"]');
+    const row = id ? Array.from(rows ?? []).find(r => r.dataset.testid === `memory-record:${id}`) : rows?.[0];
+    const hit = row?.matches("button") ? row : row?.querySelector<HTMLButtonElement>("button");
+    hit?.focus({ preventScroll: true });
+    hit?.scrollIntoView?.({ block: "nearest" });
+  }
+  React.useLayoutEffect(() => {
+    if (focusNext.current) {
+      focusNext.current = false;
+      focusRecord();
+    }
+  }, [page]);
+  React.useLayoutEffect(() => {
+    if (appending || !advanceAfter.current) return;
+    const { count, keyboard } = advanceAfter.current;
+    advanceAfter.current = null;
+    if (flatRecords.length <= count) return;
+    // Do not steal focus from someone who moved on during a slow request.
+    const active = document.activeElement;
+    if (active && active !== document.body && !active.closest(".memory-load-more")) return;
+    if (count > 0 && count % pageSize === 0) {
+      focusNext.current = keyboard;
+      changePage(count / pageSize);
+    } else if (keyboard) focusRecord(flatRecords[count]?.id);
+  }, [appending, flatRecords, pageSize, changePage]);
+  function loadMore(event: React.MouseEvent): void {
+    if (range.end === flatRecords.length && view !== "clusters") {
+      advanceAfter.current = { count: range.end, keyboard: event.detail === 0 };
+    }
+    props.onLoadMore();
+  }
   const openId = detail?.record.id;
-  const empty = loaded && !pageLoading && (refined ? refinedRecords.length === 0 : listView.records.length === 0);
+  const empty = loaded && !pageLoading && flatRecords.length === 0;
 
   // The view switch rides at the end of the filter row (it wraps with it
   // in a narrow pane, where it keeps its glyphs and drops the words).
@@ -197,8 +259,8 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
   );
 
   return (
-    <div className="memory-tab memory-records" data-view={view}>
-      <div className="memory-records__bar">
+    <div ref={root} className="memory-tab memory-records" data-view={view}>
+      <div ref={toolbar} className="memory-records__bar">
         {/* What to load: the server's filters, the order, and the view. */}
         <div className="memory-records__row">
           {canQuery ? (
@@ -326,6 +388,16 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
         />
       </div>
 
+      {view !== "clusters" && range.total > 1 && !pageLoading ? (
+        <div className="memory-records__range" data-testid="memory-records-pages">
+          <Button size="sm" variant="ghost" onClick={() => {
+            const scroller = root.current?.closest(".cc-panel__body");
+            if (scroller) scroller.scrollTop = 0;
+            root.current?.querySelector<HTMLInputElement>(".memory-refine input")?.focus({ preventScroll: true });
+          }}>Find</Button>
+          <RangePager range={range} label={refined ? "matching records" : "loaded records"} onChange={changePage} />
+        </div>
+      ) : null}
       {sortMode === "utility" ? (
         <Notice testId="memory-utility-note">
           {`Least useful first: records given to agents at least ${DEAD_INJECTION_THRESHOLD} times and never judged useful lead, marked Never useful. Space spent is estimated from how often each was given and its size.`}
@@ -373,7 +445,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
       {loaded && !pageLoading && !empty ? (
         view === "clusters" ? (
           <RecordsClusters
-            records={refineRecords(corpus, { ...refinement, kinds: [] })}
+            records={clusterRecords}
             selectedKinds={refinement.kinds}
             onPick={(kind) => {
               props.onRefinement({ ...refinement, kinds: [kind] });
@@ -383,17 +455,20 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
           />
         ) : view === "timeline" ? (
           <RecordsTimeline
-            records={flatRecords}
+            records={visible}
             now={now}
             openId={openId}
             query={refinement.text}
             onSelectRecord={onSelectRecord}
           />
-        ) : refined ? (
+        ) : refined || listView.mode === "flat" ? (
           <section className="cc-section memory-record-group">
-            <SectionHeader label="Matching records" count={refinedRecords.length} />
+            <SectionHeader
+              label={sortMode === "utility" && !filtered && !refined ? "Least useful first" : "Matching records"}
+              count={flatRecords.length}
+            />
             <RowList>
-              {refinedRecords.slice(0, shown).map((record) => (
+              {visible.map((record) => (
                 <MemoryRecordRow
                   key={record.id}
                   record={record}
@@ -405,35 +480,9 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
                 />
               ))}
             </RowList>
-            {refinedRecords.length > shown ? (
-              <div className="memory-load-more">
-                <Button onClick={() => setShown((count) => count + REFINED_PAGE)}>
-                  {`Show ${Math.min(REFINED_PAGE, refinedRecords.length - shown)} more`}
-                </Button>
-              </div>
-            ) : null}
-          </section>
-        ) : listView.mode === "flat" ? (
-          <section className="cc-section memory-record-group">
-            <SectionHeader
-              label={sortMode === "utility" && !filtered ? "Least useful first" : "Matching records"}
-              count={listView.records.length}
-            />
-            <RowList>
-              {listView.records.map((record) => (
-                <MemoryRecordRow
-                  key={record.id}
-                  record={record}
-                  showScope
-                  utilityMode={sortMode === "utility"}
-                  selected={record.id === openId}
-                  onSelect={() => onSelectRecord(realmOfRecord(record), record.id)}
-                />
-              ))}
-            </RowList>
           </section>
         ) : (
-          listView.groups.map((group) => (
+          groups.map((group) => (
             <section className="cc-section memory-record-group" key={group.key} data-testid={`memory-group:${group.key}`}>
               <SectionHeader
                 className="memory-record-group__head"
@@ -468,10 +517,22 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
         )
       ) : null}
 
-      {listView.cursor && canQuery ? (
+      {view !== "clusters" && range.end < range.count ? (
         <div className="memory-load-more">
-          <Button data-testid="memory-load-more" disabled={pageLoading} onClick={props.onLoadMore}>
-            {refined ? "Search more records" : "Load more records"}
+          <Button onClick={event => {
+            focusNext.current = event.detail === 0;
+            changePage(range.index + 1);
+          }}>
+            {`Next ${plural(Math.min(range.count - range.end, pageSize), "record")}`}
+          </Button>
+          <span className="memory-load-more__note">{`${range.end} of ${range.count.toLocaleString()}`}</span>
+        </div>
+      ) : null}
+      {listView.cursor && canQuery && !recordsDenied && !(refined && !filtered && readComplete)
+        && (refined || view === "clusters" || range.end === range.count) ? (
+        <div className="memory-load-more" aria-busy={appending}>
+          <Button data-testid="memory-load-more" disabled={pageLoading || appending} onClick={loadMore}>
+            {appending ? "Loading records…" : refined ? "Search more records" : "Load more records"}
           </Button>
           <span className="memory-load-more__note">
             {refined

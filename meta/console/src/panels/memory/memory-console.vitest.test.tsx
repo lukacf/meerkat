@@ -177,6 +177,8 @@ describe("Memory in the console", () => {
       await act(async () => { fireEvent.click(view.getByTestId("memory-browse-quarantine")); });
       expect(queries.at(-1)?.status).toBe("quarantined");
       expect(view.getByTestId("memory-tab:records").getAttribute("aria-selected")).toBe("true");
+      await act(async () => { fireEvent.click(view.getByTestId("memory-refresh")); });
+      expect(queries.filter(query => query?.status === "quarantined").length).toBe(2);
     } finally {
       view.unmount();
     }

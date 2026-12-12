@@ -308,7 +308,7 @@ export interface MemoryRecordsPagerDeps {
   /// caller surfaces them via its own error banner).
   query: (params: Record<string, unknown>) => Promise<MemoryPanelRecordsResult | null>;
   setPaged: (paged: MemoryPagedState | null) => void;
-  setLoading: (loading: boolean) => void;
+  setLoading: (loading: boolean, appending?: boolean) => void;
   /// Resolves a typed display name to the scope key the server matches.
   resolveKey?: (text: string) => string;
 }
@@ -378,7 +378,7 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
       const cursor = current.paged ? current.paged.nextCursor : current.baseCursor;
       if (!cursor) return;
       const seq = ++seqCounter;
-      deps.setLoading(true);
+      deps.setLoading(true, true);
       try {
         const first = await deps.query(
           buildRecordsQueryParams(current.filter, { cursor, resolveKey: deps.resolveKey }),

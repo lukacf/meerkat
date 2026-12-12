@@ -297,6 +297,7 @@ export function MemoryPanel({
         if (!detail) return;
         const realm = detail.realm;
         const result = await onDecideQuarantine(realm, record, verdict, rationale);
+        refreshAfterWrite();
         setDecisionNotice(quarantineDecisionSummary(result));
         onSelectRecord(realm, result.successor?.memory_id ?? record.id);
       }
@@ -308,6 +309,7 @@ export function MemoryPanel({
         if (!detail) return;
         const realm = detail.realm;
         await onRemoveSharedRecord(realm, record);
+        refreshAfterWrite();
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -316,6 +318,7 @@ export function MemoryPanel({
         if (!detail) return;
         const realm = detail.realm;
         await onPurgeRecord(realm, record);
+        refreshAfterWrite();
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -324,7 +327,7 @@ export function MemoryPanel({
   const [recordsView, setRecordsView] = React.useState<RecordsView>("list");
   const [refinement, setRefinement] = React.useState<RecordsRefinement>(NO_REFINEMENT);
   const [paged, setPaged] = React.useState<MemoryPagedState | null>(null);
-  const [pageLoading, setPageLoading] = React.useState(false);
+  const [pageRequest, setPageRequest] = React.useState<"replace" | "append" | null>(null);
   const queryRecordsRef = React.useRef(onQueryRecords);
   queryRecordsRef.current = onQueryRecords;
   // Names people can type in the records search: each agent scope key the
@@ -353,7 +356,7 @@ export function MemoryPanel({
     pagerRef.current = createMemoryRecordsPager({
       query: (params) => (queryRecordsRef.current ? queryRecordsRef.current(params) : Promise.resolve(null)),
       setPaged,
-      setLoading: setPageLoading,
+      setLoading: (loading, appending) => setPageRequest(loading ? (appending ? "append" : "replace") : null),
       resolveKey: (text) => resolveRecordsSearchKey(text, searchCandidatesRef.current),
     });
   }
@@ -494,10 +497,20 @@ export function MemoryPanel({
     void pager.loadMore({ filter, paged, baseRecords: records, baseCursor: nextCursor });
   }
 
+  function refreshAfterWrite(): void {
+    // The host refreshes the overview and first page after a write. Retire
+    // older search results and reload the current filter, which may have
+    // changed while the write was in flight.
+    setLattice(null);
+    latticeRanForRef.current = null;
+    void pager.applyFilter(pager.appliedFilter());
+  }
+
   function openRecordsFiltered(next: MemoryRecordsFilter): void {
     // Following an explicit scope must not inherit a text, kind or trust
     // refinement from a different agent.
     setRefinement(NO_REFINEMENT);
+    setRecordsView("list");
     setTab("records");
     onClearDetail();
     applyFilter(next);
@@ -518,9 +531,20 @@ export function MemoryPanel({
     onSelectRecord(realm, memoryId);
   }
 
+  React.useEffect(() => {
+    if (!recordsDenied) return;
+    setLattice(null);
+    latticeRanForRef.current = null;
+    setFilter({});
+    void pager.applyFilter({});
+  }, [recordsDenied, pager]);
+
+  const listView = React.useMemo(
+    () => buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode }),
+    [records, paged, nextCursor, filter, sortMode],
+  );
   if (unavailable) return <MemoryNotSetUp runtimeControl={runtimeControl} />;
 
-  const listView = buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode });
   const quarantineCount = canReviewQuarantine ? quarantined + pendingPromotions.length : 0;
   const browseQuarantine = canReviewQuarantine && onQueryRecords && !recordsDenied
     ? () => openRecordsFiltered({ status: "quarantined" }) : undefined;
@@ -552,8 +576,14 @@ export function MemoryPanel({
     tiles,
     now,
   };
-  const refresh = () =>
+  const refresh = () => {
+    // Refreshing only the unfiltered first page leaves a paged or filtered
+    // listing in front of it with the old rows and cursor.
+    if (tab === "records" && !detail && onQueryRecords && !recordsDenied) {
+      void pager.applyFilter(pager.appliedFilter());
+    }
     onRefresh(tab === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
+  };
 
   function renderHoldings(): React.JSX.Element {
     return (
@@ -671,7 +701,9 @@ export function MemoryPanel({
           onRefinement={setRefinement}
           realms={realms}
           loaded={loaded}
-          pageLoading={pageLoading}
+          pageLoading={pageRequest === "replace"}
+          appending={pageRequest === "append"}
+          readComplete={Boolean(lattice?.complete)}
           recordsDenied={recordsDenied}
           canQuery={Boolean(onQueryRecords)}
           detail={detail}

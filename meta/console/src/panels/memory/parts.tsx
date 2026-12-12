@@ -329,7 +329,7 @@ export function MemoryRecordRow({
           <Highlight text={title} query={query} />
         </span>
       }
-      activateLabel={title}
+      activateLabel={status && status !== "active" ? `${title}, ${statusWord(record.status)}` : title}
       subtitle={
         <span className="memory-record-row__sub">
           <span className="memory-facts__kind">{kindLabel(record.kind)}</span>
@@ -345,11 +345,12 @@ export function MemoryRecordRow({
               <Highlight text={record.description} query={query} />
             </span>
           ) : null}
-          {tagHits.map((tag) => (
+          {tagHits.slice(0, 2).map((tag) => (
             <span className="memory-tag" key={tag}>
               <Highlight text={tag} query={query} />
             </span>
           ))}
+          {tagHits.length > 2 ? <span>+{tagHits.length - 2} more tags</span> : null}
           {utilityMode ? <span className="memory-record-row__utility">{utilityDisplay(record)}</span> : null}
         </span>
       }

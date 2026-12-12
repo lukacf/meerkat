@@ -790,10 +790,9 @@ test("the glance strip answers what is done, moving, blocked, ready and how far 
   assert.match(figureText(html, "in_progress"), / 1 .*1 agent on them/);
   assert.match(figureText(html, "blocked"), / 1 .*waiting on regression/);
   assert.match(figureText(html, "ready"), / 1 .*can start now/);
-  // The chain regression, publish, announce: three steps, highlighted by
-  // default (two or more), with its toggle.
-  assert.match(figureText(html, "to_finish"), / 3 .*steps/);
-  assert.match(html, /data-testid="workgraph-critical-path"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-testid="workgraph-critical-path"/);
+  // The three-step chain can be opened in Graph directly from Outline.
+  assert.match(figureText(html, "to_finish"), / 3 .*steps.*View path/);
+  assert.ok(html.includes('data-testid="workgraph-critical-path"'));
   // The summary says the same numbers in words.
   const summary = html.slice(html.indexOf('data-testid="workgraph-summary"'));
   assert.match(summary.replace(/<[^>]+>/g, " "), /6 items .*1 in progress .*1 blocked .*1 ready/);

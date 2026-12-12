@@ -1851,6 +1851,16 @@ async function runLargeWorkGraphProof() {
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
     await id("workgraph-view-toggle:tree").click();
     const ranges = page.getByLabel("Select range of outline rows");
+    const goals = id("workgraph-outline-jump");
+    await goals.press("Enter");
+    const goalSearch = page.getByRole("combobox", { name: "Search goals" });
+    await goalSearch.fill("task-287");
+    await goalSearch.press("Enter");
+    const goalButton = id("workgraph-goal-open:task-287");
+    assert.ok(await goalButton.evaluate(el => el === document.activeElement));
+    await goalButton.press("Enter");
+    await page.keyboard.press("Escape");
+    assert.ok(await goalButton.evaluate(el => el === document.activeElement));
     await ranges.selectOption("13");
     await id("workgraph-panel-item:task-1").waitFor();
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 13);
@@ -2107,6 +2117,13 @@ async function runLargeWorkGraphProof() {
     assert.equal(await impact.getByLabel("Rank blockers by").inputValue(), "direct");
     assert.equal(await sources.first().getAttribute("data-source"), "task-7");
     assert.notEqual(await focusedTop(group), null);
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("workgraph-view-toggle:tree").click();
+    assert.match(await id("workgraph-other").textContent(), /1–48 of 520/);
+    await id("workgraph-critical-path").click();
+    const path = id("workgraph-dependency-map");
+    await path.waitFor();
+    assert.equal(await path.getByRole("slider").inputValue(), "2");
   }, { hasTouch: true });
 
   // A real colony can have years of closed work and a few hundred
@@ -2169,7 +2186,8 @@ async function runLargeWorkGraphProof() {
     await notice.waitFor({ state: "hidden" });
     assert.deepEqual(cursors.slice(-2), ["from-1000", "from-2000"]);
     assert.equal(await id("workgraph-overview-link").count(), 2);
-    await id("workgraph-filter:failed").click();
+    await id("workgraph-glance-failures").press("Enter");
+    assert.equal(await id("workgraph-filter:failed").getAttribute("aria-pressed"), "true");
     const search = id("workgraph-search");
     await search.fill("oldest");
     await id("workgraph-view-toggle:tree").click();

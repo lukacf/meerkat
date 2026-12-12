@@ -190,6 +190,26 @@ describe("WorkGraph panel over the working set", () => {
     expect(view.getByTestId("workgraph-show-finished")).toBeTruthy();
   });
 
+  it("exposes the same status controls on the tiles and can read failures from the count", () => {
+    const { view, onWantFinished, update } = mount(workingSet());
+    for (const status of ["in_progress", "ready", "blocked"]) {
+      const tile = view.getByTestId("workgraph-glance:" + status);
+      const chip = view.getByTestId("workgraph-filter:" + status);
+      fireEvent.click(tile);
+      expect(chip.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(chip);
+      expect(tile.getAttribute("aria-pressed")).toBe("false");
+    }
+    const failures = view.getByTestId("workgraph-glance-failures");
+    fireEvent.click(failures);
+    expect(wants(onWantFinished)).toBe(true);
+    update(workingSet({ finishedHeld: true, items: [...LIVE, ...FINISHED, item("fault", 10, { status: "failed" })] }));
+    expect(view.getByTestId("workgraph-filter:failed").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("workgraph-panel-item:fault")).toBeTruthy();
+    expect(view.queryByTestId("workgraph-panel-item:notes")).toBeNull();
+    rest(view);
+  });
+
   it("offers a continuation only for verified cursors and keeps the loaded set searchable", () => {
     const partial = workingSet({ truncated: true, liveTotal: 1500, liveComplete: false, more: true });
     const { view, onReadMore, update } = mount(partial);

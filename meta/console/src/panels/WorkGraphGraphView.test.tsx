@@ -220,13 +220,26 @@ describe("WorkGraphPanel", () => {
     expect(view.getByTestId("workgraph-panel-item:root").tagName).toBe("ARTICLE");
   });
 
-  it("toggles the critical path from TO FINISH and draws it in the accent", () => {
+  it("opens the highlighted critical path in one step from Outline", () => {
+    const view = render(<WorkGraphPanel data={panelData()} canManage={false} onRefresh={() => {}} />);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    const command = view.getByTestId("workgraph-critical-path");
+    expect(command.textContent).toContain("View path");
+    expect(command.hasAttribute("aria-pressed")).toBe(false);
+    fireEvent.click(command);
+    expect(view.getByTestId("workgraph-view-toggle:graph").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("workgraph-focus").getAttribute("data-focus-id")).toBe("child-stuck");
+    expect(view.getByTestId("workgraph-critical-path").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("toggles the critical path in Graph and draws it in the accent", () => {
     const view = render(<WorkGraphPanel data={panelData()} canManage={false} onRefresh={() => {}} />);
     const toggle = view.getByTestId("workgraph-critical-path");
     // child-run blocks child-stuck, which blocks root: three steps, on.
     expect(view.getByTestId("workgraph-glance:to_finish").textContent?.includes("3")).toBe(true);
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     const accented = () => view.getAllByTestId("workgraph-graph-node")
       .filter((node) => node.classList.contains("is-accent"))
       .map((node) => node.getAttribute("data-item-id"))

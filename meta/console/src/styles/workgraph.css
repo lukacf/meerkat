@@ -116,7 +116,28 @@
   font-variant-numeric: tabular-nums;
 }
 .workgraph__scope-text { min-width: 0; overflow-wrap: anywhere; }
-.workgraph__pages { margin-right: 4px; }
+/* Make room for Clear without giving it a line to itself. */
+@container cc-panel (min-width: 720px) {
+  .workgraph__filterbar .cc-filterbar__search { flex: 1 1 158px; min-width: 158px; max-width: 240px; }
+  .workgraph__filterbar .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+}
+.workgraph__pages { display: flex; align-items: center; gap: 4px; margin-right: 4px; }
+.workgraph__ended { display: inline-flex; gap: 8px; align-items: baseline; }
+.workgraph__failures {
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 2px 0;
+  color: var(--_cc-foreground);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--_cc-border-strong);
+}
+.workgraph__failures:hover, .workgraph__failures[aria-pressed="true"] { color: var(--_cc-accent-ink); text-decoration-color: currentColor; }
+.workgraph__failures:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
 .workgraph .workgraph__refine { display: none; }
 @container cc-pane (max-width: 719px) or (max-height: 430px) {
   .workgraph .workgraph__refine { display: inline-flex; flex: none; }
@@ -143,6 +164,7 @@
   .workgraph__filterbar .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; }
   .workgraph__scope { gap: 2px 6px; justify-content: space-between; }
   .workgraph__scope .workgraph__pages { margin-right: 0; }
+  .workgraph__jump .cc-search-picker__caption { display: none; }
 }
 @container cc-panel (max-width: 479px) {
   .workgraph__filterbar .cc-search__key { display: none; }
@@ -159,6 +181,10 @@
 @container cc-panel (max-width: 350px) {
   .workgraph__filterbar.cc-filterbar, .workgraph__scope { padding-inline: 8px; }
   .workgraph__scope > .cc-btn { padding-inline: 3px; }
+  .workgraph__pages:has(.workgraph__jump) { gap: 0; }
+  .workgraph__pages:has(.workgraph__jump) .cc-pages { gap: 0; }
+  .workgraph__pages:has(.workgraph__jump) .cc-pages__range label { padding-inline: 2px; }
+  .workgraph__pages .workgraph__jump { padding-inline: 4px; }
 }
 .workgraph__scope .cc-btn[aria-pressed="true"] { color: var(--_cc-foreground); }
 /* A holder or label menu's trigger is a filter chip with a caret. */
@@ -794,12 +820,22 @@ button.workgraph-drawer__link-title:focus-visible {
   padding: 0 14px 12px 37px;
 }
 .workgraph-goal__items { border-top: 1px solid var(--_cc-viz-grid); }
-.workgraph-goal__fold { padding: 4px 8px 6px 31px; }
-.workgraph-goal__tech.cc-tech {
-  margin: 0;
-  padding: 8px 14px 10px 37px;
+.workgraph-goal__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 14px 5px 30px;
   border-top: 1px solid var(--_cc-viz-grid);
 }
+.workgraph-goal__tech.cc-tech {
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
+.workgraph-goal__tech.cc-tech:is([open], .cc-tech--inline) { flex-basis: 100%; }
+.workgraph-goal__tech.cc-tech:only-child { padding-left: 7px; }
+.workgraph-goal__open { scroll-margin-block: 16px; }
 
 /* Attention: who, what they do with the goal and its state, then the
    actions, wrapping. */
@@ -1020,7 +1056,7 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph-row .cc-row__actions { max-width: 112px; }
   .workgraph-goal__title { min-width: 0; }
   .workgraph-goal__blocked { margin-left: 14px; }
-  .workgraph-goal__tech.cc-tech { padding-left: 14px; }
+  .workgraph-goal__foot { padding-inline: 5px 8px; gap: 2px 8px; }
   .workgraph-goal__bindings { padding-left: 14px; }
 }
 

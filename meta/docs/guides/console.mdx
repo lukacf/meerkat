@@ -935,10 +935,18 @@ results by severity and time. In a short pane, **Show chart** opens the
 time selector. Choose **Pause** to hold the feed while you read.
 Choose **Resume** to bring in new events.
 
-Both views combine the live stream with loaded history. They initially
-request recent history for up to 24 agents, four at a time. Choosing
-another agent loads that agent's history too. Counts reflect the data
-loaded in this console. Paused Logs waits until you resume.
+Both views count live events and history loaded in this console. The
+**History** button beside the event count shows how many agents have had
+a successful history check. For example, 520 agents can have live activity
+while only 24 have recent history loaded. Select **History** to check
+another batch or retry failed requests. The button appears for large
+rosters and when a check is limited or unsuccessful.
+
+The two views share up to four requests at a time. They start with the
+24 most recently active agents and request up to 1,000 recent records
+per agent. Choosing another agent checks that agent’s history too.
+Refresh checks the initial group and the selected agent again. Paused
+Logs keeps the snapshot you were reading until you resume.
 
 ### Dock — Chat panels
 

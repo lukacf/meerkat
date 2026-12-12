@@ -64,6 +64,7 @@ import {
   type TodayView,
 } from "./activity/story-model";
 import { ActivityAgentPicker } from "./activity/agent-picker";
+import { historyFact, historyHint } from "./activity/history-coverage";
 import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 import { VirtualRows } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
@@ -465,12 +466,14 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const windowWords = view === "day" ? "today" : view === "3h" ? "in the last 3 hours" : "in the last hour";
   const summary = [
     { key: "events", text: plural(entries.length, "event") + (view === "day" ? "" : view === "3h" ? " in 3h" : " in 1h") },
+    historyFact(history.coverage, located, nameOf),
     { key: "agents", text: `${plural(activeAgents, "agent")} active` },
     workingNow ? { key: "working", text: `${workingNow} working now`, tone: "live" as const, announce: false } : null,
     failedTurns ? { key: "failed", text: plural(failedTurns, "failed turn"), tone: "crit" as const } : null,
   ];
 
   const oldestLoaded = allEntries.length ? allEntries[allEntries.length - 1].atMs : null;
+  const locatedHint = located && historyHint(history.coverage?.states.get(located));
   const partial = Boolean(oldestLoaded && oldestLoaded > range.start + 5 * 60_000 && !loadHistory);
   const firstLoad = loading && !loadedOnce && entries.length === 0;
   const hasChart = lanes.lanes.length > 0 || firstLoad;
@@ -649,6 +652,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
             {showPicker && (
               <ActivityAgentPicker
                 agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
+                coverage={history.coverage}
                 onChange={agent => { setLocated(agent); movePage(0); }}
               />
             )}
@@ -738,8 +742,10 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         ) : (
           <EmptyState
             illustration="timeline"
-            title={view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
-            body="Turns, approvals, messages and changes to the team appear here as they happen."
+            title={history.coverage && history.coverage.read < history.coverage.total
+              ? `No events loaded ${windowWords}`
+              : view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
+            body={locatedHint ? `${nameOf(located)} · ${locatedHint}` : "Turns, approvals, messages and changes to the team appear here as they happen."}
             action={view !== "day" ? (
               <Button size="sm" onClick={() => setView("day")}>Show full day</Button>
             ) : onBrowseAgents && agents?.length ? (

@@ -1,5 +1,7 @@
 import React from "react";
 import type { ConsoleAgent } from "../../types";
+import { historyHint } from "./history-coverage";
+import type { HistoryBackfill } from "./use-history-backfill";
 import { SearchPicker } from "../../../../packages/console-components/src/panel-kit/search-picker";
 
 interface Props {
@@ -13,12 +15,13 @@ interface Props {
   mode: "timeline" | "logs";
   /** A paused list stays at the snapshot captured when the reader stopped it. */
   paused?: boolean;
+  coverage?: HistoryBackfill["coverage"];
 }
 
 const byName = new Intl.Collator(undefined, { numeric: true });
 
 /** The activity store can hold both live members and departed agents. */
-export function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused }: Props) {
+export function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused, coverage }: Props) {
   const timeline = mode === "timeline";
   const choices = React.useCallback(() => {
     const roster = new Map<string, ConsoleAgent>();
@@ -35,9 +38,10 @@ export function ActivityAgentPicker({ agents, counts, identities, nameOf, value,
     }).sort((a, b) => byName.compare(a.label, b.label) || byName.compare(a.key, b.key));
     return sorted.map((choice, i) => ({
       ...choice,
-      detail: sorted[i - 1]?.label === choice.label || sorted[i + 1]?.label === choice.label ? choice.key : choice.group,
+      detail: [sorted[i - 1]?.label === choice.label || sorted[i + 1]?.label === choice.label ? choice.key : choice.group,
+        historyHint(coverage?.states.get(choice.key))].filter(Boolean).join(" · "),
     }));
-  }, [agents, counts, identities, nameOf, paused]);
+  }, [agents, counts, identities, nameOf, paused, coverage]);
   return (
     <SearchPicker
       noun="agent"

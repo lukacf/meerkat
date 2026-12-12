@@ -2145,6 +2145,17 @@ async function runLargeColonyProof() {
     await page.getByRole("button", { name: "Next agents" }).click();
     assert.notEqual(await page.locator(".cc-lanes__label-btn").first().textContent(), first);
     await page.getByRole("button", { name: "Previous agents" }).click();
+
+    // All 520 have live activity, but only the initial 24 histories
+    // should have been fetched. Logs shares the same additional reads.
+    const history = id("activity-history");
+    await history.filter({ hasText: "24/520" }).waitFor();
+    await history.click();
+    const recent = page.getByRole("dialog", { name: "Recent history" });
+    await recent.getByRole("button", { name: "Load next 24" }).click();
+    await history.filter({ hasText: "48/520" }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.ok(await history.evaluate(el => el === document.activeElement));
     const pick = async (control, worker) => {
       await control.click();
       const input = page.getByRole("combobox", { name: "Search agents" });
@@ -2165,6 +2176,7 @@ async function runLargeColonyProof() {
     const number = id("timeline-lane:operator-519").locator(".cc-numbered-name > :last-child");
     assert.ok(await number.evaluate(span => span.getBoundingClientRect().right <= span.closest(".cc-lanes__label").getBoundingClientRect().right));
     await id("timeline-span:run-518").waitFor();
+    await history.filter({ hasText: "49/520" }).waitFor();
     const volume = page.locator(".cc-lanes__volume").first();
     await volume.hover();
     await page.locator(".cc-lanes__trace").waitFor();
@@ -2177,7 +2189,13 @@ async function runLargeColonyProof() {
     await id("timeline-drawer").waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 1400, height: 900 });
     await id("nav:logs").click();
+    await history.filter({ hasText: "49/520" }).waitFor();
     await pick(id("logs-agent-filter"), 518);
+    await history.filter({ hasText: "50/520" }).waitFor();
+    await id("logs-follow").click();
+    await history.waitFor({ state: "hidden" });
+    await id("logs-follow").click();
+    await history.filter({ hasText: "50/520" }).waitFor();
     await page.locator(".logs__list").getByText(/Check manifest 518/).first().waitFor();
     assert.equal(await page.locator(".logs__list").getByText(/Check manifest 519/).count(), 0);
 

@@ -1,4 +1,4 @@
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ConsoleAgent } from "../../types";
@@ -89,7 +89,7 @@ describe("the day's history of an agent whose mob is not loaded", () => {
     expect(read).toEqual(["planner", "support/reviewer"]);
   });
 
-  it("counts an agent whose read was tried and failed as loaded: only a load that tried no read is asked again", async () => {
+  it("remembers a failed request without retrying it on every roster update", async () => {
     const asked: string[] = [];
     const loadHistory = async (identity: string): Promise<boolean> => {
       asked.push(identity);
@@ -104,5 +104,76 @@ describe("the day's history of an agent whose mob is not loaded", () => {
     hook.rerender({ agents: [agent("planner", "idle"), agent("support/reviewer", "idle")], loadedMobs: "b" });
     await waitFor(() => expect(hook.result.current.loading).toBe(false));
     expect(asked.sort()).toEqual(["planner", "support/reviewer"]);
+  });
+});
+
+describe("shared recent history", () => {
+  it("shares four requests across panes, boosts a selection and reads one more batch on demand", async () => {
+    const agents = Array.from({ length: 520 }, (_, i) => agent(`agent-${i}`, "running"));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const read: string[] = [];
+    let active = 0, peak = 0;
+    const load = async (id: string) => {
+      read.push(id);
+      peak = Math.max(peak, ++active);
+      await gate;
+      active--;
+    };
+    const today = renderHook(() => useHistoryBackfill(agents, load));
+    const logs = renderHook(() => useHistoryBackfill(agents, load, undefined, "agent-519"));
+    act(() => logs.result.current.refresh());
+    expect(read).toEqual(["agent-0", "agent-1", "agent-2", "agent-3"]);
+    expect(today.result.current.coverage?.pending).toBe(25);
+    await act(async () => { release(); });
+    expect(read[4]).toBe("agent-519");
+    expect(read).toHaveLength(25);
+    expect(logs.result.current.coverage?.read).toBe(25);
+    await act(async () => {
+      logs.result.current.coverage?.loadMore();
+      today.result.current.coverage?.loadMore();
+    });
+    expect(today.result.current.coverage?.read).toBe(49);
+    expect(logs.result.current.coverage?.remaining).toBe(471);
+    expect(read).toHaveLength(49);
+    expect(new Set(read).size).toBe(49);
+    expect(peak).toBe(4);
+  });
+
+  it("reports failed, unavailable and limited reads separately and retries just the failed request", async () => {
+    const agents = ["one", "two", "three", "four", "_system", "two"].map(key => agent(key, "running"));
+    const read: string[] = [];
+    const load = async (key: string) => {
+      read.push(key);
+      if (key === "one" && read.length === 1) throw new Error("offline");
+      if (key === "two") return "unavailable" as const;
+      if (key === "three") return "limited" as const;
+    };
+    const hook = renderHook(() => useHistoryBackfill(agents, load));
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    expect(hook.result.current.coverage).toMatchObject({
+      total: 4, read: 2, limited: 1, unavailable: 1, failed: 1, pending: 0,
+    });
+    await act(async () => hook.result.current.coverage?.retryFailed());
+    expect(read).toEqual(["one", "two", "three", "four", "one"]);
+    expect(hook.result.current.coverage).toMatchObject({ read: 3, failed: 0 });
+  });
+
+  it("rechecks a held agent in a later batch when its mob loads", async () => {
+    const agents = Array.from({ length: 28 }, (_, i) => agent(String(i), "running"));
+    const read: string[] = [];
+    let held = true;
+    const load = async (key: string) => {
+      read.push(key);
+      return key !== "26" || !held;
+    };
+    const hook = renderHook((mobs: string) => useHistoryBackfill(agents, load, mobs), { initialProps: "a" });
+    await waitFor(() => expect(hook.result.current.coverage?.next).toBe(4));
+    await act(async () => hook.result.current.coverage?.loadMore());
+    expect(hook.result.current.coverage).toMatchObject({ held: 1, read: 27 });
+    held = false;
+    hook.rerender("a|b");
+    await waitFor(() => expect(hook.result.current.coverage?.read).toBe(28));
+    expect(read.slice(28)).toEqual(["26"]);
   });
 });

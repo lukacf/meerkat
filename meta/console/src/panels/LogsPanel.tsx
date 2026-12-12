@@ -54,6 +54,7 @@ import {
 } from "./activity/logs-model";
 import { VirtualRows, type VirtualRowsApi } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import { ActivityAgentPicker } from "./activity/agent-picker";
+import { historyFact, historyHint } from "./activity/history-coverage";
 import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 
 export { isLogFrameVisible, logIdentityLabel, sanitizeLogFrameData, summarizeLogFrame } from "./activity/logs-model";
@@ -174,7 +175,7 @@ const LogEvents = React.memo(function LogEvents({
   // Paused keeps the frames shown when the operator paused, so rows stop
   // moving while they read; following live shows every new frame.
   const [paused, setPaused] = React.useState<{ frames: ConsoleFrame[]; history?: readonly ConsoleFrame[] } | null>(null);
-  const history = useHistoryBackfill(agents, loadHistory, loadedMobs, paused ? undefined : agent);
+  const history = useHistoryBackfill(agents, paused ? undefined : loadHistory, loadedMobs, agent);
   const apiRef = React.useRef<VirtualRowsApi>(null);
   const scrolled = React.useRef(false);
   const streamRef = React.useRef<HTMLDivElement | null>(null);
@@ -351,7 +352,7 @@ const LogEvents = React.memo(function LogEvents({
       interaction_id: entry.interactionId ?? null,
       frame_id: entry.frame.id,
     })),
-    onRefresh: loadHistory ? history.refresh : undefined,
+    onRefresh: loadHistory && !paused ? history.refresh : undefined,
     testIdPrefix: "logs",
   });
 
@@ -473,6 +474,7 @@ const LogEvents = React.memo(function LogEvents({
 
   const summaryFacts = [
     { key: "events", text: filtered ? `${rows.length.toLocaleString()} of ${plural(entries.length, "event")}` : plural(entries.length, "event") },
+    historyFact(history.coverage, agent, nameOf),
     totals.warn ? { key: "warn", text: plural(totals.warn, "warning"), tone: "warn" as const } : null,
     totals.error ? { key: "error", text: plural(totals.error, "error"), tone: "crit" as const } : null,
     {
@@ -546,7 +548,8 @@ const LogEvents = React.memo(function LogEvents({
         search={{ label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" }}
         afterSearch={Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? (
           <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
-            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)} />
+            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)}
+            coverage={history.coverage} />
         ) : (
           <SelectField
             label="Agent"
@@ -598,7 +601,7 @@ const LogEvents = React.memo(function LogEvents({
               kind="filtered"
               illustration="search"
               title="No matching events"
-              body="Nothing in the log matches these filters."
+              body={historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters."}
               action={<Button size="sm" onClick={clearFilters}>Clear filters</Button>}
             />
           ) : (

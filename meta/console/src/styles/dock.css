@@ -462,8 +462,10 @@
     align-items: center;
     & .cc-panel-head__text { display: contents; }
     & .cc-panel-head__title,
-    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub,
-    .logs > & .cc-panel-head__sub {
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub:not(:has(.activity-history__trigger)),
+    .logs > & .cc-panel-head__sub:not(:has(.activity-history__trigger)),
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub:has(.activity-history__trigger) .cc-panel-head__part:not(:first-child, :has(.activity-history__trigger)),
+    .logs > & .cc-panel-head__sub:has(.activity-history__trigger) .cc-panel-head__part:not(:first-child, :has(.activity-history__trigger)) {
       position: absolute;
       clip-path: inset(50%);
       width: 1px;

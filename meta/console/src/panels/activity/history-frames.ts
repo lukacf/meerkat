@@ -102,22 +102,6 @@ export function backfillOrder(
     .map((agent) => agent.identity);
 }
 
-/** Run `task` over `items`, at most `concurrency` at a time; settles when all have. */
-export async function inBatches<T>(items: readonly T[], concurrency: number, task: (item: T) => Promise<unknown>): Promise<void> {
-  let next = 0;
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
-    while (next < items.length) {
-      const item = items[next++];
-      try {
-        await task(item);
-      } catch {
-        // One agent's history failing to load leaves the others.
-      }
-    }
-  });
-  await Promise.all(workers);
-}
-
 /** What the history feeds: the activity ledger (its ingest only). */
 export interface HistoryLedgerSink {
   ingestMany(frames: readonly ConsoleFrame[]): boolean;

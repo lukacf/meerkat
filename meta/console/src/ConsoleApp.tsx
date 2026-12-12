@@ -333,6 +333,7 @@ import {
 } from "./panels/Sidebar";
 import { SignalsRail } from "./panels/SignalsRail";
 import { feedHistoryToLedger, historyFramesOf, LiveActivityHistory } from "./panels/activity/history-frames";
+import type { HistoryLoader } from "./panels/activity/use-history-backfill";
 import { railPresetsFromActivityFeed } from "./panels/activity/signals-model";
 import { ChatPane, imagesLimitedReason, interactiveViewsLimitedReason, type ChatTeamNotLoaded, type StagedAttachment } from "./panels/ChatPane";
 import { MetaDock } from "./panels/MetaDock";
@@ -3011,18 +3012,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Today's backfill (spec B4): one agent's recent history, up to 1000
   // frames, into its identity log and from there the activity ledger. Today
   // asks for the most active agents, four at a time.
-  const loadDayHistoryRef = React.useRef<(identity: string) => Promise<boolean>>(() => Promise.resolve(false));
+  const loadDayHistoryRef = React.useRef<HistoryLoader>(() => Promise.resolve(false));
   loadDayHistoryRef.current = async (identity: string) => {
     const normalized = identity.trim();
     // No read is made on the console's own for an agent whose mob is listed
     // as not loaded. The answer says so: the agent is not counted as loaded
     // and is asked again when the roster next changes.
     if (!normalized || identityHeldBack(normalized)) return false;
-    const { page, metadataChanged } = await queryIdentityTimelinePage(normalized, { mode: "recent", limit: 1000, automatic: true });
+    const target = { mode: "recent", limit: 1000, automatic: true } as const;
+    const { value: page } = await consoleController.timeline.query({ identity: normalized, ...target });
+    if (timelineScopeRef.current?.owner !== consoleController) return false;
+    const metadataChanged = noteIdentityTimelinePage(normalized, page, target);
     if (reconcileServerLog(normalized, page.frames, page.available) || metadataChanged) forceRender();
-    return true;
+    if (!page.available) return "unavailable";
+    return page.exhausted === false ? "limited" : true;
   };
-  const loadDayHistory = React.useCallback((identity: string) => loadDayHistoryRef.current(identity), []);
+  // Each transport owns a separate queue. An old queue cannot ask the next
+  // gateway for the history of an identity that happens to share a name.
+  const loadDayHistory = React.useCallback<HistoryLoader>((identity) =>
+    timelineScopeRef.current?.owner === consoleController
+      ? loadDayHistoryRef.current(identity) : Promise.resolve(false), [consoleController]);
 
   /// Render-time chat view: transcript time is the primary order. Aggregate
   /// cursor order is useful for replay paging, but it can arrive out of

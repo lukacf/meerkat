@@ -24,6 +24,9 @@ correlated requests; it is not durable shared work state.
   `send_request`/`send_response` only for typed correlated contracts.
 - Prefer queued delivery. Steering interrupts active work and should be
   reserved for urgent coordination.
+- A tool named here that your tool list does not show is not available to you:
+  do not call it. A call your policy refuses stays refused: do not retry it;
+  say in your reply what you could not do.
 - Keep durable commitments, claims, dependencies, and terminal outcomes in
   WorkGraph when WorkGraph is available.
 - Summarize important peer decisions back into durable artifacts or WorkGraph

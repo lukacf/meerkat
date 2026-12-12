@@ -56071,6 +56071,26 @@ function edgeShape(from, to, route) {
   const b2 = { x: to.x, y: to.y };
   return { points: [a2, lerp(a2, b2, 1 / 3), lerp(a2, b2, 2 / 3), b2], straight: true };
 }
+function edgeInWindow(shape, window2) {
+  const { x: x3, y: y4, w: w2, h: h2 } = window2;
+  const [a2, b2, c2, d2] = shape.points;
+  return overlaps(a2, b2, c2, d2, 0);
+  function overlaps(p0, p1, p2, p3, depth) {
+    const left = Math.min(p0.x, p1.x, p2.x, p3.x);
+    const top = Math.min(p0.y, p1.y, p2.y, p3.y);
+    const right = Math.max(p0.x, p1.x, p2.x, p3.x);
+    const bottom = Math.max(p0.y, p1.y, p2.y, p3.y);
+    if (left > x3 + w2 || top > y4 + h2 || right < x3 || bottom < y4) return false;
+    if (depth >= 5 || right - left <= w2 / 2 && bottom - top <= h2 / 2 || p0.x >= x3 && p0.x <= x3 + w2 && p0.y >= y4 && p0.y <= y4 + h2 || p3.x >= x3 && p3.x <= x3 + w2 && p3.y >= y4 && p3.y <= y4 + h2) return true;
+    const ab = lerp(p0, p1, 0.5);
+    const bc = lerp(p1, p2, 0.5);
+    const cd = lerp(p2, p3, 0.5);
+    const abc = lerp(ab, bc, 0.5);
+    const bcd = lerp(bc, cd, 0.5);
+    const mid = lerp(abc, bcd, 0.5);
+    return overlaps(p0, ab, abc, mid, depth + 1) || overlaps(mid, bcd, cd, p3, depth + 1);
+  }
+}
 function pointAt(shape, t) {
   const [p0, p1, p2, p3] = shape.points;
   if (shape.straight) return lerp(p0, p3, t);
@@ -58145,6 +58165,12 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   const frameById = import_react54.default.useMemo(() => new Map((frames ?? []).map((frame2) => [frame2.id, frame2])), [frames]);
   const goalNodes = import_react54.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.kind === "goal").map((node2) => node2.id)), [model.nodes]);
   const laneById = import_react54.default.useMemo(() => new Map((lanes ?? []).map((lane) => [lane.id, lane])), [lanes]);
+  const cardWindow = cards && size.width > 0 && size.height > 0 && (model.nodes.length >= CARD_WINDOW_THRESHOLD || model.edges.length >= CARD_WINDOW_THRESHOLD * 2) ? {
+    x: (-viewport.tx - CARD_OVERSCAN) / viewport.scale,
+    y: (-viewport.ty - CARD_OVERSCAN) / viewport.scale,
+    w: (size.width + 2 * CARD_OVERSCAN) / viewport.scale,
+    h: (size.height + 2 * CARD_OVERSCAN) / viewport.scale
+  } : null;
   const renderNode = (node2, box, exitingNode) => {
     const card = isCardKind(node2.kind);
     const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD && size.width > 0 && size.height > 0 && node2.id !== focusedId && !selectedSet.has(node2.id) && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN || (box.y + box.h / 2) * viewport.scale + viewport.ty < -CARD_OVERSCAN || (box.x - box.w / 2) * viewport.scale + viewport.tx > size.width + CARD_OVERSCAN || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
@@ -58330,6 +58356,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
             !useCanvas ? model.edges.map((edge) => {
               const entry = edgeGeometry.get(edge.id);
               if (!entry) return null;
+              if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
               if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
               return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 EdgeView,
@@ -58410,6 +58437,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
               const edge = model.edgeById.get(id);
               const entry = edgeGeometry.get(id);
               if (!entry) return null;
+              if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
               return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 EdgeLabel,
                 {
@@ -62325,17 +62353,20 @@ function workGraphCriticalPath(order2, byId, edges) {
     return status !== "completed" && status !== "cancelled";
   };
   const rankOf = new Map(order2.map((id, index3) => [id, index3]));
-  const next = /* @__PURE__ */ new Map();
+  const targets = /* @__PURE__ */ new Map();
   for (const edge of edges) {
     if (edge.kind !== "blocks") continue;
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to || !eligible(from) || !eligible(to)) continue;
-    const list5 = next.get(from) ?? [];
-    if (!list5.includes(to)) list5.push(to);
-    next.set(from, list5);
+    const list5 = targets.get(from) ?? /* @__PURE__ */ new Set();
+    list5.add(to);
+    targets.set(from, list5);
   }
-  for (const list5 of next.values()) list5.sort((a2, b2) => (rankOf.get(a2) ?? 0) - (rankOf.get(b2) ?? 0));
+  const next = /* @__PURE__ */ new Map();
+  for (const [from, ids] of targets) {
+    next.set(from, [...ids].sort((a2, b2) => (rankOf.get(a2) ?? 0) - (rankOf.get(b2) ?? 0)));
+  }
   const best = /* @__PURE__ */ new Map();
   const onPath = /* @__PURE__ */ new Set();
   const priorityOf = (id) => PRIORITY_RANK[byId.get(id)?.priority ?? "medium"] ?? 1;
@@ -62471,11 +62502,15 @@ function buildWorkGraphModel(input) {
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to) continue;
-    const blockers = blockersOf.get(to) ?? [];
-    if (blockers.includes(from)) continue;
-    blockers.push(from);
+    const blockers = blockersOf.get(to) ?? /* @__PURE__ */ new Set();
+    if (blockers.has(from)) continue;
+    blockers.add(from);
     blockersOf.set(to, blockers);
-    if (byId.has(to)) dependentsOf.set(from, [...dependentsOf.get(from) ?? [], to]);
+    if (byId.has(to)) {
+      const dependents = dependentsOf.get(from) ?? [];
+      dependents.push(to);
+      dependentsOf.set(from, dependents);
+    }
   }
   const isGoal = (id) => (depthOf.get(id) ?? 0) === 0 && ((childrenOf.get(id)?.length ?? 0) > 0 || bindingsOf.has(id));
   const isNestedGoal = (id) => {
@@ -62484,20 +62519,14 @@ function buildWorkGraphModel(input) {
   };
   const goalIds = order2.filter(isGoal);
   const hasFrames = goalIds.length > 0;
-  const frameOf = (id) => {
-    if (isGoal(id) || isNestedGoal(id)) return id;
-    for (let ancestor = parentOf.get(id) ?? null; ancestor; ancestor = parentOf.get(ancestor) ?? null) {
-      if (isGoal(ancestor) || isNestedGoal(ancestor)) return ancestor;
-    }
-    return hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null;
-  };
-  const topGoalOf = (id) => {
-    let top = null;
-    for (let current = id; current; current = parentOf.get(current) ?? null) {
-      if (isGoal(current)) top = current;
-    }
-    return top;
-  };
+  const frameOf = /* @__PURE__ */ new Map();
+  const topGoalOf = /* @__PURE__ */ new Map();
+  for (const [id, parent] of parentOf) {
+    const goal = isGoal(id);
+    topGoalOf.set(id, goal ? id : parent ? topGoalOf.get(parent) ?? null : null);
+    const inherited = parent ? frameOf.get(parent) : null;
+    frameOf.set(id, goal || isNestedGoal(id) ? id : inherited ?? (hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null));
+  }
   const readySet = Array.isArray(input.readyItemIds) ? new Set(input.readyItemIds) : null;
   const critical = workGraphCriticalPath(order2, byId, input.edges);
   const criticalSet = new Set(critical.itemIds);
@@ -62505,10 +62534,10 @@ function buildWorkGraphModel(input) {
   for (const id of order2) {
     const item = byId.get(id);
     const status = workGraphItemStatus(item);
-    const blockerIds = blockersOf.get(id) ?? [];
+    const blockerIds = Array.from(blockersOf.get(id) ?? []);
     const unresolvedBlockerIds = blockerIds.filter((blocker) => !workGraphBlockerResolved(byId.get(blocker)));
     const childIds = childrenOf.get(id) ?? [];
-    const frameId = frameOf(id);
+    const frameId = frameOf.get(id) ?? null;
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
@@ -62524,7 +62553,7 @@ function buildWorkGraphModel(input) {
       extraParentIds: extraParents.get(id) ?? [],
       childIds,
       frameId,
-      goalId: topGoalOf(id),
+      goalId: topGoalOf.get(id) ?? null,
       isGoal: isGoal(id),
       isNestedGoal: isNestedGoal(id),
       breadcrumb,
@@ -63006,7 +63035,8 @@ function buildWorkGraphGraph(model, options = {}) {
     };
   });
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
-  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  const drawnEdges = new Set(edges.map((edge) => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter((id) => drawnEdges.has(id));
   const accentPath = options.highlightCriticalPath && pathNodes.length > 0 ? { nodes: pathNodes, edges: pathEdges } : null;
   let notDrawn = model.invalidCount;
   for (const count3 of lodHidden.values()) notDrawn += count3;
@@ -111008,7 +111038,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9455a1537db4".trim() : "";
+  const named = true ? "d03b89e449fc".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

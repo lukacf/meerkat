@@ -14,7 +14,7 @@ import type { GraphLayout, LayoutPoint } from "../layout/types";
 import { useReducedMotion, useVizTokens } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
 import { GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
-import { edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
+import { edgeInWindow, edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
 import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
 import { LABEL_GAP, LABEL_HEIGHT, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
@@ -1383,6 +1383,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const laneById = React.useMemo(() => new Map((lanes ?? []).map((lane) => [lane.id, lane])), [lanes]);
 
 
+  // An offscreen edge can still cross the view. Clip its curve in graph
+  // coordinates, sharing the cards' overscan, not just its endpoints.
+  const cardWindow = cards && size.width > 0 && size.height > 0
+    && (model.nodes.length >= CARD_WINDOW_THRESHOLD || model.edges.length >= CARD_WINDOW_THRESHOLD * 2)
+    ? {
+      x: (-viewport.tx - CARD_OVERSCAN) / viewport.scale,
+      y: (-viewport.ty - CARD_OVERSCAN) / viewport.scale,
+      w: (size.width + 2 * CARD_OVERSCAN) / viewport.scale,
+      h: (size.height + 2 * CARD_OVERSCAN) / viewport.scale,
+    } : null;
   const renderNode = (node: VizNode, box: VizNodeBox, exitingNode: boolean) => {
     const card = isCardKind(node.kind);
     // Keep an accessible, focusable SVG hit area for every card. Text,
@@ -1580,6 +1590,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             ? model.edges.map((edge) => {
                 const entry = edgeGeometry.get(edge.id);
                 if (!entry) return null;
+                if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
                 if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
                 return (
                   <EdgeView
@@ -1667,6 +1678,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             const edge = model.edgeById.get(id)!;
             const entry = edgeGeometry.get(id);
             if (!entry) return null;
+            if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
             return (
               <EdgeLabel
                 key={id}

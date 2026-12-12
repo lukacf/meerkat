@@ -295,6 +295,32 @@ describe("GraphView", () => {
     }
   });
 
+  it("windows a long chain's paths and labels without removing its keyboard targets", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const [width, height] = this.classList.contains("cc-viz-graph") ? [720, 440] : [0, 0];
+      return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      const nodes = Array.from({ length: 150 }, (_, i): VizNode => ({ id: String(i), kind: "item", label: "Item " + i }));
+      const edges = nodes.slice(1).map((next, i): VizEdge => ({
+        id: "e" + i, from: String(i), to: next.id, relation: "blocks", label: "blocks",
+      }));
+      const ref = React.createRef<GraphViewHandle>();
+      const view = render(<GraphView ref={ref} nodes={nodes} edges={edges} layout="layered" edgeLabels="always"
+        ariaLabel="g" testIdPrefix="t" legend="off" controls={false} minimap="off" renderer="svg" />);
+      expect(view.container.querySelectorAll("[data-node-id]")).toHaveLength(150);
+      expect(view.container.querySelectorAll(".cc-viz-edge").length).toBeLessThan(12);
+      expect(view.getByTestId("t-edge-label:e0")).toBeTruthy();
+      expect(view.queryByTestId("t-edge-label:e148")).toBeNull();
+      act(() => ref.current!.reveal("149"));
+      expect(view.queryByTestId("t-edge-label:e0")).toBeNull();
+      expect(view.getByTestId("t-edge-label:e148")).toBeTruthy();
+      expect(view.getByTestId("t-edge:148:149:blocks")).toBeTruthy();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
   it("fits a small layered graph by its right-hand labels, inside the given padding", () => {
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const [width, height] = this.classList.contains("cc-viz-graph") ? [420, 64] : [0, 0];

@@ -409,17 +409,20 @@ export function workGraphCriticalPath(
     return status !== "completed" && status !== "cancelled";
   };
   const rankOf = new Map(order.map((id, index) => [id, index]));
-  const next = new Map<string, string[]>();
+  const targets = new Map<string, Set<string>>();
   for (const edge of edges) {
     if (edge.kind !== "blocks") continue;
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to || !eligible(from) || !eligible(to)) continue;
-    const list = next.get(from) ?? [];
-    if (!list.includes(to)) list.push(to);
-    next.set(from, list);
+    const list = targets.get(from) ?? new Set<string>();
+    list.add(to);
+    targets.set(from, list);
   }
-  for (const list of next.values()) list.sort((a, b) => (rankOf.get(a) ?? 0) - (rankOf.get(b) ?? 0));
+  const next = new Map<string, string[]>();
+  for (const [from, ids] of targets) {
+    next.set(from, [...ids].sort((a, b) => (rankOf.get(a) ?? 0) - (rankOf.get(b) ?? 0)));
+  }
   interface Chain { length: number; priority: number; next: string | null }
   const best = new Map<string, Chain>();
   const onPath = new Set<string>();
@@ -571,18 +574,22 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   }
 
   // Blocks edges, deduplicated, self edges dropped.
-  const blockersOf = new Map<string, string[]>();
+  const blockersOf = new Map<string, Set<string>>();
   const dependentsOf = new Map<string, string[]>();
   for (const edge of input.edges) {
     if (edge.kind !== "blocks") continue;
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to) continue;
-    const blockers = blockersOf.get(to) ?? [];
-    if (blockers.includes(from)) continue;
-    blockers.push(from);
+    const blockers = blockersOf.get(to) ?? new Set<string>();
+    if (blockers.has(from)) continue;
+    blockers.add(from);
     blockersOf.set(to, blockers);
-    if (byId.has(to)) dependentsOf.set(from, [...(dependentsOf.get(from) ?? []), to]);
+    if (byId.has(to)) {
+      const dependents = dependentsOf.get(from) ?? [];
+      dependents.push(to);
+      dependentsOf.set(from, dependents);
+    }
   }
 
   // Goals and frames.
@@ -594,20 +601,17 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   };
   const goalIds = order.filter(isGoal);
   const hasFrames = goalIds.length > 0;
-  const frameOf = (id: string): string | null => {
-    if (isGoal(id) || isNestedGoal(id)) return id;
-    for (let ancestor = parentOf.get(id) ?? null; ancestor; ancestor = parentOf.get(ancestor) ?? null) {
-      if (isGoal(ancestor) || isNestedGoal(ancestor)) return ancestor;
-    }
-    return hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null;
-  };
-  const topGoalOf = (id: string): string | null => {
-    let top: string | null = null;
-    for (let current: string | null = id; current; current = parentOf.get(current) ?? null) {
-      if (isGoal(current)) top = current;
-    }
-    return top;
-  };
+  // resolve inserts a parent before its children, even after cutting a
+  // cycle. Inherit each placement once instead of walking two ancestor
+  // chains per item (quadratic on a deeply nested project).
+  const frameOf = new Map<string, string | null>();
+  const topGoalOf = new Map<string, string | null>();
+  for (const [id, parent] of parentOf) {
+    const goal = isGoal(id);
+    topGoalOf.set(id, goal ? id : parent ? topGoalOf.get(parent) ?? null : null);
+    const inherited = parent ? frameOf.get(parent) : null;
+    frameOf.set(id, goal || isNestedGoal(id) ? id : inherited ?? (hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null));
+  }
 
   const readySet = Array.isArray(input.readyItemIds) ? new Set(input.readyItemIds) : null;
   const critical = workGraphCriticalPath(order, byId, input.edges);
@@ -617,10 +621,10 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   for (const id of order) {
     const item = byId.get(id)!;
     const status = workGraphItemStatus(item);
-    const blockerIds = blockersOf.get(id) ?? [];
+    const blockerIds = Array.from(blockersOf.get(id) ?? []);
     const unresolvedBlockerIds = blockerIds.filter((blocker) => !workGraphBlockerResolved(byId.get(blocker)));
     const childIds = childrenOf.get(id) ?? [];
-    const frameId = frameOf(id);
+    const frameId = frameOf.get(id) ?? null;
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId
@@ -658,7 +662,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
       extraParentIds: extraParents.get(id) ?? [],
       childIds,
       frameId,
-      goalId: topGoalOf(id),
+      goalId: topGoalOf.get(id) ?? null,
       isGoal: isGoal(id),
       isNestedGoal: isNestedGoal(id),
       breadcrumb,
@@ -1339,7 +1343,8 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     });
 
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
-  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  const drawnEdges = new Set(edges.map(edge => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter(id => drawnEdges.has(id));
   const accentPath = options.highlightCriticalPath && pathNodes.length > 0
     ? { nodes: pathNodes, edges: pathEdges }
     : null;

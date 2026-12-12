@@ -4,7 +4,7 @@ import { bowAroundMarks, layoutLanes, sameRowArcs } from "../layout/lanes";
 import type { LayoutNode } from "../layout/types";
 import { VIZ_TOKEN_FALLBACKS } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
-import { angleAt, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
+import { angleAt, edgeInWindow, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
 import { layoutGoalHeader } from "./goal-header";
 import { nodeToward, readingOrder } from "./keyboard";
 import { fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
@@ -237,6 +237,21 @@ describe("keyboard movement", () => {
 });
 
 describe("edge geometry", () => {
+  it("keeps crossing and bowed links without either endpoint on screen", () => {
+    const a = { id: "a", x: -300, y: 0, w: 12, h: 12 };
+    const b = { id: "b", x: 300, y: 0, w: 12, h: 12 };
+    const middle = { x: -5, y: -5, w: 10, h: 10 };
+    expect(edgeInWindow(edgeShape(a, b), middle)).toBe(true);
+    const arch = edgeShape(a, b, [a, { x: -100, y: -400 }, { x: 100, y: -400 }, b]);
+    expect(edgeInWindow(arch, middle)).toBe(false);
+    expect(edgeInWindow(arch, { ...middle, y: -305 })).toBe(true);
+    const loop = edgeShape(a, a, [a, { x: 1200, y: 5000 }, { x: -600, y: -5000 }, a]);
+    for (let i = 0; i <= 200; i++) {
+      const p = pointAt(loop, i / 200);
+      expect(edgeInWindow(loop, { x: p.x - 1, y: p.y - 1, w: 2, h: 2 })).toBe(true);
+    }
+  });
+
   it("runs straight between marks and along the route otherwise", () => {
     const a = { id: "a", x: 0, y: 0, w: 12, h: 12 };
     const b = { id: "b", x: 100, y: 0, w: 12, h: 12 };

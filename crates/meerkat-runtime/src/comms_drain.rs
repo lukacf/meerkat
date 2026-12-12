@@ -2966,37 +2966,68 @@ async fn publish_supervisor_trust_from_generated_obligation(
     obligation: &crate::protocol_supervisor_trust_publish::SupervisorTrustPublishObligation,
 ) -> Result<(), String> {
     let trusted_peer = trusted_peer_descriptor_from_supervisor_publish_obligation(obligation)?;
-    // A same-peer/key authorize may legitimately advance only the route
-    // metadata. The source-attributed trust store deliberately rejects a
-    // divergent Add from an existing source, so the generated publish
-    // protocol owns the update as Remove(old source row) -> Add(new row).
-    // Mint fail-closed cleanup from a second exact restatement before
-    // spending the first removal; generated obligations allow each mutation
-    // kind only once. This cleanup removes the newly-added row if the machine
-    // rejects its publish ACK. It deliberately does not restore the obsolete
-    // descriptor; the pending publish remains retryable with no stale trust.
-    let failure_cleanup_obligation = supervisor_route_publish_obligation(
+    // Add first. The source-attributed trust store answers an add of the row
+    // this source already holds, with the same key, address and privacy, as
+    // `created: false` and touches nothing. So a publish whose route is the
+    // published one never takes the supervisor's row out of the store, and
+    // every supervisor command a member's drain takes, except the revoke and
+    // the observation of a rotation, publishes one. A removal before the add
+    // left the member without a row for its supervisor until the add: a send
+    // to that peer in between ended as an unknown peer.
+    //
+    // A same-peer/key authorize or route refresh may legitimately carry
+    // another address, and the store deliberately refuses a divergent add
+    // from a source that already holds the peer. Only then does the generated
+    // publish protocol replace the row as Remove(old source row) -> Add(new
+    // row). The replacement follows any refused add, without reading the
+    // refusal: at worst it is the sequence every publish ran before.
+    //
+    // Generated obligations allow each mutation kind only once, so the
+    // replacement's add and the fail-closed cleanup come from a second exact
+    // restatement. The cleanup is minted before anything is spent. It removes
+    // the row if the machine rejects its publish ACK, and deliberately does
+    // not restore an obsolete descriptor; the pending publish remains
+    // retryable with no stale trust.
+    let restated_obligation = supervisor_route_publish_obligation(
         adapter,
         session_id,
         &trusted_peer,
-        "supervisor trust route replacement failure cleanup",
+        "supervisor trust route publish restatement",
     )
     .await?;
-    let replacement_cleanup_authority = supervisor_publish_cleanup_authority(obligation)?;
-    let failure_cleanup_authority =
-        supervisor_publish_cleanup_authority(&failure_cleanup_obligation)?;
-    apply_generated_private_trust_remove(
+    let failure_cleanup_authority = supervisor_publish_cleanup_authority(&restated_obligation)?;
+    if let Err(refused_add) = apply_generated_private_trust_add(
         comms_runtime,
-        obligation.peer_id().clone(),
-        replacement_cleanup_authority,
-    )
-    .await?;
-    apply_generated_private_trust_add(
-        comms_runtime,
-        trusted_peer,
+        trusted_peer.clone(),
         supervisor_publish_authority(obligation)?,
     )
-    .await?;
+    .await
+    {
+        // Both halves of the replacement are minted before either is spent.
+        let replacement_cleanup_authority = supervisor_publish_cleanup_authority(obligation)?;
+        let replacement_publish_authority = supervisor_publish_authority(&restated_obligation)?;
+        tracing::debug!(
+            %session_id,
+            peer_id = %obligation.peer_id(),
+            epoch = obligation.epoch(),
+            refused_add = %refused_add,
+            "supervisor trust publish replaces the route row after a refused add"
+        );
+        apply_generated_private_trust_remove(
+            comms_runtime,
+            obligation.peer_id().clone(),
+            replacement_cleanup_authority,
+        )
+        .await
+        .map_err(|error| format!("{error}; the add before the replacement: {refused_add}"))?;
+        apply_generated_private_trust_add(
+            comms_runtime,
+            trusted_peer,
+            replacement_publish_authority,
+        )
+        .await
+        .map_err(|error| format!("{error}; the add before the replacement: {refused_add}"))?;
+    }
     if let Err(error) = adapter
         .stage_supervisor_trust_published(
             session_id,
@@ -9041,6 +9072,7 @@ mod tests {
     mod peer_attachment_lines;
     mod peer_input_ended_unrun;
     mod peer_message_marks;
+    mod supervisor_route_refresh;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(

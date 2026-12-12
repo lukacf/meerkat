@@ -143,14 +143,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as a member id as written. So an apply reaches the seat of the member the
   name names; the member's row reads `no_apply_in_this_load` once the
   member is seated and `pinned` after the apply; and the member takes no
-  local offer, offered by its name or by its member id, from the host door
-  or from a colleague's own tool, until `exchanges/apply` has reached its
-  seat in this load of its mob. Such an offer is answered
-  `authority_not_live`, where it was committed. The row keeps the text the
-  host wrote, and every read shows that text. Two things are as they were:
-  the members of `offerer_members` are read as written, and an order from
-  another mob reaches only an accepting member that its row names by member
-  id. See Upgrade notes.
+  local offer, offered by its name, by its member id or by an agent key
+  that holds either alone, from the host door or from a colleague's own
+  tool, until `exchanges/apply` has reached its seat in this load of its
+  mob. Such an offer is answered `authority_not_live`, where it was
+  committed. The row keeps the text the host wrote, and every read shows
+  that text. Two things are as they were: the members of `offerer_members`
+  are read as written, and an order from another mob reaches only an
+  accepting member that its row names by member id. See Upgrade notes.
 
 ### Added
 

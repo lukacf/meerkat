@@ -53,4 +53,8 @@ Not allowed:
   absorbed.
 
 Pull requests that touch the live stack run the GPT Live scenarios before
-merge (`.github/workflows/live-gate.yml`).
+merge (`.github/workflows/live-gate.yml`). The same workflow sends one live
+request to each OpenAI row of the model catalog that a pull request adds or
+changes, through the per-model lane (`tests/e2e_models_lane.rs`, narrowed by
+`MEERKAT_E2E_MODELS_ROWS`); `docs/reference/build-and-ci.mdx` describes the
+lane's row list and the two jobs.

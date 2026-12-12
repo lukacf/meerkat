@@ -10,6 +10,20 @@
 //! keys in the environment. The lane is **not** in the CI required-gate list —
 //! it is intended as a pre-release / on-demand check.
 //!
+//! `MEERKAT_E2E_MODELS_ROWS` narrows a run to the rows it names, as a
+//! comma-separated list of `<provider>:<model id>`
+//! (`openai:gpt-5.5,openai:gpt-5.4-mini`). Every test that walks the catalog
+//! then walks those rows only. A list that is empty or malformed, or that
+//! names a row the catalog does not hold, is an error: it never means every
+//! row. Over named rows `chat_roundtrip_all_models` sends each row one
+//! request and prints one line per row: `SENT ... result=passed` or
+//! `result=failed` for a row it sent, `NOT SENT ... reason=...` for a row it
+//! did not. A row whose own `realtime` fact is true is never sent. That run
+//! fails when a named row failed, when a named row other than a realtime row
+//! could not be sent, and when nothing was sent. The row job of the Live gate
+//! workflow (`live-gate.yml`) runs the lane this way over the catalog rows a
+//! pull request adds or changes.
+//!
 //! The lane is intentionally narrower than `e2e-live`: there is no agent
 //! loop, session store, or runtime harness here — we talk directly to the
 //! `LlmClient` per provider, keeping failures localized to a single
@@ -84,15 +98,103 @@ fn build_client(provider: &str, api_key: String) -> Result<Arc<dyn LlmClient>, S
 }
 
 // ---------------------------------------------------------------------------
+// Row selection
+// ---------------------------------------------------------------------------
+
+/// Names the rows a run answers for: a comma-separated list of
+/// `<provider>:<model id>`, as in `openai:gpt-5.5,openai:gpt-5.4-mini`.
+///
+/// Unset, the lane walks every row of the catalog. Set, every test that
+/// walks the catalog walks the named rows only. The list must name at least
+/// one row, and only rows of the catalog: a list that is empty or malformed
+/// is an error and never means every row.
+const ROWS_VAR: &str = "MEERKAT_E2E_MODELS_ROWS";
+
+/// One item of the row list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowName {
+    provider: String,
+    id: String,
+}
+
+impl std::fmt::Display for RowName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.provider, self.id)
+    }
+}
+
+/// Read the row list. Every item is `<provider>:<model id>` with neither
+/// part empty and no white space; the provider ends at the first colon. An
+/// item may stand once.
+fn parse_row_list(raw: &str) -> Result<Vec<RowName>, String> {
+    if raw.trim().is_empty() {
+        return Err("the list names no row, and an empty list never means every row".to_string());
+    }
+    let mut names: Vec<RowName> = Vec::new();
+    for item in raw.split(',') {
+        let name = match item.split_once(':') {
+            Some((provider, id))
+                if !provider.is_empty()
+                    && !id.is_empty()
+                    && !item.chars().any(char::is_whitespace) =>
+            {
+                RowName {
+                    provider: provider.to_string(),
+                    id: id.to_string(),
+                }
+            }
+            _ => return Err(format!("'{item}' is not <provider>:<model id>")),
+        };
+        if names.contains(&name) {
+            return Err(format!("'{name}' stands twice"));
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// The catalog rows the names stand for, in the order of the list. A name
+/// that is no row of the catalog is an error.
+fn resolve_rows<'a>(
+    names: &[RowName],
+    rows: &'a [CatalogEntry],
+) -> Result<Vec<&'a CatalogEntry>, String> {
+    names
+        .iter()
+        .map(|name| {
+            rows.iter()
+                .find(|entry| entry.provider == name.provider && entry.id == name.id)
+                .ok_or_else(|| format!("'{name}' is no row of the catalog"))
+        })
+        .collect()
+}
+
+/// The rows [`ROWS_VAR`] names, or `None` when it is unset. A list that
+/// cannot be read fails the test that asked.
+fn named_rows() -> Option<Vec<&'static CatalogEntry>> {
+    let raw = match std::env::var(ROWS_VAR) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("{ROWS_VAR} is not valid UTF-8"),
+    };
+    let rows = parse_row_list(&raw)
+        .and_then(|names| resolve_rows(&names, catalog()))
+        .unwrap_or_else(|error| panic!("{ROWS_VAR}: {error}"));
+    Some(rows)
+}
+
+// ---------------------------------------------------------------------------
 // Catalog iteration helper
 // ---------------------------------------------------------------------------
 
-/// Iterate every catalog entry, skipping models whose provider API key is
-/// absent. Reports skipped models via `eprintln!` so the lane output records
+/// Iterate the rows the run answers for (every catalog entry, or the rows
+/// [`ROWS_VAR`] names), skipping models whose provider API key is absent.
+/// Reports skipped models via `eprintln!` so the lane output records
 /// missing coverage.
 fn for_each_catalog_model_with_key() -> impl Iterator<Item = (&'static CatalogEntry, String)> {
-    catalog()
-        .iter()
+    let rows: Vec<&'static CatalogEntry> =
+        named_rows().unwrap_or_else(|| catalog().iter().collect());
+    rows.into_iter()
         .filter_map(|entry| match provider_api_key(entry.provider) {
             Some(key) => Some((entry, key)),
             None => {
@@ -152,12 +254,181 @@ async fn run_chat(
 }
 
 // ---------------------------------------------------------------------------
+// Chat roundtrip over named rows
+// ---------------------------------------------------------------------------
+
+/// What a run does with one named row before any request is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedRowPlan {
+    /// One request.
+    Send,
+    /// The row's own `realtime` fact is true: it is reached over its
+    /// bidirectional transport, not the request/response client this lane
+    /// exercises, so it is never sent.
+    Realtime,
+    /// No key of the row's provider is in the environment.
+    MissingApiKey,
+}
+
+/// A realtime row is never sent, with or without a key.
+fn plan_named_row(realtime: bool, has_api_key: bool) -> NamedRowPlan {
+    if realtime {
+        NamedRowPlan::Realtime
+    } else if has_api_key {
+        NamedRowPlan::Send
+    } else {
+        NamedRowPlan::MissingApiKey
+    }
+}
+
+/// How one named row ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NamedRowOutcome {
+    /// The request was made and answered with text.
+    Passed,
+    /// The request was made and did not pass.
+    Failed(String),
+    /// No request was made: a realtime row.
+    NotSentRealtime,
+    /// No request was made: no key of the row's provider.
+    NotSentMissingApiKey,
+    /// No request was made: the provider client could not be built.
+    NotSentNoClient(String),
+}
+
+/// The one line a named row prints. The live gate reads these lines
+/// (`scripts/catalog-rows-verdict`), so their form is part of the lane.
+fn named_row_line(entry: &CatalogEntry, outcome: &NamedRowOutcome) -> String {
+    let (verb, said) = match outcome {
+        NamedRowOutcome::Passed => ("SENT", "result=passed"),
+        NamedRowOutcome::Failed(_) => ("SENT", "result=failed"),
+        NamedRowOutcome::NotSentRealtime => ("NOT SENT", "reason=realtime"),
+        NamedRowOutcome::NotSentMissingApiKey => ("NOT SENT", "reason=missing_api_key"),
+        NamedRowOutcome::NotSentNoClient(_) => ("NOT SENT", "reason=no_client"),
+    };
+    format!(
+        "{verb} model={} provider={} {said}",
+        entry.id, entry.provider
+    )
+}
+
+/// Whether a run over named rows proved them. `Ok` with the number of rows
+/// sent when at least one row was sent, every row sent passed, and every
+/// row not sent is a realtime row. `Err` with what went wrong otherwise: a
+/// run that sent nothing is never a pass.
+fn named_run_verdict(outcomes: &[(String, NamedRowOutcome)]) -> Result<usize, String> {
+    let mut sent = 0_usize;
+    let mut not_proven: Vec<String> = Vec::new();
+    for (row, outcome) in outcomes {
+        match outcome {
+            NamedRowOutcome::Passed => sent += 1,
+            NamedRowOutcome::Failed(error) => {
+                sent += 1;
+                not_proven.push(format!("{row}: {error}"));
+            }
+            NamedRowOutcome::NotSentRealtime => {}
+            NamedRowOutcome::NotSentMissingApiKey => not_proven.push(format!(
+                "{row}: not sent, no key of its provider is in the environment"
+            )),
+            NamedRowOutcome::NotSentNoClient(error) => {
+                not_proven.push(format!("{row}: not sent, {error}"));
+            }
+        }
+    }
+    if !not_proven.is_empty() {
+        return Err(format!(
+            "{} of {} named rows not proven ({sent} sent):\n{}",
+            not_proven.len(),
+            outcomes.len(),
+            not_proven.join("\n"),
+        ));
+    }
+    if sent == 0 {
+        return Err(format!(
+            "none of the {} named rows could be sent, and a run that sends nothing proves nothing",
+            outcomes.len(),
+        ));
+    }
+    Ok(sent)
+}
+
+/// A provider's error text can echo the key it was given, whole or masked (a
+/// prefix, a run of asterisks, the last characters). Such a word is no part
+/// of a diagnosis: every word that holds `sk-` or three asterisks in a row is
+/// replaced before the text is kept.
+fn withhold_key_like(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            if word.contains("sk-") || word.contains("***") {
+                "[withheld]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One request to one named row.
+async fn send_named_row(entry: &CatalogEntry, api_key: String) -> NamedRowOutcome {
+    let client = match build_client(entry.provider, api_key) {
+        Ok(client) => client,
+        Err(error) => return NamedRowOutcome::NotSentNoClient(withhold_key_like(&error)),
+    };
+    eprintln!(
+        "-- chat_roundtrip model={} provider={}",
+        entry.id, entry.provider
+    );
+    match run_chat(
+        client.as_ref(),
+        entry.id,
+        "Respond with exactly the word: ready",
+        None,
+        256,
+    )
+    .await
+    {
+        Ok(text) if !text.trim().is_empty() => NamedRowOutcome::Passed,
+        Ok(_) => NamedRowOutcome::Failed("empty text".to_string()),
+        Err(error) => NamedRowOutcome::Failed(withhold_key_like(&error)),
+    }
+}
+
+/// The chat roundtrip over the rows [`ROWS_VAR`] names: one request per row
+/// and one line per row, then the verdict.
+async fn chat_roundtrip_named_rows(rows: &[&'static CatalogEntry]) {
+    let mut outcomes: Vec<(String, NamedRowOutcome)> = Vec::new();
+    for entry in rows.iter().copied() {
+        let api_key = provider_api_key(entry.provider);
+        let plan = plan_named_row(caps_for(entry).realtime, api_key.is_some());
+        let outcome = match (plan, api_key) {
+            (NamedRowPlan::Send, Some(api_key)) => send_named_row(entry, api_key).await,
+            (NamedRowPlan::Realtime, _) => NamedRowOutcome::NotSentRealtime,
+            (NamedRowPlan::MissingApiKey, _) | (NamedRowPlan::Send, None) => {
+                NamedRowOutcome::NotSentMissingApiKey
+            }
+        };
+        println!("{}", named_row_line(entry, &outcome));
+        outcomes.push((format!("{}:{}", entry.provider, entry.id), outcome));
+    }
+    match named_run_verdict(&outcomes) {
+        Ok(sent) => println!("ROWS named={} sent={sent}", outcomes.len()),
+        Err(error) => panic!("chat_roundtrip over the named rows: {error}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test: chat roundtrip for every catalog model
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "lane:e2e-models"]
 async fn chat_roundtrip_all_models() {
+    if let Some(rows) = named_rows() {
+        chat_roundtrip_named_rows(&rows).await;
+        return;
+    }
+
     let mut failures: Vec<String> = Vec::new();
     let mut ran = 0_usize;
 
@@ -479,6 +750,213 @@ fn every_catalog_model_has_capability_row() {
             entry.id
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pure rows: the row list, the named rows' lines and the named run's verdict.
+//
+// No request is made and no key is read. They stay `#[ignore]`-gated with the
+// rest of the lane. The live gate's row job runs them, by the prefix of their
+// names, before it gives the lane a key.
+// ---------------------------------------------------------------------------
+
+fn row_name(provider: &str, id: &str) -> RowName {
+    RowName {
+        provider: provider.to_string(),
+        id: id.to_string(),
+    }
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_list_reads_provider_and_id() {
+    assert_eq!(
+        parse_row_list("openai:gpt-5.5"),
+        Ok(vec![row_name("openai", "gpt-5.5")])
+    );
+    assert_eq!(
+        parse_row_list("openai:gpt-5.5,gemini:gemini-3.5-flash"),
+        Ok(vec![
+            row_name("openai", "gpt-5.5"),
+            row_name("gemini", "gemini-3.5-flash"),
+        ])
+    );
+    // The provider ends at the first colon, so an id may hold one.
+    assert_eq!(
+        parse_row_list("openai:ft:gpt-5.5:tuned"),
+        Ok(vec![row_name("openai", "ft:gpt-5.5:tuned")])
+    );
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_list_refuses_an_empty_or_malformed_list() {
+    for raw in [
+        "",
+        " ",
+        "\n",
+        ",",
+        "*",
+        "all",
+        "gpt-5.5",
+        "openai:",
+        ":gpt-5.5",
+        "openai:gpt-5.5,",
+        ",openai:gpt-5.5",
+        "openai:gpt-5.5,,openai:gpt-5.4",
+        "openai:gpt-5.5, openai:gpt-5.4",
+        "openai: gpt-5.5",
+        "openai:gpt-5.5\n",
+        "openai:gpt-5.5,openai:gpt-5.5",
+    ] {
+        let read = parse_row_list(raw);
+        assert!(read.is_err(), "the list {raw:?} was read as rows: {read:?}");
+    }
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_resolve_to_catalog_rows_in_the_order_of_the_list() {
+    let rows = catalog();
+    let first = rows.first().expect("the catalog holds a row");
+    let last = rows.last().expect("the catalog holds a row");
+    assert_ne!((first.provider, first.id), (last.provider, last.id));
+    let names = vec![
+        row_name(last.provider, last.id),
+        row_name(first.provider, first.id),
+    ];
+    let resolved = resolve_rows(&names, rows).expect("rows of the catalog resolve");
+    assert_eq!(
+        resolved.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        vec![last.id, first.id]
+    );
+    // A name that is no row: an unknown id, and an unknown provider.
+    for name in [
+        row_name(first.provider, "no-such-model"),
+        row_name("no-such-provider", first.id),
+    ] {
+        let error = resolve_rows(std::slice::from_ref(&name), rows)
+            .expect_err("a name that is no row resolved");
+        assert!(error.contains(&name.to_string()), "{error}");
+    }
+    // One such name fails the whole list: the rows beside it are not run alone.
+    let mixed = vec![
+        row_name(first.provider, first.id),
+        row_name(first.provider, "no-such-model"),
+    ];
+    assert!(resolve_rows(&mixed, rows).is_err());
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_plan_never_sends_a_realtime_row() {
+    assert_eq!(plan_named_row(true, true), NamedRowPlan::Realtime);
+    assert_eq!(plan_named_row(true, false), NamedRowPlan::Realtime);
+    assert_eq!(plan_named_row(false, true), NamedRowPlan::Send);
+    assert_eq!(plan_named_row(false, false), NamedRowPlan::MissingApiKey);
+    // The fact is the catalog's own: it holds realtime rows and other rows.
+    assert!(catalog().iter().any(|entry| caps_for(entry).realtime));
+    assert!(catalog().iter().any(|entry| !caps_for(entry).realtime));
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_print_the_lines_the_live_gate_reads() {
+    let entry = catalog().first().expect("the catalog holds a row");
+    let line = |outcome: NamedRowOutcome| named_row_line(entry, &outcome);
+    assert_eq!(
+        line(NamedRowOutcome::Passed),
+        format!(
+            "SENT model={} provider={} result=passed",
+            entry.id, entry.provider
+        )
+    );
+    assert_eq!(
+        line(NamedRowOutcome::Failed("404".to_string())),
+        format!(
+            "SENT model={} provider={} result=failed",
+            entry.id, entry.provider
+        )
+    );
+    assert_eq!(
+        line(NamedRowOutcome::NotSentRealtime),
+        format!(
+            "NOT SENT model={} provider={} reason=realtime",
+            entry.id, entry.provider
+        )
+    );
+    assert_eq!(
+        line(NamedRowOutcome::NotSentMissingApiKey),
+        format!(
+            "NOT SENT model={} provider={} reason=missing_api_key",
+            entry.id, entry.provider
+        )
+    );
+    assert_eq!(
+        line(NamedRowOutcome::NotSentNoClient("no client".to_string())),
+        format!(
+            "NOT SENT model={} provider={} reason=no_client",
+            entry.id, entry.provider
+        )
+    );
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_verdict_is_never_a_pass_with_nothing_sent() {
+    use NamedRowOutcome::{Failed, NotSentMissingApiKey, NotSentNoClient, NotSentRealtime, Passed};
+    let run = |outcomes: &[NamedRowOutcome]| {
+        let named: Vec<(String, NamedRowOutcome)> = outcomes
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, outcome)| (format!("openai:row-{index}"), outcome))
+            .collect();
+        named_run_verdict(&named)
+    };
+    assert_eq!(run(&[Passed]), Ok(1));
+    assert_eq!(run(&[Passed, Passed]), Ok(2));
+    // A realtime row beside a row that passed is not sent and fails nothing.
+    assert_eq!(run(&[NotSentRealtime, Passed]), Ok(1));
+    // Nothing sent is never a pass: no row at all, and realtime rows only.
+    for nothing in [
+        &[][..],
+        &[NotSentRealtime][..],
+        &[NotSentRealtime, NotSentRealtime][..],
+    ] {
+        let error = run(nothing).expect_err("a run that sent nothing passed");
+        assert!(error.contains("sends nothing"), "{error}");
+    }
+    // One row that failed or could not be sent fails the run, whatever
+    // passed beside it.
+    for not_proven in [
+        Failed("404".to_string()),
+        NotSentMissingApiKey,
+        NotSentNoClient("no client".to_string()),
+    ] {
+        let error = run(&[Passed, not_proven.clone()])
+            .expect_err("a run with a row that is not proven passed");
+        assert!(error.contains("openai:row-1"), "{error}");
+        assert!(run(&[not_proven]).is_err());
+    }
+}
+
+#[test]
+#[ignore = "lane:e2e-models"]
+fn named_rows_failure_text_withholds_key_like_words() {
+    assert_eq!(
+        withhold_key_like(
+            "provider Done(Error): Incorrect API key provided: sk-test-******ab12. See the dashboard."
+        ),
+        "provider Done(Error): Incorrect API key provided: [withheld] See the dashboard."
+    );
+    assert_eq!(
+        withhold_key_like("masked ab12***********cd34 only"),
+        "masked [withheld] only"
+    );
+    // Text with no such word is kept as it is.
+    let plain = "The model `gpt-0` does not exist or you do not have access to it.";
+    assert_eq!(withhold_key_like(plain), plain);
 }
 
 // ---------------------------------------------------------------------------

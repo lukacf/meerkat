@@ -87,6 +87,10 @@
 
 .cc-visually-hidden {
   position: absolute !important;
+  /* A static position below a nested scroller can extend the outer
+     pane's scroll range and let focus scroll its header out of view. */
+  inset-block-start: 0;
+  inset-inline-start: 0;
   width: 1px;
   height: 1px;
   margin: -1px;

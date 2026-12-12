@@ -55,5 +55,6 @@ export function useRecordPages<T>(
       )}
     </FilterBar>
   ) : null;
-  return { section, filters, range, reveal, matches, visible: matches.slice(range.start, range.end) };
+  const visible = React.useMemo(() => matches.slice(range.start, range.end), [matches, range.start, range.end]);
+  return { section, filters, range, reveal, matches, visible };
 }

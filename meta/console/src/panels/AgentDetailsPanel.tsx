@@ -3,7 +3,8 @@ import { NumberedName } from "../../../packages/console-components/src/panel-kit
 import type { IdentityInspectViewState } from "@console-core";
 import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
-import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
+import { peerDirectory, type FindPeer } from "../lib/agent-peers";
+import { AgentConnections } from "./AgentConnections";
 import { agentHealth, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type LedgerRunSpan } from "../lib/activity-ledger";
 import {
@@ -55,6 +56,7 @@ import {
   TechnicalDetails,
   TechnicalId,
   agentDisplayName,
+  agentOpenable,
   formatClockTime,
   humanizeEnum,
   plural,
@@ -159,23 +161,6 @@ function peerKey(peer: unknown): string {
     if (typeof value === "string") return value.trim();
   }
   return "";
-}
-
-/**
- * The roster's agent a peer key names: by the key itself, else by its last
- * path segment ("team/role/member"). A key that starts with a listed nested
- * mob names that mob's member only, never a member of the same name in
- * another mob.
- */
-function findAgent(agents: readonly ConsoleAgent[] | undefined, key: string): ConsoleAgent | undefined {
-  if (!agents) return undefined;
-  const exact = agents.find((agent) => agent.identity === key || agent.member_id === key || agent.agent_id === key);
-  if (exact) return exact;
-  for (const candidate of memberReferenceKeys(key, nestedMobIdsOfMembers(agents)).keys) {
-    const found = agents.find((agent) => agent.identity === candidate || agent.member_id === candidate);
-    if (found) return found;
-  }
-  return undefined;
 }
 
 /** A finished, failed or open run in words: "Finished in 4.2s · 3 tool calls". */
@@ -313,6 +298,7 @@ export function AgentDetailsPanel({
       ? { text: "Working", live: true }
       : { text: fullHealth.word, live: false };
   const repair = view?.session_repair;
+  const findPeer = React.useMemo(() => peerDirectory(agents ?? []), [agents]);
   const peers = React.useMemo(() => {
     const keys = new Set<string>();
     for (const peer of view?.topology_peers || []) if (peer) keys.add(peer);
@@ -320,8 +306,9 @@ export function AgentDetailsPanel({
       const key = peerKey(peer);
       if (key) keys.add(key);
     }
+    keys.delete(identity);
     return [...keys];
-  }, [view?.topology_peers, agent?.wired_to]);
+  }, [view?.topology_peers, agent?.wired_to, identity]);
   const lastActivity = view?.last_activity_ms && view.last_activity_ms > 0
     ? view.last_activity_ms
     : activity.lastActivityMs;
@@ -544,25 +531,32 @@ export function AgentDetailsPanel({
                 testId={`inspect-connections:${identity}`}
               >
                 {peers.length ? (
-                  <>
-                    <EgoGraph
-                      identity={identity}
-                      name={name}
-                      working={working}
-                      peers={peers}
-                      parent={spawnedBy || sideChatOf || undefined}
-                      agents={agents}
-                      ledgerWorking={(key) => ledger.hasOpenRun(key)}
-                      onOpenPeer={navigation?.openAgent ? (peer) => navigation.openAgent?.(peer, "details") : undefined}
-                    />
-                    <span className="cc-chips agent-details__peers" aria-label="Connected to">
-                      {peers.map((peer) => (
-                        <span className="agent-details__peer" key={peer}>
-                          <AgentName id={peer} avatar={18} link />
-                        </span>
-                      ))}
-                    </span>
-                  </>
+                  <AgentConnections
+                    key={identity}
+                    peers={peers}
+                    findPeer={findPeer}
+                    map={(shown, subset) => {
+                      const parent = spawnedBy || sideChatOf || undefined;
+                      return (
+                        <EgoGraph
+                          identity={identity}
+                          name={name}
+                          working={working}
+                          peers={shown}
+                          parent={parent && (!subset || shown.includes(parent)) ? parent : undefined}
+                          findPeer={findPeer}
+                          ledgerWorking={key => ledger.hasOpenRun(key)}
+                          onOpenPeer={navigation?.openAgent ? peer => {
+                            const target = findPeer(peer);
+                            const id = target?.identity || target?.member_id || peer;
+                            if (!agentOpenable(id, directory)) return;
+                            const opened = directory.opensKnownOnly ? directory.lookup(id)?.id ?? id : id;
+                            navigation.openAgent?.(opened, "details");
+                          } : undefined}
+                        />
+                      );
+                    }}
+                  />
                 ) : (
                   <p className="agent-details__muted">Nobody yet. Wire this agent to others in Topology.</p>
                 )}
@@ -883,7 +877,7 @@ function EgoGraph({
   working,
   peers: wiredPeers,
   parent,
-  agents,
+  findPeer,
   ledgerWorking,
   onOpenPeer,
 }: {
@@ -893,7 +887,7 @@ function EgoGraph({
   peers: string[];
   /** The agent that started this one: a lineage edge from it. */
   parent?: string;
-  agents?: ConsoleAgent[];
+  findPeer: FindPeer;
   ledgerWorking: (key: string) => boolean;
   onOpenPeer?: (identity: string) => void;
 }) {
@@ -912,7 +906,7 @@ function EgoGraph({
       size: "lg",
     };
     const peerNodes: VizNode[] = peers.map((peer) => {
-      const peerAgent = findAgent(agents, peer);
+      const peerAgent = findPeer(peer);
       const label = peerAgent ? agentDisplayTitle(peerAgent) : agentDisplayName(peer, directory) || peer;
       const roleWord = (peerAgent?.role || "").toLowerCase();
       const helper = Boolean(peerAgent?.side_chat_of || peerAgent?.labels?.side_chat_of || peerAgent?.labels?.spawned_by);
@@ -932,7 +926,7 @@ function EgoGraph({
     const peerEdges: VizEdge[] = wiredPeers.map((peer) => ({ id: `${identity}->${peer}`, from: identity, to: peer, relation: "wired" }));
     if (parent) peerEdges.push({ id: `${parent}=>${identity}`, from: parent, to: identity, relation: "lineage", directed: true, title: "started this agent" });
     return { nodes: [centre, ...peerNodes], edges: peerEdges };
-  }, [identity, name, working, peers, wiredPeers, parent, agents, directory, ledgerWorking]);
+  }, [identity, name, working, peers, wiredPeers, parent, findPeer, directory, ledgerWorking]);
   return (
     <div className="agent-details__ego">
       <GraphView

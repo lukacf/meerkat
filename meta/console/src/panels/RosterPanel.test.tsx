@@ -213,6 +213,28 @@ describe("RosterPanel", () => {
     expect(onSelect.mock.calls.at(-1)?.[0]?.member_id).toBe("identity:analyst");
   });
 
+  it("finds peers beyond the first page without crossing nested teams", () => {
+    const peers = Array.from({ length: 48 }, (_, index) => agent({
+      member_id: `worker-${index}`, label: `Dispatch ${index}`, role: "worker", group: "Operations",
+    }));
+    const nested = agent({ member_id: "nested/dispatch", label: "Dispatch lead", mob_id: "nested" });
+    const leader = {
+      ...coordinator,
+      wired_to: [...peers.map(entry => entry.member_id), "nested/dispatch", "nested/worker-1", "worker-1"],
+    };
+    const { view, onSelect } = renderRoster([leader, ...peers, nested]);
+    fireEvent.click(hit(view.getByTestId("roster-row:identity:coordinator")));
+    const connections = within(view.getByTestId("roster-detail-peers"));
+    expect(connections.getAllByRole("button", { name: /Dispatch/ })).toHaveLength(16);
+    const input = connections.getByTestId("connections-search");
+    fireEvent.change(input, { target: { value: "nested/worker-1" } });
+    // The local worker with the same leaf name is not that peer.
+    expect(connections.queryByRole("button", { name: /Dispatch 1/ }) === null).toBe(true);
+    fireEvent.change(input, { target: { value: "operations Dispatch 47" } });
+    fireEvent.click(connections.getByRole("button", { name: /Dispatch 47/ }));
+    expect(onSelect.mock.calls.at(-1)?.[0]?.member_id).toBe("worker-47");
+  });
+
   it("never says a stalled agent is working", () => {
     const stalled = agent({ ...writer, progress: { ...writer.progress!, last_progress_event: "became_busy" } });
     const { view } = renderRoster([stalled]);

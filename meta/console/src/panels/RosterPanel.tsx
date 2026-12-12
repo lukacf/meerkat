@@ -4,7 +4,8 @@ import { RosterWindow } from "./roster-window";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
 import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
-import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
+import { peerDirectory, type FindPeer } from "../lib/agent-peers";
+import { AgentConnections } from "./AgentConnections";
 import { resetOffered, restartOffered } from "../lib/side-chat";
 import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
 import { distinctAgentGroup, agentStateWord as stateWord, isAgentRetired as isRetired, isAgentWorking as isWorking, type AgentHealth } from "../lib/agent-status";
@@ -236,39 +237,6 @@ function peerKey(peer: unknown): string {
   return "";
 }
 
-/**
- * The roster's agent a peer key names: by the key itself, else by its last
- * path segment ("team/role/member"). A key that starts with a listed nested
- * mob names that mob's member only, never a member of the same name in
- * another mob.
- */
-function peerDirectory(agents: ConsoleAgent[]) {
-  const members = new Map<string, ConsoleAgent>();
-  const exact = new Map<string, ConsoleAgent>();
-  const nested = nestedMobIdsOfMembers(agents);
-  // Preserve roster order when aliases collide. agent_id is an exact
-  // match only and must never leak across a nested mob boundary.
-  for (const agent of agents) {
-    for (const reference of [agent.identity, agent.member_id]) {
-      if (!reference) continue;
-      if (!members.has(reference)) members.set(reference, agent);
-      if (!exact.has(reference)) exact.set(reference, agent);
-    }
-    if (agent.agent_id && !exact.has(agent.agent_id)) exact.set(agent.agent_id, agent);
-  }
-  return (key: string) => {
-    const direct = exact.get(key);
-    if (direct) return direct;
-    for (const candidate of memberReferenceKeys(key, nested).keys) {
-      const match = members.get(candidate);
-      if (match) return match;
-    }
-    return undefined;
-  };
-}
-
-type FindPeer = ReturnType<typeof peerDirectory>;
-
 /** Who started a helper: the topology's lineage, else the agent's own label. */
 function spawnedByOf(agent: ConsoleAgent, lineage?: Readonly<Record<string, string>>): string {
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
@@ -319,7 +287,7 @@ function rosterEntry(
     helper: isHelper(agent, lineage),
     status: rosterStatus(health, agent, working),
     now: agentNowLine(agent, activity, nowMs),
-    peers: (agent.wired_to || []).map(peerKey).filter(Boolean),
+    peers: [...new Set((agent.wired_to || []).map(peerKey).filter(Boolean))],
     spawnedBy: spawnedByOf(agent, lineage),
   };
 }
@@ -1089,26 +1057,7 @@ function RosterDrawer({
       </DrawerSection>
       {entry.peers.length ? (
         <DrawerSection label="Connected to" count={entry.peers.length} testId="roster-detail-peers">
-          <div className="cc-chips roster__peers">
-            {entry.peers.map((peer) => {
-              const target = findPeer(peer);
-              return target ? (
-                <button
-                  key={peer}
-                  type="button"
-                  className="roster__peer"
-                  onClick={() => onSelectPeer(target)}
-                  title={peer}
-                >
-                  <AgentName id={target.identity || target.member_id} avatar={18} />
-                </button>
-              ) : (
-                <span key={peer} className="roster__peer is-static">
-                  <AgentName id={peer} />
-                </span>
-              );
-            })}
-          </div>
+          <AgentConnections peers={entry.peers} findPeer={findPeer} onSelect={onSelectPeer} />
         </DrawerSection>
       ) : null}
     </DetailDrawer>

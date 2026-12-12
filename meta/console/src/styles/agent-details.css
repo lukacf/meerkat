@@ -63,15 +63,6 @@
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-md);
 }
-.agent-details__peers { gap: 6px; margin-top: 8px; }
-.agent-details__peer {
-  display: inline-flex; align-items: center; max-width: 100%;
-  height: 24px; padding: 0 8px 0 3px;
-  border: 1px solid var(--_cc-border-soft); border-radius: var(--_cc-radius-pill);
-  font-size: 12px;
-}
-.agent-details__peer .cc-agent--link { height: 22px; }
-
 /* ── Latest output ─────────────────────────────────────────── */
 .agent-details__preview {
   margin: 0; padding: 10px 12px;

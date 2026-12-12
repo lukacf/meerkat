@@ -200,6 +200,34 @@ describe("AgentDetailsPanel", () => {
     }
   });
 
+  it("limits the connections diagram to the visible results and resets it with the owner", () => {
+    const peers = Array.from({ length: 101 }, (_, index) => `identity:team-${index}`);
+    const panel = (id: string) => (
+      <AgentDetailsPanel
+        identity={id} agent={undefined} inspect={inspect({ identity: id, topology_peers: peers })}
+        stateLabel="active" actions={{}}
+      />
+    );
+    const view = render(panel("identity:coordinator"));
+    const count = () => view.container.querySelectorAll(".agent-connections__peer").length;
+    expect(count()).toBe(16);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of connections"), { target: { value: "6" } });
+    expect(count()).toBe(5);
+    fireEvent.click(view.getByRole("button", { name: "Map these 5 connections" }));
+    const map = view.getByTestId("inspect-ego-graph");
+    expect(map.getAttribute("aria-label")?.includes("5 connections")).toBe(true);
+    fireEvent.change(view.getByTestId("connections-search"), { target: { value: "team-25" } });
+    expect(map.getAttribute("aria-label")?.includes("1 connection")).toBe(true);
+    expect(count()).toBe(1);
+    fireEvent.change(view.getByTestId("connections-search"), { target: { value: "no such team" } });
+    expect(count()).toBe(0);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
+    view.rerender(panel("identity:second"));
+    expect(count()).toBe(16);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
+  });
+
   it("shows a glance at the day, the recent turns part and the ego graph of its peers", () => {
     const view = render(
       <AgentDirectoryProvider directory={directory}>

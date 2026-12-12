@@ -109,20 +109,6 @@
   color: var(--_cc-foreground);
 }
 .roster__now > .cc-mark { margin-top: 4.5px; }
-.roster__peers { gap: 6px; }
-.roster__peer {
-  display: inline-flex; align-items: center;
-  max-width: 100%; min-width: 0;
-  height: 24px; padding: 0 8px 0 3px;
-  border: 1px solid var(--_cc-border-soft); border-radius: var(--_cc-radius-pill);
-  background: transparent; color: var(--_cc-foreground);
-  font: inherit; font-size: 12px;
-  cursor: pointer;
-}
-.roster__peer:hover { border-color: var(--_cc-border-strong); background: var(--_cc-surface-hover); }
-.roster__peer:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
-.roster__peer.is-static { padding-left: 8px; color: var(--_cc-foreground-muted); cursor: default; }
-.roster__peer.is-static:hover { border-color: var(--_cc-border-soft); background: transparent; }
 /* Four short rows in the drawer: labels a step smaller than the cells' pitch. */
 .roster__drawer .cc-activity,
 .roster__drawer .cc-activity__svg { max-width: 100%; }

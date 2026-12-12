@@ -718,7 +718,7 @@ function startMockConsoleServer(options = {}) {
           res.end(JSON.stringify({
             jsonrpc: "2.0",
             id: rpcId,
-            result: { identity: payload.params.identity, peers: [] },
+            result: options.inspectByIdentity?.[payload.params.identity] ?? { identity: payload.params.identity, peers: [] },
           }));
           return;
         }
@@ -1868,6 +1868,12 @@ async function runLargeColonyProof() {
   }
   await withWorkbench({ width: 1440, height: 900 }, {
     sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
+    inspectByIdentity: {
+      "operator-520": {
+        identity: { identity: "operator-520", display_name: "Transfer worker 520", health: "ready", addressable: true },
+        peers: agents.slice(0, -1).map(agent => agent.identity),
+      },
+    },
     topologySnapshot: { nodes: agents, node_count: agents.length, mob_id: "operations" },
     routingRoutes: agents.map((agent, i) => ({
       route_key: "transfer-" + (i + 1), channel: "identity", recipient: agent.identity,
@@ -2059,6 +2065,21 @@ async function runLargeColonyProof() {
     assert.equal(await id("health-view:hourly").getAttribute("aria-pressed"), "true");
     await page.setViewportSize({ width: 390, height: 812 });
     await page.getByRole("button", { name: "Previous pane" }).waitFor();
+    // Inspect an agent with connections on many pages. Neither scrolling to
+    // a result nor a hidden accessibility label may push its pane away.
+    await page.setViewportSize({ width: 320, height: 555 });
+    const connections = id("inspect-connections:operator-520");
+    await connections.waitFor();
+    await connections.evaluate(node => node.scrollIntoView({ block: "start" }));
+    assert.equal(await connections.evaluate(node => node.closest(".pane").scrollTop), 0);
+    assert.equal(await connections.locator(".agent-connections__peer").count(), 16);
+    assert.equal(await id("inspect-ego-graph").count(), 0);
+    await connections.getByTestId("connections-search").fill("transfer 519");
+    await connections.getByRole("button", { name: "Map this connection" }).click();
+    await id("inspect-ego-node:operator-519").waitFor();
+    assert.equal(await connections.locator(".agent-connections__peer").count(), 1);
+    assert.equal(await connections.evaluate(node => node.closest(".pane").scrollTop), 0);
+    await page.setViewportSize({ width: 390, height: 812 });
     await page.locator(".pane.is-focused .pane__close").click();
     assert.equal(await id("health-search").inputValue(), "transfer 520");
     assert.ok(await worker.evaluate(node => document.activeElement === node));

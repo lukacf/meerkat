@@ -1,0 +1,92 @@
+/* Both the roster drawer and Inspect can be much narrower than their
+   pane. Size the controls and name columns to the actual section. */
+.agent-connections { container: agent-connections / inline-size; }
+.agent-connections .record-pages__filters {
+  padding: 5px 0 8px;
+  top: var(--_cc-drawer-offset, 0px);
+}
+.agent-connections__map {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 34px;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
+  color: var(--_cc-foreground-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.agent-connections__map svg { width: 12px; height: 12px; transform: rotate(-90deg); }
+.agent-connections__map[aria-expanded="true"] svg { transform: none; }
+.agent-connections__map:hover { color: var(--_cc-foreground); }
+.agent-connections__chips { gap: 6px; margin-top: 8px; }
+.agent-connections__peer {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--_cc-foreground);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  border: 0;
+}
+.agent-connections__chips .agent-connections__peer {
+  min-height: 26px;
+  padding: 0 8px 0 4px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-pill);
+}
+.agent-connections__peer .cc-agent { max-width: 100%; }
+.agent-connections__peer .cc-agent--link { height: 24px; }
+button.agent-connections__peer { cursor: pointer; }
+.agent-connections__peer:is(button, :has(.cc-agent--link)):hover {
+  border-color: var(--_cc-border-strong);
+  background: var(--_cc-surface-hover);
+}
+.agent-connections__map:focus-visible,
+button.agent-connections__peer:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -2px;
+}
+.agent-connections__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  column-gap: 12px;
+}
+.agent-details__ego + .agent-connections__list { margin-top: 6px; }
+.agent-connections__list .agent-connections__peer {
+  position: relative;
+  padding: 7px 4px;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  font-size: 13px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.agent-connections__list .cc-agent--link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.agent-connections__role {
+  padding-left: 28px;
+  font-size: 11.5px;
+  color: var(--_cc-foreground-meta);
+  line-height: 16px;
+  overflow: hidden;
+  max-width: 100%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@container agent-connections (max-width: 292px) {
+  .agent-connections .record-pages__filters { position: static; }
+}
+@container agent-connections (max-width: 405px) {
+  .agent-connections .cc-search__key { display: none; }
+  .agent-connections .cc-search__input:placeholder-shown { padding-right: 4px; }
+}

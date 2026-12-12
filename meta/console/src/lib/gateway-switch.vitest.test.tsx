@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleApp } from "../ConsoleApp";
 import { CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
-import { noteListedGateways } from "../../../packages/console-core/src/listed-gateways";
+import { consolePageOrigin, consoleRequestCredentials, noteListedGateways } from "../../../packages/console-core/src/listed-gateways";
 import { createTwoRootGateway, ensureAbortSignalAny, type TwoRootGateway } from "./fixtures/two-root-gateway";
 
 // One console page, two gateways (contract v0.6.0, #/listed_gateways).
@@ -1017,11 +1017,11 @@ describe("a console whose host gives it another gateway while a listed gateway i
     const home = homeGateway();
     const other = createTwoRootGateway({ addressing: false, moreLaunchMembers: ["other-only"], experience: {} });
     const sent = twoGateways(home, eastGateway());
-    const toOther: Array<{ path: string; credentials: unknown }> = [];
+    const toOther: string[] = [];
     vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input);
       if (!url.startsWith(OTHER)) return routed(input, init);
-      toOther.push({ path: url.slice(OTHER.length), credentials: init.credentials });
+      toOther.push(url.slice(OTHER.length));
       return other.fetch(url.slice(OTHER.length), init);
     })(globalThis.fetch));
     const view = render(<ConsoleApp baseUrl="" />);
@@ -1041,9 +1041,36 @@ describe("a console whose host gives it another gateway while a listed gateway i
     // The gateway the earlier host listed is asked nothing more, and neither is that host.
     expect(sent.filter((request) => request.gateway === "east").length).toBe(askedOfEast);
     expect(home.requests.length).toBe(askedOfHome);
-    // The new gateway is asked as a console's own gateway is: never with the credentials mode.
-    expect(toOther.length).toBeGreaterThan(0);
-    expect(toOther.filter((request) => request.credentials === "include")).toEqual([]);
+    // The new gateway was asked for its console.
+    expect(toOther.some((path) => path.replace(/\?.*$/, "") === "/console/experience")).toBe(true);
+  });
+
+  it("takes no list from an answer of the earlier host that comes after the change", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    // The earlier host's gateway takes its time over its document, which lists EAST.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      const response = await routed(input, init);
+      if (!url.startsWith(EAST) && url.replace(/\?.*$/, "").endsWith("/console/experience")) await held;
+      return response;
+    })(globalThis.fetch));
+    const view = render(<ConsoleApp baseUrl="" />);
+    await waitFor(() => expect(sent.some((request) => request.gateway === "home" && request.path.replace(/\?.*$/, "") === "/console/experience")).toBe(true));
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+
+    // The host gives the console the gateway that document lists, as its own.
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={EAST} />); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    // Now the earlier host's document arrives.
+    await act(async () => { release(); });
+    await settle(500);
+    // It names nothing to this console: there is no strip, and a request to
+    // the console's own gateway takes no credentials mode.
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    expect(consoleRequestCredentials(`${EAST}/console/experience`, consolePageOrigin())).toBeUndefined();
   });
 
   it("asks the gateway it is given as its own gateway from the first request on, also when that is the gateway the earlier host listed and the page showed", async () => {

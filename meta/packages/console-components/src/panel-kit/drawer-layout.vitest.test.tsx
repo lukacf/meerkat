@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DrawerLayout, drawerLayoutCoversMain } from "./drawer";
+import { DetailDrawer, DrawerLayout, drawerLayoutCoversMain } from "./drawer";
 
 // Whether an open drawer lies over the main view is a fact of the page's
 // layout, which a unit environment does not compute. The rows give the two
@@ -28,6 +28,39 @@ function layout(open: boolean) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe("DetailDrawer", () => {
+  it("only pins a heading when there is room beneath it, including after a reflow", () => {
+    let report!: (entries: Partial<ResizeObserverEntry>[]) => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: typeof report) { report = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const view = render(<DetailDrawer title="Delivery terms" testId="drawer">Work</DetailDrawer>);
+      const root = view.getByTestId("drawer");
+      const heading = root.querySelector(".cc-drawer__head")!;
+      const resize = (target: Element, blockSize: number) => ({
+        target, borderBoxSize: [{ inlineSize: 300, blockSize }],
+      });
+      report([resize(root, 520), resize(heading, 74.4)]);
+      expect(root.hasAttribute("data-pinned-heading")).toBe(true);
+      expect(root.style.getPropertyValue("--_cc-drawer-offset")).toBe("75px");
+      report([resize(heading, 230)]);
+      expect(root.hasAttribute("data-pinned-heading")).toBe(false);
+      report([resize(root, 156), resize(heading, 48)]);
+      expect(root.style.getPropertyValue("--_cc-drawer-offset")).toBe("0px");
+      report([resize(root, 440)]);
+      expect(root.hasAttribute("data-pinned-heading")).toBe(true);
+      view.unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("drawerLayoutCoversMain", () => {
   it("is false where the drawer is a column beside the main view", () => {

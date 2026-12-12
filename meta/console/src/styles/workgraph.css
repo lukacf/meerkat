@@ -505,6 +505,7 @@
 
 .workgraph-drawer { display: contents; }
 .workgraph-drawer .cc-drawer__body { container: work-details / inline-size; }
+.workgraph-drawer .record-pages .record-pages__filters { top: var(--_cc-drawer-offset, 0px); }
 .workgraph-drawer .record-pages .record-pages__filters,
 .workgraph-agents.record-pages .record-pages__filters {
   padding: 4px 0 8px;

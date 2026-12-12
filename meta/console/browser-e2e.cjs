@@ -1769,6 +1769,7 @@ async function runLargeWorkGraphProof() {
     owner: { key: { kind: "identity", id: agent.identity }, display_name: agent.label },
     revision: 1, created_at: new Date(now - i * 60000).toISOString(),
   }));
+  items[517].title = "Check the overnight transfer manifest with the new carrier, confirm the warehouse address, and attach the updated departure dates for shipment 518";
   const edges = items.flatMap((item, i) => i % 13 === 0 ? [] : [
     { kind: "parent", from_id: item.id, to_id: items[i - i % 13].id },
   ]);
@@ -1824,7 +1825,22 @@ async function runLargeWorkGraphProof() {
     await picker.fill("worker 518");
     await page.getByRole("option", { name: /Transfer worker 518/ }).tap();
     await page.locator(".cc-search-picker").getByRole("button", { name: "Done" }).tap();
-    await id("workgraph-panel-item:task-518").waitFor();
+    await id("workgraph-panel-item:task-518").locator(".cc-row__title").tap();
+    const drawer = id("workgraph-graph-detail");
+    await drawer.waitFor();
+    await page.setViewportSize({ width: 660, height: 350 });
+    // The title alone can fill a short pane. Details at the end must
+    // remain visible and tappable, with enough room to read the values.
+    await drawer.locator(".cc-tech__summary").last().tap();
+    const itemId = drawer.locator(".workgraph-graph__detail-id code");
+    await itemId.scrollIntoViewIfNeeded();
+    assert.equal(await itemId.textContent(), "task-518");
+    assert.ok(await itemId.evaluate(el => {
+      const box = el.closest(".cc-drawer").getBoundingClientRect();
+      const bounds = el.getBoundingClientRect();
+      return bounds.top >= box.top && bounds.bottom <= box.bottom &&
+        document.elementFromPoint(bounds.left + 2, bounds.top + 2) === el;
+    }));
   }, { hasTouch: true });
 }
 

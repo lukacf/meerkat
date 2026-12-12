@@ -33596,6 +33596,27 @@ function DetailDrawer({
 }) {
   const rootRef = (0, import_react22.useRef)(null);
   const headingRef = (0, import_react22.useRef)(null);
+  const headerRef = (0, import_react22.useRef)(null);
+  (0, import_react22.useLayoutEffect)(() => {
+    const drawer = rootRef.current;
+    const header = headerRef.current;
+    if (!drawer || !header || typeof ResizeObserver === "undefined") return;
+    let height = 0;
+    let head = 0;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const size = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+        if (entry.target === header) head = size;
+        if (entry.target === drawer) height = size;
+      }
+      const pin = head > 0 && head <= height / 3 && height - head >= 220;
+      drawer.toggleAttribute("data-pinned-heading", pin);
+      drawer.style.setProperty("--_cc-drawer-offset", pin ? "".concat(Math.ceil(head), "px") : "0px");
+    });
+    observer.observe(drawer);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
   const opener = (0, import_react22.useRef)(null);
   (0, import_react22.useLayoutEffect)(() => {
     const doc = rootRef.current?.ownerDocument;
@@ -33623,7 +33644,7 @@ function DetailDrawer({
         close();
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("header", { className: "cc-drawer__head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("header", { ref: headerRef, className: "cc-drawer__head", children: [
           mark2 ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-drawer__mark", children: mark2 }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__titles", children: [
             /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__title-row", children: [
@@ -77239,9 +77260,10 @@ function useRecordPages(items, describe3, { size, label: label2, testId }) {
     setPage(index3);
     setQuery(value);
     const root4 = section.current;
-    const scroller = root4?.closest(".cc-drawer__body, .cc-drawer-layout__main, .cc-panel__body");
+    const scroller = root4?.closest(".cc-drawer, .cc-drawer-layout__main, .cc-panel__body");
     if (root4 && scroller) {
-      const offset = root4.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      const pinned = scroller.hasAttribute("data-pinned-heading") ? scroller.querySelector(".cc-drawer__head")?.getBoundingClientRect().height ?? 0 : 0;
+      const offset = root4.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pinned;
       if (offset < 0) scroller.scrollTop += offset;
     }
   };
@@ -109025,7 +109047,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e457d2e5701c".trim() : "";
+  const named = true ? "6e15d4782ec5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

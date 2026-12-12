@@ -2464,6 +2464,14 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  overflow: auto;
+  scroll-padding-block: calc(var(--_cc-drawer-offset, 0px) + 4px) 6px;
+  background: var(--_cc-surface-card);
+}
+.cc-drawer[data-pinned-heading] > .cc-drawer__head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   background: var(--_cc-surface-card);
 }
 .cc-drawer__head {
@@ -2505,6 +2513,7 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   border-radius: var(--_cc-radius-xs);
 }
 .cc-drawer__sub {
+  overflow-wrap: anywhere;
   margin-top: 2px;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
@@ -2517,10 +2526,14 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   margin-top: 1px;
 }
 .cc-drawer__body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
+  flex: 1 0 auto;
+  min-width: 0;
   padding: 0 16px 24px;
+}
+@container cc-pane (max-height: 450px) {
+  .cc-drawer__head { padding-block: 8px; }
+  .cc-drawer__title { font-size: 15px; }
+  .cc-drawer__body .cc-drawer__section { padding-top: 12px; }
 }
 .cc-drawer__body:has(> :first-child:not(.cc-drawer__section)) { padding-top: 12px; }
 .cc-drawer__section { padding-top: 16px; }

@@ -11954,6 +11954,14 @@ button.cc-heat__label:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  overflow: auto;
+  scroll-padding-block: calc(var(--_cc-drawer-offset, 0px) + 4px) 6px;
+  background: var(--_cc-surface-card);
+}
+.cc-drawer[data-pinned-heading] > .cc-drawer__head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   background: var(--_cc-surface-card);
 }
 .cc-drawer__head {
@@ -12000,6 +12008,7 @@ button.cc-heat__label:focus-visible {
   border-radius: var(--_cc-radius-xs);
 }
 .cc-drawer__sub {
+  overflow-wrap: anywhere;
   margin-top: 2px;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
@@ -12015,10 +12024,20 @@ button.cc-heat__label:focus-visible {
   margin-top: 1px;
 }
 .cc-drawer__body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
+  flex: 1 0 auto;
+  min-width: 0;
   padding: 0 16px 24px;
+}
+@container cc-pane (max-height: 450px) {
+  .cc-drawer__head {
+    padding-block: 8px;
+  }
+  .cc-drawer__title {
+    font-size: 15px;
+  }
+  .cc-drawer__body .cc-drawer__section {
+    padding-top: 12px;
+  }
 }
 .cc-drawer__body:has(> :first-child:not(.cc-drawer__section)) {
   padding-top: 12px;
@@ -25683,6 +25702,9 @@ button.memory-flow__hit:focus-visible {
 }
 .workgraph-drawer .cc-drawer__body {
   container: work-details / inline-size;
+}
+.workgraph-drawer .record-pages .record-pages__filters {
+  top: var(--_cc-drawer-offset, 0px);
 }
 .workgraph-drawer .record-pages .record-pages__filters,
 .workgraph-agents.record-pages .record-pages__filters {

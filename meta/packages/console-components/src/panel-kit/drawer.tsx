@@ -232,6 +232,30 @@ export function DetailDrawer({
 }) {
   const rootRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const drawer = rootRef.current;
+    const header = headerRef.current;
+    if (!drawer || !header || typeof ResizeObserver === "undefined") return;
+    // Keep a single scroller across rotations and pane resizes. A pinned
+    // heading must leave space for the actual fields and the keyboard
+    // focus ring, even if a title or a translated status wraps.
+    let height = 0;
+    let head = 0;
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const size = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+        if (entry.target === header) head = size;
+        if (entry.target === drawer) height = size;
+      }
+      const pin = head > 0 && head <= height / 3 && height - head >= 220;
+      drawer.toggleAttribute("data-pinned-heading", pin);
+      drawer.style.setProperty("--_cc-drawer-offset", pin ? `${Math.ceil(head)}px` : "0px");
+    });
+    observer.observe(drawer);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
   const opener = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const doc = rootRef.current?.ownerDocument;
@@ -260,7 +284,7 @@ export function DetailDrawer({
         close();
       }}
     >
-      <header className="cc-drawer__head">
+      <header ref={headerRef} className="cc-drawer__head">
         {mark ? <span className="cc-drawer__mark">{mark}</span> : null}
         <div className="cc-drawer__titles">
           <div className="cc-drawer__title-row">

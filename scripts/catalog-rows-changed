@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Which catalog rows a change adds, changes or removes, and which of them a live request can answer for.
+
+usage: scripts/catalog-rows-changed <base-rev> <head-rev>
+       scripts/catalog-rows-changed --plan <provider> <base-rev> <head-rev>
+       scripts/catalog-rows-changed --to-send <provider> <base-rev> <head-rev>
+       scripts/catalog-rows-changed --list <rev>
+
+Reads the capability table of the model catalog
+(crates/meerkat-models/src/capabilities/*.rs) at the merge base of the two
+revisions and at the head, and prints one line per row that differs:
+
+    <provider> <model id> added|changed|removed realtime=true|false
+
+sorted by provider and id. It prints nothing and exits 0 when no row differs.
+The last column is the row's own `realtime` member at the head, and at the
+merge base for a removed row. With --list it prints
+`<provider> <model id> realtime=true|false` for every row of one revision.
+
+A row is one `ModelCapabilities { ... }` literal, known by its `id` and its
+`provider`. A row is changed when its own text differs, or when the text of a
+constant it names differs: a row states its effort ladder and its Responses
+parameters by naming a constant of the same directory, so a changed ladder
+changes every row that names it. Constants are followed through the constants
+they name. Comments and white space are not part of a row's text, and a row
+that only moved is not changed. A row whose id changed is known by another
+name: it is one removed row and one added row. A deleted row is one removed
+row.
+
+The live gate (.github/workflows/live-gate.yml) sends a row one live request
+when the change adds or changes it, a key of its provider is at hand and the
+row states `realtime: false`. --plan names that decision for the provider
+whose key the gate holds, one line per row that differs:
+
+    send|no-proof <provider> <model id> added|changed|removed realtime=true|false
+
+`send` stands before an added or changed row of that provider that states
+`realtime: false`. `no-proof` stands before every other row that differs: a
+row of another provider, a row that states `realtime: true` (the per-model
+lane never sends one: it is reached over its bidirectional transport, not
+the request and response client of that lane) and a removed row, of which
+nothing is left to send. --to-send prints the `send` rows alone on one line,
+as `<provider>:<model id>` joined by commas, the form the per-model lane
+reads from MEERKAT_E2E_MODELS_ROWS, and prints nothing when there is none.
+
+The gate must never read "nothing changed" or "nothing to send" off a tree
+this script could not read, so every doubt is an error: exit 2 on a usage or
+git error, on a table with no row, on a row without an id or a provider, on a
+row that does not state `realtime: true` or `realtime: false` exactly once,
+on a model id that a line or the comma list cannot carry, on a row literal
+the reader did not take in, on an id that stands twice for one provider, and
+on a provider given to --plan or --to-send that has no row at the head.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+
+TABLE_DIR = "crates/meerkat-models/src/capabilities"
+ROW_OPEN = re.compile(r"\bModelCapabilities\s*\{")
+CONST_HEAD = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:const|static)[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:"
+)
+ROW_ID = re.compile(r'\bid\s*:\s*"([^"]+)"')
+ROW_PROVIDER = re.compile(r"\bprovider\s*:\s*Provider::([A-Za-z0-9_]+)")
+# The row's own member: `realtime_supports_...` and `supports_realtime...`
+# are other members, and neither has a word boundary on both sides.
+ROW_REALTIME = re.compile(r"\brealtime\s*:\s*([A-Za-z0-9_:]+)")
+# What a model id may hold. The lines above are split at white space and the
+# comma list at commas, and the list travels through a workflow output.
+ROW_ID_FORM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+PROVIDER_FORM = re.compile(r"[a-z0-9_]+")
+NAME = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
+OPENERS = {"(": ")", "[": "]", "{": "}"}
+CLOSERS = {")", "]", "}"}
+
+Key = tuple[str, str]
+# A row as it is compared: its text with the text of every constant it
+# names, and its realtime fact.
+Row = tuple[str, bool]
+# A row that differs: provider, id, added|changed|removed, realtime fact.
+Change = tuple[str, str, str, bool]
+
+
+class Unreadable(Exception):
+    """The table cannot be read off this tree."""
+
+
+def git(*args: str) -> str:
+    done = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Unreadable(f"git {' '.join(args)}: {done.stderr.strip() or 'failed'}")
+    return done.stdout
+
+
+def strip_comments(source: str) -> tuple[str, str]:
+    """The source without comments, twice: once with its string literals as
+    written (the text that is compared), once with their contents blanked
+    (the text whose brackets are counted). Both have the same length."""
+    code: list[str] = []
+    mask: list[str] = []
+    index = 0
+    length = len(source)
+
+    def emit(text: str, blank: bool = False) -> None:
+        code.append(text)
+        mask.append(re.sub(r"[^\n]", " ", text) if blank else text)
+
+    while index < length:
+        char = source[index]
+        pair = source[index:index + 2]
+        if pair == "//":
+            end = source.find("\n", index)
+            index = length if end == -1 else end
+            continue
+        if pair == "/*":
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if depth:
+                raise Unreadable("a block comment is not closed")
+            emit(" ")
+            continue
+        raw = re.match(r'r(#*)"', source[index:]) if char == "r" else None
+        if raw and (index == 0 or not (source[index - 1].isalnum() or source[index - 1] == "_")):
+            closer = '"' + raw.group(1)
+            start = index + raw.end()
+            end = source.find(closer, start)
+            if end == -1:
+                raise Unreadable("a raw string is not closed")
+            emit(source[index:start])
+            emit(source[start:end], blank=True)
+            emit(closer)
+            index = end + len(closer)
+            continue
+        if char == '"':
+            end = index + 1
+            while end < length and source[end] != '"':
+                end += 2 if source[end] == "\\" else 1
+            if end >= length:
+                raise Unreadable("a string is not closed")
+            emit('"')
+            emit(source[index + 1:end], blank=True)
+            emit('"')
+            index = end + 1
+            continue
+        if char == "'":
+            literal = re.match(r"'(?:\\.[^']*|[^'\\])'", source[index:])
+            if literal:
+                emit(literal.group(0)[0])
+                emit(literal.group(0)[1:-1], blank=True)
+                emit(literal.group(0)[-1])
+                index += literal.end()
+                continue
+        emit(char)
+        index += 1
+    return "".join(code), "".join(mask)
+
+
+def closing(mask: str, opened_at: int) -> int:
+    """The index of the bracket that closes the one at `opened_at`."""
+    stack = [OPENERS[mask[opened_at]]]
+    index = opened_at + 1
+    while index < len(mask):
+        char = mask[index]
+        if char in OPENERS:
+            stack.append(OPENERS[char])
+        elif char in CLOSERS:
+            if char != stack.pop():
+                raise Unreadable("brackets do not pair")
+            if not stack:
+                return index
+        index += 1
+    raise Unreadable("a bracket is not closed")
+
+
+def end_of_item(mask: str, start: int) -> int:
+    """The index of the `;` that ends the item whose value starts at `start`."""
+    index = start
+    while index < len(mask):
+        char = mask[index]
+        if char in OPENERS:
+            index = closing(mask, index)
+        elif char in CLOSERS:
+            raise Unreadable("an item ends inside a bracket")
+        elif char == ";":
+            return index
+        index += 1
+    raise Unreadable("an item has no end")
+
+
+def squeeze(text: str) -> str:
+    return " ".join(text.split())
+
+
+def is_literal(mask: str, at: int) -> bool:
+    """Whether the `ModelCapabilities {` at `at` opens a value: not the body
+    of a function that returns the type, and not a declaration or a pattern."""
+    before = mask[:at].rstrip()
+    if before.endswith("->"):
+        return False
+    word = re.search(r"([A-Za-z_]+)$", before)
+    return not word or word.group(1) not in {"struct", "impl", "for", "let", "enum", "trait"}
+
+
+def realtime_fact(row_mask: str, where: str, row_id: str) -> bool:
+    """The row's own `realtime` member, read off its text with the contents
+    of its strings blanked. It must stand exactly once and be a literal."""
+    stated = ROW_REALTIME.findall(row_mask)
+    if len(stated) != 1 or stated[0] not in {"true", "false"}:
+        raise Unreadable(
+            f"{where}: the row {row_id} does not state `realtime: true` or `realtime: false` exactly once"
+        )
+    return stated[0] == "true"
+
+
+def read_file(source: str, where: str) -> tuple[dict[str, set[str]], list[tuple[str, str, str, bool]]]:
+    """The constants of one file (name to its texts) and its rows (provider,
+    id, text, realtime fact). A name that stands more than once keeps every
+    text."""
+    code, mask = strip_comments(source)
+    constants: dict[str, set[str]] = {}
+    for head in CONST_HEAD.finditer(mask):
+        equals = mask.find("=", head.end())
+        if equals == -1:
+            raise Unreadable(f"{where}: constant {head.group(1)} has no value")
+        end = end_of_item(mask, equals + 1)
+        constants.setdefault(head.group(1), set()).add(squeeze(code[equals + 1:end]))
+    rows: list[tuple[str, str, str, bool]] = []
+    for row in ROW_OPEN.finditer(mask):
+        if not is_literal(mask, row.start()):
+            continue
+        brace = row.end() - 1
+        end = closing(mask, brace)
+        text = code[brace:end + 1]
+        row_id = ROW_ID.search(text)
+        provider = ROW_PROVIDER.search(mask[brace:end + 1])
+        if not row_id or not provider:
+            raise Unreadable(f"{where}: a row without an id or a provider")
+        if not ROW_ID_FORM.fullmatch(row_id.group(1)):
+            raise Unreadable(
+                f"{where}: the model id {row_id.group(1)!r} holds a character that a line or the comma list cannot carry"
+            )
+        realtime = realtime_fact(mask[brace:end + 1], where, row_id.group(1))
+        rows.append((provider.group(1).lower(), row_id.group(1), squeeze(text), realtime))
+    return constants, rows
+
+
+def table(rev: str) -> dict[Key, Row]:
+    """Every row of one revision: (provider, id) to its text with the text of
+    every constant it names, directly or through other constants, and its
+    realtime fact."""
+    listing = git("ls-tree", "-r", "--name-only", rev, "--", TABLE_DIR)
+    paths = sorted(path for path in listing.splitlines() if path.endswith(".rs"))
+    constants: dict[str, set[str]] = {}
+    rows: list[tuple[str, str, str, bool]] = []
+    for path in paths:
+        file_constants, file_rows = read_file(git("show", f"{rev}:{path}"), f"{rev}:{path}")
+        for name, texts in file_constants.items():
+            constants.setdefault(name, set()).update(texts)
+        rows.extend(file_rows)
+
+    def named(text: str, seen: frozenset[str]) -> list[str]:
+        parts: list[str] = []
+        for name in sorted(set(NAME.findall(text))):
+            if name in constants and name not in seen:
+                for value in sorted(constants[name]):
+                    parts.append(f"{name}={value}")
+                    parts.extend(named(value, seen | {name}))
+        return parts
+
+    resolved: dict[Key, Row] = {}
+    for provider, row_id, text, realtime in rows:
+        key = (provider, row_id)
+        if key in resolved:
+            raise Unreadable(f"{rev}: the row {provider} {row_id} stands twice")
+        resolved[key] = ("\n".join([text, *named(text, frozenset())]), realtime)
+    return resolved
+
+
+def commit(rev: str) -> str:
+    return git("rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+
+
+def head_table(rev: str) -> dict[Key, Row]:
+    rows = table(commit(rev))
+    if not rows:
+        raise Unreadable(f"{rev}: the capability table has no row")
+    return rows
+
+
+def changes(base_rev: str, head_rev: str) -> tuple[list[Change], dict[Key, Row]]:
+    """The rows that differ between the merge base and the head, sorted by
+    provider and id, and the head's table."""
+    after = head_table(head_rev)
+    before = table(git("merge-base", base_rev, commit(head_rev)).strip())
+    differing: list[Change] = []
+    for key in sorted(set(before) | set(after)):
+        if key not in before:
+            differing.append((*key, "added", after[key][1]))
+        elif key not in after:
+            differing.append((*key, "removed", before[key][1]))
+        elif before[key][0] != after[key][0]:
+            differing.append((*key, "changed", after[key][1]))
+    return differing, after
+
+
+def fact(realtime: bool) -> str:
+    return f"realtime={'true' if realtime else 'false'}"
+
+
+def sendable(change: Change, provider: str) -> bool:
+    """Whether a live request can answer for the row: a row of the provider
+    whose key is at hand, still in the table, and no realtime row."""
+    row_provider, _, state, realtime = change
+    return row_provider == provider and state in {"added", "changed"} and not realtime
+
+
+def known_provider(provider: str, rows: dict[Key, Row]) -> str:
+    """A misspelt provider must not read as "nothing to send"."""
+    if not PROVIDER_FORM.fullmatch(provider) or provider not in {key[0] for key in rows}:
+        raise Unreadable(f"no row of the provider {provider!r} at the head")
+    return provider
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == "--list":
+        rows = head_table(argv[2])
+        for key in sorted(rows):
+            print(*key, fact(rows[key][1]))
+        return 0
+    if len(argv) == 5 and argv[1] in {"--plan", "--to-send"}:
+        differing, after = changes(argv[3], argv[4])
+        provider = known_provider(argv[2], after)
+        if argv[1] == "--plan":
+            for change in differing:
+                print("send" if sendable(change, provider) else "no-proof", *change[:3], fact(change[3]))
+        else:
+            to_send = [f"{change[0]}:{change[1]}" for change in differing if sendable(change, provider)]
+            if to_send:
+                print(",".join(to_send))
+        return 0
+    if len(argv) != 3 or argv[1].startswith("-"):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    differing, _ = changes(argv[1], argv[2])
+    for change in differing:
+        print(*change[:3], fact(change[3]))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except Unreadable as error:
+        print(f"catalog-rows-changed: {error}", file=sys.stderr)
+        sys.exit(2)

@@ -254,6 +254,70 @@ describe("rules, groups and the rule editor", () => {
     expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("finds members across ranges and edits the full group without losing the filter or the draft", async () => {
+    const members = Array.from({ length: 520 }, (_, i) => "member-" + (i + 1) + "@example.test");
+    const config = { ...CONFIG, groups: { contractors: { description: "Seasonal", members } } };
+    const options = props({ config });
+    render(<AccessPanel {...options} />);
+    const groups = () => fireEvent.click(screen.getByTestId("access-tab:groups"));
+    groups();
+    expect(screen.getAllByRole("button", { name: /^Inspect access/ })).toHaveLength(12);
+    const filter = () => screen.getByTestId("access-groups-search") as HTMLInputElement;
+    fireEvent.change(filter(), { target: { value: "Seasonal MEMBER-520" } });
+    expect(screen.getAllByRole("button", { name: /^Inspect access/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect access for " + members[519] }));
+    expect((screen.getByTestId("access-preview-subject") as HTMLInputElement).value).toBe(members[519]);
+    expect(options.onPreview).not.toHaveBeenCalled();
+    groups();
+    expect(filter().value).toBe("Seasonal MEMBER-520");
+    fireEvent.click(screen.getByTestId("access-group-edit:contractors"));
+    const editor = screen.getByTestId("access-group-members") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value.split("\n")).toEqual(members);
+    fireEvent.change(editor, { target: { value: editor.value + "\nextra, final" } });
+    fireEvent.change(filter(), { target: { value: "different group" } });
+    expect(screen.getByText("No matching groups or members")).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByTestId("access-group-save")); });
+    expect(options.onSaveGroup).toHaveBeenCalledWith("contractors", {
+      description: "Seasonal", members: [...members, "extra", "final"],
+    }, expect.objectContaining({ config }));
+    expect(document.activeElement).toBe(filter());
+  });
+
+  it("does not turn a new group draft into an overwrite, including across a refresh", () => {
+    const options = props();
+    const view = render(<AccessPanel {...options} />);
+    fireEvent.click(screen.getByTestId("access-tab:groups"));
+    const input = screen.getByTestId("access-group-name");
+    const save = screen.getByTestId("access-group-save") as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "  contractors " } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "ops" } });
+    expect(save.disabled).toBe(false);
+    view.rerender(<AccessPanel {...options} config={{ ...CONFIG, groups: { ops: { members: ["amy"] } } }} />);
+    expect(save.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "contractors" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(options.onSaveGroup).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("access-group-edit:ops")).toBeTruthy();
+  });
+
+  it("keeps admin and approver searches available in read-only mode", () => {
+    const admins = Array.from({ length: 18 }, (_, i) => "desk-" + i);
+    const approvers = Object.fromEntries(admins.map(id => ["role:" + id, { subjects: [id] }]));
+    const config = { ...CONFIG, admins, approvers };
+    render(<AccessPanel {...props({ config, readOnly: true })} />);
+    for (const list of ["admins", "approvers"]) {
+      const field = screen.getByTestId("access-" + list + "-search") as HTMLInputElement;
+      expect(field.matches(":disabled")).toBe(false);
+      fireEvent.change(field, { target: { value: "desk-17" } });
+    }
+    expect(within(screen.getByTestId("access-approvers")).getByText("role:desk-17")).toBeTruthy();
+    expect(screen.queryByTestId("access-edit-admins")).toBeNull();
+  });
+
   it("lists group members as chips that inspect their access, and the rules that use the group", () => {
     render(<AccessPanel {...props()} />);
     fireEvent.click(screen.getByTestId("access-tab:groups"));

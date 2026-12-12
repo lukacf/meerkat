@@ -17,7 +17,9 @@ export function filterWords<T>(items: readonly T[], query: string, describe: (it
  * also contain unrelated notices or decisions above and below that list. */
 export function useRecordPages<T>(
   items: readonly T[], describe: (item: T) => string,
-  { size, label, testId, placeholder }: { size: number; label: string; testId: string; placeholder?: string },
+  { size, label, testId, placeholder, searchable }: {
+    size: number; label: string; testId: string; placeholder?: string; searchable?: boolean;
+  },
 ) {
   const [query, setQuery] = React.useState("");
   const [page, setPage] = React.useState(0);
@@ -41,7 +43,7 @@ export function useRecordPages<T>(
       if (offset < 0) scroller.scrollTop += offset;
     }
   };
-  const filters = items.length > 8 || query ? (
+  const filters = searchable || items.length > 8 || query ? (
     <FilterBar
       className="record-pages__filters" ariaLabel={label}
       search={{ label: `Search ${label}`, placeholder, value: query, onChange: value => change(0, value), testId }}

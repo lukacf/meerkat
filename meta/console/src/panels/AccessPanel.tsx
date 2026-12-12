@@ -9,12 +9,12 @@ import type {
   ConsoleAccessStatus,
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
+import { AccessGroupCard, AdminList, ApproverList, MEMBER_PAGE_SIZE, describeGroup, rulesByGroup } from "./access-lists";
 import { useRecordPages } from "./record-pages";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
-  AgentAvatar,
   Button,
   Chip,
   DetailDrawer,
@@ -24,14 +24,12 @@ import {
   IconButton,
   KeyValueList,
   KitGlyph,
-  ListRow,
   Notice,
   PanelBody,
   PanelHeader,
   PanelSection,
   PanelShell,
   PanelTabs,
-  RowList,
   SectionHeader,
   SelectField,
   StatusMark,
@@ -107,6 +105,11 @@ export function parseListInput(raw: string): string[] {
 
 export function formatListInput(values: string[] | undefined): string {
   return (values || []).join(", ");
+}
+
+// A row per name makes a bulk edit easier to scan, select and paste.
+function formatMemberInput(values: string[] | undefined): string {
+  return values && values.length > MEMBER_PAGE_SIZE ? values.join("\n") : formatListInput(values);
 }
 
 export function parseLabelSelectorInput(raw: string): Record<string, string> {
@@ -368,6 +371,7 @@ function TextField({
   readOnly,
   testId,
   inputRef,
+  multiline,
   wide,
 }: {
   label: string;
@@ -380,41 +384,29 @@ function TextField({
   readOnly?: boolean;
   testId?: string;
   inputRef?: React.Ref<HTMLInputElement>;
+  multiline?: boolean;
   /** Spans the whole form row (lists of subjects). */
   wide?: boolean;
 }): React.JSX.Element {
   const id = React.useId();
   const hintId = `${id}-hint`;
+  const control = {
+    id, value, placeholder, disabled, readOnly,
+    className: "cc-input",
+    "data-testid": testId,
+    "aria-describedby": hint ? hintId : undefined,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (!readOnly) onChange(event.target.value);
+    },
+  };
   return (
     <div className={cx("cc-field", "access-panel__field", wide && "access-panel__field--wide")}>
       <label htmlFor={id} className="cc-field__label">{label}</label>
-      <input
-        id={id}
-        ref={inputRef}
-        className="cc-input"
-        data-testid={testId}
-        value={value}
-        onChange={(event) => { if (!readOnly) onChange(event.target.value); }}
-        placeholder={placeholder}
-        disabled={disabled}
-        readOnly={readOnly}
-        aria-describedby={hint ? hintId : undefined}
-      />
+      {multiline
+        ? <textarea {...control} rows={2} spellCheck={false} autoCapitalize="off" />
+        : <input {...control} ref={inputRef} />}
       {hint ? <span id={hintId} className="access-panel__hint">{hint}</span> : null}
     </div>
-  );
-}
-
-/** One person or service in a list: an initial avatar and the subject. */
-function SubjectRow({ subject, actions }: { subject: string; actions?: React.ReactNode }): React.JSX.Element {
-  return (
-    <ListRow
-      dense
-      lead={<AgentAvatar name={subject} />}
-      title={subject}
-      titleAttr={subject}
-      actions={actions}
-    />
   );
 }
 
@@ -1099,9 +1091,24 @@ export function AccessPanel({
     }
   }, [tab]);
   const rules = config?.rules || [];
-  const groups = Object.entries(config?.groups || {});
+  const groups = React.useMemo(() => Object.entries(config?.groups ?? {}), [config?.groups]);
+  const byGroup = React.useMemo(() => rulesByGroup(config?.rules ?? []), [config?.rules]);
+  const largeGroups = groups.length > 8 || groups.some(([, group]) => (group.members?.length ?? 0) > MEMBER_PAGE_SIZE);
+  const groupList = useRecordPages(groups, describeGroup, {
+    size: 8, label: "groups", testId: "access-groups-search", placeholder: "Group or member", searchable: largeGroups,
+  });
   const admins = config?.admins || [];
-  const approvers = accessApprovers(config);
+  const approvers = React.useMemo(() => accessApprovers(config), [config]);
+  const focusEditor = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    const id = focusEditor.current;
+    if (!id) return;
+    focusEditor.current = null;
+    const target = Array.from(workspace.current?.querySelectorAll<HTMLElement>("[data-testid]") ?? [])
+      .find(node => node.dataset.testid === id) ?? workspace.current?.querySelector<HTMLElement>(".cc-search__input");
+    target?.focus({ preventScroll: true });
+    (target?.closest(".access-panel__editor") ?? target)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  });
   const enabled = config?.enabled === true;
   const checked = status?.conditional_mutations === "checked_v1"
     && typeof status.owner_instance === "string" && status.owner_instance.length > 0
@@ -1157,11 +1164,20 @@ export function AccessPanel({
     setSaveFailure(null);
   }
 
-  function startGroupEdit(name: string, members: string[] | undefined) {
+  function startGroupEdit(name: string | null, members?: string[]) {
+    focusEditor.current = name === null ? "access-group-name" : "access-group-members";
     setGroupBase(captureBase());
     setEditingGroup(name);
-    setGroupNameDraft(name);
-    setGroupMembersDraft(formatListInput(members));
+    setGroupNameDraft(name ?? "");
+    setGroupMembersDraft(formatMemberInput(members));
+  }
+
+  function closeGroupEditor() {
+    focusEditor.current = editingGroup ? `access-group-edit:${editingGroup}` : largeGroups ? "access-group-new" : "access-group-name";
+    setEditingGroup(null);
+    setGroupNameDraft("");
+    setGroupMembersDraft("");
+    setGroupBase(null);
   }
 
   function closeRuleEditor() {
@@ -1177,12 +1193,15 @@ export function AccessPanel({
     setTab("preview");
   }
 
+  const newGroupName = groupNameDraft.trim();
+  const groupNameTaken = editingGroup === null && !!newGroupName
+    && [config, groupBase?.config].some(source => Object.prototype.hasOwnProperty.call(source?.groups ?? {}, newGroupName));
   function submitGroup() {
-    const name = groupNameDraft.trim();
-    if (!name) return;
-    void mutate("group", groupBase, base => onSaveGroup(name, { ...base.config.groups?.[name], members: parseListInput(groupMembersDraft) }, base), () => {
-      setEditingGroup(null); setGroupNameDraft(""); setGroupMembersDraft(""); setGroupBase(null);
-    });
+    const name = editingGroup ?? newGroupName;
+    if (!name || groupNameTaken) return;
+    void mutate("group", groupBase, base => onSaveGroup(name, {
+      ...base.config.groups?.[name], members: parseListInput(groupMembersDraft),
+    }, base), closeGroupEditor);
   }
 
   async function runPreview() {
@@ -1267,14 +1286,12 @@ export function AccessPanel({
   const reviewNeeded = requiresReview && canReview;
   const alertText = error || (saveFailure ? accessSaveNotice(saveFailure, saveFailure.edit) : null);
   const groupFormShown = canEdit || groupBase !== null;
-  const groupEditedInPlace = editingGroup !== null && groups.some(([name]) => name === editingGroup);
+  const groupAtTop = largeGroups || editingGroup !== null;
   const ruleEditedInPlace = ruleDraft !== null && editingRuleId !== null && rules.some((rule) => rule.id === editingRuleId);
   // The rule the editor was opened on, as it is stored: what a save's tool entries are compared with.
   const ruleUnitsRewritten = ruleDraft !== null && editingRuleId !== null
     ? ruleUnitsRewrittenWords((ruleBase?.config.rules ?? rules).find((rule) => rule.id === editingRuleId), ruleFromDraft(ruleDraft))
     : null;
-  // Rules that name each group, for its card.
-  const groupRules = (name: string) => rules.filter((rule) => (rule.groups ?? []).includes(name));
 
   const groupForm = (
     <section className="access-panel__editor" aria-label={editingGroup ? `Edit group ${editingGroup}` : "New group"}>
@@ -1288,12 +1305,14 @@ export function AccessPanel({
           value={groupNameDraft}
           onChange={(value) => { if (!groupBase) setGroupBase(captureBase()); setGroupNameDraft(value); }}
           placeholder="ops"
+          hint={groupNameTaken ? "This group already exists. Edit its members or choose another name." : undefined}
           disabled={!canEdit || editingGroup !== null}
         />
         <TextField
           label="Members"
-          hint="Email addresses or service names, separated by commas."
+          hint="Email addresses or service names, separated by commas. You can also use one per line."
           testId="access-group-members"
+          multiline
           value={groupMembersDraft}
           onChange={(value) => { if (!groupBase) setGroupBase(captureBase()); setGroupMembersDraft(value); }}
           placeholder="alice@example.com, bob@example.com"
@@ -1302,11 +1321,11 @@ export function AccessPanel({
         />
       </div>
       <div className="access-panel__form-actions">
-        <Button variant="primary" data-testid="access-group-save" onClick={submitGroup} disabled={!canEdit}>
+        <Button variant="primary" data-testid="access-group-save" onClick={submitGroup} disabled={!canEdit || !newGroupName || groupNameTaken}>
           {editingGroup ? "Save members" : "Create group"}
         </Button>
-        {editingGroup ? (
-          <Button variant="ghost" onClick={() => { setEditingGroup(null); setGroupNameDraft(""); setGroupMembersDraft(""); setGroupBase(null); }} disabled={!canEdit}>
+        {groupBase ? (
+          <Button variant="ghost" onClick={closeGroupEditor} disabled={!canEdit}>
             Cancel
           </Button>
         ) : null}
@@ -1376,6 +1395,7 @@ export function AccessPanel({
           label="Groups"
           hint="Separated by commas."
           testId="access-rule-groups"
+          multiline
           value={ruleDraft.groups}
           onChange={(value) => setRuleDraft({ ...ruleDraft, groups: value })}
           placeholder="ops"
@@ -1383,6 +1403,7 @@ export function AccessPanel({
         <TextField
           label="People and services"
           hint="Email addresses or service names, separated by commas."
+          multiline
           value={ruleDraft.subjects}
           onChange={(value) => setRuleDraft({ ...ruleDraft, subjects: value })}
           placeholder="alice@example.com"
@@ -1443,6 +1464,7 @@ export function AccessPanel({
           label="Agents"
           hint="Agent identities, separated by commas."
           testId="access-rule-agents"
+          multiline
           value={ruleDraft.agents}
           onChange={(value) => setRuleDraft({ ...ruleDraft, agents: value })}
           placeholder={agents.slice(0, 2).map((agent) => agent.identity).join(", ") || "ops-lead"}
@@ -1450,6 +1472,7 @@ export function AccessPanel({
         <TextField
           label="Roles"
           hint="Separated by commas."
+          multiline
           value={ruleDraft.roles}
           onChange={(value) => setRuleDraft({ ...ruleDraft, roles: value })}
           placeholder="analyst"
@@ -1457,6 +1480,7 @@ export function AccessPanel({
         <TextField
           label="Labels"
           hint="key=value pairs, separated by commas."
+          multiline
           value={ruleDraft.matchLabels}
           onChange={(value) => setRuleDraft({ ...ruleDraft, matchLabels: value })}
           placeholder="org=payments"
@@ -1471,6 +1495,7 @@ export function AccessPanel({
               label={`Tools for "${accessActionLabel(TOOLS_ASSIGN_ACTION)}"`}
               hint={ruleUnitsHint(ruleDraft.effect)}
               testId="access-rule-units"
+              multiline
               value={ruleDraft.units}
               onChange={(value) => setRuleDraft({ ...ruleDraft, units: value })}
               placeholder="web_search, read_file"
@@ -1547,7 +1572,7 @@ export function AccessPanel({
           />
         </PanelSection>
       ) : null}
-      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : !canEdit}>
+      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : tab === "rules" ? !canEdit : false}>
         {tab === "overview" ? (
           <>
             <PanelSection
@@ -1556,7 +1581,7 @@ export function AccessPanel({
               action={canEdit && adminsDraft === null ? (
                 <Button
                   data-testid="access-edit-admins"
-                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatListInput(config?.admins)); }}
+                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatMemberInput(config?.admins)); }}
                 >
                   Edit admins
                 </Button>
@@ -1569,17 +1594,16 @@ export function AccessPanel({
                 admins.length === 0 ? (
                   <EmptyState inline title="No admins configured" />
                 ) : (
-                  <RowList>
-                    {admins.map((admin) => <SubjectRow key={admin} subject={admin} />)}
-                  </RowList>
+                  <AdminList admins={admins} />
                 )
               ) : (
-                <div className="access-panel__inset">
+                <fieldset className="access-panel__fieldset access-panel__inset" disabled={!canEdit}>
                   <div className="access-panel__form">
                     <TextField
                       label="Admins"
-                      hint="Separated by commas."
+                      hint="One per line or separated by commas."
                       testId="access-admins-input"
+                      multiline
                       value={adminsDraft}
                       onChange={setAdminsDraft}
                       placeholder="root@example.com, ops-lead@example.com"
@@ -1598,7 +1622,7 @@ export function AccessPanel({
                     </Button>
                     <Button variant="ghost" onClick={() => { setAdminsDraft(null); setAdminsBase(null); }}>Cancel</Button>
                   </div>
-                </div>
+                </fieldset>
               )}
             </PanelSection>
             {approvers.length ? (
@@ -1606,21 +1630,7 @@ export function AccessPanel({
                 <p className="access-panel__text access-panel__text--inset">
                   Who may decide an approval that asks for a named approver. Set in the access configuration; shown here read only.
                 </p>
-                <RowList>
-                  {approvers.map((approver) => (
-                    <ListRow
-                      key={approver.id}
-                      dense
-                      lead={<KitGlyph name="approvals" />}
-                      title={approver.id}
-                      titleAttr={approver.id}
-                      subtitle={joinMeta(
-                        approver.subjects.length ? approver.subjects.join(", ") : null,
-                        approver.groups.length ? approver.groups.map((group) => `${group} group`).join(", ") : null,
-                      )}
-                    />
-                  ))}
-                </RowList>
+                <ApproverList approvers={approvers} />
               </PanelSection>
             ) : null}
           </>
@@ -1634,72 +1644,22 @@ export function AccessPanel({
                 body="Groups gather people so one rule can cover all of them. Create a group, then use it in a rule."
               />
             ) : null}
-            {groups.map(([name, group]) =>
-              editingGroup === name ? (
-                groupFormShown ? <React.Fragment key={name}>{groupForm}</React.Fragment> : null
-              ) : (
-                <section key={name} className="access-group" data-testid={`access-group:${name}`}>
-                  <div className="access-panel__group-head">
-                    <div className="access-panel__group-text">
-                      <h3 className="access-panel__group-name" title={name}>{name}</h3>
-                      <span className="access-panel__group-meta">{plural((group.members || []).length, "member")}</span>
-                    </div>
-                    {canEdit ? (
-                      <div className="cc-btn-row">
-                        <Button
-                          size="sm"
-                          data-testid={`access-group-edit:${name}`}
-                          onClick={() => startGroupEdit(name, group.members)}
-                        >
-                          Edit members
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          data-testid={`access-group-delete:${name}`}
-                          onClick={() => ask({ kind: "group", name })}
-                        >
-                          Delete
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                  {group.description ? <p className="access-panel__text access-panel__text--inset">{group.description}</p> : null}
-                  {(group.members || []).length === 0 ? (
-                    <EmptyState inline title="No members" />
-                  ) : (
-                    <div className="access-group__members">
-                      {(group.members || []).map((member) => (
-                        <button
-                          key={member}
-                          type="button"
-                          className="access-member"
-                          aria-label={`Inspect access for ${member}`}
-                          title={`Inspect access for ${member}`}
-                          onClick={() => inspectSubject(member)}
-                        >
-                          <AgentAvatar name={member} />
-                          <span className="access-member__name">{member}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <p className="access-group__used" data-testid={`access-group-rules:${name}`}>
-                    {groupRules(name).length ? (
-                      <>
-                        <span className="access-group__used-label">Used by</span>
-                        {groupRules(name).map((rule) => (
-                          <Chip key={rule.id} mark tone={rule.effect === "deny" ? "crit" : "ok"} variant="quiet" title={`Rule ${rule.id}`}>
-                            {ruleTitle(rule)}
-                          </Chip>
-                        ))}
-                      </>
-                    ) : "No rule uses this group yet."}
-                  </p>
-                </section>
-              ),
-            )}
-            {groupFormShown && !groupEditedInPlace ? groupForm : null}
+            {groupAtTop && groupFormShown ? groupBase ? groupForm : (
+              <Toolbar className="access-panel__toolbar">
+                <Button variant="primary" data-testid="access-group-new" onClick={() => startGroupEdit(null)}>New group</Button>
+              </Toolbar>
+            ) : null}
+            <div className="record-pages access-groups" ref={groupList.section}>
+              {groupList.filters}
+              {groups.length && !groupList.matches.length ? <EmptyState inline title="No matching groups or members" /> : null}
+              {groupList.visible.map(([name, group]) => name === editingGroup ? null : (
+                <AccessGroupCard key={name} name={name} group={group} query={groupList.query}
+                  inspect={inspectSubject} rules={byGroup.get(name) ?? []} titleOf={ruleTitle}
+                  onEdit={canEdit && !groupBase ? () => startGroupEdit(name, group.members) : undefined}
+                  onDelete={canEdit && !groupBase ? () => ask({ kind: "group", name }) : undefined} />
+              ))}
+            </div>
+            {groupFormShown && !groupAtTop ? groupForm : null}
           </>
         ) : null}
 

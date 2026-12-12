@@ -22670,6 +22670,16 @@ button.agent-connections__peer:focus-visible {
 .access-panel__field .cc-input {
   width: 100%;
 }
+.access-panel__field textarea.cc-input {
+  field-sizing: content;
+  height: auto;
+  min-height: var(--_cc-panel-control-h);
+  max-height: calc(8lh + 12px);
+  resize: vertical;
+  padding-block: 5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .access-panel__field .cc-select {
   display: flex;
 }
@@ -22781,7 +22791,7 @@ button.agent-connections__peer:focus-visible {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  flex: 1 1 14ch;
+  flex: 1 1 28ch;
   min-width: 0;
 }
 .access-panel__group-name {
@@ -23154,6 +23164,39 @@ button.agent-connections__peer:focus-visible {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--_cc-viz-grid);
 }
+.access-group__ranges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 2px var(--_cc-panel-pad-x) 6px;
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.access-group__ranges .cc-pages {
+  margin-left: auto;
+}
+.access-group__rules {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+  gap: 4px 12px;
+  width: 100%;
+}
+.access-group__rules .cc-chip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  line-height: 1.4;
+}
+.access-group__rules .cc-mark {
+  flex: none;
+}
+.access-group__rules .cc-numbered-name {
+  min-width: 0;
+}
 .access-group__members {
   display: flex;
   flex-wrap: wrap;
@@ -23203,6 +23246,9 @@ button.agent-connections__peer:focus-visible {
   padding: 0 var(--_cc-panel-pad-x);
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
+}
+.access-group__used .cc-pages {
+  margin-left: auto;
 }
 .access-group__used-label {
   font-size: var(--_cc-panel-fs-label);

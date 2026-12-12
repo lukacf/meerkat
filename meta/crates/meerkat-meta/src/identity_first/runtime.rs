@@ -23758,7 +23758,7 @@ mod admission_first_topology_tests {
             "the refused edge stays wired: {live:?}"
         );
 
-        if other_end != OtherEnd::Local {
+        if matches!(other_end, OtherEnd::Placed | OtherEnd::ExternallyBound) {
             let error = match ended {
                 Ok(answered) => {
                     return Err(format!(

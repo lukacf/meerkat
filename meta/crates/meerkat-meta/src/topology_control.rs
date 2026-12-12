@@ -1986,9 +1986,9 @@ impl TopologyRuntimeHandle {
             }
         }
         report.failures.extend(
-            refused_unwires
-                .iter()
-                .filter_map(|refused| refused.as_reconcile_failure()),
+            refused_unwires.iter().filter_map(
+                crate::identity_first::runtime::RefusedPeerUnwire::as_reconcile_failure,
+            ),
         );
         if !pending_recovery_edges.is_empty() {
             let recovery_complete = match context
@@ -5505,7 +5505,7 @@ mod tests {
         let c = AgentIdentity::parse("domain:report-c")?;
         let controller = TopologyController::load_or_default(
             TopologyControlPolicy::default(),
-            &directory.join("topology.json"),
+            directory.join("topology.json"),
         )?;
         let store = Arc::new(LocalContinuityStore::in_memory()?);
         let leases = Arc::new(LocalLeaseProvider::new());

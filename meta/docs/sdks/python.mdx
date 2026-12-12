@@ -1488,7 +1488,11 @@ unfinished, has `None` for all of them.
   neither shows that it is placed nor delivers a person's message to it (the
   send is refused); and a placed agent and a local agent that are wired to
   each other cannot message each other, though the wiring succeeds and shows
-  as wired. See
+  as wired. While such a wire stands, `retire` releases neither agent (the
+  call is refused with an internal error, `-32603`), and the wire is taken
+  away by no longer naming the placed agent in the roster and calling
+  `reconcile()`, which retires the placed agent. While the wire stands, keep
+  naming it in the topology. See
   [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host)
   for the whole list.
 - **A work order for a placed agent.** An agent on a member host has no

@@ -27,6 +27,53 @@ afterEach(() => {
 });
 
 describe("reading a large colony", () => {
+  it("counts the latest 50,000 unique events once, in arrival order, across rollover and reset", () => {
+    const ledger = ledgerAt();
+    const first = frame("user_input", NOW);
+    const second = frame("user_input", NOW);
+    const third = frame("user_input", NOW);
+    ledger.ingestMany([first, second, third]);
+    for (let i = 3; i < 50_000; i++) ledger.ingest(frame("user_input", NOW - 1));
+    expect(ledger.ingest(first)).toBe(false);
+    expect(ledger.ingest(frame("user_input", NOW))).toBe(true);
+    expect(ledger.ingest(second)).toBe(false);
+    expect(ledger.ingest(first)).toBe(true);
+    expect(ledger.ingest(third)).toBe(false);
+    expect(ledger.ingest(second)).toBe(true);
+    expect(ledger.totals(null).events).toBe(50_003);
+    ledger.reset();
+    expect(ledger.ingest(third)).toBe(true);
+    expect(ledger.ingest(third)).toBe(false);
+    expect(ledger.totals(null).events).toBe(1);
+  });
+
+  it("expires late arrivals and minute counts on their own boundaries between history sweeps", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const first = NOW - LEDGER_WINDOW_MS;
+    const sweep = () => {
+      const current = frame("user_input", now, {}, { identity: "other" });
+      for (let i = 0; i < 500; i++) ledger.ingest(current);
+    };
+    ledger.ingest(frame("run_started", NOW, {}, { runId: "current" }));
+    sweep();
+    ledger.ingest(frame("run_started", first, {}, { runId: "late" }));
+    ledger.ingest(frame("tool_execution_started", first + 1, { id: "check" }));
+    sweep();
+    expect(ledger.runSpans(null).map(row => row.runId)).toEqual(["late", "current"]);
+    now++;
+    sweep();
+    expect(ledger.runSpans(null).map(row => row.runId)).toEqual(["current"]);
+    expect(ledger.toolSpans(null)).toHaveLength(1);
+    now++;
+    sweep();
+    expect(ledger.toolSpans(null)).toHaveLength(0);
+    expect(ledger.totals(null).turnsStarted).toBe(2);
+    now = NOW + MIN;
+    sweep();
+    expect(ledger.totals(null).turnsStarted).toBe(1);
+  });
+
   it("resolves each agent once for a span window and refreshes aliases without mutating previous reads", () => {
     const ledger = ledgerAt();
     for (let i = 0; i < 80; i++) {

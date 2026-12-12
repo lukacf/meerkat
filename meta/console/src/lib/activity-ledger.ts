@@ -151,6 +151,8 @@ export interface ActivityLedgerOptions {
 interface IdentityRecord {
   buckets: Map<number, LedgerCounts>;
   lastMs: number;
+  /** Lower bound on the timestamps that can expire at the next sweep. */
+  oldestMs: number;
   runs: Map<string, LedgerRunSpan>;
   runByInteraction: Map<string, string>;
   // Undefined means a span changed. Null is a known idle agent.
@@ -422,6 +424,7 @@ class Ledger implements ActivityLedger {
   private recordsByName: Map<string, IdentityRecord[]> | null = null;
   /** Messages by key, and the keys of their other ends. */
   private messages = new Map<string, MessageRecord>();
+  private oldestMessageMs = Infinity;
   private messageAliases = new Map<string, string>();
   private derived: DerivedMessages | null = null;
   /** What send calls' results said, kept for a call that lands later: tied to its envelope, or refused. */
@@ -430,6 +433,8 @@ class Ledger implements ActivityLedger {
   private peerNames = new Map<string, string>();
   private peersVersion = 0;
   private seen = new Set<string>();
+  private seenOrder: string[] = [];
+  private seenIndex = 0;
   private resolver: LedgerResolver | null = null;
   private listeners = new Set<() => void>();
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -468,12 +473,15 @@ class Ledger implements ActivityLedger {
     this.toolOrder.clear();
     this.recordsByName = null;
     this.messages.clear();
+    this.oldestMessageMs = Infinity;
     this.derived = null;
     this.messageAliases.clear();
     this.callResults.clear();
     this.peerNames.clear();
     this.peersVersion += 1;
     this.seen.clear();
+    this.seenOrder.length = 0;
+    this.seenIndex = 0;
     this.changed();
   }
 
@@ -517,8 +525,13 @@ class Ledger implements ActivityLedger {
   }
 
   private remember(key: string): void {
+    // A new Set iterator has to skip every previously deleted slot.
+    // Keep insertion order in a ring so eviction stays O(1) past 50k.
+    const oldest = this.seenOrder[this.seenIndex];
+    if (oldest !== undefined) this.seen.delete(oldest);
     this.seen.add(key);
-    if (this.seen.size > MAX_SEEN_EVENTS) this.seen.delete(this.seen.values().next().value!);
+    this.seenOrder[this.seenIndex] = key;
+    this.seenIndex = (this.seenIndex + 1) % MAX_SEEN_EVENTS;
   }
 
   private canonical(reference: string | undefined | null): string {
@@ -541,13 +554,14 @@ class Ledger implements ActivityLedger {
     if (!record) {
       if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
       record = {
-        buckets: new Map(), lastMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(),
+        buckets: new Map(), lastMs: atMs, oldestMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(),
         openModelCalls: new Map(), endedModelCalls: new Map(), lifecycleEnds: [],
       };
       this.identityRecords.set(identity, record);
       this.recordsByName = null;
     }
     if (atMs > record.lastMs) record.lastMs = atMs;
+    if (atMs < record.oldestMs) record.oldestMs = atMs;
     return record;
   }
 
@@ -784,6 +798,8 @@ class Ledger implements ActivityLedger {
 
   private dropRun(record: IdentityRecord, run: LedgerRunSpan): void {
     record.runs.delete(run.key);
+    // Capacity eviction can leave older aliases for this run to clear.
+    record.oldestMs = -Infinity;
     this.runOrder.clear();
     record.openRun = undefined;
     if (run.interactionId && record.runByInteraction.get(run.interactionId) === run.key) {
@@ -889,6 +905,7 @@ class Ledger implements ActivityLedger {
   private recordMessage(fact: MessageFact): boolean {
     const key = this.messageKey(fact.key);
     const record = { ...fact.record };
+    this.oldestMessageMs = Math.min(this.oldestMessageMs, record.atMs);
     // A send's result may land before the call it answers.
     const result = this.callResults.get(key);
     if (result) record[result] = true;
@@ -1019,33 +1036,51 @@ class Ledger implements ActivityLedger {
   }
 
   private prune(nowMs: number): void {
-    const oldestMinute = minuteOf(nowMs - LEDGER_WINDOW_MS);
+    const cutoff = nowMs - LEDGER_WINDOW_MS;
+    const oldestMinute = minuteOf(cutoff);
     for (const [identity, record] of this.identityRecords) {
-      for (const minute of record.buckets.keys()) if (minute < oldestMinute) record.buckets.delete(minute);
+      // A history page can trigger several sweeps. Skip agents whose
+      // entire history is still in the window, including late arrivals.
+      if (record.oldestMs >= cutoff) continue;
+      let next = Infinity;
+      const expired = (atMs: number) => {
+        if (atMs < cutoff) return true;
+        next = Math.min(next, atMs);
+        return false;
+      };
+      for (const minute of record.buckets.keys()) {
+        if (minute < oldestMinute) record.buckets.delete(minute);
+        else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
+      }
       for (const run of record.runs.values()) {
-        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropRun(record, run);
+        if (expired(run.endMs ?? run.startMs ?? 0)) this.dropRun(record, run);
       }
       for (const [interaction, key] of record.runByInteraction) {
         if (!record.runs.has(key)) record.runByInteraction.delete(interaction);
       }
       for (const [key, startMs] of record.openModelCalls) {
-        if (startMs < nowMs - LEDGER_WINDOW_MS) record.openModelCalls.delete(key);
+        if (expired(startMs)) record.openModelCalls.delete(key);
       }
       for (const [key, endMs] of record.endedModelCalls) {
-        if (endMs < nowMs - LEDGER_WINDOW_MS) record.endedModelCalls.delete(key);
+        if (expired(endMs)) record.endedModelCalls.delete(key);
       }
       for (const tool of record.tools.values()) {
-        if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropTool(record, tool);
+        if (expired(tool.endMs ?? tool.startMs ?? 0)) this.dropTool(record, tool);
       }
-      if (record.buckets.size === 0 && record.runs.size === 0 && record.lastMs < nowMs - LEDGER_WINDOW_MS) {
+      if (record.buckets.size === 0 && record.runs.size === 0 && expired(record.lastMs)) {
         this.identityRecords.delete(identity);
         this.recordsByName = null;
       }
+      record.oldestMs = next;
     }
+    if (this.oldestMessageMs >= cutoff) return;
+    this.oldestMessageMs = Infinity;
     for (const [key, message] of this.messages) {
-      if (message.atMs < nowMs - LEDGER_WINDOW_MS) {
+      if (message.atMs < cutoff) {
         this.messages.delete(key);
         this.derived = null;
+      } else {
+        this.oldestMessageMs = Math.min(this.oldestMessageMs, message.atMs);
       }
     }
   }

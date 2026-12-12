@@ -74623,6 +74623,7 @@ var Ledger = class {
     __publicField(this, "recordsByName", null);
     /** Messages by key, and the keys of their other ends. */
     __publicField(this, "messages", /* @__PURE__ */ new Map());
+    __publicField(this, "oldestMessageMs", Infinity);
     __publicField(this, "messageAliases", /* @__PURE__ */ new Map());
     __publicField(this, "derived", null);
     /** What send calls' results said, kept for a call that lands later: tied to its envelope, or refused. */
@@ -74631,6 +74632,8 @@ var Ledger = class {
     __publicField(this, "peerNames", /* @__PURE__ */ new Map());
     __publicField(this, "peersVersion", 0);
     __publicField(this, "seen", /* @__PURE__ */ new Set());
+    __publicField(this, "seenOrder", []);
+    __publicField(this, "seenIndex", 0);
     __publicField(this, "resolver", null);
     __publicField(this, "listeners", /* @__PURE__ */ new Set());
     __publicField(this, "notifyTimer", null);
@@ -74664,12 +74667,15 @@ var Ledger = class {
     this.toolOrder.clear();
     this.recordsByName = null;
     this.messages.clear();
+    this.oldestMessageMs = Infinity;
     this.derived = null;
     this.messageAliases.clear();
     this.callResults.clear();
     this.peerNames.clear();
     this.peersVersion += 1;
     this.seen.clear();
+    this.seenOrder.length = 0;
+    this.seenIndex = 0;
     this.changed();
   }
   ingestMany(frames) {
@@ -74707,8 +74713,11 @@ var Ledger = class {
     return changed;
   }
   remember(key) {
+    const oldest = this.seenOrder[this.seenIndex];
+    if (oldest !== void 0) this.seen.delete(oldest);
     this.seen.add(key);
-    if (this.seen.size > MAX_SEEN_EVENTS) this.seen.delete(this.seen.values().next().value);
+    this.seenOrder[this.seenIndex] = key;
+    this.seenIndex = (this.seenIndex + 1) % MAX_SEEN_EVENTS;
   }
   canonical(reference) {
     const trimmed = (reference || "").trim();
@@ -74730,6 +74739,7 @@ var Ledger = class {
       record15 = {
         buckets: /* @__PURE__ */ new Map(),
         lastMs: atMs,
+        oldestMs: atMs,
         runs: /* @__PURE__ */ new Map(),
         runByInteraction: /* @__PURE__ */ new Map(),
         tools: /* @__PURE__ */ new Map(),
@@ -74741,6 +74751,7 @@ var Ledger = class {
       this.recordsByName = null;
     }
     if (atMs > record15.lastMs) record15.lastMs = atMs;
+    if (atMs < record15.oldestMs) record15.oldestMs = atMs;
     return record15;
   }
   evictOldestIdentity() {
@@ -74957,6 +74968,7 @@ var Ledger = class {
   }
   dropRun(record15, run) {
     record15.runs.delete(run.key);
+    record15.oldestMs = -Infinity;
     this.runOrder.clear();
     record15.openRun = void 0;
     if (run.interactionId && record15.runByInteraction.get(run.interactionId) === run.key) {
@@ -75064,6 +75076,7 @@ var Ledger = class {
   recordMessage(fact) {
     const key = this.messageKey(fact.key);
     const record15 = { ...fact.record };
+    this.oldestMessageMs = Math.min(this.oldestMessageMs, record15.atMs);
     const result = this.callResults.get(key);
     if (result) record15[result] = true;
     const known = this.messages.get(key);
@@ -75187,33 +75200,49 @@ var Ledger = class {
     return this.derived;
   }
   prune(nowMs) {
-    const oldestMinute = minuteOf(nowMs - LEDGER_WINDOW_MS);
+    const cutoff = nowMs - LEDGER_WINDOW_MS;
+    const oldestMinute = minuteOf(cutoff);
     for (const [identity, record15] of this.identityRecords) {
-      for (const minute of record15.buckets.keys()) if (minute < oldestMinute) record15.buckets.delete(minute);
+      if (record15.oldestMs >= cutoff) continue;
+      let next = Infinity;
+      const expired = (atMs) => {
+        if (atMs < cutoff) return true;
+        next = Math.min(next, atMs);
+        return false;
+      };
+      for (const minute of record15.buckets.keys()) {
+        if (minute < oldestMinute) record15.buckets.delete(minute);
+        else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
+      }
       for (const run of record15.runs.values()) {
-        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropRun(record15, run);
+        if (expired(run.endMs ?? run.startMs ?? 0)) this.dropRun(record15, run);
       }
       for (const [interaction, key] of record15.runByInteraction) {
         if (!record15.runs.has(key)) record15.runByInteraction.delete(interaction);
       }
       for (const [key, startMs] of record15.openModelCalls) {
-        if (startMs < nowMs - LEDGER_WINDOW_MS) record15.openModelCalls.delete(key);
+        if (expired(startMs)) record15.openModelCalls.delete(key);
       }
       for (const [key, endMs] of record15.endedModelCalls) {
-        if (endMs < nowMs - LEDGER_WINDOW_MS) record15.endedModelCalls.delete(key);
+        if (expired(endMs)) record15.endedModelCalls.delete(key);
       }
       for (const tool of record15.tools.values()) {
-        if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropTool(record15, tool);
+        if (expired(tool.endMs ?? tool.startMs ?? 0)) this.dropTool(record15, tool);
       }
-      if (record15.buckets.size === 0 && record15.runs.size === 0 && record15.lastMs < nowMs - LEDGER_WINDOW_MS) {
+      if (record15.buckets.size === 0 && record15.runs.size === 0 && expired(record15.lastMs)) {
         this.identityRecords.delete(identity);
         this.recordsByName = null;
       }
+      record15.oldestMs = next;
     }
+    if (this.oldestMessageMs >= cutoff) return;
+    this.oldestMessageMs = Infinity;
     for (const [key, message] of this.messages) {
-      if (message.atMs < nowMs - LEDGER_WINDOW_MS) {
+      if (message.atMs < cutoff) {
         this.messages.delete(key);
         this.derived = null;
+      } else {
+        this.oldestMessageMs = Math.min(this.oldestMessageMs, message.atMs);
       }
     }
   }
@@ -113316,7 +113345,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3fcc41f7945e".trim() : "";
+  const named = true ? "7754cb86e2c1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

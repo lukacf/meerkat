@@ -1872,16 +1872,19 @@ them.
   verbs), and the publish removed the row and added it again in two steps,
   also when nothing had changed. A send from the member to the controlling
   host between the two steps found no route: the forwarded tool call of the
-  entry on the forwarder's re-send. The publish now adds first. The trust
-  store answers an add of the row it already holds, with the same key,
-  address and privacy, without touching it, so a route that did not change
-  is never removed. The row is removed and added again only when the store
-  refuses the add, as it does for a controlling host that came back at
-  another address. Such a real change of route still takes two steps, and
-  the repeated send of the entry on the forwarder's re-send covers a call
-  that falls between them. No type, wire format, schema or SDK changes, and
-  no machine change. By source the two steps are in 0.8.0 through 0.9.22
-  (read at the tags, not run there).
+  entry on the forwarder's re-send. A reply of the controlling host that
+  arrived between the two steps was dropped as from an unknown sender, and
+  the call it answered was sent again only when its attempt's time ran
+  out. The publish now adds first. The trust store answers an add of the
+  row it already holds, with the same key, address and privacy, without
+  touching it, so a route that did not change is never removed. The row is
+  removed and added again only when the store refuses the add, as it does
+  for a controlling host that came back at another address. Such a real
+  change of route still takes two steps: the repeated send of the entry on
+  the forwarder's re-send covers a call that falls between them, and a
+  reply that does is still dropped. No type, wire format, schema or SDK
+  changes, and no machine change. By source the two steps are in 0.8.0
+  through 0.9.22 (read at the tags, not run there).
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller

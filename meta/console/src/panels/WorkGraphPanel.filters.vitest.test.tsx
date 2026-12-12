@@ -603,7 +603,8 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     lay({ left: 520, width: 340 }, { left: 0, width: 860 }, 860);
     const narrow = panel(ledger);
     rest(narrow);
-    // A pane this wide opens in the Graph, at the start of the picture: the
+    fireEvent.click(narrow.getByTestId("workgraph-show-cards"));
+    // Card view begins at the start of the picture: the
     // item's card is not on the canvas there.
     await settled();
     expect(onCanvas(narrow, "first13")).toBe(false);
@@ -759,7 +760,7 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
 
   it("moves no card when a card is selected", async () => {
     const { view, card, places, settled, title } = graphOfPairs();
-    // A pane this wide opens in the Graph.
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
     await settled();
     const before = places();
     expect(Object.keys(before).includes("first13")).toBe(true);
@@ -882,6 +883,9 @@ describe("WorkGraph panel at colony scale", () => {
     rest(view);
     expect(pager().value).toBe("0");
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(view.getByTestId("workgraph-overview").textContent).toContain("520 items");
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
     fireEvent.click(view.getByTestId("workgraph-graph-overflow"));
     expect(pager().value).toBe("0");
     expect(view.getByTestId("workgraph-view-toggle:tree")).toBe(document.activeElement);

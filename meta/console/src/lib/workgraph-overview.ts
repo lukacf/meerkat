@@ -1,0 +1,112 @@
+import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
+import type { VizRelation } from "../../../packages/console-components/src/viz";
+import { workGraphHolderOf } from "./workgraph-filter";
+import { workGraphStatusWord } from "./workgraph-layout";
+import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "./workgraph-layout";
+
+// Below this size the individual cards are usually the most useful view.
+export const WORKGRAPH_OVERVIEW_THRESHOLD = 32;
+
+export type WorkGroupBy = "holder" | "status";
+
+const states = ["blocked", "failed", "reclaim", "ready", "in_progress", "open", "completed", "cancelled", "other"] as const;
+export type WorkState = typeof states[number];
+
+export function workState(entry: WorkGraphModelItem): WorkState {
+  if (entry.ready) return entry.status === "in_progress" ? "reclaim" : "ready";
+  return states.find(state => state === entry.status) ?? "other";
+}
+
+export function workStateLabel(state: WorkState) {
+  return state === "reclaim" ? "Ready to reclaim" : workGraphStatusWord(state);
+}
+
+export interface WorkGroup {
+  key: string;
+  type: WorkGroupBy | "goal";
+  name: string;
+  items: WorkGraphModelItem[];
+  counts: Map<WorkState, number>;
+}
+
+export function groupBreakdown(group: WorkGroup) {
+  return states.flatMap(state => {
+    const count = group.counts.get(state);
+    return count ? [{ state, count, label: workStateLabel(state) }] : [];
+  });
+}
+
+/** The same item can appear at the end of several links, but contributes to
+ * exactly one total. Keep context (e.g. the hidden parent of a match) as a
+ * label or a link endpoint only. Never count it as another search result. */
+export function buildWorkGraphOverview(
+  model: WorkGraphModel,
+  visible: ReadonlySet<string>,
+  context: ReadonlySet<string> | undefined,
+  hiddenRelations: readonly VizRelation[],
+  directory?: AgentDirectory,
+) {
+  const goals = new Map<string, WorkGroup>();
+  const holders = new Map<string, WorkGroup>();
+  const statuses = new Map<string, WorkGroup>();
+  function add(
+    groups: Map<string, WorkGroup>, type: WorkGroup["type"], id: string, name: string,
+    item: WorkGraphModelItem, state: WorkState,
+  ) {
+    let group = groups.get(id);
+    if (!group) {
+      group = { key: `${type}:${id}`, type, name, items: [], counts: new Map() };
+      groups.set(id, group);
+    }
+    group.items.push(item);
+    group.counts.set(state, (group.counts.get(state) ?? 0) + 1);
+  }
+  let otherCount = 0;
+  let goalCount = 0;
+  for (const id of model.order) {
+    if (!visible.has(id) || context?.has(id)) continue;
+    const item = model.items.get(id)!;
+    const state = workState(item);
+    const goal = item.goalId ? model.items.get(item.goalId) : null;
+    if (goal) {
+      goalCount++;
+      add(goals, "goal", goal.id, goal.title, item, state);
+    } else {
+      otherCount++;
+      const holder = workGraphHolderOf(item, directory);
+      add(holders, "holder", holder.id, holder.name, item, state);
+      add(statuses, "status", state, workStateLabel(state), item, state);
+    }
+  }
+  const rank = (group: WorkGroup) => states.findIndex(state => group.counts.has(state));
+  const sorted = (groups: Map<string, WorkGroup>) => [...groups.values()].sort((a, b) =>
+    rank(a) - rank(b) || b.items.length - a.items.length || a.name.localeCompare(b.name));
+
+  // Links are the real item-to-item relationships, not an inference from
+  // shared goals or holders. Put the longest chain first, in path order.
+  const critical = new Set(model.criticalPath.edgeIds);
+  const path = new Map<string, WorkGraphModelLink>();
+  const dependencies: WorkGraphModelLink[] = [];
+  const related: WorkGraphModelLink[] = [];
+  for (const link of model.links) {
+    if (hiddenRelations.includes(link.relation) || !visible.has(link.from) || !visible.has(link.to)) continue;
+    if (context?.has(link.from) && context.has(link.to)) continue;
+    if (critical.has(link.id)) path.set(link.id, link);
+    else if (link.relation === "blocks") dependencies.push(link);
+    else related.push(link);
+  }
+  const links = model.criticalPath.edgeIds.flatMap(id => path.get(id) ?? []).concat(dependencies, related);
+
+  return {
+    goals: sorted(goals), holder: sorted(holders), status: sorted(statuses),
+    goalCount, otherCount, links, critical,
+    groupBy: (holders.size > 1 && holders.size <= 24 ? "holder" : "status") as WorkGroupBy,
+  };
+}
+
+/** A goal opens with its own item. Within it or a workload, make it easy to
+ * find the blockers, then work that can start. Preserve creation order on ties. */
+export function orderedGroupItems(group: WorkGroup) {
+  const rank = (item: WorkGraphModelItem) => item.isGoal ? -1 : states.indexOf(workState(item));
+  return [...group.items].sort((a, b) => rank(a) - rank(b));
+}

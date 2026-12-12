@@ -217,6 +217,7 @@
 }
 /* The graph's own bar under the canvas: the zoom controls and the note on
    items not drawn. Nothing floats on the picture, so nothing covers it. */
+.workgraph-graph__bar[hidden], .work-map[hidden] { display: none; }
 .workgraph-graph__bar {
   display: flex;
   flex: none;
@@ -925,7 +926,8 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph .cc-glance-toggle { display: flex; }
   .workgraph .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
 }
-@container cc-pane (max-height: 320px) {
+@container cc-pane (max-height: 460px) {
+  .pane__body .cc-panel > .workgraph__body.is-graph:has(.work-map:not([hidden])) { min-height: 200px; }
   .workgraph:has(.cc-glance-toggle[aria-expanded="false"]) .workgraph__head .cc-panel-head__sub {
     position: absolute;
     width: 1px;
@@ -993,4 +995,244 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph-goal__blocked { margin-left: 14px; }
   .workgraph-goal__tech.cc-tech { padding-left: 14px; }
   .workgraph-goal__bindings { padding-left: 14px; }
+}
+
+/* Large graphs. A native scroll surface with bounded groups and full-size
+   endpoints keeps the view readable at any number of independent items. */
+.work-map {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 10px var(--_cc-panel-pad-x) 16px;
+  background: var(--_cc-surface-raised);
+  color: var(--_cc-foreground);
+  font-size: var(--_cc-panel-fs-body);
+  overflow-anchor: none;
+}
+.work-map > section + section {
+  border-top: 1px solid var(--_cc-border-soft);
+  margin-top: 14px;
+  padding-top: 10px;
+}
+.work-map__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  min-height: 24px;
+}
+.work-map__head h4 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font: inherit;
+  font-weight: 600;
+  min-width: 0;
+  margin: 0 auto 0 0;
+}
+.work-map__head h4 span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.work-map__head small,
+.work-map__note,
+.work-map__summary,
+.work-map__meta {
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-meta);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.work-map__head small { flex: none; }
+.work-map__note {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 6px;
+}
+.work-map__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr));
+  gap: 8px;
+}
+.work-map__lanes { align-items: start; }
+.work-map__lane { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.work-map__lane .work-map__group {
+  padding-block: 6px;
+  background: var(--_cc-surface-soft);
+}
+.work-map__lane .work-map__item { min-height: 68px; }
+.work-map__items { grid-template-columns: repeat(auto-fill, minmax(min(286px, 100%), 1fr)); }
+.work-map__back,
+.work-map__card {
+  font: inherit;
+  color: inherit;
+  appearance: none;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+.work-map__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 4px 0;
+  font-weight: 500;
+  color: var(--_cc-foreground-muted);
+}
+.work-map__back svg { transform: rotate(180deg); }
+.work-map__back:hover { color: var(--_cc-accent-ink); }
+.work-map__card {
+  display: flex;
+  scroll-margin-block: 8px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  line-height: 1.25;
+  background: var(--_cc-surface-card);
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-md);
+  padding: 8px 12px;
+}
+.work-map__card:hover {
+  border-color: var(--_cc-border-strong);
+  background: var(--_cc-surface-hover);
+}
+.work-map__card[aria-pressed="true"] {
+  border-color: var(--_cc-accent);
+  background: var(--_cc-member-surface);
+}
+.work-map__card:focus-visible, .work-map__back:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: 1px;
+}
+.work-map__name,
+.work-map__meta,
+.work-map__status {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+.work-map__name { font-weight: 550; }
+.work-map__name strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+.work-map__name svg { color: var(--_cc-foreground-meta); flex: none; }
+.work-map__group .work-map__name > svg:last-child { transform: rotate(-90deg); }
+.work-map__title,
+.work-map__meta > span,
+.work-map__summary { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.work-map__title { flex: auto; }
+.work-map__item .work-map__title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.work-map__meta { gap: 10px; }
+.work-map__status { flex: none; }
+.work-map__parent { padding-left: 10px; border-left: 1px solid var(--_cc-border-strong); }
+.work-map [data-state] { --_wg-status: var(--_cc-foreground-meta); }
+.work-map [data-state="blocked"] { --_wg-status: var(--_cc-warning); }
+.work-map [data-state="failed"] { --_wg-status: var(--_cc-negative); }
+.work-map [data-state="in_progress"] { --_wg-status: var(--_cc-viz-live); }
+.work-map [data-state="ready"], .work-map [data-state="reclaim"] { --_wg-status: var(--_cc-positive); }
+.work-map [data-state="completed"] { --_wg-status: var(--_cc-foreground); }
+.work-map [data-state="cancelled"] { --_wg-status: var(--_cc-border-strong); }
+.work-map__mark {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background-color: var(--_wg-status);
+}
+.work-map__bar {
+  display: flex;
+  margin-block: 3px 1px;
+  gap: 2px;
+  height: 4px;
+}
+.work-map__bar > span { min-width: 4px; background: var(--_wg-status); border-radius: 1px; }
+.work-map__pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(106px, 15%, 170px) minmax(0, 1fr);
+}
+.work-map__pair + .work-map__pair { margin-top: 6px; }
+.work-map__line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.work-map__line::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0 2px;
+  height: 1px;
+  background: currentColor;
+}
+.work-map__line svg { position: absolute; right: 0; width: 8px; height: 12px; }
+.work-map__line > span {
+  position: relative;
+  padding: 0 6px;
+  background: var(--_cc-surface-raised);
+  max-width: 85%;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.work-map__line[data-critical] { color: var(--_cc-accent-ink); font-weight: 550; }
+.work-map__line[data-critical]::before { height: 2px; }
+.work-map__line:not([data-directed])::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  background: currentColor;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+@container work-canvas (max-width: 800px) {
+  .work-map__parent { display: none; }
+}
+@container work-canvas (max-width: 550px) {
+  .work-map { padding-inline: 10px; }
+  .work-map__head { gap: 4px 8px; }
+  .work-map__card { padding-inline: 8px; }
+  .work-map__pair { grid-template-columns: minmax(0, 1fr); }
+  .work-map__pair + .work-map__pair { margin-top: 14px; }
+  .work-map__line { height: 28px; justify-content: flex-start; }
+  .work-map__line::before { inset: 0 auto 2px 18px; width: 1px; height: auto; }
+  .work-map__line[data-critical]::before { width: 2px; height: auto; }
+  .work-map__line > span { margin-left: 22px; }
+  .work-map__line svg { left: 15px; bottom: -1px; transform: rotate(90deg); }
+  .work-map__line:not([data-directed])::after { left: 16px; top: 0; }
+}
+
+/* Keep the activity actions reachable when a graph shares a short pane
+   with a header, filters and drawer. Collapse decoration before the map. */
+@container work-canvas (max-height: 430px) or (max-width: 470px) {
+  .workgraph-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    padding: 5px 10px;
+  }
+  .workgraph-strip__latest { flex-flow: row wrap; gap: 2px 6px; align-items: center; }
+  .workgraph-strip:not(.is-unread) .workgraph-strip__chart,
+  .workgraph-strip__latest .workgraph-strip__event { display: none; }
+  .workgraph-strip__all.cc-btn { margin-left: 0; }
+}
+@container work-canvas (max-height: 260px) {
+  .workgraph-graph__canvas { min-height: 72px; }
+  .work-map { padding-block: 4px; }
+  .work-map__head { margin-bottom: 4px; }
+  .workgraph-strip__chart { display: none; }
+  .workgraph-strip__asof { font-size: 0; }
+  .workgraph-strip__asof > :not(.cc-btn) { display: none; }
 }

@@ -1906,7 +1906,7 @@ hides them again). The choice holds while the page is open; a reload starts
 from the default. "Show finished items" on a goal's card reads the finished
 items too and opens that goal's in place. The figures in the strip above the
 filters count the whole ledger, whatever is shown: in progress, blocked,
-ready, to finish, and first "Finished N of M" while finished items are
+ready, longest chain, and first "Finished N of M" while finished items are
 hidden (the gateway says how many finished, not how each one ended) or
 "Done N of M" with them shown. While finished items are hidden, a goal's card
 and frame say how many of its items are open ("3 open"); with them shown
@@ -1927,8 +1927,9 @@ often a failed or cancelled one, and may also be one the signed-in person is
 not shown, or one beyond a read that was cut: the drawer names the likely
 cause as likely. An unfinished
 item under a finished goal is listed without that goal, among the other
-work. And "To finish" counts unfinished steps only, where a failed item on
-the way counted as a step. **Show finished** brings all three back. The item
+work. **Longest chain** counts linked steps in the loaded work, including
+a failed step if you show finished items. A single step means the graph
+found no longer dependency chain. **Show finished** brings all three back. The item
 a person has open is the exception: it stays in its drawer when it finishes,
 and a link from another panel to a finished item opens it, because the panel
 reads that one item by its ID.
@@ -1972,7 +1973,21 @@ at the top of that item. Press **Escape** to return to its row in the
 outline. Under **Item details**, **Copy all** includes the IDs on every
 page.
 
-**Graph.** Each goal is a frame holding its items. Items that depend on one
+**Graph.** When more than 32 items are in view, Graph opens on an overview.
+**Linked work** shows the items at either end of each link across goals,
+with the critical path first. Select an item to inspect it. Each item
+counts once in the groups below, even if it has several links. A goal
+includes its own item and its descendants. Group work outside goals by
+**Holder** or **Status**. For a single holder or more than 24 holders, the
+overview starts with statuses. Items ready to reclaim have their own
+status here so the totals add up. Select a group to browse its items.
+Press **Escape** or select **Overview** to return to the group.
+
+**Card view** shows individual items on a canvas. Small graphs open here
+directly, as do links to specific items. Choose **Overview** or **Fit**
+on a large graph to return to the groups.
+
+Each goal in card view is a frame holding its items. Items that depend on one
 another read left to right along their `blocks` links; items with no
 dependency wrap in rows across the pane. A link between items of two goals
 is not drawn until one of them is selected: the number on a card's corner
@@ -1992,13 +2007,12 @@ refresh; where its drawer is open the item stays, and the picture with it.
 The keyboard focus follows each way: to the item's card, or to the drawer
 where one opens with the picture. A click on a card, or Enter on it, opens
 that item's drawer again. The wheel scrolls the picture, Ctrl
-or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
-whole picture down to a quarter of full size (of a picture taller than that,
-its top). When zoomed far out, cards show one title line. Zoom in to
+or Cmd with the wheel zooms, and dragging the background pans. On small
+graphs Fit zooms out as far as a quarter of full size. When zoomed far out, cards show one title line. Zoom in to
 see the holder and other details. After a search, the graph refits to its
 matches. A background refresh preserves the zoom.
 
-Large graphs prioritize goal headers, work in progress, blocked items and
+Card view prioritizes goal headers, work in progress, blocked items and
 the critical path. At the 300-card limit the graph says how many items
 it left out, both overall and under each affected goal. Choose the
 **Outline** button beside that count to browse the list, or narrow the

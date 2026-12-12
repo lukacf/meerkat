@@ -1,4 +1,6 @@
 import React from "react";
+import { WorkGraphOverview } from "./WorkGraphOverview";
+import { WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
 import { useRecordPages } from "./record-pages";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
@@ -55,7 +57,7 @@ import {
   workGraphProgressText,
   workGraphStatusWord,
 } from "../lib/workgraph-layout";
-import type { WorkGraphModel, WorkGraphModelItem, WorkGraphNodeData, WorkGraphOwnerView } from "../lib/workgraph-layout";
+import type { WorkGraphGraph, WorkGraphModel, WorkGraphModelItem, WorkGraphNodeData, WorkGraphOwnerView } from "../lib/workgraph-layout";
 
 /// The WorkGraph graph view (console v2 spec B2): goal frames holding their
 /// items as a left-to-right DAG over "blocks" edges, the critical path in the
@@ -890,12 +892,14 @@ function WorkGraphZoomBar({
   graphRef,
   listen,
   notDrawn,
+  onOverview,
   onShowOutline,
   crossFrameHidden,
 }: {
   graphRef: React.RefObject<GraphViewHandle | null>;
   listen: (onScale: (scale: number) => void) => () => void;
   notDrawn: number;
+  onOverview?: () => void;
   onShowOutline?: () => void;
   crossFrameHidden: number;
 }): React.JSX.Element {
@@ -933,13 +937,16 @@ function WorkGraphZoomBar({
         />
         <IconButton
           label="Fit the whole picture"
-          title="Show the whole picture"
+          title={onOverview ? "Fit as an overview" : "Show the whole picture"}
           glyph="fit"
           size="sm"
           data-testid="workgraph-graph-fit"
-          onClick={() => graphRef.current?.fitAll()}
+          onClick={onOverview ?? (() => graphRef.current?.fitAll())}
         />
       </div>
+      {onOverview ? (
+        <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>Overview</Button>
+      ) : null}
       <span className="workgraph-graph__hint">
         <span>Scroll to move, Ctrl + scroll to zoom</span>
         <span>Drag to move, pinch to zoom</span>
@@ -1012,6 +1019,12 @@ function renderNodeDecor(node: VizNode, box: VizNodeBox, twoLines = Boolean(node
   );
 }
 
+// No layout, route calculation or SVG tree is needed at the group level.
+const NO_CANVAS: WorkGraphGraph = {
+  nodes: [], edges: [], frames: [], accentPath: null, lod: false, notDrawn: 0,
+  hiddenCancelled: 0, edgeLabels: "hover", crossFrameHidden: 0, focus: null,
+};
+
 export function WorkGraphGraphView({
   items,
   edges,
@@ -1054,8 +1067,15 @@ export function WorkGraphGraphView({
   // Ages and "Done by" move slowly; the graph rebuilds at most once a minute
   // for the clock, so a refresh that changes nothing redraws nothing.
   const minute = Math.floor(now / 60_000);
+  // A selection from the outline or a navigation link asks to see that
+  // particular item. Start with its card, even on a large graph.
+  const [cards, setCards] = React.useState(Boolean(selectedId || focusId));
+  const returnTarget = React.useRef<HTMLButtonElement | null>(null);
+  const canGroup = visible && visible.size > WORKGRAPH_OVERVIEW_THRESHOLD;
+  const keepOverview = canGroup && !cards && !revealRequest;
+  const overview = keepOverview && !focusId;
   const graph = React.useMemo(
-    () => buildWorkGraphGraph(model, {
+    () => overview ? NO_CANVAS : buildWorkGraphGraph(model, {
       selectedId: selectedId ?? null,
       showDone,
       showCancelled,
@@ -1069,9 +1089,21 @@ export function WorkGraphGraphView({
       focusId,
       crossFrameLinks,
     }),
-    [model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks],
+    [overview, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks],
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
+  const mainRef = React.useRef<HTMLDivElement>(null);
+  const switched = React.useRef(false);
+  const switchView = (individual: boolean) => {
+    switched.current = true;
+    setCards(individual);
+  };
+  React.useLayoutEffect(() => {
+    if (!switched.current) return;
+    switched.current = false;
+    const target = overview ? "workgraph-show-cards" : "workgraph-show-overview";
+    mainRef.current?.querySelector<HTMLElement>(`[data-testid="${target}"]`)?.focus();
+  }, [overview]);
   const canvasRef = React.useRef<HTMLDivElement | null>(null);
   // The zoom bar's level: the view reports every move from inside its own
   // state update, so the bar hears of it on the next frame instead.
@@ -1147,6 +1179,11 @@ export function WorkGraphGraphView({
     const focusLost = () => typeof document !== "undefined"
       && (document.activeElement === null || document.activeElement === document.body);
     if (leaving) {
+      if (overview) {
+        if (focusLost()) (returnTarget.current?.isConnected ? returnTarget.current
+          : mainRef.current?.querySelector<HTMLElement>(".work-map"))?.focus();
+        return undefined;
+      }
       graphRef.current?.fit();
       // The item the person came from: the one whose drawer is open, else
       // the one the picture was of, whose drawer gave way to it or was
@@ -1182,6 +1219,7 @@ export function WorkGraphGraphView({
   // zoom stays). A selection that went elsewhere drops the wish.
   const followed = React.useRef<string | null>(null);
   const follow = (itemId: string) => {
+    if (overview) setCards(true);
     followed.current = itemId;
     onSelect?.(itemId);
   };
@@ -1243,7 +1281,13 @@ export function WorkGraphGraphView({
         onSelect={onSelect}
         onFollow={onSelect ? follow : undefined}
         onFocus={onFocus && graph.focus?.id !== selectedId ? onFocus : undefined}
-        returnFocus={() => graphRef.current?.focusNode(selectedId)}
+        returnFocus={() => {
+          if (overview) {
+            const button = returnTarget.current;
+            if (button?.isConnected) button.focus({ preventScroll: true });
+            else mainRef.current?.querySelector<HTMLElement>(".work-map")?.focus();
+          } else graphRef.current?.focusNode(selectedId);
+        }}
       />
     </div>
   ) : aside ? (
@@ -1261,7 +1305,7 @@ export function WorkGraphGraphView({
   ) : null;
 
   const main = (
-    <div className="workgraph-graph__main">
+    <div className="workgraph-graph__main" ref={mainRef}>
       {graph.focus ? (
         <div className="workgraph-graph__focus" data-testid="workgraph-focus" data-focus-id={graph.focus.id}>
           {/* The way back comes first: on a pane too narrow to hold the
@@ -1283,76 +1327,94 @@ export function WorkGraphGraphView({
           </span>
         </div>
       ) : null}
-      <div className="workgraph-graph__canvas" ref={canvasRef}>
-        <GraphView
-          ref={graphRef}
-          nodes={graph.nodes}
-          edges={graph.edges}
-          frames={graph.frames}
-          layout="layered"
-          // Cards with no dependency wrap across the pane instead of running
-          // down one column, and a link that skips a step does not run
-          // through the card between.
-          wrapLoose
-          clearSkippedRows
-          density={density}
-          selection={selection}
-          onSelect={(ids) => onSelect?.(ids.length > 0 ? ids[ids.length - 1] : null)}
-          onOpen={(id) => {
-            onSelect?.(id);
-            const frame = graph.frames.find((candidate) => candidate.id === id);
-            if (!frame) return;
-            // Double-click (or Enter on) a goal's header: a folded finished
-            // goal opens; any other goal is zoomed to.
-            if (frame.collapsed && onToggleGoal) onToggleGoal(id);
-            else graphRef.current?.fitTo([id]);
-          }}
-          hoverHighlight="chain"
-          accentPath={graph.accentPath}
-          edgeLabels={farOut ? "hover" : graph.edgeLabels}
-          // Nothing floats on the picture: the edges carry their words (the
-          // legend's link toggles are in the header menu), the zoom controls
-          // sit in the bar below, and the minimap stays off.
-          legend="off"
-          controls={false}
-          minimap="off"
-          // The picture reads top to bottom like a page: the wheel scrolls
-          // it, and zooms with Ctrl or Cmd held.
-          wheelZoom="scroll"
+      {keepOverview ? (
+        <WorkGraphOverview
+          key={filterKey}
+          model={model}
+          visible={visible}
+          context={context}
           hiddenRelations={hiddenRelations}
-          onViewportChange={onViewportChange}
-          renderer="svg"
-          labels="all"
-          ariaLabel={ariaLabel}
-          testIdPrefix="workgraph-graph"
-          testIds={{
-            root: "workgraph-graph-frame",
-            svg: "workgraph-graph",
-            viewport: "workgraph-graph-viewport",
-            node: "workgraph-graph-node",
-            edge: "workgraph-graph-edge",
-            edgeLabel: "workgraph-graph-edge-label",
-          }}
-          classNames={{
-            node: "workgraph-graph__node",
-            itemTitle: "workgraph-graph__node-title",
-            itemMeta: "workgraph-graph__node-meta",
-            edge: "workgraph-graph__edge",
-            edgeLabel: "workgraph-graph__edge-label",
-            frame: "workgraph-graph__frame",
-          }}
-          renderNodeDecor={renderNodeDecor}
-          cacheKey={cacheKey ? `workgraph:${cacheKey}` : "workgraph:default"}
-          className="workgraph-graph__view"
+          highlightCriticalPath={highlightCriticalPath}
+          onSelect={onSelect}
+          selectedId={selectedId}
+          onCards={() => switchView(true)}
+          returnTarget={returnTarget}
+          hidden={!overview}
         />
-      </div>
-      <WorkGraphZoomBar
-        graphRef={graphRef}
-        listen={listenToScale}
-        notDrawn={graph.notDrawn}
-        onShowOutline={onShowOutline}
-        crossFrameHidden={graph.crossFrameHidden}
-      />
+      ) : null}
+      {!overview ? (<>
+        <div className="workgraph-graph__canvas" ref={canvasRef}>
+          <GraphView
+            ref={graphRef}
+            nodes={graph.nodes}
+            edges={graph.edges}
+            frames={graph.frames}
+            layout="layered"
+            // Cards with no dependency wrap across the pane instead of running
+            // down one column, and a link that skips a step does not run
+            // through the card between.
+            wrapLoose
+            clearSkippedRows
+            density={density}
+            selection={selection}
+            onSelect={(ids) => onSelect?.(ids.length > 0 ? ids[ids.length - 1] : null)}
+            onOpen={(id) => {
+              onSelect?.(id);
+              const frame = graph.frames.find((candidate) => candidate.id === id);
+              if (!frame) return;
+              // Double-click (or Enter on) a goal's header: a folded finished
+              // goal opens; any other goal is zoomed to.
+              if (frame.collapsed && onToggleGoal) onToggleGoal(id);
+              else graphRef.current?.fitTo([id]);
+            }}
+            hoverHighlight="chain"
+            accentPath={graph.accentPath}
+            edgeLabels={farOut ? "hover" : graph.edgeLabels}
+            // Nothing floats on the picture: the edges carry their words (the
+            // legend's link toggles are in the header menu), the zoom controls
+            // sit in the bar below, and the minimap stays off.
+            legend="off"
+            controls={false}
+            minimap="off"
+            // The picture reads top to bottom like a page: the wheel scrolls
+            // it, and zooms with Ctrl or Cmd held.
+            wheelZoom="scroll"
+            hiddenRelations={hiddenRelations}
+            onViewportChange={onViewportChange}
+            renderer="svg"
+            labels="all"
+            ariaLabel={ariaLabel}
+            testIdPrefix="workgraph-graph"
+            testIds={{
+              root: "workgraph-graph-frame",
+              svg: "workgraph-graph",
+              viewport: "workgraph-graph-viewport",
+              node: "workgraph-graph-node",
+              edge: "workgraph-graph-edge",
+              edgeLabel: "workgraph-graph-edge-label",
+            }}
+            classNames={{
+              node: "workgraph-graph__node",
+              itemTitle: "workgraph-graph__node-title",
+              itemMeta: "workgraph-graph__node-meta",
+              edge: "workgraph-graph__edge",
+              edgeLabel: "workgraph-graph__edge-label",
+              frame: "workgraph-graph__frame",
+            }}
+            renderNodeDecor={renderNodeDecor}
+            cacheKey={cacheKey ? `workgraph:${cacheKey}` : "workgraph:default"}
+            className="workgraph-graph__view"
+          />
+        </div>
+        <WorkGraphZoomBar
+          graphRef={graphRef}
+          listen={listenToScale}
+          notDrawn={graph.notDrawn}
+          onOverview={canGroup && !focusId && !revealRequest ? () => switchView(false) : undefined}
+          onShowOutline={onShowOutline}
+          crossFrameHidden={graph.crossFrameHidden}
+        />
+      </>) : null}
       {footer}
     </div>
   );

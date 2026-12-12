@@ -1072,7 +1072,7 @@ export function WorkGraphPanel({
     return count;
   }, [model]);
   const chainLength = model.criticalPath.itemIds.length;
-  const highlightCriticalPath = criticalChoice ?? chainLength >= 2;
+  const highlightCriticalPath = chainLength >= 2 && (criticalChoice ?? true);
   const setHighlightCriticalPath = (on: boolean) => {
     workGraphCriticalPathMemory = on;
     setCriticalChoice(on);
@@ -1606,9 +1606,9 @@ export function WorkGraphPanel({
         counts.blocked ? { key: "blocked", text: `${counts.blocked} blocked`, tone: "warn" } : null,
         finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed} failed`, tone: "crit" } : null,
         counts.ready ? { key: "ready", text: `${counts.ready} ready`, tone: "ok" } : null,
-        // Under 480 px the strip folds to four figures: TO FINISH moves here.
-        width !== null && width < 480 && chainLength > 0
-          ? { key: "to-finish", text: `${plural(chainLength, "step")} to finish` }
+        // A single independent item does not explain how far the work is from done.
+        width !== null && width < 480 && chainLength >= 2
+          ? { key: "to-finish", text: plural(chainLength, "linked step") }
           : null,
       ];
   const viewOptions: MenuEntry[] = [
@@ -1618,7 +1618,7 @@ export function WorkGraphPanel({
       label: "Critical path",
       checked: highlightCriticalPath,
       onChange: setHighlightCriticalPath,
-      disabled: chainLength === 0,
+      disabled: chainLength < 2,
       testId: "workgraph-menu:critical-path",
     },
   ];
@@ -1887,16 +1887,15 @@ export function WorkGraphPanel({
             testId="workgraph-glance:ready"
           />
           <FigureTile
-            label="To finish"
+            label="Longest chain"
             value={chainLength}
             unit={chainLength === 1 ? "step" : "steps"}
-            foot={(
+            foot={chainLength < 2 ? (chainLength ? "no linked steps" : "no steps left") : (
               <Button
                 size="sm"
                 variant="ghost"
                 className="workgraph__critical-toggle"
                 aria-pressed={highlightCriticalPath}
-                disabled={chainLength === 0}
                 title="The longest chain of unfinished items, in order"
                 data-testid="workgraph-critical-path"
                 onClick={() => {

@@ -1773,6 +1773,11 @@ async function runLargeWorkGraphProof() {
   const edges = items.flatMap((item, i) => i % 13 === 0 ? [] : [
     { kind: "parent", from_id: item.id, to_id: items[i - i % 13].id },
   ]);
+  edges.push(
+    { kind: "related", from_id: "task-1", to_id: "task-14" },
+    { kind: "derived_from", from_id: "task-3", to_id: "task-24" },
+    { kind: "related", from_id: "task-12", to_id: "task-25" },
+  );
   await withWorkbench({ width: 1620, height: 940 }, {
     sidebarAgents: agents,
     holdTimelineStream: true,
@@ -1793,6 +1798,31 @@ async function runLargeWorkGraphProof() {
     assert.equal(await page.locator(".workgraph-row").count(), 1);
     await id("workgraph-filters-clear").click();
     await id("workgraph-view-toggle:graph").click();
+    // Every goal remains reachable at normal text size. Cross-goal links
+    // are legible without selecting one of their endpoints first.
+    const overview = id("workgraph-overview");
+    await overview.waitFor();
+    assert.equal(await id("workgraph-graph-node").count(), 0);
+    assert.equal(await id("workgraph-overview-link").count(), 3);
+    const origin = overview.locator('[data-item-id="task-3"]');
+    assert.ok(await origin.evaluate(el => el.getBoundingClientRect().width > 200 && parseFloat(getComputedStyle(el).fontSize) >= 12));
+    await origin.press("Enter");
+    await id("workgraph-graph-detail").waitFor();
+    await page.keyboard.press("Escape");
+    await id("workgraph-graph-detail").waitFor({ state: "hidden" });
+    assert.ok(await origin.evaluate(el => el === document.activeElement));
+    await overview.getByLabel("Select range of goals").selectOption("3");
+    const goal = overview.locator("[data-group]").last();
+    const key = await goal.getAttribute("data-group");
+    await goal.press("Enter");
+    assert.equal(await overview.locator(".work-map__item").count(), 13);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-group")), key);
+    await id("workgraph-show-cards").click();
+    await id("workgraph-graph-fit").click();
+    await overview.waitFor();
+    assert.equal(await overview.locator("[data-group]").count(), 12);
+    await id("workgraph-show-cards").click();
     await id("workgraph-graph-overflow").waitFor();
     const frame = id("workgraph-graph-frame");
     await frame.locator(".cc-viz-glyph--card").first().waitFor();

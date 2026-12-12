@@ -1557,21 +1557,22 @@ them.
 
 - A mob member that holds no WorkGraph tool is no longer told to use
   WorkGraph, and a member that holds no task tool is no longer given the task
-  workflow text. Every member was given the same
-  stock mob communication text, which names WorkGraph in three places, and the
-  workflow text of a family whose switch was on even when the profile or the
-  spawn denied every tool of it. What a member is preloaded now follows the
-  tools it holds after its profile's switches and the allow and deny lists it
-  is built with: a member that holds a WorkGraph tool is given
-  `mob-communication` unchanged and the WorkGraph workflow; any other member
-  `mob-communication-core`, the same text without the WorkGraph passages, and
-  the task workflow only when it holds a task tool. The task workflow text,
-  which is given only to members without WorkGraph tools, is reworded so that
-  it no longer names WorkGraph, schedules or memory. The `mob-communication` skill stays
-  registered, and a resumed member keeps the skills it was built with until it
-  is spawned again. A tool grant gate is not read: a member whose WorkGraph
-  switch is off is given the core text even where its gate mounts WorkGraph
-  tools closed, and a later grant opens tools its text does not mention.
+  workflow text. Every member was given the same stock mob communication
+  text, which names WorkGraph in three places, and the workflow text of a
+  family whose switch was on even when the profile or the spawn denied every
+  tool of it. What a member is preloaded now follows the tools it holds after
+  its profile's switches and the allow and deny lists it is built with: a
+  member that holds a WorkGraph tool is given `mob-communication` unchanged
+  and the WorkGraph workflow; any other member `mob-communication-core`, the
+  same text without the WorkGraph passages, and the task workflow only when
+  it holds a task tool. The task workflow text is reworded for every session
+  that loads it, in a mob or outside one: it no longer names WorkGraph,
+  schedules or memory. A mob preloads it only for members without WorkGraph
+  tools. The `mob-communication` skill stays registered, and a resumed member
+  keeps the skills it was built with until it is spawned again. A tool grant
+  gate is not read: a member whose WorkGraph switch is off is given the core
+  text even where its gate mounts WorkGraph tools closed, and a later grant
+  opens tools its text does not mention.
 
 - Reject a queued live delegation worker start after its interaction was
   abandoned. The public generated authority returns a typed refusal without

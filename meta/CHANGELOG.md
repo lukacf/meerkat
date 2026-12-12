@@ -1581,13 +1581,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   until that first lookup has answered, each further event of the session
   lists once more; an event that names no session is looked up each time;
   so is an event of a session no pass was asked for (its member is hidden
-  by the visibility policy, is not live, or holds another session by
-  now), and the first event after such a member can be found asks for its
-  pass; and a session whose pass failed or was dropped is not asked for
-  again by a live event, and is read by the next sweep, by its run's end
-  or by a read of its timeline. Two things the lookup did on the side no
-  longer happen for a session already asked for: see the entry under
-  Changed.
+  by the visibility policy, is not live, runs on another host, or holds
+  another session by now), and the first event after such a member can be
+  found asks for its pass; the roster row of a member that runs on another
+  host names no session, so no pass is asked for its session and each of
+  its events lists the members as before; and a session whose pass failed
+  or was dropped is not asked for again by a live event, and is read by
+  the next sweep, by its run's end or by a read of its timeline. Two
+  things the lookup did on the side no longer happen for a session already
+  asked for: see the entry under Changed.
 
 - A shutdown that skips the mob's terminal teardown now says so, and says
   only what it saw. When the mob's stop does not complete,

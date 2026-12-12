@@ -887,6 +887,59 @@ describe("WorkGraph panel at colony scale", () => {
     expect(view.getByTestId("workgraph-view-toggle:tree")).toBe(document.activeElement);
   });
 
+  it("keeps a shared goal bounded and follows a dependency to its row on another page", () => {
+    const children = snapshot().items;
+    const goal = item("batch", 0, {
+      revision: 17,
+      evidence_refs: children.map(child => ({ label: "Report " + child.title })),
+    });
+    const pause = vi.fn();
+    const confirm = vi.fn();
+    const view = render(<WorkGraphPanel canManage onRefresh={() => {}}
+      onAttentionPause={pause} onGoalConfirm={confirm}
+      data={data({
+        items: [goal, ...children],
+        edges: [
+          ...children.map(child => parent(child.id!, "batch")),
+          ...children.slice(0, -1).map(child => ({ kind: "blocks", from_id: child.id, to_id: "task-520" })),
+        ],
+        readyItemIds: [],
+        attention: children.map((child, i) => ({
+          binding_id: "binding-" + (i + 1), work_ref: { item_id: "batch" },
+          target: { kind: "session", session_id: "worker-" + (i + 1) },
+          mode: "pursue", status: { state: "active" }, machine_state: { revision: i + 2 },
+        })),
+      })}
+    />);
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    expect(view.container.querySelectorAll(".workgraph-binding")).toHaveLength(8);
+    fireEvent.click(view.getByTestId("workgraph-goal-open:batch"));
+    const drawer = () => view.getByTestId("workgraph-graph-detail");
+    const search = (what: string, value: string) =>
+      fireEvent.change(within(drawer()).getByTestId("workgraph-" + what + "-search"), { target: { value } });
+    expect(drawer().querySelectorAll(".workgraph-binding")).toHaveLength(8);
+    expect(drawer().querySelectorAll(".workgraph-drawer__link")).toHaveLength(12);
+    expect(drawer().querySelectorAll(".workgraph-drawer__evidence li")).toHaveLength(8);
+    search("agents", "worker-520");
+    const agent = within(drawer()).getByTestId("workgraph-panel-binding:binding-520");
+    fireEvent.click(within(agent).getByText("Pause"));
+    fireEvent.click(within(agent).getByText("Confirm"));
+    expect(pause).toHaveBeenCalledWith({ bindingId: "binding-520", revision: 521 });
+    expect(confirm).toHaveBeenCalledWith({ bindingId: "binding-520", revision: 17 });
+    search("evidence", "520 report");
+    expect(drawer().querySelector(".workgraph-drawer__evidence")?.textContent).toBe("Report Manifest 520");
+    search("items", "manifest 520");
+    fireEvent.click(within(drawer()).getByText("Manifest 520"));
+    expect(drawer().querySelectorAll(".workgraph-drawer__link")).toHaveLength(12);
+    search("blockers", "manifest 305");
+    fireEvent.click(within(drawer()).getByText("Manifest 305"));
+    expect(document.activeElement).toBe(drawer().querySelector(".cc-drawer__title"));
+    fireEvent.keyDown(drawer(), { key: "Escape" });
+    expect(view.getByTestId("workgraph-panel-item:task-305").contains(document.activeElement)).toBe(true);
+    expect(view.container.querySelectorAll(".workgraph-binding")).toHaveLength(8);
+  });
+
   it("finds holders and labels beyond the mounted options and toggles several without closing", () => {
     const view = panel(snapshot());
     rest(view);

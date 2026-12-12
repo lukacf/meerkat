@@ -32650,8 +32650,72 @@ function Sparkline({
 // ../packages/console-components/src/panel-kit/technical-details.tsx
 var import_react17 = require("react");
 
-// ../packages/console-components/src/panel-kit/technical-id.tsx
+// ../packages/console-components/src/panel-kit/page-controls.tsx
 var import_jsx_runtime29 = require("react/jsx-runtime");
+function PageControls({ index: index3, total, onChange, label: label2, children }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime29.jsxs)("div", { className: "cc-pages", role: "group", "aria-label": label2, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)(
+      IconButton,
+      {
+        quiet: true,
+        glyph: "chevron",
+        label: "Previous ".concat(label2),
+        "aria-disabled": index3 <= 0,
+        onClick: () => {
+          if (index3 > 0) onChange(index3 - 1);
+        }
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)("span", { className: "cc-pages__range", "aria-live": "polite", "aria-atomic": "true", children }),
+    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)(
+      IconButton,
+      {
+        quiet: true,
+        glyph: "chevron",
+        label: "Next ".concat(label2),
+        "aria-disabled": index3 + 1 >= total,
+        onClick: () => {
+          if (index3 + 1 < total) onChange(index3 + 1);
+        }
+      }
+    )
+  ] });
+}
+function pageRange(count3, size, requested) {
+  const total = Math.ceil(count3 / size);
+  const index3 = Math.max(0, Math.min(requested, total - 1));
+  const start2 = index3 * size;
+  return { index: index3, total, start: start2, end: Math.min(start2 + size, count3), count: count3, size };
+}
+function groupedPageRange(pages, requested) {
+  const total = pages.length;
+  const index3 = Math.max(0, Math.min(requested, total - 1));
+  const { start: start2 = 0, end = 0 } = pages[index3] ?? {};
+  return { index: index3, total, start: start2, end, count: pages[total - 1]?.end ?? 0, pages };
+}
+function RangePager({ range, label: label2, onChange }) {
+  const { index: index3, total, start: start2, end, count: count3 } = range;
+  if (total < 2) return null;
+  return /* @__PURE__ */ (0, import_jsx_runtime29.jsx)(PageControls, { index: index3, total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime29.jsxs)("label", { children: [
+    start2 + 1,
+    "\u2013",
+    end,
+    " of ",
+    count3,
+    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)(KitGlyph, { name: "chevron" }),
+    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)("select", { "aria-label": "Select range of ".concat(label2), value: index3, onChange: (event) => onChange(Number(event.target.value)), children: Array.from({ length: total }, (_2, i2) => {
+      const row = "pages" in range ? range.pages[i2] : pageRange(count3, range.size, i2);
+      return /* @__PURE__ */ (0, import_jsx_runtime29.jsxs)("option", { value: i2, children: [
+        row.start + 1,
+        "\u2013",
+        row.end
+      ] }, i2);
+    }) })
+  ] }) });
+}
+
+// ../packages/console-components/src/panel-kit/technical-id.tsx
+var import_jsx_runtime30 = require("react/jsx-runtime");
 var TECHNICAL_ID_TAIL = 6;
 function sentenceFragment(label2) {
   if (label2.length > 1 && label2[1] === label2[1].toLowerCase()) {
@@ -32673,13 +32737,13 @@ function TechnicalId({
   testId
 }) {
   const parts = splitTechnicalId(value, tail);
-  return /* @__PURE__ */ (0, import_jsx_runtime29.jsxs)("span", { className: cx("cc-tech-id", className), title: value, "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime29.jsxs)("span", { className: "cc-tech-id__text", "aria-hidden": "true", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime29.jsx)("span", { className: "cc-tech-id__head", children: parts.head }),
-      parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime29.jsx)("span", { className: "cc-tech-id__tail", children: parts.tail }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("span", { className: cx("cc-tech-id", className), title: value, "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("span", { className: "cc-tech-id__text", "aria-hidden": "true", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-tech-id__head", children: parts.head }),
+      parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-tech-id__tail", children: parts.tail }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime29.jsx)("span", { className: "cc-visually-hidden", children: value }),
-    copy ? /* @__PURE__ */ (0, import_jsx_runtime29.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-visually-hidden", children: value }),
+    copy ? /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(
       CopyButton,
       {
         text: value,
@@ -32691,7 +32755,7 @@ function TechnicalId({
 }
 
 // ../packages/console-components/src/panel-kit/technical-details.tsx
-var import_jsx_runtime30 = require("react/jsx-runtime");
+var import_jsx_runtime31 = require("react/jsx-runtime");
 function present2(item) {
   return Boolean(item) && item.value != null && item.value !== "";
 }
@@ -32704,7 +32768,7 @@ function CopyAll({ text: text18 }) {
   (0, import_react17.useEffect)(() => () => {
     if (timer3.current) clearTimeout(timer3.current);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(
     "button",
     {
       type: "button",
@@ -32734,47 +32798,66 @@ function TechnicalDetails({
   testId
 }) {
   const options = usePanelOptions();
+  const [page, setPage] = (0, import_react17.useState)(0);
+  const [expanded, setExpanded] = (0, import_react17.useState)(false);
   const rows2 = (items ?? []).filter(present2);
   if (!rows2.length && !children) return null;
   const inlineMode = inline ?? options.showTechnicalIds;
-  const renderValue = (row) => typeof row.value === "string" && !row.plain ? /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(TechnicalId, { value: row.value, label: row.label }) : typeof row.value === "number" ? String(row.value) : row.value;
+  const renderValue = (row) => typeof row.value === "string" && !row.plain ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(TechnicalId, { value: row.value, label: row.label }) : typeof row.value === "number" ? String(row.value) : row.value;
+  const range = pageRange(rows2.length, 24, page);
+  const paged = range.total > 1;
+  const visible = paged ? rows2.slice(range.start, range.end) : rows2;
+  const showBody = !paged || expanded || open || inlineMode;
+  const copyText = showBody && copyAll && (!inlineMode || paged) ? technicalDetailsText(rows2) : "";
+  const tools = /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: "cc-tech__tools", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(RangePager, { range, label: "technical fields", onChange: setPage }),
+    copyText.includes("\n") ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(CopyAll, { text: copyText }) : null
+  ] });
   if (inlineMode) {
-    return /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("div", { className: cx("cc-tech", "cc-tech--inline", className), "data-testid": testId, children: [
-      rows2.map((row, index3) => /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("span", { className: "cc-tech__pair", "data-testid": row.testId, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-tech__key", children: row.label }),
+    return /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: cx("cc-tech", "cc-tech--inline", className), "data-testid": testId, children: [
+      paged ? tools : null,
+      visible.map((row, index3) => /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("span", { className: "cc-tech__pair", "data-testid": row.testId, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-tech__key", children: row.label }),
         renderValue(row)
       ] }, "".concat(row.label, ":").concat(index3))),
       children
     ] });
   }
-  const copyText = copyAll ? technicalDetailsText(rows2) : "";
-  const copyRows = copyText ? copyText.split("\n").length : 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("details", { className: cx("cc-tech", className), open, "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("summary", { className: "cc-tech__summary", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-tech__label", children: summary }),
-      showCount && rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("span", { className: "cc-tech__count", children: " \xB7 ".concat(rows2.length) }) : null
-    ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("div", { className: "cc-tech__body", children: [
-      copyRows >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("div", { className: "cc-tech__tools", children: /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(CopyAll, { text: copyText }) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(
-        KeyValueList,
-        {
-          items: rows2.map((row, index3) => ({
-            // Labels repeat (one "Session ID" per binding): key by position too.
-            key: "".concat(row.label, ":").concat(index3),
-            label: row.label,
-            testId: row.testId,
-            value: renderValue(row)
-          }))
-        }
-      ),
-      children
-    ] })
-  ] });
+  return /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)(
+    "details",
+    {
+      className: cx("cc-tech", className),
+      open,
+      "data-testid": testId,
+      onToggle: (event) => setExpanded(event.currentTarget.open),
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("summary", { className: "cc-tech__summary", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-tech__label", children: summary }),
+          showCount && rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-tech__count", children: " \xB7 ".concat(rows2.length) }) : null
+        ] }),
+        showBody ? /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: "cc-tech__body", children: [
+          paged || copyText.includes("\n") ? tools : null,
+          /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(
+            KeyValueList,
+            {
+              items: visible.map((row, index3) => ({
+                // Labels repeat (one "Session ID" per binding): key by position too.
+                key: "".concat(row.label, ":").concat(range.start + index3),
+                label: row.label,
+                testId: row.testId,
+                value: renderValue(row)
+              }))
+            }
+          ),
+          children
+        ] }) : null
+      ]
+    }
+  );
 }
 
 // ../packages/console-components/src/panel-kit/entity-card.tsx
-var import_jsx_runtime31 = require("react/jsx-runtime");
+var import_jsx_runtime32 = require("react/jsx-runtime");
 function EntityCard({
   layout = "card",
   kind,
@@ -32801,7 +32884,7 @@ function EntityCard({
   const row = layout === "row";
   const subId = subtitle ? "".concat(partId, "-sub") : void 0;
   const nowId = now3 ? "".concat(partId, "-now") : void 0;
-  const titleNode = onActivate ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(
+  const titleNode = onActivate ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(
     "button",
     {
       type: "button",
@@ -32810,19 +32893,19 @@ function EntityCard({
       "aria-current": selected ? "true" : void 0,
       "aria-describedby": [subId, nowId].filter(Boolean).join(" ") || void 0,
       onClick: onActivate,
-      children: /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__title", children: title })
+      children: /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__title", children: title })
     }
-  ) : /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__title", children: title });
+  ) : /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__title", children: title });
   const onClick = onActivate ? (event) => {
     const target = event.target;
     if (target?.closest?.("a, button, input, select, textarea, summary, label, [role='button']")) return;
     onActivate();
   } : void 0;
-  const nowNode = now3 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("span", { className: "cc-entity__now", id: nowId, children: [
-    now3.live ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(StatusMark, { tone: "live" }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__now-text", children: now3.text })
+  const nowNode = now3 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("span", { className: "cc-entity__now", id: nowId, children: [
+    now3.live ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(StatusMark, { tone: "live" }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__now-text", children: now3.text })
   ] }) : null;
-  const trendNode = trend ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(
+  const trendNode = trend ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(
     Sparkline,
     {
       className: "cc-entity__trend",
@@ -32834,8 +32917,8 @@ function EntityCard({
       height: row ? 16 : 20
     }
   ) : null;
-  const figuresNode = figures?.length ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__figures", children: figures.map((figure, index3) => /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__figure", children: figure }, index3)) }) : null;
-  const actionsNode = actions ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions }) : null;
+  const figuresNode = figures?.length ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__figures", children: figures.map((figure, index3) => /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__figure", children: figure }, index3)) }) : null;
+  const actionsNode = actions ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions }) : null;
   const classes = cx(
     "cc-entity",
     row ? "cc-entity--row" : "cc-entity--card",
@@ -32846,44 +32929,44 @@ function EntityCard({
     className
   );
   if (row) {
-    return /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: classes, "data-kind": kind, "data-testid": testId, onClick, ...dataAttributes, children: [
-      mark2 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__mark", children: mark2 }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("span", { className: "cc-entity__main", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("div", { className: classes, "data-kind": kind, "data-testid": testId, onClick, ...dataAttributes, children: [
+      mark2 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__mark", children: mark2 }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("span", { className: "cc-entity__main", children: [
         titleNode,
-        subtitle ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__sub", id: subId, children: subtitle }) : null,
+        subtitle ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__sub", id: subId, children: subtitle }) : null,
         nowNode
       ] }),
       figuresNode,
       trendNode,
-      status ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__status", children: status }) : null,
-      time4 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__time", children: time4 }) : null,
+      status ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__status", children: status }) : null,
+      time4 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__time", children: time4 }) : null,
       actionsNode
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: classes, "data-kind": kind, "data-testid": testId, onClick, ...dataAttributes, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: "cc-entity__head", children: [
-      mark2 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__mark", children: mark2 }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("span", { className: "cc-entity__main", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("div", { className: classes, "data-kind": kind, "data-testid": testId, onClick, ...dataAttributes, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("div", { className: "cc-entity__head", children: [
+      mark2 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__mark", children: mark2 }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("span", { className: "cc-entity__main", children: [
         titleNode,
-        subtitle ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__sub", id: subId, children: subtitle }) : null
+        subtitle ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__sub", id: subId, children: subtitle }) : null
       ] }),
-      status ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__status", children: status }) : null
+      status ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__status", children: status }) : null
     ] }),
-    actionsNode ? /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: "cc-entity__activity", children: [
+    actionsNode ? /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("div", { className: "cc-entity__activity", children: [
       nowNode,
       actionsNode
     ] }) : nowNode,
-    trendNode || figuresNode || time4 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("div", { className: "cc-entity__facts", children: [
+    trendNode || figuresNode || time4 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("div", { className: "cc-entity__facts", children: [
       trendNode,
       figuresNode,
-      time4 ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-entity__time", children: time4 }) : null
+      time4 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-entity__time", children: time4 }) : null
     ] }) : null,
-    relations ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("div", { className: "cc-entity__relations", children: relations }) : null,
-    technical ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(TechnicalDetails, { items: technical, className: "cc-entity__tech" }) : null
+    relations ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("div", { className: "cc-entity__relations", children: relations }) : null,
+    technical ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(TechnicalDetails, { items: technical, className: "cc-entity__tech" }) : null
   ] });
 }
 function EntityRow(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(EntityCard, { ...props, layout: "row" });
+  return /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(EntityCard, { ...props, layout: "row" });
 }
 var TRUST_WORDS = ["", "Untrusted", "Agent claimed", "Agent verified", "Steward verified", "Operator"];
 function TrustLadder({
@@ -32893,17 +32976,17 @@ function TrustLadder({
 }) {
   const value = Math.min(5, Math.max(0, Math.round(level)));
   const word = label2 ?? TRUST_WORDS[value] ?? "";
-  return /* @__PURE__ */ (0, import_jsx_runtime31.jsxs)("span", { className: cx("cc-trust", className), "data-level": value, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-trust__bars", role: "img", "aria-label": "Trust: ".concat(word, ", ").concat(value, " of 5"), children: [1, 2, 3, 4, 5].map((step) => /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("i", { className: cx("cc-trust__bar", step <= value && "is-on") }, step)) }),
-    word ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-trust__word", children: word }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)("span", { className: cx("cc-trust", className), "data-level": value, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-trust__bars", role: "img", "aria-label": "Trust: ".concat(word, ", ").concat(value, " of 5"), children: [1, 2, 3, 4, 5].map((step) => /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("i", { className: cx("cc-trust__bar", step <= value && "is-on") }, step)) }),
+    word ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-trust__word", children: word }) : null
   ] });
 }
 
 // ../packages/console-components/src/panel-kit/filter-bar.tsx
 var import_react19 = require("react");
-var import_jsx_runtime32 = require("react/jsx-runtime");
+var import_jsx_runtime33 = require("react/jsx-runtime");
 function FilterChip({ label: label2, count: count3, pressed, onToggle, tone, glyph, ariaLabel, testId, className }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)(
     "button",
     {
       type: "button",
@@ -32914,9 +32997,9 @@ function FilterChip({ label: label2, count: count3, pressed, onToggle, tone, gly
       "data-testid": testId,
       onClick: () => onToggle(!pressed),
       children: [
-        tone ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(StatusMark, { tone }) : glyph ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(KitGlyph, { name: glyph, className: "cc-filter-chip__glyph" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-filter-chip__label", children: label2 }),
-        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-count", children: typeof count3 === "number" ? count3.toLocaleString() : count3 }) : null
+        tone ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(StatusMark, { tone }) : glyph ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(KitGlyph, { name: glyph, className: "cc-filter-chip__glyph" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-filter-chip__label", children: label2 }),
+        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-count", children: typeof count3 === "number" ? count3.toLocaleString() : count3 }) : null
       ]
     }
   );
@@ -32961,7 +33044,7 @@ function FilterBar({
     scope.addEventListener("keydown", onKeyDown);
     return () => scope.removeEventListener("keydown", onKeyDown);
   }, [hasSearch]);
-  return /* @__PURE__ */ (0, import_jsx_runtime32.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -32970,7 +33053,7 @@ function FilterBar({
       "aria-label": ariaLabel,
       "data-testid": testId,
       children: [
-        search2 ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(
+        search2 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(
           SearchField,
           {
             label: search2.label,
@@ -32990,9 +33073,9 @@ function FilterBar({
           }
         ) : null,
         afterSearch,
-        chips?.length ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("span", { className: "cc-filterbar__chips", ...chipStrip, children: chips.map(({ key, ...chip }, index3) => /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(FilterChip, { ...chip }, key ?? chip.testId ?? index3)) }) : null,
+        chips?.length ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-filterbar__chips", ...chipStrip, children: chips.map(({ key, ...chip }, index3) => /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(FilterChip, { ...chip }, key ?? chip.testId ?? index3)) }) : null,
         children,
-        onClear && modified ? /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(
+        onClear && modified ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(
           "button",
           {
             type: "button",
@@ -33011,7 +33094,7 @@ function FilterBar({
 }
 
 // ../packages/console-components/src/panel-kit/live.tsx
-var import_jsx_runtime33 = require("react/jsx-runtime");
+var import_jsx_runtime34 = require("react/jsx-runtime");
 function NewItemsPill({
   count: count3,
   onClick,
@@ -33023,89 +33106,89 @@ function NewItemsPill({
 }) {
   if (count3 <= 0) return null;
   const words3 = "".concat(count3, " new ").concat(count3 === 1 ? noun : plural5 ?? "".concat(noun, "s"));
-  return /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)("button", { type: "button", className: cx("cc-new-pill", className), "data-placement": placement, "data-testid": testId, onClick, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(KitGlyph, { name: "arrow-right", className: "cc-new-pill__arrow" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime34.jsxs)("button", { type: "button", className: cx("cc-new-pill", className), "data-placement": placement, "data-testid": testId, onClick, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime34.jsx)(KitGlyph, { name: "arrow-right", className: "cc-new-pill__arrow" }),
     words3
   ] });
 }
 
 // ../packages/console-components/src/panel-kit/split-detail.tsx
 var import_react20 = require("react");
-var import_jsx_runtime34 = require("react/jsx-runtime");
+var import_jsx_runtime35 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/panel-kit/empty-illustration.tsx
-var import_jsx_runtime35 = require("react/jsx-runtime");
+var import_jsx_runtime36 = require("react/jsx-runtime");
 var ART = {
-  agents: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M16 40H104" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__line cc-illus__plate", cx: "32", cy: "40", r: "7" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "60", cy: "40", r: "8" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__line cc-illus__plate", cx: "88", cy: "40", r: "7" })
+  agents: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M16 40H104" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__line cc-illus__plate", cx: "32", cy: "40", r: "7" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "60", cy: "40", r: "8" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__line cc-illus__plate", cx: "88", cy: "40", r: "7" })
   ] }),
-  conversation: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M24 12h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H36l-8 8v-8h-4a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4Z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M32 21h24m-24 6h12" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M56 32h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-4v8l-8-8H56a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4Z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "68", cy: "44", r: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "76", cy: "44", r: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__accent", cx: "84", cy: "44", r: "2" })
+  conversation: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M24 12h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H36l-8 8v-8h-4a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4Z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M32 21h24m-24 6h12" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M56 32h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-4v8l-8-8H56a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4Z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "68", cy: "44", r: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "76", cy: "44", r: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__accent", cx: "84", cy: "44", r: "2" })
   ] }),
-  connections: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M40 36H52M68 36H80" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M56 32 64 40M64 32 56 40" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "32", cy: "36", r: "7" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "88", cy: "36", r: "7" })
+  connections: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M40 36H52M68 36H80" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M56 32 64 40M64 32 56 40" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "32", cy: "36", r: "7" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "88", cy: "36", r: "7" })
   ] }),
-  work: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__dash", x: "16", y: "16", width: "88", height: "40", rx: "4" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M44 36H52M68 36H76" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "32", y: "30", width: "12", height: "12", rx: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__accent", x: "52", y: "30", width: "16", height: "12", rx: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "76", y: "30", width: "12", height: "12", rx: "2" })
+  work: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__dash", x: "16", y: "16", width: "88", height: "40", rx: "4" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M44 36H52M68 36H76" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "32", y: "30", width: "12", height: "12", rx: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__accent", x: "52", y: "30", width: "16", height: "12", rx: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "76", y: "30", width: "12", height: "12", rx: "2" })
   ] }),
-  memory: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M28 20C28 17 35 14 44 14C53 14 60 17 60 20V52C60 55 53 58 44 58C35 58 28 55 28 52Z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M28 20C28 23 35 26 44 26C53 26 60 23 60 20M28 36C28 39 35 42 44 42C53 42 60 39 60 36" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M81 28A12 12 0 0 0 81 44" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "92", cy: "36", r: "6" })
+  memory: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__plate", d: "M28 20C28 17 35 14 44 14C53 14 60 17 60 20V52C60 55 53 58 44 58C35 58 28 55 28 52Z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M28 20C28 23 35 26 44 26C53 26 60 23 60 20M28 36C28 39 35 42 44 42C53 42 60 39 60 36" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M81 28A12 12 0 0 0 81 44" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "92", cy: "36", r: "6" })
   ] }),
-  "approvals-clear": /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__line", cx: "60", cy: "36", r: "20" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M50 37 57 44 71 29" })
+  "approvals-clear": /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__line", cx: "60", cy: "36", r: "20" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M50 37 57 44 71 29" })
   ] }),
-  timeline: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M16 52H104M24 52V56M44 52V56M64 52V56M84 52V56" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__ink", x: "24", y: "20", width: "28", height: "4", rx: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__mid", x: "40", y: "32", width: "36", height: "4", rx: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__accent", x: "68", y: "44", width: "28", height: "4", rx: "2" })
+  timeline: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M16 52H104M24 52V56M44 52V56M64 52V56M84 52V56" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__ink", x: "24", y: "20", width: "28", height: "4", rx: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__mid", x: "40", y: "32", width: "36", height: "4", rx: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__accent", x: "68", y: "44", width: "28", height: "4", rx: "2" })
   ] }),
-  routes: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "20", y: "30", width: "12", height: "12", rx: "1" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M32 36H76" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M72 32 77 36 72 40" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "88", cy: "36", r: "7" })
+  routes: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "20", y: "30", width: "12", height: "12", rx: "1" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__dash", d: "M32 36H76" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M72 32 77 36 72 40" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "88", cy: "36", r: "7" })
   ] }),
-  search: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__line", cx: "52", cy: "32", r: "13" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M61.5 41.5 70 50" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__mid", cx: "80", cy: "54", r: "1.5" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__mid", cx: "88", cy: "56", r: "1.5" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__mid", cx: "96", cy: "56", r: "1.5" })
+  search: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__line", cx: "52", cy: "32", r: "13" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M61.5 41.5 70 50" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__mid", cx: "80", cy: "54", r: "1.5" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__mid", cx: "88", cy: "56", r: "1.5" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__mid", cx: "96", cy: "56", r: "1.5" })
   ] }),
-  "no-access": /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M60 12 80 20V36C80 48 71 56 60 60C49 56 40 48 40 36V20Z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("circle", { className: "cc-illus__ink", cx: "60", cy: "33", r: "3.5" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line cc-illus__bold", d: "M60 36V44" })
+  "no-access": /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M60 12 80 20V36C80 48 71 56 60 60C49 56 40 48 40 36V20Z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-illus__ink", cx: "60", cy: "33", r: "3.5" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line cc-illus__bold", d: "M60 36V44" })
   ] }),
-  "not-configured": /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__dash", x: "24", y: "24", width: "24", height: "24", rx: "3" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M60 32H68M60 40H68" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "68", y: "28", width: "12", height: "16", rx: "2" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M80 36C88 36 88 48 96 48H104" })
+  "not-configured": /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__dash", x: "24", y: "24", width: "24", height: "24", rx: "3" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M60 32H68M60 40H68" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-illus__line cc-illus__plate", x: "68", y: "28", width: "12", height: "16", rx: "2" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M80 36C88 36 88 48 96 48H104" })
   ] }),
-  error: /* @__PURE__ */ (0, import_jsx_runtime35.jsxs)(import_jsx_runtime35.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__line", d: "M16 36H50M70 36H104" }),
-    /* @__PURE__ */ (0, import_jsx_runtime35.jsx)("path", { className: "cc-illus__crit", d: "M60 29 67 36 60 43 53 36Z" })
+  error: /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(import_jsx_runtime36.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__line", d: "M16 36H50M70 36H104" }),
+    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-illus__crit", d: "M60 29 67 36 60 43 53 36Z" })
   ] })
 };
 function EmptyIllustration({
@@ -33114,7 +33197,7 @@ function EmptyIllustration({
   className
 }) {
   const inline = size === "inline";
-  return /* @__PURE__ */ (0, import_jsx_runtime35.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(
     "svg",
     {
       className: cx("cc-illus", className),
@@ -33132,7 +33215,7 @@ function EmptyIllustration({
 }
 
 // ../packages/console-components/src/panel-kit/states.tsx
-var import_jsx_runtime36 = require("react/jsx-runtime");
+var import_jsx_runtime37 = require("react/jsx-runtime");
 var EMPTY_GLYPH = {
   empty: "info",
   filtered: "search",
@@ -33153,8 +33236,8 @@ function EmptyState({
   testId,
   role
 }) {
-  const mark2 = illustration ? /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(EmptyIllustration, { name: illustration, size: inline ? "inline" : "panel", className: "cc-panel-empty__art" }) : inline || illustration === false ? null : /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("span", { className: "cc-panel-empty__mark", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(KitGlyph, { name: EMPTY_GLYPH[kind] }) });
-  return /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)(
+  const mark2 = illustration ? /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(EmptyIllustration, { name: illustration, size: inline ? "inline" : "panel", className: "cc-panel-empty__art" }) : inline || illustration === false ? null : /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("span", { className: "cc-panel-empty__mark", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(KitGlyph, { name: EMPTY_GLYPH[kind] }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime37.jsxs)(
     "div",
     {
       className: cx("cc-panel-empty", inline && "cc-panel-empty--inline", illustration && "cc-panel-empty--art", className),
@@ -33163,10 +33246,10 @@ function EmptyState({
       role,
       children: [
         mark2,
-        /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("p", { className: "cc-panel-empty__title", children: title }),
-        body ? /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("p", { className: "cc-panel-empty__body", children: body }) : null,
-        action ? /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("div", { className: "cc-panel-empty__action", children: action }) : null,
-        details ? /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(TechnicalDetails, { items: details, className: "cc-panel-empty__details" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("p", { className: "cc-panel-empty__title", children: title }),
+        body ? /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("p", { className: "cc-panel-empty__body", children: body }) : null,
+        action ? /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("div", { className: "cc-panel-empty__action", children: action }) : null,
+        details ? /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(TechnicalDetails, { items: details, className: "cc-panel-empty__details" }) : null
       ]
     }
   );
@@ -33205,9 +33288,9 @@ function LoadingState({
   const count3 = Math.max(1, Math.min(rows2, 8));
   let body;
   if (variant === "graph") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)("svg", { className: "cc-skeleton__art", viewBox: "0 0 370 184", preserveAspectRatio: "xMidYMid meet", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-skeleton__grid", d: "M0 61.5H370M0 123.5H370" }),
-      GRAPH_EDGES.map(([from, to]) => /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime37.jsxs)("svg", { className: "cc-skeleton__art", viewBox: "0 0 370 184", preserveAspectRatio: "xMidYMid meet", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("path", { className: "cc-skeleton__grid", d: "M0 61.5H370M0 123.5H370" }),
+      GRAPH_EDGES.map(([from, to]) => /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(
         "path",
         {
           className: "cc-skeleton__edge",
@@ -33215,18 +33298,18 @@ function LoadingState({
         },
         "".concat(from, "-").concat(to)
       )),
-      GRAPH_NODES.map(([x3, y4]) => /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("circle", { className: "cc-skeleton__node", cx: x3, cy: y4, r: 6 }, "".concat(x3, "-").concat(y4)))
+      GRAPH_NODES.map(([x3, y4]) => /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("circle", { className: "cc-skeleton__node", cx: x3, cy: y4, r: 6 }, "".concat(x3, "-").concat(y4)))
     ] });
   } else if (variant === "timeline") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)("svg", { className: "cc-skeleton__art", viewBox: "0 0 370 184", preserveAspectRatio: "xMidYMid meet", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("path", { className: "cc-skeleton__grid", d: "M0 46.5H370M0 92.5H370M0 138.5H370" }),
-      TIMELINE_BARS.map(([lane, x3, width]) => /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("rect", { className: "cc-skeleton__bar", x: x3, y: lane * 46 + 19, width, height: 8, rx: 2 }, "".concat(lane, "-").concat(x3)))
+    body = /* @__PURE__ */ (0, import_jsx_runtime37.jsxs)("svg", { className: "cc-skeleton__art", viewBox: "0 0 370 184", preserveAspectRatio: "xMidYMid meet", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("path", { className: "cc-skeleton__grid", d: "M0 46.5H370M0 92.5H370M0 138.5H370" }),
+      TIMELINE_BARS.map(([lane, x3, width]) => /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("rect", { className: "cc-skeleton__bar", x: x3, y: lane * 46 + 19, width, height: 8, rx: 2 }, "".concat(lane, "-").concat(x3)))
     ] });
   } else {
-    body = Array.from({ length: variant === "tiles" ? Math.max(2, Math.min(count3, 5)) : count3 }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("span", { className: "cc-skeleton__row", "aria-hidden": "true" }, index3));
+    body = Array.from({ length: variant === "tiles" ? Math.max(2, Math.min(count3, 5)) : count3 }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("span", { className: "cc-skeleton__row", "aria-hidden": "true" }, index3));
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)("div", { className: cx("cc-skeleton", "cc-skeleton--".concat(variant), className), role: "status", "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("span", { className: "cc-visually-hidden", children: label2 }),
+  return /* @__PURE__ */ (0, import_jsx_runtime37.jsxs)("div", { className: cx("cc-skeleton", "cc-skeleton--".concat(variant), className), role: "status", "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("span", { className: "cc-visually-hidden", children: label2 }),
     body
   ] });
 }
@@ -33248,19 +33331,19 @@ function Notice({
   role,
   children
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime36.jsxs)("div", { className: cx("cc-notice", flush && "cc-notice--flush", className), "data-tone": tone, "data-testid": testId, role, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime37.jsxs)("div", { className: cx("cc-notice", flush && "cc-notice--flush", className), "data-tone": tone, "data-testid": testId, role, children: [
     tone === "live" ? (
       // Live speaks with its own mark (the accent dot and its pulse), not an icon.
-      /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("span", { className: "cc-notice__icon cc-notice__icon--mark", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(StatusMark, { tone: "live" }) })
-    ) : /* @__PURE__ */ (0, import_jsx_runtime36.jsx)(KitGlyph, { name: NOTICE_GLYPH[tone], className: "cc-notice__icon" }),
-    /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("div", { className: "cc-notice__text", children }),
-    action ? /* @__PURE__ */ (0, import_jsx_runtime36.jsx)("div", { className: "cc-notice__action", children: action }) : null
+      /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("span", { className: "cc-notice__icon cc-notice__icon--mark", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(StatusMark, { tone: "live" }) })
+    ) : /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(KitGlyph, { name: NOTICE_GLYPH[tone], className: "cc-notice__icon" }),
+    /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("div", { className: "cc-notice__text", children }),
+    action ? /* @__PURE__ */ (0, import_jsx_runtime37.jsx)("div", { className: "cc-notice__action", children: action }) : null
   ] });
 }
 
 // ../packages/console-components/src/panel-kit/resize-handle.tsx
 var import_react21 = __toESM(require("react"));
-var import_jsx_runtime37 = require("react/jsx-runtime");
+var import_jsx_runtime38 = require("react/jsx-runtime");
 function ResizeHandle({
   ref,
   className,
@@ -33308,7 +33391,7 @@ function ResizeHandle({
     drag.current = null;
     preview2(event.currentTarget, value);
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime37.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(
     "div",
     {
       ref: ref ?? ownRef,
@@ -33371,7 +33454,7 @@ function ResizeHandle({
 
 // ../packages/console-components/src/panel-kit/drawer.tsx
 var import_react22 = require("react");
-var import_jsx_runtime38 = require("react/jsx-runtime");
+var import_jsx_runtime39 = require("react/jsx-runtime");
 function DrawerLayout({
   main,
   drawer,
@@ -33418,8 +33501,8 @@ function DrawerLayout({
       target.focus({ preventScroll: true });
     }
   }, [showDrawer]);
-  return /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: cx("cc-drawer-layout", showDrawer && "has-drawer", className), "data-testid": testId, style, children: /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("div", { className: "cc-drawer-layout__inner", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("div", { className: cx("cc-drawer-layout", showDrawer && "has-drawer", className), "data-testid": testId, style, children: /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer-layout__inner", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(
       "div",
       {
         className: "cc-drawer-layout__main",
@@ -33436,8 +33519,8 @@ function DrawerLayout({
         children: main
       }
     ),
-    showDrawer ? /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)(import_jsx_runtime38.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(
+    showDrawer ? /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(import_jsx_runtime39.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(
         ResizeHandle,
         {
           className: "cc-drawer-layout__handle",
@@ -33454,7 +33537,7 @@ function DrawerLayout({
           onReset: () => commit(defaultWidth)
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(
         "div",
         {
           className: "cc-drawer-layout__drawer",
@@ -33466,8 +33549,8 @@ function DrawerLayout({
             }
           },
           children: [
-            onClose ? /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("button", { type: "button", className: "cc-drawer-layout__back", onClick: onClose, "data-testid": backTestId, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("span", { className: "cc-split__back-mark", "aria-hidden": "true" }),
+            onClose ? /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("button", { type: "button", className: "cc-drawer-layout__back", onClick: onClose, "data-testid": backTestId, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-split__back-mark", "aria-hidden": "true" }),
               backLabel
             ] }) : null,
             drawer
@@ -33526,7 +33609,7 @@ function DetailDrawer({
     else if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
   };
   const Heading = headingLevel === 2 ? "h2" : headingLevel === 4 ? "h4" : "h3";
-  return /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(
     "section",
     {
       ref: rootRef,
@@ -33540,24 +33623,24 @@ function DetailDrawer({
         close();
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("header", { className: "cc-drawer__head", children: [
-          mark2 ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("span", { className: "cc-drawer__mark", children: mark2 }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("div", { className: "cc-drawer__titles", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("div", { className: "cc-drawer__title-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(Heading, { ref: headingRef, className: cx("cc-drawer__title", titleClassName), tabIndex: -1, children: title }),
-              status ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("span", { className: "cc-drawer__status", children: status }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("header", { className: "cc-drawer__head", children: [
+          mark2 ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-drawer__mark", children: mark2 }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__titles", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__title-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(Heading, { ref: headingRef, className: cx("cc-drawer__title", titleClassName), tabIndex: -1, children: title }),
+              status ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-drawer__status", children: status }) : null
             ] }),
-            subtitle ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-drawer__sub", children: subtitle }) : null
+            subtitle ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("div", { className: "cc-drawer__sub", children: subtitle }) : null
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("span", { className: "cc-drawer__tools", children: [
-            onOpenInPane ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(IconButton, { glyph: "open", label: openInPaneLabel, size: "sm", onClick: onOpenInPane }) : null,
-            onClose ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(IconButton, { glyph: "close", label: closeLabel, size: "sm", onClick: close, "data-testid": closeTestId }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("span", { className: "cc-drawer__tools", children: [
+            onOpenInPane ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(IconButton, { glyph: "open", label: openInPaneLabel, size: "sm", onClick: onOpenInPane }) : null,
+            onClose ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(IconButton, { glyph: "close", label: closeLabel, size: "sm", onClick: close, "data-testid": closeTestId }) : null
           ] })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("div", { className: "cc-drawer__body", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__body", children: [
           children,
-          actions ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-drawer__actions", children: actions }) : null,
-          technical ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(TechnicalDetails, { items: technical, className: "cc-drawer__tech" }) : null
+          actions ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("div", { className: "cc-drawer__actions", children: actions }) : null,
+          technical ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(TechnicalDetails, { items: technical, className: "cc-drawer__tech" }) : null
         ] })
       ]
     }
@@ -33571,16 +33654,16 @@ function DrawerSection({
   testId,
   children
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("section", { className: cx("cc-drawer__section", className), "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("div", { className: "cc-drawer__section-head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)("span", { className: "cc-drawer__section-label", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("section", { className: cx("cc-drawer__section", className), "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: "cc-drawer__section-head", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("span", { className: "cc-drawer__section-label", children: [
         label2,
-        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime38.jsxs)(import_jsx_runtime38.Fragment, { children: [
+        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(import_jsx_runtime39.Fragment, { children: [
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(Count, { value: count3 })
+          /* @__PURE__ */ (0, import_jsx_runtime39.jsx)(Count, { value: count3 })
         ] }) : null
       ] }),
-      action ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("span", { className: "cc-drawer__section-action", children: action }) : null
+      action ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-drawer__section-action", children: action }) : null
     ] }),
     children
   ] });
@@ -33588,7 +33671,7 @@ function DrawerSection({
 
 // ../packages/console-components/src/panel-kit/stat-tile.tsx
 var import_react23 = require("react");
-var import_jsx_runtime39 = require("react/jsx-runtime");
+var import_jsx_runtime40 = require("react/jsx-runtime");
 function StatTile({
   label: label2,
   status,
@@ -33603,16 +33686,16 @@ function StatTile({
   dataAttributes
 }) {
   const partId = (0, import_react23.useId)();
-  const content3 = /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(import_jsx_runtime39.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("span", { className: "cc-tile__head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__label", children: label2 }),
-      status ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__status", children: status }) : null
+  const content3 = /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)(import_jsx_runtime40.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("span", { className: "cc-tile__head", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__label", children: label2 }),
+      status ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__status", children: status }) : null
     ] }),
-    summary ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__summary", children: summary }) : null
+    summary ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__summary", children: summary }) : null
   ] });
   const classes = cx("cc-tile", muted && "cc-tile--muted", onActivate && "is-interactive", className);
   if (onActivate && !children) {
-    return /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("button", { type: "button", className: classes, "data-tone": tone, title: help, "data-testid": testId, onClick: onActivate, ...dataAttributes, children: content3 });
+    return /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("button", { type: "button", className: classes, "data-tone": tone, title: help, "data-testid": testId, onClick: onActivate, ...dataAttributes, children: content3 });
   }
   if (onActivate) {
     const onClick = (event) => {
@@ -33621,7 +33704,7 @@ function StatTile({
       onActivate();
     };
     const describedBy = [status && "".concat(partId, "-status"), summary && "".concat(partId, "-summary"), "".concat(partId, "-links")].filter(Boolean).join(" ");
-    return /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)(
       "div",
       {
         className: cx(classes, "cc-tile--split"),
@@ -33631,25 +33714,25 @@ function StatTile({
         onClick,
         ...dataAttributes,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("span", { className: "cc-tile__head", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("button", { type: "button", className: "cc-tile__hit", "aria-describedby": describedBy, onClick: onActivate, children: /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__label", children: label2 }) }),
-            status ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__status", id: "".concat(partId, "-status"), children: status }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("span", { className: "cc-tile__head", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("button", { type: "button", className: "cc-tile__hit", "aria-describedby": describedBy, onClick: onActivate, children: /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__label", children: label2 }) }),
+            status ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__status", id: "".concat(partId, "-status"), children: status }) : null
           ] }),
-          summary ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("span", { className: "cc-tile__summary", id: "".concat(partId, "-summary"), children: summary }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("div", { className: "cc-tile__links", id: "".concat(partId, "-links"), children })
+          summary ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-tile__summary", id: "".concat(partId, "-summary"), children: summary }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-tile__links", id: "".concat(partId, "-links"), children })
         ]
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime39.jsxs)("div", { className: classes, "data-tone": tone, title: help, "data-testid": testId, ...dataAttributes, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("div", { className: classes, "data-tone": tone, title: help, "data-testid": testId, ...dataAttributes, children: [
     content3,
-    children ? /* @__PURE__ */ (0, import_jsx_runtime39.jsx)("div", { className: "cc-tile__links", children }) : null
+    children ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-tile__links", children }) : null
   ] });
 }
 
 // ../packages/console-components/src/panel-kit/view-options.tsx
 var import_react24 = require("react");
-var import_jsx_runtime40 = require("react/jsx-runtime");
+var import_jsx_runtime41 = require("react/jsx-runtime");
 function ViewOptions({
   open,
   anchorRef,
@@ -33672,7 +33755,7 @@ function ViewOptions({
     const pressed = bodyRef.current?.querySelector('.cc-seg__btn[aria-pressed="true"]');
     pressed?.focus();
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(
     Popover,
     {
       open,
@@ -33687,10 +33770,10 @@ function ViewOptions({
       className: cx("cc-view-options", className),
       initialFocus: (popover) => popover.querySelector('.cc-seg__btn[aria-pressed="true"]'),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("div", { className: "cc-view-options__body", ref: bodyRef, children: [
-          controls.map((control) => /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("div", { className: "cc-view-options__control", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-view-options__label", "aria-hidden": "true", children: control.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime40.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)("div", { className: "cc-view-options__body", ref: bodyRef, children: [
+          controls.map((control) => /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)("div", { className: "cc-view-options__control", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime41.jsx)("div", { className: "cc-view-options__label", "aria-hidden": "true", children: control.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(
               SegmentedControl,
               {
                 options: control.options,
@@ -33701,11 +33784,11 @@ function ViewOptions({
                 className: "cc-view-options__seg"
               }
             ),
-            control.hint ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-view-options__hint", children: control.hint }) : null
+            control.hint ? /* @__PURE__ */ (0, import_jsx_runtime41.jsx)("div", { className: "cc-view-options__hint", children: control.hint }) : null
           ] }, control.label)),
-          hint ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-view-options__hint", children: hint }) : null
+          hint ? /* @__PURE__ */ (0, import_jsx_runtime41.jsx)("div", { className: "cc-view-options__hint", children: hint }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-view-options__foot", children: /* @__PURE__ */ (0, import_jsx_runtime40.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime41.jsx)("div", { className: "cc-view-options__foot", children: /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(
           "button",
           {
             type: "button",
@@ -33726,7 +33809,7 @@ function ViewOptions({
 
 // ../packages/console-components/src/panel-kit/glance-strip.tsx
 var import_react25 = require("react");
-var import_jsx_runtime41 = require("react/jsx-runtime");
+var import_jsx_runtime42 = require("react/jsx-runtime");
 function GlanceStrip({
   ariaLabel,
   className,
@@ -33735,8 +33818,8 @@ function GlanceStrip({
 }) {
   const id = (0, import_react25.useId)();
   const [expanded, setExpanded] = (0, import_react25.useState)(false);
-  return /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(import_jsx_runtime41.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(
       "button",
       {
         type: "button",
@@ -33747,13 +33830,13 @@ function GlanceStrip({
         children: expanded ? "Hide summary" : "Show summary"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime41.jsx)("div", { id, className: cx("cc-glance", className), role: ariaLabel ? "group" : void 0, "aria-label": ariaLabel, "data-testid": testId, children })
+    /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("div", { id, className: cx("cc-glance", className), role: ariaLabel ? "group" : void 0, "aria-label": ariaLabel, "data-testid": testId, children })
   ] });
 }
 
 // ../packages/console-components/src/panel-kit/figure-tile.tsx
 var import_react26 = require("react");
-var import_jsx_runtime42 = require("react/jsx-runtime");
+var import_jsx_runtime43 = require("react/jsx-runtime");
 function formatFigure(value) {
   if (typeof value === "string") return value;
   if (!Number.isFinite(value)) return "";
@@ -33853,32 +33936,32 @@ function FigureTile({
     }
   }
   const meterNode = meter ? typeof meter === "function" ? meterPlace === "hidden" ? null : meter({ width: meterWidth }) : meter : null;
-  const meterSlot = meterNode ? /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: cx("cc-figure__meter", responsive ? meterPlace === "below" && "is-below" : "is-fixed"), children: meterNode }) : null;
+  const meterSlot = meterNode ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: cx("cc-figure__meter", responsive ? meterPlace === "below" && "is-below" : "is-fixed"), children: meterNode }) : null;
   const meterBeside = meterPlace === "beside" ? meterSlot : null;
   const blank = "\xA0";
-  const content3 = /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("span", { className: "cc-figure__label", children: [
-      markTone ? /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(StatusMark, { tone: markTone }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__label-text", children: label2 })
+  const content3 = /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(import_jsx_runtime43.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: "cc-figure__label", children: [
+      markTone ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(StatusMark, { tone: markTone }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__label-text", children: label2 })
     ] }),
     " ",
-    /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("span", { className: "cc-figure__fig", ref: rowRef, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("span", { className: "cc-figure__group", ref: groupRef, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__value", children: loading ? /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: "cc-figure__fig", ref: rowRef, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: "cc-figure__group", ref: groupRef, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__value", children: loading ? /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(import_jsx_runtime43.Fragment, { children: [
           blank,
-          /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__skeleton", "aria-hidden": "true" })
+          /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__skeleton", "aria-hidden": "true" })
         ] }) : formatFigure(value) }),
-        hasOf ? /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
+        hasOf ? /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(import_jsx_runtime43.Fragment, { children: [
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__of", children: loading ? blank : "of ".concat(formatFigure(of)) })
+          /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__of", children: loading ? blank : "of ".concat(formatFigure(of)) })
         ] }) : null,
-        unit ? /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
+        unit ? /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(import_jsx_runtime43.Fragment, { children: [
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__of", children: loading ? blank : unit })
+          /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__of", children: loading ? blank : unit })
         ] }) : null
       ] }),
       hero ? meterBeside : null,
-      showTrend && trend && trendWidth > 0 ? loading ? /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__trend", style: { width: trendWidth, height: 20 }, "aria-hidden": "true" }) : /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(
+      showTrend && trend && trendWidth > 0 ? loading ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__trend", style: { width: trendWidth, height: 20 }, "aria-hidden": "true" }) : /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(
         Sparkline,
         {
           className: "cc-figure__trend",
@@ -33894,18 +33977,18 @@ function FigureTile({
     ] }),
     meterPlace === "below" ? meterSlot : null,
     hasFoot ? " " : null,
-    /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("span", { className: "cc-figure__foot", children: [
-      delta ? /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("span", { className: "cc-figure__delta", "data-tone": changeTone, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(KitGlyph, { name: "arrow-right", className: cx("cc-figure__arrow", delta.value > 0 ? "is-up" : delta.value < 0 ? "is-down" : "is-flat") }),
+    /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: "cc-figure__foot", children: [
+      delta ? /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: "cc-figure__delta", "data-tone": changeTone, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(KitGlyph, { name: "arrow-right", className: cx("cc-figure__arrow", delta.value > 0 ? "is-up" : delta.value < 0 ? "is-down" : "is-flat") }),
         formatDelta(delta)
       ] }) : null,
       delta && foot ? " " : null,
-      foot ? /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("span", { className: "cc-figure__foot-text", title: typeof foot === "string" ? foot : void 0, children: foot }) : null
+      foot ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-figure__foot-text", title: typeof foot === "string" ? foot : void 0, children: foot }) : null
     ] })
   ] });
   const classes = cx("cc-figure", hero && "cc-figure--hero", onActivate && "is-interactive", pressed && "is-pressed", loading && "is-loading", className);
   if (onActivate) {
-    return /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(
       "button",
       {
         type: "button",
@@ -33920,7 +34003,7 @@ function FigureTile({
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("div", { className: classes, "data-tone": markTone, "aria-busy": loading || void 0, title, "data-testid": testId, children: content3 });
+  return /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("div", { className: classes, "data-tone": markTone, "aria-busy": loading || void 0, title, "data-testid": testId, children: content3 });
 }
 
 // ../packages/console-components/src/viz/charts/activity-bars.tsx
@@ -34049,7 +34132,7 @@ function formatTimeRange(range) {
 }
 
 // ../packages/console-components/src/viz/charts/activity-bars.tsx
-var import_jsx_runtime43 = require("react/jsx-runtime");
+var import_jsx_runtime44 = require("react/jsx-runtime");
 var HOUR4 = 36e5;
 function ActivityBars({
   values,
@@ -34095,8 +34178,8 @@ function ActivityBars({
     setHover(event.key === "Home" ? 0 : event.key === "End" ? n2 - 1 : event.key === "ArrowLeft" ? Math.max(0, current - 1) : Math.min(n2 - 1, current + 1));
   };
   const tip = hover !== null && hover < n2 ? "".concat(values[hover] ?? 0, " ").concat(unit, " \xB7 ").concat(formatTimeTick(binStart(hover), "clock"), "-").concat(formatTimeTick(binStart(hover + 1), "clock")) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { className: cx("cc-activity", className), "data-testid": testId, style: { width, height }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime44.jsxs)("span", { className: cx("cc-activity", className), "data-testid": testId, style: { width, height }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime44.jsxs)(
       "svg",
       {
         className: "cc-activity__svg",
@@ -34113,13 +34196,13 @@ function ActivityBars({
         onBlur: () => setHover(null),
         onKeyDown,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("line", { className: "cc-activity__base", x1: 0, x2: width, y1: baseline, y2: baseline }),
+          /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("line", { className: "cc-activity__base", x1: 0, x2: width, y1: baseline, y2: baseline }),
           values.map((raw, index3) => {
             const value = Number.isFinite(raw) ? Math.max(0, raw) : 0;
             const x3 = index3 * (barW + gap);
-            if (value <= 0) return /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("rect", { className: "cc-activity__zero", x: x3, y: plotH - 1, width: barW, height: 1 }, index3);
+            if (value <= 0) return /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("rect", { className: "cc-activity__zero", x: x3, y: plotH - 1, width: barW, height: 1 }, index3);
             const h2 = Math.max(1.5, value / Math.max(max, 1e-9) * (plotH - 2));
-            return /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(
+            return /* @__PURE__ */ (0, import_jsx_runtime44.jsx)(
               "rect",
               {
                 className: cx("cc-activity__bar", live && index3 === n2 - 1 && "is-live", hover === index3 && "is-hover"),
@@ -34132,17 +34215,17 @@ function ActivityBars({
               index3
             );
           }),
-          hourTicks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: height - 1, textAnchor: "middle", children: tick.label }, tick.t)),
-          nowLabel ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("text", { className: "cc-viz-tick", x: nowLabel.labelX, y: height - 1, textAnchor: "middle", children: "now" }) : null
+          hourTicks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: height - 1, textAnchor: "middle", children: tick.label }, tick.t)),
+          nowLabel ? /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("text", { className: "cc-viz-tick", x: nowLabel.labelX, y: height - 1, textAnchor: "middle", children: "now" }) : null
         ]
       }
     ),
-    tip !== null && hover !== null ? /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(ChartTooltip, { x: hover * (barW + gap) + barW / 2, y: 0, width, children: tip }) : null
+    tip !== null && hover !== null ? /* @__PURE__ */ (0, import_jsx_runtime44.jsx)(ChartTooltip, { x: hover * (barW + gap) + barW / 2, y: 0, width, children: tip }) : null
   ] });
 }
 
 // ../packages/console-components/src/viz/charts/mini-bar.tsx
-var import_jsx_runtime44 = require("react/jsx-runtime");
+var import_jsx_runtime45 = require("react/jsx-runtime");
 function MiniBar({
   value,
   max,
@@ -34154,14 +34237,14 @@ function MiniBar({
   testId
 }) {
   const ratio = max > 0 && Number.isFinite(value) ? Math.min(1, Math.max(0, value / max)) : 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime44.jsxs)("span", { className: cx("cc-minibar", className), "data-tone": tone, "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("span", { className: "cc-minibar__track", role: "img", "aria-label": label2, style: width ? { width } : void 0, children: ratio > 0 ? /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("span", { className: "cc-minibar__fill", style: { width: "".concat(Math.max(ratio * 100, 2), "%") } }) : null }),
-    valueLabel ? /* @__PURE__ */ (0, import_jsx_runtime44.jsx)("span", { className: "cc-minibar__value", children: valueLabel }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: cx("cc-minibar", className), "data-tone": tone, "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("span", { className: "cc-minibar__track", role: "img", "aria-label": label2, style: width ? { width } : void 0, children: ratio > 0 ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("span", { className: "cc-minibar__fill", style: { width: "".concat(Math.max(ratio * 100, 2), "%") } }) : null }),
+    valueLabel ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("span", { className: "cc-minibar__value", children: valueLabel }) : null
   ] });
 }
 
 // ../packages/console-components/src/viz/charts/barcode-meter.tsx
-var import_jsx_runtime45 = require("react/jsx-runtime");
+var import_jsx_runtime46 = require("react/jsx-runtime");
 var NICE = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1e3, 2e3, 2500, 5e3, 1e4];
 function barcodeUnitsPerSegment(total, segments) {
   if (!(total > segments)) return 1;
@@ -34183,26 +34266,26 @@ function BarcodeLegend({
     outlined: labels2.outlined ?? (outlined === 1 ? "helper" : DEFAULT_LABELS.outlined),
     live: labels2.live ?? DEFAULT_LABELS.live
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: cx("cc-barcode-legend", className), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: "cc-barcode-legend__item", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "filled", "aria-hidden": "true" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: cx("cc-barcode-legend", className), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: "cc-barcode-legend__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "filled", "aria-hidden": "true" }),
       filled,
       " ",
       words3.filled
     ] }),
-    outlined > 0 ? /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: "cc-barcode-legend__item", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "outlined", "aria-hidden": "true" }),
+    outlined > 0 ? /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: "cc-barcode-legend__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "outlined", "aria-hidden": "true" }),
       outlined,
       " ",
       words3.outlined
     ] }) : null,
-    live > 0 ? /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: "cc-barcode-legend__item", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "live", "aria-hidden": "true" }),
+    live > 0 ? /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: "cc-barcode-legend__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("i", { className: "cc-barcode-legend__mark", "data-kind": "live", "aria-hidden": "true" }),
       live,
       " ",
       words3.live
     ] }) : null,
-    unitNote ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("span", { className: "cc-barcode-legend__item", children: unitNote }) : null
+    unitNote ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("span", { className: "cc-barcode-legend__item", children: unitNote }) : null
   ] });
 }
 function BarcodeMeter({
@@ -34250,17 +34333,17 @@ function BarcodeMeter({
     else if (index3 < filledSeg) kind = "live";
     else if (index3 < occupied) kind = "outlined";
     rects.push(
-      kind === "outlined" ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("rect", { className: "cc-barcode__seg", "data-kind": kind, "data-live": index3 >= occupied - liveOutlinedSeg || void 0, x: x3 + 0.5, y: 0.5, width: Math.max(0.5, segW - 1), height: height - 1 }, index3) : /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("rect", { className: "cc-barcode__seg", "data-kind": kind, x: x3, y: 0, width: segW, height }, index3)
+      kind === "outlined" ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("rect", { className: "cc-barcode__seg", "data-kind": kind, "data-live": index3 >= occupied - liveOutlinedSeg || void 0, x: x3 + 0.5, y: 0.5, width: Math.max(0.5, segW - 1), height: height - 1 }, index3) : /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("rect", { className: "cc-barcode__seg", "data-kind": kind, x: x3, y: 0, width: segW, height }, index3)
     );
   }
   return (
     // With its legend, the meter is as wide as its ladder: the legend wraps
     // under it instead of widening it past the room it was given.
-    /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("span", { className: cx("cc-barcode", className), "data-testid": testId, style: legend ? { width } : void 0, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)("svg", { className: "cc-barcode__svg", width, height: svgH, style: { width, height: svgH }, viewBox: "0 0 ".concat(width, " ").concat(svgH), role: "img", "aria-label": unitNote ? "".concat(label2, " (").concat(unitNote, ")") : label2, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("title", { children: unitNote ? "".concat(label2, " (").concat(unitNote, ")") : label2 }),
+    /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: cx("cc-barcode", className), "data-testid": testId, style: legend ? { width } : void 0, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("svg", { className: "cc-barcode__svg", width, height: svgH, style: { width, height: svgH }, viewBox: "0 0 ".concat(width, " ").concat(svgH), role: "img", "aria-label": unitNote ? "".concat(label2, " (").concat(unitNote, ")") : label2, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("title", { children: unitNote ? "".concat(label2, " (").concat(unitNote, ")") : label2 }),
         rects,
-        peakSeg > 0 ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)(
+        peakSeg > 0 ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(
           "line",
           {
             className: "cc-barcode__peak",
@@ -34270,19 +34353,19 @@ function BarcodeMeter({
             y2: height
           }
         ) : null,
-        scale ? /* @__PURE__ */ (0, import_jsx_runtime45.jsxs)(import_jsx_runtime45.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("text", { className: "cc-viz-tick", x: 0, y: svgH - 1, children: "0" }),
-          /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("text", { className: "cc-viz-tick", x: width, y: svgH - 1, textAnchor: "end", children: slots * per })
+        scale ? /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)(import_jsx_runtime46.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("text", { className: "cc-viz-tick", x: 0, y: svgH - 1, children: "0" }),
+          /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("text", { className: "cc-viz-tick", x: width, y: svgH - 1, textAnchor: "end", children: slots * per })
         ] }) : null
       ] }),
-      legend ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)(BarcodeLegend, { filled: filledN, outlined: outlinedN, live: liveN + liveOutlinedN, labels: labels2, unitNote }) : null
+      legend ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(BarcodeLegend, { filled: filledN, outlined: outlinedN, live: liveN + liveOutlinedN, labels: labels2, unitNote }) : null
     ] })
   );
 }
 
 // ../packages/console-components/src/viz/charts/heat-strip.tsx
 var import_react28 = require("react");
-var import_jsx_runtime46 = require("react/jsx-runtime");
+var import_jsx_runtime47 = require("react/jsx-runtime");
 function heatLevels(values) {
   const positive = values.filter((value) => Number.isFinite(value) && value > 0).sort((a2, b2) => a2 - b2);
   const n2 = positive.length;
@@ -34397,7 +34480,7 @@ function HeatStrip({
     setActive({ row, column });
     event.currentTarget.querySelectorAll("g")[row]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
-  const cells = (0, import_react28.useMemo)(() => rows2.map((row, i2) => /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("g", { children: Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(
+  const cells = (0, import_react28.useMemo)(() => rows2.map((row, i2) => /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("g", { children: Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(
     "rect",
     {
       className: "cc-heat__cell",
@@ -34412,12 +34495,12 @@ function HeatStrip({
   )) }, row.key)), [rows2, columnCount, level, labelWidth, columnStep, cellY, step, cellWidth, cell]);
   const labels2 = (0, import_react28.useMemo)(() => labelWidth > 0 && rows2.map((row, i2) => {
     const style = { width: Math.max(1, labelWidth - 6), height: step, lineHeight: "".concat(step, "px"), top: tickH + i2 * step - gap / 2 };
-    const text18 = /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(NumberedName, { children: row.label });
-    return row.onOpen ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("button", { type: "button", className: "cc-heat__label", style, title: row.label, onClick: row.onOpen, children: text18 }, row.key) : /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("span", { className: "cc-heat__label", style, title: row.label, children: text18 }, row.key);
+    const text18 = /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(NumberedName, { children: row.label });
+    return row.onOpen ? /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("button", { type: "button", className: "cc-heat__label", style, title: row.label, onClick: row.onOpen, children: text18 }, row.key) : /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("span", { className: "cc-heat__label", style, title: row.label, children: text18 }, row.key);
   }), [rows2, labelWidth, step, tickH, gap]);
-  return /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("div", { className: cx("cc-heat", className), "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { ref: boxRef, className: "cc-heat__box", style: { width: naturalWidth, height }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("div", { className: cx("cc-heat", className), "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("span", { ref: boxRef, className: "cc-heat__box", style: { width: naturalWidth, height }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)(
         "svg",
         {
           className: "cc-heat__svg",
@@ -34439,10 +34522,10 @@ function HeatStrip({
           children: [
             Array.from({ length: columnCount }, (_2, column) => {
               const tick = tickAt(column);
-              return tick ? /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("text", { className: "cc-viz-tick", x: labelWidth + column * columnStep, y: tickH - 3, children: tick }, "tick-".concat(column)) : null;
+              return tick ? /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("text", { className: "cc-viz-tick", x: labelWidth + column * columnStep, y: tickH - 3, children: tick }, "tick-".concat(column)) : null;
             }),
             cells,
-            selected && /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(
+            selected && /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(
               "rect",
               {
                 className: "cc-heat__cursor",
@@ -34457,33 +34540,33 @@ function HeatStrip({
         }
       ),
       labels2,
-      selected && /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(ChartTooltip, { x: labelWidth + selected.column * columnStep + cellWidth / 2, y: cellY + selected.row * step, width, children: describe3(selected.row, selected.column) }),
-      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("span", { className: "cc-visually-hidden", role: "status", children: selected ? describe3(selected.row, selected.column) : "" })
+      selected && /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(ChartTooltip, { x: labelWidth + selected.column * columnStep + cellWidth / 2, y: cellY + selected.row * step, width, children: describe3(selected.row, selected.column) }),
+      /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("span", { className: "cc-visually-hidden", role: "status", children: selected ? describe3(selected.row, selected.column) : "" })
     ] }),
-    legend ? /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("span", { className: "cc-heat__legend", "aria-hidden": "true", children: [
+    legend ? /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("span", { className: "cc-heat__legend", "aria-hidden": "true", children: [
       "Less",
-      [0, 1, 2, 3, 4, 5, 6, 7].map((value) => /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("i", { className: "cc-heat__swatch", "data-level": value }, value)),
+      [0, 1, 2, 3, 4, 5, 6, 7].map((value) => /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("i", { className: "cc-heat__swatch", "data-level": value }, value)),
       "More"
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime46.jsx)(HeatTable, { rows: rows2, columns, columnCount, caption: caption ?? label2 })
+    /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(HeatTable, { rows: rows2, columns, columnCount, caption: caption ?? label2 })
   ] });
 }
 var HeatTable = (0, import_react28.memo)(function HeatTable2({ rows: rows2, columns, columnCount, caption }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("table", { className: "cc-visually-hidden", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("caption", { children: caption }),
-    /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("tr", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("th", { scope: "col", children: "Row" }),
-      Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("th", { scope: "col", children: columns?.[column] ?? column + 1 }, column))
+  return /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("table", { className: "cc-visually-hidden", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("caption", { children: caption }),
+    /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("tr", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("th", { scope: "col", children: "Row" }),
+      Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("th", { scope: "col", children: columns?.[column] ?? column + 1 }, column))
     ] }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("tbody", { children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime46.jsxs)("tr", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("th", { scope: "row", children: row.label }),
-      Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime46.jsx)("td", { children: row.values[column] ?? 0 }, column))
+    /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("tbody", { children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)("tr", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("th", { scope: "row", children: row.label }),
+      Array.from({ length: columnCount }, (_2, column) => /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("td", { children: row.values[column] ?? 0 }, column))
     ] }, row.key)) })
   ] });
 });
 
 // ../packages/console-components/src/viz/charts/progress-ring.tsx
-var import_jsx_runtime47 = require("react/jsx-runtime");
+var import_jsx_runtime48 = require("react/jsx-runtime");
 function progressWords(done, total, inProgress = 0, blocked = 0) {
   const parts = ["".concat(done, " of ").concat(total, " done")];
   if (inProgress > 0) parts.push("".concat(inProgress, " in progress"));
@@ -34516,7 +34599,7 @@ function ProgressRing({
   let offset = 0;
   const arcs = whole > 0 && filled > 0 ? pieces.map((part2) => {
     const length = part2.value / whole * c2;
-    const arc = /* @__PURE__ */ (0, import_jsx_runtime47.jsx)(
+    const arc = /* @__PURE__ */ (0, import_jsx_runtime48.jsx)(
       "circle",
       {
         className: part2.kind === "track" ? "cc-ring__track" : "cc-ring__arc",
@@ -34533,7 +34616,7 @@ function ProgressRing({
     offset += length;
     return arc;
   }) : [];
-  return /* @__PURE__ */ (0, import_jsx_runtime47.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime48.jsxs)(
     "svg",
     {
       className: cx("cc-ring", className),
@@ -34545,8 +34628,8 @@ function ProgressRing({
       role: "img",
       "aria-label": label2 ?? progressWords(done, total, inProgress, blocked),
       children: [
-        arcs.length ? null : /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("circle", { className: "cc-ring__track", cx: size / 2, cy: size / 2, r: r3, strokeWidth: stroke }),
-        /* @__PURE__ */ (0, import_jsx_runtime47.jsx)("g", { transform: "rotate(-90 ".concat(size / 2, " ").concat(size / 2, ")"), children: arcs })
+        arcs.length ? null : /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("circle", { className: "cc-ring__track", cx: size / 2, cy: size / 2, r: r3, strokeWidth: stroke }),
+        /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("g", { transform: "rotate(-90 ".concat(size / 2, " ").concat(size / 2, ")"), children: arcs })
       ]
     }
   );
@@ -34554,7 +34637,7 @@ function ProgressRing({
 
 // ../packages/console-components/src/viz/charts/dot-strip.tsx
 var import_react29 = require("react");
-var import_jsx_runtime48 = require("react/jsx-runtime");
+var import_jsx_runtime49 = require("react/jsx-runtime");
 var HIT_PX = 8;
 function DotStrip({
   items,
@@ -34623,8 +34706,8 @@ function DotStrip({
   };
   const activeEntry = active !== null ? sorted[active] : void 0;
   const half = markSize / 2;
-  return /* @__PURE__ */ (0, import_jsx_runtime48.jsxs)("span", { className: cx("cc-dots", onSelect && "is-selectable", className), "data-testid": testId, style: { width, height: totalH }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime48.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime49.jsxs)("span", { className: cx("cc-dots", onSelect && "is-selectable", className), "data-testid": testId, style: { width, height: totalH }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime49.jsxs)(
       "svg",
       {
         ref: svgRef,
@@ -34650,8 +34733,8 @@ function DotStrip({
           if (!event.currentTarget.contains(event.relatedTarget)) setActive(null);
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
-          marker ? /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("line", { className: "cc-dots__now", x1: marker.x, x2: marker.x, y1: 1, y2: height - 1 }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
+          marker ? /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("line", { className: "cc-dots__now", x1: marker.x, x2: marker.x, y1: 1, y2: height - 1 }) : null,
           sorted.map(({ item }, order2) => {
             const x3 = scale.x(item.t);
             const shape = item.shape ?? "dot";
@@ -34677,25 +34760,25 @@ function DotStrip({
             };
             switch (shape) {
               case "hollow":
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("circle", { ...common, cx: x3, cy, r: half - 0.75 }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("circle", { ...common, cx: x3, cy, r: half - 0.75 }, item.id);
               case "tick":
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("rect", { ...common, x: x3 - 0.75, y: cy - Math.min(5, height / 2 - 1), width: 1.5, height: Math.min(10, height - 2) }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("rect", { ...common, x: x3 - 0.75, y: cy - Math.min(5, height / 2 - 1), width: 1.5, height: Math.min(10, height - 2) }, item.id);
               case "triangle":
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("path", { ...common, d: "M".concat(x3, " ").concat(cy - half, " L").concat(x3 + half, " ").concat(cy + half * 0.8, " L").concat(x3 - half, " ").concat(cy + half * 0.8, " Z") }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("path", { ...common, d: "M".concat(x3, " ").concat(cy - half, " L").concat(x3 + half, " ").concat(cy + half * 0.8, " L").concat(x3 - half, " ").concat(cy + half * 0.8, " Z") }, item.id);
               case "diamond":
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("path", { ...common, d: "M".concat(x3, " ").concat(cy - half, " L").concat(x3 + half, " ").concat(cy, " L").concat(x3, " ").concat(cy + half, " L").concat(x3 - half, " ").concat(cy, " Z") }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("path", { ...common, d: "M".concat(x3, " ").concat(cy - half, " L").concat(x3 + half, " ").concat(cy, " L").concat(x3, " ").concat(cy + half, " L").concat(x3 - half, " ").concat(cy, " Z") }, item.id);
               case "square":
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("rect", { ...common, x: x3 - half + 0.5, y: cy - half + 0.5, width: markSize - 1, height: markSize - 1 }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("rect", { ...common, x: x3 - half + 0.5, y: cy - half + 0.5, width: markSize - 1, height: markSize - 1 }, item.id);
               default:
-                return /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("circle", { ...common, cx: x3, cy, r: half }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("circle", { ...common, cx: x3, cy, r: half }, item.id);
             }
           }),
-          ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: totalH - 1, textAnchor: "middle", children: tick.label }, tick.t)),
-          nowLabel ? /* @__PURE__ */ (0, import_jsx_runtime48.jsx)("text", { className: "cc-viz-tick cc-dots__now-label", x: nowLabel.labelX, y: totalH - 1, textAnchor: "middle", children: "now" }) : null
+          ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: totalH - 1, textAnchor: "middle", children: tick.label }, tick.t)),
+          nowLabel ? /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("text", { className: "cc-viz-tick cc-dots__now-label", x: nowLabel.labelX, y: totalH - 1, textAnchor: "middle", children: "now" }) : null
         ]
       }
     ),
-    activeEntry ? /* @__PURE__ */ (0, import_jsx_runtime48.jsx)(ChartTooltip, { x: scale.x(activeEntry.item.t), y: 0, width, children: activeEntry.item.label }) : null
+    activeEntry ? /* @__PURE__ */ (0, import_jsx_runtime49.jsx)(ChartTooltip, { x: scale.x(activeEntry.item.t), y: 0, width, children: activeEntry.item.label }) : null
   ] });
 }
 
@@ -34704,7 +34787,7 @@ var React4 = __toESM(require("react"));
 
 // ../packages/console-components/src/conversation/presentation-policy.tsx
 var import_react30 = require("react");
-var import_jsx_runtime49 = require("react/jsx-runtime");
+var import_jsx_runtime50 = require("react/jsx-runtime");
 function explicitDisplayLabel(id, labels2) {
   return labels2?.get(id)?.trim() || id;
 }
@@ -34751,7 +34834,7 @@ function rememberRowState(store, key, value) {
 var PresentationContext = (0, import_react30.createContext)(null);
 var RowScopeContext = (0, import_react30.createContext)(null);
 function ConversationRowStateScope({ rowId, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)(RowScopeContext.Provider, { value: rowId, children });
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(RowScopeContext.Provider, { value: rowId, children });
 }
 function useRowState(part2, initial) {
   const context = (0, import_react30.useContext)(PresentationContext);
@@ -34792,14 +34875,14 @@ function ConversationPresentationProvider({ labels: labels2, viewportKey, autoFo
     }
   }, [viewportKey?.authority]);
   const value = (0, import_react30.useMemo)(() => ({ labels: labels2, disclosures, autoFold }), [labels2, disclosures, autoFold]);
-  return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)(PresentationContext.Provider, { value, children });
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(PresentationContext.Provider, { value, children });
 }
 function useConversationDisplayLabels() {
   return (0, import_react30.useContext)(PresentationContext)?.labels;
 }
 function RowDetails({ part: part2, initiallyOpen = false, children, ...props }) {
   const [open, setOpen] = useRowState(part2, () => initiallyOpen);
-  return /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("details", { ...props, open, onToggle: (event) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("details", { ...props, open, onToggle: (event) => {
     if (event.currentTarget.open !== open) setOpen(event.currentTarget.open);
   }, children });
 }
@@ -34812,21 +34895,21 @@ function CompletedToolDisclosure({ blocks, children }) {
   if (context && !disclosures.has(key)) rememberRowState(disclosures, key, initiallyOpen);
   const [state, setState] = (0, import_react30.useState)(() => ({ disclosures, key, open: initiallyOpen }));
   const open = state.disclosures === disclosures && state.key === key ? state.open : initiallyOpen;
-  return /* @__PURE__ */ (0, import_jsx_runtime49.jsxs)("details", { className: "cc-completed-tools", open, onToggle: (event) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("details", { className: "cc-completed-tools", open, onToggle: (event) => {
     const next = event.currentTarget.open;
     setState({ disclosures, key, open: next });
     rememberRowState(disclosures, key, next);
   }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime49.jsxs)("summary", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("summary", { children: [
       blocks.length,
       " completed tool calls"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime49.jsx)(FoldedToolsContext.Provider, { value: true, children: /* @__PURE__ */ (0, import_jsx_runtime49.jsx)("div", { className: "cc-completed-tools__body", children }) })
+    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(FoldedToolsContext.Provider, { value: true, children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-completed-tools__body", children }) })
   ] });
 }
 
 // ../packages/console-components/src/conversation/approval-card.tsx
-var import_jsx_runtime50 = require("react/jsx-runtime");
+var import_jsx_runtime51 = require("react/jsx-runtime");
 var labels = { approve: "Approve", reject: "Reject", escalate: "Escalate" };
 var variants = { approve: "positive", reject: "danger", escalate: "default" };
 var HostDecideSourcesContext = React4.createContext(void 0);
@@ -34897,9 +34980,9 @@ function deadlineBarTone(remaining) {
 }
 function DeadlineChip({ deadlineAtMs, now: now3, testId, className }) {
   const words3 = deadlineWords(deadlineAtMs, now3);
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("span", { className: cx("cc-countdown", "cc-countdown--chip", "cc-approval__deadline", className), "data-tone": words3.tone, "data-past": words3.past ? "true" : void 0, "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), title: "Deadline ".concat(formatAbsoluteTime(deadlineAtMs)), children: words3.text })
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("span", { className: cx("cc-countdown", "cc-countdown--chip", "cc-approval__deadline", className), "data-tone": words3.tone, "data-past": words3.past ? "true" : void 0, "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), title: "Deadline ".concat(formatAbsoluteTime(deadlineAtMs)), children: words3.text })
   ] });
 }
 function riskChip(tier) {
@@ -34916,23 +34999,23 @@ function AskedLine({ request, waiting, testId }) {
   const openChat = origin && navigation?.openAgent && agentOpenable(origin, directory) ? () => navigation.openAgent?.(origin, "chat") : null;
   const ownChat = Boolean(origin && actor && origin === actor);
   if (!actor && !origin && !waiting) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("p", { className: "cc-approval__asked", "data-testid": testId, children: [
-    actor ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("span", { className: "cc-approval__asker", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(AgentAvatar, { name: agentDisplayName(actor, directory) || actor, size: 22 }),
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(AgentName, { id: actor, link: true, className: "cc-approval__actor" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("p", { className: "cc-approval__asked", "data-testid": testId, children: [
+    actor ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("span", { className: "cc-approval__asker", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AgentAvatar, { name: agentDisplayName(actor, directory) || actor, size: 22 }),
+      /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AgentName, { id: actor, link: true, className: "cc-approval__actor" }),
       " ",
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__asked-verb", children: "asked" })
+      /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__asked-verb", children: "asked" })
     ] }) : null,
-    origin && ownChat && openChat ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(originName, "'s chat"), title: "Open ".concat(originName, "'s chat"), children: "Open the chat" }) }) : origin && !ownChat ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__origin", children: openChat ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(originName, "'s chat"), title: "Open ".concat(originName, "'s chat"), children: [
+    origin && ownChat && openChat ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(originName, "'s chat"), title: "Open ".concat(originName, "'s chat"), children: "Open the chat" }) }) : origin && !ownChat ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__origin", children: openChat ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(originName, "'s chat"), title: "Open ".concat(originName, "'s chat"), children: [
       "in ",
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(AgentName, { id: origin }),
+      /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AgentName, { id: origin }),
       "'s chat"
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(import_jsx_runtime50.Fragment, { children: [
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(import_jsx_runtime51.Fragment, { children: [
       "in ",
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(AgentName, { id: origin }),
+      /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AgentName, { id: origin }),
       "'s chat"
     ] }) }) : null,
-    waiting ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
+    waiting ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
   ] });
 }
 function ApprovalCard({ request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }) {
@@ -34956,7 +35039,7 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
   const deadline = pending && request.deadlineAtMs !== void 0 ? request.deadlineAtMs : void 0;
   const span2 = deadline !== void 0 && request.createdAtMs !== void 0 && deadline > request.createdAtMs ? deadline - request.createdAtMs : null;
   const remaining = deadline !== void 0 ? deadline - now3 : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
     "article",
     {
       className: "cc-approval",
@@ -34964,15 +35047,15 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
       "data-risk": request.riskTier || void 0,
       "data-testid": "gating-pending:".concat(request.pendingId),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("header", { className: "cc-approval__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-approval__heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("strong", { className: "cc-approval__title", title: titleIsId ? request.actionId : void 0, children: title }),
-            risk ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: riskTone(request.riskTier), mark: true, title: risk.title, className: "cc-approval__risk", children: risk.text }) : null,
-            forYou ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: "info", className: "cc-approval__audience", testId: "gating-for-you:".concat(request.pendingId), children: "For you" }) : waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { className: "cc-approval__audience", title: "This request asks ".concat(waitingFor, " to decide it"), testId: "gating-waiting-for:".concat(request.pendingId), children: "Waiting for ".concat(waitingFor) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("header", { className: "cc-approval__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { className: "cc-approval__heading", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("strong", { className: "cc-approval__title", title: titleIsId ? request.actionId : void 0, children: title }),
+            risk ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { tone: riskTone(request.riskTier), mark: true, title: risk.title, className: "cc-approval__risk", children: risk.text }) : null,
+            forYou ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { tone: "info", className: "cc-approval__audience", testId: "gating-for-you:".concat(request.pendingId), children: "For you" }) : waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { className: "cc-approval__audience", title: "This request asks ".concat(waitingFor, " to decide it"), testId: "gating-waiting-for:".concat(request.pendingId), children: "Waiting for ".concat(waitingFor) }) : null
           ] }),
-          deadline !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(DeadlineChip, { deadlineAtMs: deadline, now: now3, testId: "gating-countdown:".concat(request.pendingId) }) : null
+          deadline !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(DeadlineChip, { deadlineAtMs: deadline, now: now3, testId: "gating-countdown:".concat(request.pendingId) }) : null
         ] }),
-        span2 !== null && remaining !== null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+        span2 !== null && remaining !== null ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
           MiniBar,
           {
             className: "cc-approval__time-used",
@@ -34983,9 +35066,9 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
             testId: "gating-time-used:".concat(request.pendingId)
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(AskedLine, { request, waiting, testId: "gating-asked:".concat(request.pendingId) }),
-        request.rationale ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-approval__rationale", children: request.rationale }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AskedLine, { request, waiting, testId: "gating-asked:".concat(request.pendingId) }),
+        request.rationale ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-approval__rationale", children: request.rationale }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
           KeyValueList,
           {
             className: "cc-approval__scope",
@@ -34996,19 +35079,19 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
             ]
           }
         ),
-        decision?.error ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(Notice, { tone: decision.phase === "refused" ? "warn" : "crit", role: "alert", children: [
+        decision?.error ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(Notice, { tone: decision.phase === "refused" ? "warn" : "crit", role: "alert", children: [
           decision.error,
           decision.phase === "refused" && decision.refusal?.kind === "refused" && request.requestedApprover ? " This request asks ".concat(request.requestedApprover, " to decide it.") : ""
         ] }) : null,
-        decision?.result?.next_pending_id ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(Notice, { tone: "info", children: [
+        decision?.result?.next_pending_id ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(Notice, { tone: "info", children: [
           "Escalated to a new request ",
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(TechnicalId, { value: decision.result.next_pending_id, label: "Request ID" })
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(TechnicalId, { value: decision.result.next_pending_id, label: "Request ID" })
         ] }) : null,
-        readOnly && !hostDecide ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Notice, { tone: "locked", children: readOnlyReason === "sign_in" ? "Sign in as yourself to decide" : "Read-only access" }) : null,
-        resourceStatus === "forbidden" ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Notice, { tone: "locked", children: "Approval access denied" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("footer", { className: "cc-approval__footer", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) }),
-          hostDecide ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-approval__actions", children: hostDecide.map((link3) => /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+        readOnly && !hostDecide ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Notice, { tone: "locked", children: readOnlyReason === "sign_in" ? "Sign in as yourself to decide" : "Read-only access" }) : null,
+        resourceStatus === "forbidden" ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Notice, { tone: "locked", children: "Approval access denied" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("footer", { className: "cc-approval__footer", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) }),
+          hostDecide ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__actions", children: hostDecide.map((link3) => /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
             "a",
             {
               className: "cc-btn cc-host-attention__open",
@@ -35022,10 +35105,10 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
               ]
             },
             link3.sourceId
-          )) }) : pending && !waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-approval__actions", children: [
+          )) }) : pending && !waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { className: "cc-approval__actions", children: [
             shownActions.map((action) => {
               const noRoute = action === "escalate" && noEscalationRoute;
-              return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
                 Button,
                 {
                   variant: variants[action],
@@ -35041,26 +35124,26 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
                 action
               );
             }),
-            noEscalationRoute ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__hint", "data-testid": "gating-no-escalation:".concat(request.pendingId), children: "No escalation route" }) : null
+            noEscalationRoute ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__hint", "data-testid": "gating-no-escalation:".concat(request.pendingId), children: "No escalation route" }) : null
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(RowDetails, { part: "approval-details:".concat(request.pendingId), className: "cc-approval__details cc-tech", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("summary", { className: "cc-tech__summary", children: "Complete request details" }),
-            /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-tech__body", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(RowDetails, { part: "approval-details:".concat(request.pendingId), className: "cc-approval__details cc-tech", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("summary", { className: "cc-tech__summary", children: "Complete request details" }),
+            /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { className: "cc-tech__body", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
                 KeyValueList,
                 {
                   items: [
-                    { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("code", { children: request.pendingId }) },
-                    { key: "scope", label: "Action scope", value: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("code", { children: request.actionId }) },
-                    request.riskTier ? { key: "risk", label: "Risk tier", value: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("code", { children: request.riskTier }) } : null,
+                    { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: request.pendingId }) },
+                    { key: "scope", label: "Action scope", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: request.actionId }) },
+                    request.riskTier ? { key: "risk", label: "Risk tier", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: request.riskTier }) } : null,
                     request.deadlineAtMs !== void 0 ? { key: "deadline", label: "Deadline", value: formatAbsoluteTime(request.deadlineAtMs) } : null,
-                    request.approvalRouteId ? { key: "route", label: "Route reference", value: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("code", { children: request.approvalRouteId }) } : null,
-                    request.approvalDeliveryId ? { key: "delivery", label: "Delivery reference", value: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("code", { children: request.approvalDeliveryId }) } : null
+                    request.approvalRouteId ? { key: "route", label: "Route reference", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: request.approvalRouteId }) } : null,
+                    request.approvalDeliveryId ? { key: "delivery", label: "Delivery reference", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: request.approvalDeliveryId }) } : null
                   ]
                 }
               ),
-              request.approvalRouteId || request.approvalDeliveryId ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-approval__note", children: "Notification references do not confirm receipt or a human decision." }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("pre", { children: JSON.stringify(request.raw, null, 2) })
+              request.approvalRouteId || request.approvalDeliveryId ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-approval__note", children: "Notification references do not confirm receipt or a human decision." }) : null,
+              /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("pre", { children: JSON.stringify(request.raw, null, 2) })
             ] })
           ] })
         ] })
@@ -35081,14 +35164,14 @@ function DepartedApprovalCard({ departed }) {
   const title = titleIsId ? humanizeEnum(request.actionId) || request.action : request.action;
   const words3 = decided ? DECIDED_WORDS[decided.action] : { text: "Decided elsewhere", tone: "neutral" };
   const text18 = decided && decided.action !== "expired" && decided.action !== "withdrawn" ? "".concat(words3.text, " ").concat(decided.by ? "by ".concat(decided.by) : "elsewhere") : words3.text;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("article", { className: "cc-approval cc-approval--departed", "data-state": "departed", "data-testid": "gating-departed:".concat(request.pendingId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("header", { className: "cc-approval__header", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("strong", { className: "cc-approval__title", title: titleIsId ? request.actionId : void 0, children: title }) }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("footer", { className: "cc-approval__footer", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: words3.tone, mark: true, children: text18 }) }) })
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("article", { className: "cc-approval cc-approval--departed", "data-state": "departed", "data-testid": "gating-departed:".concat(request.pendingId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("header", { className: "cc-approval__header", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("strong", { className: "cc-approval__title", title: titleIsId ? request.actionId : void 0, children: title }) }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("footer", { className: "cc-approval__footer", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { tone: words3.tone, mark: true, children: text18 }) }) })
   ] });
 }
 function HostAttentionCard({ item }) {
   const source = item.sourceLabel ? "From ".concat(item.sourceLabel) : "";
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
     "article",
     {
       className: "cc-approval cc-host-attention",
@@ -35096,18 +35179,18 @@ function HostAttentionCard({ item }) {
       "data-tone": item.tone || "attention",
       "data-testid": "host-attention:".concat(item.sourceId, ":").concat(item.id),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("header", { className: "cc-approval__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("strong", { className: "cc-approval__title", children: item.title }) }),
-          source ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { className: "cc-host-attention__source", title: source, children: source }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("header", { className: "cc-approval__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("strong", { className: "cc-approval__title", children: item.title }) }),
+          source ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { className: "cc-host-attention__source", title: source, children: source }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
           KeyValueList,
           {
             className: "cc-approval__scope",
             items: item.details.map((detail, index3) => ({ key: "".concat(detail.label, ":").concat(index3), label: detail.label, value: detail.value }))
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-approval__actions", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__actions", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
           "a",
           {
             className: "cc-btn cc-host-attention__open",
@@ -35128,7 +35211,7 @@ function PrivateReplyCard({ item, onDismiss }) {
   const identity = item.origin.identity;
   const name2 = agentDisplayName(identity, directory) || identity;
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
     "article",
     {
       className: "cc-approval cc-private-reply",
@@ -35136,14 +35219,14 @@ function PrivateReplyCard({ item, onDismiss }) {
       "data-redacted": item.redacted ? "true" : void 0,
       "data-testid": "console-attention:".concat(item.id),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("header", { className: "cc-approval__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("strong", { className: "cc-approval__title", children: "Reply from ".concat(name2) }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { className: "cc-private-reply__audience", title: "Only you can see this reply", children: "Only you" })
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("header", { className: "cc-approval__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__heading", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("strong", { className: "cc-approval__title", children: "Reply from ".concat(name2) }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { className: "cc-private-reply__audience", title: "Only you can see this reply", children: "Only you" })
         ] }),
-        item.text === null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-private-reply__text cc-private-reply__text--hidden", children: "Content hidden by policy" }) : /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-private-reply__text", children: item.text }),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-approval__asked", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(RelativeTime, { value: item.createdAtMs, prefix: "Answered" }) }),
-        openChat || onDismiss ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-approval__actions", children: [
-          openChat ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+        item.text === null ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-private-reply__text cc-private-reply__text--hidden", children: "Content hidden by policy" }) : /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-private-reply__text", children: item.text }),
+        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-approval__asked", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(RelativeTime, { value: item.createdAtMs, prefix: "Answered" }) }),
+        openChat || onDismiss ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { className: "cc-approval__actions", children: [
+          openChat ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
             Button,
             {
               size: "sm",
@@ -35153,7 +35236,7 @@ function PrivateReplyCard({ item, onDismiss }) {
               children: "Open the chat"
             }
           ) : null,
-          onDismiss ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+          onDismiss ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
             Button,
             {
               size: "sm",
@@ -35188,8 +35271,8 @@ function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0, quest
   const allReady = ready && questionsReady;
   const numbered = allReady || count3 > 0 || approvalsShown && ready;
   const reading = (ready || snapshot?.status === "loading") && (questionsReady || questionStatus === "loading");
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("section", { className: "cc-approval-attention", "aria-label": "Needs you", "data-testid": "approval-attention", "data-state": approvalsShown ? snapshot?.status : "ready", "data-pending": count3 > 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("section", { className: "cc-approval-attention", "aria-label": "Needs you", "data-testid": "approval-attention", "data-state": approvalsShown ? snapshot?.status : "ready", "data-pending": count3 > 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
       "button",
       {
         className: "cc-approval-attention__open",
@@ -35198,22 +35281,22 @@ function ApprovalAttention({ snapshot, onOpen, hostItems = 0, replies = 0, quest
         title: status,
         onClick: () => onOpen(allReady && requests.length === 1 && sets === 0 && alerts === 0 ? requests[0].pendingId : void 0),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("svg", { className: "cc-approval-attention__icon", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.7", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("path", { d: "m4 5-2 9v5h20v-5l-2-9H4Z" }),
-            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("path", { d: "M2 14h6l2 3h4l2-3h6" })
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("svg", { className: "cc-approval-attention__icon", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.7", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("path", { d: "m4 5-2 9v5h20v-5l-2-9H4Z" }),
+            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("path", { d: "M2 14h6l2 3h4l2-3h6" })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval-attention__label", children: "Needs you" }),
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval-attention__count", "aria-hidden": "true", children: numbered ? count3 : reading ? "..." : "!" }),
-          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("svg", { className: "cc-approval-attention__chevron", viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("path", { d: "m6 4 4 4-4 4" }) })
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval-attention__label", children: "Needs you" }),
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval-attention__count", "aria-hidden": "true", children: numbered ? count3 : reading ? "..." : "!" }),
+          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("svg", { className: "cc-approval-attention__chevron", viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("path", { d: "m6 4 4 4-4 4" }) })
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-approval-attention__status", role: "status", children: status })
+    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval-attention__status", role: "status", children: status })
   ] });
 }
 
 // ../packages/console-components/src/conversation/alert-card.tsx
-var import_jsx_runtime51 = require("react/jsx-runtime");
+var import_jsx_runtime52 = require("react/jsx-runtime");
 var AlertsContext = React5.createContext(void 0);
 var AlertsProvider = AlertsContext.Provider;
 function useAlertsView() {
@@ -35258,10 +35341,10 @@ var NOTICE_WORDS = {
 };
 var ACTED_FOCUS_MS = 5e3;
 function AcknowledgeByChip({ deadlineAtMs, now: now3, testId }) {
-  if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
-  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("span", { className: "cc-countdown cc-countdown--chip cc-approval__deadline", "data-tone": "neutral", "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), children: "Acknowledge by ".concat(formatAbsoluteTime(deadlineAtMs)) })
+  if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
+  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-countdown cc-countdown--chip cc-approval__deadline", "data-tone": "neutral", "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), children: "Acknowledge by ".concat(formatAbsoluteTime(deadlineAtMs)) })
   ] });
 }
 function AlertCard({ alert, resourceStatus, readFailed = false, decision, closed = false, slot, readOnly = false, readOnlyReason, onAcknowledge, onLeaveFocused }) {
@@ -35303,43 +35386,43 @@ function AlertCard({ alert, resourceStatus, readFailed = false, decision, closed
     const { slot: place, onLeaveFocused: tell } = leave.current;
     if (card && place !== void 0 && tell && typeof document !== "undefined" && card.contains(document.activeElement)) tell(place);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("article", { ref: cardRef, className: "cc-approval cc-question-set cc-alert", "data-state": state, "data-testid": "alert:".concat(alert.pendingId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("header", { className: "cc-approval__header", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { className: "cc-approval__heading", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("strong", { className: "cc-approval__title", children: title }),
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) })
+  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("article", { ref: cardRef, className: "cc-approval cc-question-set cc-alert", "data-state": state, "data-testid": "alert:".concat(alert.pendingId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("header", { className: "cc-approval__header", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-approval__heading", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("strong", { className: "cc-approval__title", children: title }),
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) })
       ] }),
-      open && alert.deadlineAtMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AcknowledgeByChip, { deadlineAtMs: alert.deadlineAtMs, now: now3, testId: "alert-deadline:".concat(alert.pendingId) }) : null
+      open && alert.deadlineAtMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AcknowledgeByChip, { deadlineAtMs: alert.deadlineAtMs, now: now3, testId: "alert-deadline:".concat(alert.pendingId) }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("p", { className: "cc-approval__asked", "data-testid": "alert-raised:".concat(alert.pendingId), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("span", { className: "cc-approval__asker", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AgentAvatar, { name: agentName, size: 22 }),
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("span", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("p", { className: "cc-approval__asked", "data-testid": "alert-raised:".concat(alert.pendingId), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval__asker", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AgentAvatar, { name: agentName, size: 22 }),
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { children: [
           "Raised by ",
-          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__actor", children: agentName })
+          /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__actor", children: agentName })
         ] })
       ] }),
-      openChat ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(agentName, "'s chat"), children: "Open the chat" }) }) : null,
-      waiting ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
+      openChat ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(agentName, "'s chat"), children: "Open the chat" }) }) : null,
+      waiting ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-alert__text", "data-testid": "alert-text:".concat(alert.pendingId), children: alert.text }),
-    alert.shortened ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { className: "cc-question__more", "data-testid": "alert-more:".concat(alert.pendingId), children: "The text is too long and is shown shortened." }) : null,
-    state === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("p", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__hint cc-question-set__sentence", "data-testid": "alert-sentence:".concat(alert.pendingId), children: sentence3 }) : /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { className: "cc-alert__text", "data-testid": "alert-text:".concat(alert.pendingId), children: alert.text }),
+    alert.shortened ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { className: "cc-question__more", "data-testid": "alert-more:".concat(alert.pendingId), children: "The text is too long and is shown shortened." }) : null,
+    state === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__hint cc-question-set__sentence", "data-testid": "alert-sentence:".concat(alert.pendingId), children: sentence3 }) : /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(
       Notice,
       {
         tone: state === "failed" || state === "refused" ? "crit" : state === "stale" ? "warn" : state === "acknowledged" ? "ok" : state === "read_only" ? "locked" : "neutral",
         role: state === "failed" || state === "refused" ? "alert" : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__sentence", "data-testid": "alert-sentence:".concat(alert.pendingId), children: sentence3 }),
-          state === "refused" && refusal?.detail ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("details", { className: "cc-question-set__refusal", "data-testid": "alert-refusal:".concat(alert.pendingId), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("summary", { children: "Details" }),
-            /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "cc-question-set__gateway", children: refusal.detail })
+          /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__sentence", "data-testid": "alert-sentence:".concat(alert.pendingId), children: sentence3 }),
+          state === "refused" && refusal?.detail ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("details", { className: "cc-question-set__refusal", "data-testid": "alert-refusal:".concat(alert.pendingId), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("summary", { children: "Details" }),
+            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question-set__gateway", children: refusal.detail })
           ] }) : null
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("footer", { className: "cc-approval__footer", children: [
-      open ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-approval__actions", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("footer", { className: "cc-approval__footer", children: [
+      open ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("div", { className: "cc-approval__actions", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
         Button,
         {
           variant: "primary",
@@ -35352,15 +35435,15 @@ function AlertCard({ alert, resourceStatus, readFailed = false, decision, closed
           children: "Acknowledge"
         }
       ) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(RowDetails, { part: "alert-details:".concat(slot ?? "card"), className: "cc-approval__details cc-tech", "data-testid": "alert-details:".concat(alert.pendingId), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("summary", { className: "cc-tech__summary", children: "Technical details" }),
-        /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { className: "cc-tech__body", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(RowDetails, { part: "alert-details:".concat(slot ?? "card"), className: "cc-approval__details cc-tech", "data-testid": "alert-details:".concat(alert.pendingId), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("summary", { className: "cc-tech__summary", children: "Technical details" }),
+        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("div", { className: "cc-tech__body", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
           KeyValueList,
           {
             items: [
-              { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: alert.pendingId }) },
-              { key: "agent", label: "Raising agent", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: identity }) },
-              { key: "digest", label: "Presented digest", value: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("code", { children: alert.subjectDigest }) },
+              { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: alert.pendingId }) },
+              { key: "agent", label: "Raising agent", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: identity }) },
+              { key: "digest", label: "Presented digest", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: alert.subjectDigest }) },
               alert.deadlineAtMs !== void 0 ? { key: "deadline", label: "Deadline", value: formatAbsoluteTime(alert.deadlineAtMs) } : null
             ]
           }
@@ -35408,7 +35491,7 @@ function AlertList({ view, identity, readOnly = false, className, testId, onCont
   });
   if (!view || !shows2) return null;
   const { snapshot } = view;
-  const cards = entries.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
+  const cards = entries.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
     AlertCard,
     {
       alert: entry.alert,
@@ -35426,26 +35509,26 @@ function AlertList({ view, identity, readOnly = false, className, testId, onCont
     },
     entry.alert.pendingId
   ));
-  const line = notice ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("div", { ref: lineRef, tabIndex: -1, className: "cc-question-set__line", "data-testid": "alert-line", children: /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Notice, { tone: "neutral", role: "status", className: "cc-question-set__notice", testId: "alert-notice", children: NOTICE_WORDS[notice.kind] }) }, "notice") : null;
-  const failed = unread ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(
+  const line = notice ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("div", { ref: lineRef, tabIndex: -1, className: "cc-question-set__line", "data-testid": "alert-line", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Notice, { tone: "neutral", role: "status", className: "cc-question-set__notice", testId: "alert-notice", children: NOTICE_WORDS[notice.kind] }) }, "notice") : null;
+  const failed = unread ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
     Notice,
     {
       tone: "warn",
       role: "status",
       className: "cc-question-set__notice",
       testId: "alert-unavailable",
-      action: view.onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Button, { size: "sm", onClick: () => {
+      action: view.onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Button, { size: "sm", onClick: () => {
         void view.onRefresh?.();
       }, children: "Try again" }) : void 0,
       children: "The alerts agents raised could not be loaded. The Console keeps trying; you can also try now."
     },
     "unavailable"
   ) : null;
-  return className || testId ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)("div", { ref: listRef, tabIndex: -1, className, "data-testid": testId, children: [
+  return className || testId ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { ref: listRef, tabIndex: -1, className, "data-testid": testId, children: [
     failed,
     line,
     cards
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(import_jsx_runtime51.Fragment, { children: [
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(import_jsx_runtime52.Fragment, { children: [
     failed,
     line,
     cards
@@ -35454,12 +35537,12 @@ function AlertList({ view, identity, readOnly = false, className, testId, onCont
 function ConversationAlerts({ identity }) {
   const view = useAlertsView();
   if (!view || !identity) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(AlertList, { view, identity });
+  return /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AlertList, { view, identity });
 }
 
 // ../packages/console-components/src/conversation/question-set-card.tsx
 var React6 = __toESM(require("react"));
-var import_jsx_runtime52 = require("react/jsx-runtime");
+var import_jsx_runtime53 = require("react/jsx-runtime");
 var QuestionSetsContext = React6.createContext(void 0);
 var QuestionSetsProvider = QuestionSetsContext.Provider;
 function useQuestionSetsView() {
@@ -35522,7 +35605,7 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
   const counted = bytes >= FREE_TEXT_COUNTER_FROM;
   const more = question.omittedChoices ?? 0;
   const described = [refused2 ? refusedId : "", counted ? counterId : ""].filter(Boolean).join(" ");
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(
     "fieldset",
     {
       ref: group,
@@ -35532,11 +35615,11 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
       "data-refused": refused2 ? "true" : void 0,
       "data-testid": "question:".concat(setId, ":").concat(question.id),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
-        refused2 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { id: refusedId, className: "cc-question__refused", "data-testid": "question-refused:".concat(setId, ":").concat(question.id), children: refused2 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-question__choices", children: [
-          question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("label", { className: "cc-question__choice", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
+        refused2 ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("p", { id: refusedId, className: "cc-question__refused", "data-testid": "question-refused:".concat(setId, ":").concat(question.id), children: refused2 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-question__choices", children: [
+          question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
               "input",
               {
                 type: "radio",
@@ -35547,11 +35630,11 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
                 onChange: () => onChange({ kind: "choice", choiceId: choice.id })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question__label", children: choice.label }),
-            question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question__label", children: choice.label }),
+            question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
           ] }, choice.id)),
-          question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("label", { className: "cc-question__choice", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+          question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
               "input",
               {
                 type: "radio",
@@ -35562,11 +35645,11 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
                 onChange: () => onChange({ kind: "free_text", text: "" })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
           ] }) : null
         ] }),
-        freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-question__free", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+        freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-question__free", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
             "textarea",
             {
               className: "cc-input cc-question__free-text",
@@ -35579,7 +35662,7 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
               onChange: (event) => onChange({ kind: "free_text", text: event.target.value })
             }
           ),
-          counted ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+          counted ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
             "span",
             {
               id: counterId,
@@ -35590,8 +35673,8 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
             }
           ) : null
         ] }) : null,
-        more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
-        answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+        more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
+        answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
           "button",
           {
             type: "button",
@@ -35609,12 +35692,12 @@ function QuestionGroup({ setId, question, answer, disabled, refused: refused2, o
   );
 }
 function AnswerSummary({ set: set3, answers, testId }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("dl", { className: "cc-question-set__summary", "data-testid": testId ?? "question-set-summary:".concat(set3.pendingId), children: set3.questions.map((question) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("dl", { className: "cc-question-set__summary", "data-testid": testId ?? "question-set-summary:".concat(set3.pendingId), children: set3.questions.map((question) => {
     const answer = Object.prototype.hasOwnProperty.call(answers, question.id) ? answers[question.id] : void 0;
     const words3 = !answer ? "Not answered" : answer.kind === "free_text" ? answer.text.trim() : question.choices.find((choice) => choice.id === answer.choiceId)?.label ?? "Not answered";
-    return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(React6.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("dt", { className: "cc-question-set__asked", children: question.prompt }),
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("dd", { className: cx("cc-question-set__sent", !answer && "is-empty"), children: words3 })
+    return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(React6.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("dt", { className: "cc-question-set__asked", children: question.prompt }),
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("dd", { className: cx("cc-question-set__sent", !answer && "is-empty"), children: words3 })
     ] }, question.id);
   }) });
 }
@@ -35622,10 +35705,10 @@ function ownAnswer(answers, questionId) {
   return Object.prototype.hasOwnProperty.call(answers, questionId) ? answers[questionId] : void 0;
 }
 function AnswerByChip({ deadlineAtMs, now: now3, testId }) {
-  if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-countdown cc-countdown--chip cc-approval__deadline", "data-tone": "neutral", "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), children: "Answer by ".concat(formatAbsoluteTime(deadlineAtMs)) })
+  if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("span", { className: "cc-countdown cc-countdown--chip cc-approval__deadline", "data-tone": "neutral", "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(KitGlyph, { name: "clock", className: "cc-countdown__glyph" }),
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("time", { dateTime: new Date(deadlineAtMs).toISOString(), children: "Answer by ".concat(formatAbsoluteTime(deadlineAtMs)) })
   ] });
 }
 function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decision, closed, slot, readOnly = false, readOnlyReason, onAnswer, onDismiss, onLeaveFocused }) {
@@ -35691,41 +35774,41 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
     omitted > 0 ? "".concat(omitted, " more ").concat(omitted === 1 ? "question is" : "questions are", " not shown.") : "",
     set3.shortened ? "Some text is too long and is shown shortened." : ""
   ].filter(Boolean).join(" ");
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("article", { ref: cardRef, className: "cc-approval cc-question-set", "data-state": state, "data-testid": "question-set:".concat(set3.pendingId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("header", { className: "cc-approval__header", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-approval__heading", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("strong", { className: "cc-approval__title", children: title }),
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) })
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("article", { ref: cardRef, className: "cc-approval cc-question-set", "data-state": state, "data-testid": "question-set:".concat(set3.pendingId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("header", { className: "cc-approval__header", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-approval__heading", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("strong", { className: "cc-approval__title", children: title }),
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-approval__status", role: "status", children: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Chip, { tone: words3.tone, mark: true, variant: state === "pending" ? "quiet" : void 0, children: words3.text }) })
       ] }),
-      open && set3.deadlineAtMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AnswerByChip, { deadlineAtMs: set3.deadlineAtMs, now: now3, testId: "question-set-deadline:".concat(set3.pendingId) }) : null
+      open && set3.deadlineAtMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(AnswerByChip, { deadlineAtMs: set3.deadlineAtMs, now: now3, testId: "question-set-deadline:".concat(set3.pendingId) }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("p", { className: "cc-approval__asked", "data-testid": "question-set-asked:".concat(set3.pendingId), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval__asker", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AgentAvatar, { name: agentName, size: 22 }),
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("p", { className: "cc-approval__asked", "data-testid": "question-set-asked:".concat(set3.pendingId), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("span", { className: "cc-approval__asker", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(AgentAvatar, { name: agentName, size: 22 }),
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("span", { children: [
           "Asked by ",
-          /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__actor", children: agentName })
+          /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-approval__actor", children: agentName })
         ] })
       ] }),
-      openChat ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(agentName, "'s chat"), children: "Open the chat" }) }) : null,
-      waiting ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
+      openChat ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-approval__origin", children: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("button", { type: "button", className: "cc-approval__origin-link", onClick: openChat, "aria-label": "Open ".concat(agentName, "'s chat"), children: "Open the chat" }) }) : null,
+      waiting ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
     ] }),
-    state === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__hint cc-question-set__sentence", "data-testid": "question-set-sentence:".concat(set3.pendingId), children: sentence3 }) : /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(
+    state === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("p", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__hint cc-question-set__sentence", "data-testid": "question-set-sentence:".concat(set3.pendingId), children: sentence3 }) : /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(
       Notice,
       {
         tone: state === "failed" || state === "refused" ? "crit" : state === "stale" ? "warn" : state === "answered" ? "ok" : state === "read_only" ? "locked" : "neutral",
         role: state === "failed" || state === "refused" ? "alert" : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__sentence", "data-testid": "question-set-sentence:".concat(set3.pendingId), children: sentence3 }),
-          state === "refused" && refusal?.detail ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("details", { className: "cc-question-set__refusal", "data-testid": "question-set-refusal:".concat(set3.pendingId), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("summary", { children: "Details" }),
-            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question-set__gateway", children: refusal.detail })
+          /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { ref: sentenceRef, tabIndex: -1, className: "cc-question-set__sentence", "data-testid": "question-set-sentence:".concat(set3.pendingId), children: sentence3 }),
+          state === "refused" && refusal?.detail ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("details", { className: "cc-question-set__refusal", "data-testid": "question-set-refusal:".concat(set3.pendingId), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("summary", { children: "Details" }),
+            /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question-set__gateway", children: refusal.detail })
           ] }) : null
         ]
       }
     ),
-    state === "answered" ? decision?.answers ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AnswerSummary, { set: set3, answers: decision.answers }) : null : state === "dismissed" ? null : /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-question-set__questions", children: [
-      set3.questions.map((question) => /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+    state === "answered" ? decision?.answers ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(AnswerSummary, { set: set3, answers: decision.answers }) : null : state === "dismissed" ? null : /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-question-set__questions", children: [
+      set3.questions.map((question) => /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
         QuestionGroup,
         {
           setId: set3.pendingId,
@@ -35737,11 +35820,11 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
         },
         question.id
       )),
-      more ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("p", { className: "cc-question__more", "data-testid": "question-set-more:".concat(set3.pendingId), children: more }) : null
+      more ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("p", { className: "cc-question__more", "data-testid": "question-set-more:".concat(set3.pendingId), children: more }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("footer", { className: "cc-approval__footer", children: [
-      open ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { className: "cc-approval__actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("footer", { className: "cc-approval__footer", children: [
+      open ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-approval__actions", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
           Button,
           {
             variant: "primary",
@@ -35755,7 +35838,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
             children: "Send answers"
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
           Button,
           {
             disabled: !editable2,
@@ -35768,20 +35851,20 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
           }
         )
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(RowDetails, { part: "question-set-details:".concat(slot ?? "card"), className: "cc-approval__details cc-tech", "data-testid": "question-set-details:".concat(set3.pendingId), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("summary", { className: "cc-tech__summary", children: "Technical details" }),
-        /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("div", { className: "cc-tech__body", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(RowDetails, { part: "question-set-details:".concat(slot ?? "card"), className: "cc-approval__details cc-tech", "data-testid": "question-set-details:".concat(set3.pendingId), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("summary", { className: "cc-tech__summary", children: "Technical details" }),
+        /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("div", { className: "cc-tech__body", children: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
           KeyValueList,
           {
             items: [
-              { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: set3.pendingId }) },
-              { key: "agent", label: "Asking agent", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: identity }) },
-              { key: "digest", label: "Presented digest", value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: set3.subjectDigest }) },
+              { key: "request", label: "Request", value: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("code", { children: set3.pendingId }) },
+              { key: "agent", label: "Asking agent", value: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("code", { children: identity }) },
+              { key: "digest", label: "Presented digest", value: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("code", { children: set3.subjectDigest }) },
               set3.deadlineAtMs !== void 0 ? { key: "deadline", label: "Deadline", value: formatAbsoluteTime(set3.deadlineAtMs) } : null,
               ...set3.questions.map((question, index3) => ({
                 key: "question:".concat(question.id),
                 label: "Question ".concat(index3 + 1),
-                value: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("code", { children: "".concat(question.id, ": ").concat(question.choices.map((choice) => choice.id).join(", ")) })
+                value: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("code", { children: "".concat(question.id, ": ").concat(question.choices.map((choice) => choice.id).join(", ")) })
               }))
             ]
           }
@@ -35829,7 +35912,7 @@ function QuestionSetList({ view, identity, open = false, readOnly = false, class
   });
   if (!view || !shows2) return null;
   const { snapshot } = view;
-  const cards = entries.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+  const cards = entries.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
     QuestionSetCard,
     {
       set: entry.set,
@@ -35848,26 +35931,26 @@ function QuestionSetList({ view, identity, open = false, readOnly = false, class
     },
     entry.set.pendingId
   ));
-  const line = notice ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("div", { ref: lineRef, tabIndex: -1, className: "cc-question-set__line", "data-testid": "question-set-line", children: /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Notice, { tone: "neutral", role: "status", className: "cc-question-set__notice", testId: "question-set-notice", children: NOTICE_WORDS2[notice.kind] }) }, "notice") : null;
-  const failed = unread ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(
+  const line = notice ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("div", { ref: lineRef, tabIndex: -1, className: "cc-question-set__line", "data-testid": "question-set-line", children: /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Notice, { tone: "neutral", role: "status", className: "cc-question-set__notice", testId: "question-set-notice", children: NOTICE_WORDS2[notice.kind] }) }, "notice") : null;
+  const failed = unread ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
     Notice,
     {
       tone: "warn",
       role: "status",
       className: "cc-question-set__notice",
       testId: "question-set-unavailable",
-      action: view.onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Button, { size: "sm", onClick: () => {
+      action: view.onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Button, { size: "sm", onClick: () => {
         void view.onRefresh?.();
       }, children: "Try again" }) : void 0,
       children: "The questions agents asked could not be loaded. The Console keeps trying; you can also try now."
     },
     "unavailable"
   ) : null;
-  return className || testId ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("div", { ref: listRef, tabIndex: -1, className, "data-testid": testId, children: [
+  return className || testId ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { ref: listRef, tabIndex: -1, className, "data-testid": testId, children: [
     failed,
     line,
     cards
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(import_jsx_runtime52.Fragment, { children: [
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(import_jsx_runtime53.Fragment, { children: [
     failed,
     line,
     cards
@@ -35876,7 +35959,7 @@ function QuestionSetList({ view, identity, open = false, readOnly = false, class
 function ConversationQuestionSets({ identity }) {
   const view = useQuestionSetsView();
   if (!view || !identity) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(QuestionSetList, { view, identity, open: true });
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(QuestionSetList, { view, identity, open: true });
 }
 var NO_RECEIPTS = Object.freeze([]);
 function questionReceiptPlacement(closed, turnStartsMs) {
@@ -35926,13 +36009,13 @@ function QuestionSetReceipt({ set: set3, outcome, answers, closedAtMs }) {
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (Date.now() - closedAtMs < ACTED_FOCUS_MS2 && (active === null || active === document.body)) lineRef.current?.focus();
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("details", { className: "cc-question-set__receipt", "data-outcome": outcome, "data-testid": "question-set-receipt:".concat(set3.pendingId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("summary", { ref: lineRef, className: "cc-question-set__receipt-line", title: formatAbsoluteTime(closedAtMs), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question-set__receipt-state", children: outcome === "answered" ? "Answered" : "Dismissed" }),
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question-set__receipt-title", children: title }),
-      /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-question-set__receipt-count", children: count3 })
+  return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("details", { className: "cc-question-set__receipt", "data-outcome": outcome, "data-testid": "question-set-receipt:".concat(set3.pendingId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("summary", { ref: lineRef, className: "cc-question-set__receipt-line", title: formatAbsoluteTime(closedAtMs), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question-set__receipt-state", children: outcome === "answered" ? "Answered" : "Dismissed" }),
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question-set__receipt-title", children: title }),
+      /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-question-set__receipt-count", children: count3 })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AnswerSummary, { set: set3, answers: outcome === "answered" ? answers ?? {} : {}, testId: "question-set-receipt-summary:".concat(set3.pendingId) })
+    /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(AnswerSummary, { set: set3, answers: outcome === "answered" ? answers ?? {} : {}, testId: "question-set-receipt-summary:".concat(set3.pendingId) })
   ] });
 }
 function ConversationQuestionReceipts({ identity, pendingIds }) {
@@ -35943,13 +36026,13 @@ function ConversationQuestionReceipts({ identity, pendingIds }) {
     const entry = closed.get(pendingId);
     if (!entry) return [];
     const decision = Object.prototype.hasOwnProperty.call(view.snapshot.decisions, pendingId) ? view.snapshot.decisions[pendingId] : void 0;
-    return [/* @__PURE__ */ (0, import_jsx_runtime52.jsx)(QuestionSetReceipt, { set: entry.set, outcome: entry.outcome, answers: decision?.answers, closedAtMs: entry.closedAtMs }, pendingId)];
+    return [/* @__PURE__ */ (0, import_jsx_runtime53.jsx)(QuestionSetReceipt, { set: entry.set, outcome: entry.outcome, answers: decision?.answers, closedAtMs: entry.closedAtMs }, pendingId)];
   });
-  return receipts.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(import_jsx_runtime52.Fragment, { children: receipts }) : null;
+  return receipts.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(import_jsx_runtime53.Fragment, { children: receipts }) : null;
 }
 
 // ../packages/console-components/src/conversation/conversation-approvals.tsx
-var import_jsx_runtime53 = require("react/jsx-runtime");
+var import_jsx_runtime54 = require("react/jsx-runtime");
 function approvalInteractionIdsByTurn(turns) {
   const latest = /* @__PURE__ */ new Map();
   turns.forEach((ids, index3) => ids.forEach((id) => latest.set(id, index3)));
@@ -35961,19 +36044,19 @@ function pendingApprovalTurns(turns, { approvalSnapshot, approvalIdentity, conve
 }
 function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalDecision, conversationId, interactionIds, questionReceiptIds }) {
   const decideSources = useHostDecideSources();
-  const receipts = /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(ConversationQuestionReceipts, { identity: approvalIdentity, pendingIds: questionReceiptIds });
-  const questionSets = interactionIds ? receipts : /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(import_jsx_runtime53.Fragment, { children: [
+  const receipts = /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(ConversationQuestionReceipts, { identity: approvalIdentity, pendingIds: questionReceiptIds });
+  const questionSets = interactionIds ? receipts : /* @__PURE__ */ (0, import_jsx_runtime54.jsxs)(import_jsx_runtime54.Fragment, { children: [
     receipts,
-    /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(ConversationAlerts, { identity: approvalIdentity }),
-    /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(ConversationQuestionSets, { identity: approvalIdentity })
+    /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(ConversationAlerts, { identity: approvalIdentity }),
+    /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(ConversationQuestionSets, { identity: approvalIdentity })
   ] });
   if (!approvalSnapshot || !approvalIdentity) return questionSets;
   const requests = approvalSnapshot.requests.filter((request) => Boolean(request.origin?.interactionId) === Boolean(interactionIds) && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }));
   const readOnly = approvalSnapshot.readOnly || !onApprovalDecision;
   const readOnlyReason = approvalSnapshot.readOnly ? approvalSnapshot.readOnlyReason : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)(import_jsx_runtime53.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime54.jsxs)(import_jsx_runtime54.Fragment, { children: [
     questionSets,
-    requests.map((request) => /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
+    requests.map((request) => /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(
       ApprovalCard,
       {
         request,
@@ -38318,7 +38401,7 @@ var urlAttributes = {
 };
 
 // node_modules/react-markdown/lib/index.js
-var import_jsx_runtime54 = require("react/jsx-runtime");
+var import_jsx_runtime55 = require("react/jsx-runtime");
 var import_react32 = require("react");
 
 // node_modules/mdast-util-to-string/lib/index.js
@@ -48131,11 +48214,11 @@ function post(tree, options) {
   }
   visit(tree, transform2);
   return toJsxRuntime(tree, {
-    Fragment: import_jsx_runtime54.Fragment,
+    Fragment: import_jsx_runtime55.Fragment,
     components,
     ignoreInvalidStyle: true,
-    jsx: import_jsx_runtime54.jsx,
-    jsxs: import_jsx_runtime54.jsxs,
+    jsx: import_jsx_runtime55.jsx,
+    jsxs: import_jsx_runtime55.jsxs,
     passKeys: true,
     passNode: true
   });
@@ -51256,7 +51339,7 @@ function remarkGfm(options) {
 
 // ../packages/console-components/src/conversation/scrollable-content.tsx
 var import_react33 = require("react");
-var import_jsx_runtime55 = require("react/jsx-runtime");
+var import_jsx_runtime56 = require("react/jsx-runtime");
 var resize;
 function useScrollTarget(content3) {
   const ref = (0, import_react33.useRef)(null);
@@ -51282,14 +51365,14 @@ function useScrollTarget(content3) {
   return ref;
 }
 function ScrollablePre(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime55.jsx)("pre", { ref: useScrollTarget(props.children), ...props });
+  return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("pre", { ref: useScrollTarget(props.children), ...props });
 }
 function TableWrap(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime55.jsx)("div", { ref: useScrollTarget(props.children), className: "cc-rich-table-wrap", ...props });
+  return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("div", { ref: useScrollTarget(props.children), className: "cc-rich-table-wrap", ...props });
 }
 
 // ../packages/console-components/src/conversation/conversation-markdown.tsx
-var import_jsx_runtime56 = require("react/jsx-runtime");
+var import_jsx_runtime57 = require("react/jsx-runtime");
 function cleanUrl(url2) {
   const value = url2.trim();
   if (!value || /[\u0000-\u001f\u007f]/u.test(value) || value.startsWith("//")) return null;
@@ -51388,10 +51471,10 @@ function isJsonDocument(source) {
   }
 }
 function CodeCard({ language, text: text18, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime56.jsxs)("div", { className: "cc-rich-code-card", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime56.jsxs)("div", { className: "cc-rich-code-card__header", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("span", { className: "cc-rich-code-language", "data-language": language }),
-      /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(CopyButton, { text: text18, label: "Copy code", copiedLabel: "Copied code" })
+  return /* @__PURE__ */ (0, import_jsx_runtime57.jsxs)("div", { className: "cc-rich-code-card", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime57.jsxs)("div", { className: "cc-rich-code-card__header", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("span", { className: "cc-rich-code-language", "data-language": language }),
+      /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(CopyButton, { text: text18, label: "Copy code", copiedLabel: "Copied code" })
     ] }),
     children
   ] });
@@ -51400,64 +51483,64 @@ function markdownComponents(urlPolicy, base) {
   return {
     a({ href = "", children, title, node: node2, ...props }) {
       const url2 = resolveMarkdownLink(href, urlPolicy);
-      if (!url2) return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("span", { ...sourcePosition(node2, base), children });
+      if (!url2) return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("span", { ...sourcePosition(node2, base), children });
       const external = /^https?:\/\//iu.test(url2);
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("a", { ...props, href: url2, title, ...sourcePosition(node2, base), ...external ? { target: "_blank", rel: "noopener noreferrer" } : {}, children });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("a", { ...props, href: url2, title, ...sourcePosition(node2, base), ...external ? { target: "_blank", rel: "noopener noreferrer" } : {}, children });
     },
     img({ src = "", alt = "", title, node: node2 }) {
       const url2 = resolveMarkdownImage(typeof src === "string" ? src : "", urlPolicy);
-      return url2 ? /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("img", { src: url2, alt, title, loading: "lazy", ...sourcePosition(node2, base) }) : /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("span", { className: "cc-markdown-image-placeholder", ...sourcePosition(node2, base), children: alt || "Image" });
+      return url2 ? /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("img", { src: url2, alt, title, loading: "lazy", ...sourcePosition(node2, base) }) : /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("span", { className: "cc-markdown-image-placeholder", ...sourcePosition(node2, base), children: alt || "Image" });
     },
     p({ children, node: node2 }) {
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("p", { className: "cc-rich-paragraph", ...sourcePosition(node2, base), children });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("p", { className: "cc-rich-paragraph", ...sourcePosition(node2, base), children });
     },
     pre({ children, node: node2 }) {
-      const body = /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(ScrollablePre, { className: "cc-rich-code-body", ...sourcePosition(node2, base), children });
+      const body = /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(ScrollablePre, { className: "cc-rich-code-body", ...sourcePosition(node2, base), children });
       const code4 = node2?.children[0];
       if (code4?.type !== "element" || code4.tagName !== "code") return body;
       const source = code4.children[0];
       if (source?.type !== "text") return body;
       const classes = code4.properties?.className;
       const language = Array.isArray(classes) ? classes.find((name2) => String(name2).startsWith("language-")) : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(CodeCard, { language: language ? String(language).slice(9) : "text", text: source.value.replace(/\n$/, ""), children: body });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(CodeCard, { language: language ? String(language).slice(9) : "text", text: source.value.replace(/\n$/, ""), children: body });
     },
     code({ children, className: codeClass, node: node2 }) {
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("code", { className: codeClass, ...sourcePosition(node2, base), children });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("code", { className: codeClass, ...sourcePosition(node2, base), children });
     },
     table({ children, node: node2 }) {
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(TableWrap, { children: /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("table", { className: "cc-rich-table", ...sourcePosition(node2, base), children }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(TableWrap, { children: /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("table", { className: "cc-rich-table", ...sourcePosition(node2, base), children }) });
     },
     blockquote({ children, node: node2 }) {
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("blockquote", { ...sourcePosition(node2, base), children });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("blockquote", { ...sourcePosition(node2, base), children });
     },
     li({ children, node: node2, className: listClass }) {
-      return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("li", { className: listClass, ...sourcePosition(node2, base), children });
+      return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("li", { className: listClass, ...sourcePosition(node2, base), children });
     }
   };
 }
 var MarkdownPart = (0, import_react34.memo)(function MarkdownPart2({ source, base, urlPolicy, clobberPrefix }) {
   countParsedSource(source.length);
   const components = (0, import_react34.useMemo)(() => markdownComponents(urlPolicy, base), [urlPolicy, base]);
-  return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(Markdown, { remarkPlugins: plugins, remarkRehypeOptions: { clobberPrefix }, components, urlTransform: (url2) => url2, children: source });
+  return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(Markdown, { remarkPlugins: plugins, remarkRehypeOptions: { clobberPrefix }, components, urlTransform: (url2) => url2, children: source });
 });
 var ConversationMarkdown = (0, import_react34.memo)(function ConversationMarkdown2({ block, urlPolicy, className }) {
   const streamed = (0, import_react34.useRef)(false);
   if (block.streaming) streamed.current = true;
   let content3;
   if (isJsonDocument(block.source)) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(CodeCard, { language: "json", text: block.source, children: /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(ScrollablePre, { className: "cc-rich-code-body", "data-source-start": 0, "data-source-end": block.source.length, children: /* @__PURE__ */ (0, import_jsx_runtime56.jsx)("code", { className: "language-json", children: block.source }) }) });
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(CodeCard, { language: "json", text: block.source, children: /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(ScrollablePre, { className: "cc-rich-code-body", "data-source-start": 0, "data-source-end": block.source.length, children: /* @__PURE__ */ (0, import_jsx_runtime57.jsx)("code", { className: "language-json", children: block.source }) }) });
   } else {
     const clobberPrefix = "markdown-".concat(encodeURIComponent(block.id), "-");
     if (streamed.current && (block.streaming || chunksMatchWhole(block.source))) {
-      content3 = splitMarkdownChunks(block.source).map((chunk, index3) => /* @__PURE__ */ (0, import_jsx_runtime56.jsxs)(import_react34.Fragment, { children: [
+      content3 = splitMarkdownChunks(block.source).map((chunk, index3) => /* @__PURE__ */ (0, import_jsx_runtime57.jsxs)(import_react34.Fragment, { children: [
         index3 > 0 ? "\n" : null,
-        /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(MarkdownPart, { source: chunk.source, base: chunk.start, urlPolicy, clobberPrefix })
+        /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(MarkdownPart, { source: chunk.source, base: chunk.start, urlPolicy, clobberPrefix })
       ] }, chunk.start));
     } else {
-      content3 = /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(MarkdownPart, { source: block.source, base: 0, urlPolicy, clobberPrefix });
+      content3 = /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(MarkdownPart, { source: block.source, base: 0, urlPolicy, clobberPrefix });
     }
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(
     "div",
     {
       className: ["cc-markdown-document", className].filter(Boolean).join(" "),
@@ -51470,10 +51553,10 @@ var ConversationMarkdown = (0, import_react34.memo)(function ConversationMarkdow
 
 // ../packages/console-components/src/conversation/blob-image.tsx
 var import_react35 = require("react");
-var import_jsx_runtime57 = require("react/jsx-runtime");
+var import_jsx_runtime58 = require("react/jsx-runtime");
 var ConversationBlobReaderContext = (0, import_react35.createContext)(void 0);
 function ConversationBlobReaderProvider({ reader, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(ConversationBlobReaderContext.Provider, { value: reader, children });
+  return /* @__PURE__ */ (0, import_jsx_runtime58.jsx)(ConversationBlobReaderContext.Provider, { value: reader, children });
 }
 function useConversationImageSource(image3) {
   const reader = (0, import_react35.useContext)(ConversationBlobReaderContext);
@@ -51507,18 +51590,18 @@ function useConversationImageSource(image3) {
 }
 
 // ../packages/console-components/src/conversation/change-stat-pair.tsx
-var import_jsx_runtime58 = require("react/jsx-runtime");
+var import_jsx_runtime59 = require("react/jsx-runtime");
 function ChangeStatPair({
   plus,
   minus,
   className
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime58.jsxs)("span", { className: clsx_default("cc-change-stat", className), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime58.jsxs)("span", { className: "cc-change-stat__value is-plus", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: clsx_default("cc-change-stat", className), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-change-stat__value is-plus", children: [
       "+",
       formatCount(plus)
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime58.jsxs)("span", { className: "cc-change-stat__value is-minus", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-change-stat__value is-minus", children: [
       "-",
       formatCount(minus)
     ] })
@@ -51526,7 +51609,7 @@ function ChangeStatPair({
 }
 
 // ../packages/console-components/src/conversation/conversation-rich-content.tsx
-var import_jsx_runtime59 = require("react/jsx-runtime");
+var import_jsx_runtime60 = require("react/jsx-runtime");
 function markdownHtml(text18, displayNormalization = true) {
   return { __html: renderConversationInlineMarkdown(text18, { displayNormalization }) };
 }
@@ -51553,7 +51636,7 @@ function ThinkingBlock({ block, index: index3, displayNormalization = true }) {
     return null;
   }
   const collapsedByDefault = !initiallyOpen;
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(
     "details",
     {
       className: clsx_default(
@@ -51567,15 +51650,15 @@ function ThinkingBlock({ block, index: index3, displayNormalization = true }) {
         if (event.currentTarget.open !== open) setOpen(event.currentTarget.open);
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("summary", { className: "cc-rich-thinking__label", children: block.label?.trim() ? block.label : "Thinking" }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("p", { className: "cc-rich-paragraph cc-rich-thinking__body", dangerouslySetInnerHTML: markdownHtml(block.text, displayNormalization) })
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("summary", { className: "cc-rich-thinking__label", children: block.label?.trim() ? block.label : "Thinking" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("p", { className: "cc-rich-paragraph cc-rich-thinking__body", dangerouslySetInnerHTML: markdownHtml(block.text, displayNormalization) })
       ]
     }
   );
 }
 function renderBlock(block, index3, Icon2, displayNormalization = true, markdownUrlPolicy) {
   if (block.type === "markdown") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ConversationMarkdown, { block, urlPolicy: markdownUrlPolicy }, block.id);
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ConversationMarkdown, { block, urlPolicy: markdownUrlPolicy }, block.id);
   }
   if (block.type === "background-job") {
     const statusLabels = {
@@ -51587,41 +51670,41 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
       terminated: "Terminated"
     };
     const statusLabel2 = Object.hasOwn(statusLabels, block.status) ? statusLabels[block.status] : block.status;
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { className: "cc-background-job", "data-job-id": block.jobId, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("header", { className: "cc-background-job__header", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("svg", { className: "cc-background-job__icon", viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: "1.5", "aria-hidden": "true", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("rect", { x: "4", y: "3.5", width: "12", height: "13", rx: "2" }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("path", { d: "M7 7h6M7 10h6M7 13h3", strokeLinecap: "round" })
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { className: "cc-background-job", "data-job-id": block.jobId, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("header", { className: "cc-background-job__header", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("svg", { className: "cc-background-job__icon", viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: "1.5", "aria-hidden": "true", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("rect", { x: "4", y: "3.5", width: "12", height: "13", rx: "2" }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("path", { d: "M7 7h6M7 10h6M7 13h3", strokeLinecap: "round" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-background-job__heading", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-background-job__kind", children: "Background job" }),
-          block.displayName?.trim() ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("strong", { className: "cc-background-job__name", children: block.displayName }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-background-job__heading", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-background-job__kind", children: "Background job" }),
+          block.displayName?.trim() ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("strong", { className: "cc-background-job__name", children: block.displayName }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-background-job__status", "data-status": block.status, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-background-job__status-dot", "aria-hidden": "true" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-background-job__status", "data-status": block.status, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-background-job__status-dot", "aria-hidden": "true" }),
           statusLabel2
         ] })
       ] }),
-      block.detail ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-background-job__detail", children: block.detail }) : null
+      block.detail ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-background-job__detail", children: block.detail }) : null
     ] }, "background-job-".concat(index3));
   }
   if (block.type === "member-kickoff") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(
       "section",
       {
         className: "cc-member-kickoff",
         "data-phase": block.phase,
         "aria-label": block.copyText,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("svg", { className: "cc-member-kickoff__icon", viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: "1.5", "aria-hidden": "true", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("circle", { cx: "10", cy: "7", r: "3" }),
-            /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("path", { d: "M4.5 16.5c.8-2.8 3-4.5 5.5-4.5s4.7 1.7 5.5 4.5", strokeLinecap: "round" })
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("svg", { className: "cc-member-kickoff__icon", viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: "1.5", "aria-hidden": "true", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("circle", { cx: "10", cy: "7", r: "3" }),
+            /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("path", { d: "M4.5 16.5c.8-2.8 3-4.5 5.5-4.5s4.7 1.7 5.5 4.5", strokeLinecap: "round" })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-member-kickoff__kind", children: "Kickoff" }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("strong", { className: "cc-member-kickoff__member", children: block.member }),
-          block.role ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-member-kickoff__role", children: block.role }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-member-kickoff__phase", "data-phase": block.phase, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-member-kickoff__phase-dot", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-member-kickoff__kind", children: "Kickoff" }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("strong", { className: "cc-member-kickoff__member", children: block.member }),
+          block.role ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-member-kickoff__role", children: block.role }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-member-kickoff__phase", "data-phase": block.phase, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-member-kickoff__phase-dot", "aria-hidden": "true" }),
             memberKickoffPhaseLabel(block.phase)
           ] })
         ]
@@ -51630,10 +51713,10 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
     );
   }
   if (block.type === "paragraph") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("p", { className: "cc-rich-paragraph", dangerouslySetInnerHTML: markdownHtml(block.text, displayNormalization) }, "paragraph-".concat(index3));
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("p", { className: "cc-rich-paragraph", dangerouslySetInnerHTML: markdownHtml(block.text, displayNormalization) }, "paragraph-".concat(index3));
   }
   if (block.type === "heading") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
       "h3",
       {
         className: "cc-rich-heading cc-rich-heading--".concat(Number(block.level) || 2),
@@ -51644,10 +51727,10 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
   }
   if (block.type === "code") {
     const codeBlock = block;
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { className: "cc-rich-code-card", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-code-card__header", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-code-language", children: codeBlock.language || "text" }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { className: "cc-rich-code-card", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-code-card__header", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-code-language", children: codeBlock.language || "text" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
           CopyButton,
           {
             copiedLabel: "Copied code",
@@ -51657,18 +51740,18 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-rich-code-body", children: codeBlock.highlightedHtml ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-rich-code-body", children: codeBlock.highlightedHtml ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
         "code",
         {
           className: "cc-rich-code-content language-".concat(codeBlock.language || "text"),
           dangerouslySetInnerHTML: { __html: codeBlock.highlightedHtml }
         }
-      ) : /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("code", { className: "cc-rich-code-content language-".concat(codeBlock.language || "text"), children: codeBlock.body }) })
+      ) : /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("code", { className: "cc-rich-code-content language-".concat(codeBlock.language || "text"), children: codeBlock.body }) })
     ] }, "code-".concat(index3));
   }
   if (block.type === "table") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(TableWrap, { children: /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("table", { className: "cc-rich-table", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("tr", { children: block.headers.map((header, cellIndex) => /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(TableWrap, { children: /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("table", { className: "cc-rich-table", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("tr", { children: block.headers.map((header, cellIndex) => /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
         "th",
         {
           "data-align": alignmentAttr(block.alignments[cellIndex]),
@@ -51676,7 +51759,7 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
         },
         "header-".concat(cellIndex)
       )) }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("tbody", { children: block.rows.map((row, rowIndex) => /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("tr", { children: block.headers.map((_header, cellIndex) => /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("tbody", { children: block.rows.map((row, rowIndex) => /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("tr", { children: block.headers.map((_header, cellIndex) => /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
         "td",
         {
           "data-align": alignmentAttr(block.alignments[cellIndex]),
@@ -51687,12 +51770,12 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
     ] }) }, "table-".concat(index3));
   }
   if (block.type === "command") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-command-stack", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-rich-command-caption", children: block.caption }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-command-card", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-command-card__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-rich-command-card__title", children: block.title }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-command-stack", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-rich-command-caption", children: block.caption }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-command-card", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-command-card__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-rich-command-card__title", children: block.title }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
             CopyButton,
             {
               copiedLabel: "Copied command output",
@@ -51702,24 +51785,24 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-rich-command-card__body", children: block.body }),
-        block.output ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-rich-command-card__output", children: block.output }) : null,
-        block.footer ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-rich-command-card__footer", children: block.footer }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-rich-command-card__body", children: block.body }),
+        block.output ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-rich-command-card__output", children: block.output }) : null,
+        block.footer ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-rich-command-card__footer", children: block.footer }) : null
       ] })
     ] }, "command-".concat(index3));
   }
   if (block.type === "file-change") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { className: "cc-rich-file-change", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-file-change__main", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-file-change__verb", children: block.verb }),
-        block.before ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-file-change__context", dangerouslySetInnerHTML: markdownHtml(block.before, displayNormalization) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("button", { className: "cc-rich-file-change__link", type: "button", children: block.name }),
-        block.after ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-file-change__context", dangerouslySetInnerHTML: markdownHtml(block.after, displayNormalization) }) : null
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { className: "cc-rich-file-change", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-file-change__main", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-file-change__verb", children: block.verb }),
+        block.before ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-file-change__context", dangerouslySetInnerHTML: markdownHtml(block.before, displayNormalization) }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("button", { className: "cc-rich-file-change__link", type: "button", children: block.name }),
+        block.after ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-file-change__context", dangerouslySetInnerHTML: markdownHtml(block.after, displayNormalization) }) : null
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-file-change__stats", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ChangeStatPair, { minus: block.minus, plus: block.plus }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-file-change__dot" }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-file-change__stats", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ChangeStatPair, { minus: block.minus, plus: block.plus }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-file-change__dot" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
           CopyButton,
           {
             copiedLabel: "Copied file change",
@@ -51732,21 +51815,21 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
     ] }, "file-change-".concat(index3));
   }
   if (block.type === "divider") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-rich-divider", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-divider__line" }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-divider__label", children: block.text }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-rich-divider__line" })
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-rich-divider", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-divider__line" }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-divider__label", children: block.text }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-rich-divider__line" })
     ] }, "divider-".concat(index3));
   }
   if (block.type === "image") {
     const image3 = block;
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
       "button",
       {
         className: "cc-rich-image-button",
         onClick: () => window.open(image3.src, "_blank", "noopener,noreferrer"),
         type: "button",
-        children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+        children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
           "img",
           {
             alt: image3.alt || "",
@@ -51762,9 +51845,9 @@ function renderBlock(block, index3, Icon2, displayNormalization = true, markdown
     );
   }
   if (block.type === "tool-call") {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallBlock, { block }, "tool-call-".concat(index3));
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallBlock, { block }, "tool-call-".concat(index3));
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ThinkingBlock, { block, index: index3, displayNormalization }) }, "thinking-".concat(index3));
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ThinkingBlock, { block, index: index3, displayNormalization }) }, "thinking-".concat(index3));
 }
 var PEER_TOOL_NAMES = /* @__PURE__ */ new Set(["send_request", "send_message", "send_response"]);
 function formatJsonIfPossible(text18) {
@@ -51843,12 +51926,12 @@ function peerDetailRows(block) {
   ].filter(Boolean);
 }
 function ToolHeader({ blocks, expanded, toggle, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(import_jsx_runtime59.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("button", { type: "button", className: "cc-tool-call__header", onClick: toggle, "aria-expanded": expanded, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(import_jsx_runtime60.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("button", { type: "button", className: "cc-tool-call__header", onClick: toggle, "aria-expanded": expanded, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }),
       children
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
       CopyButton,
       {
         className: "cc-tool-call__copy",
@@ -51896,20 +51979,20 @@ function ToolCallBlock({
     const content3 = peerBody || peerIntent || "";
     const arrow = block.peerIncoming ? "\u2199" : "\u2197";
     const detailRows = peerDetailRows(block);
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--peer", block.peerIncoming && "cc-tool-call--incoming", statusClass, className), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(ToolHeader, { blocks: [block], toggle, expanded, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__icon", children: arrow }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__name", title: block.peerIdentity || block.peerTarget, children: block.peerIncoming ? "Received from ".concat(target) : target }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__peer-summary", children: [
-          peerIntent && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__peer-intent", children: peerIntent }),
-          content3 && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__peer-body", children: content3 })
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--peer", block.peerIncoming && "cc-tool-call--incoming", statusClass, className), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(ToolHeader, { blocks: [block], toggle, expanded, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__icon", children: arrow }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__name", title: block.peerIdentity || block.peerTarget, children: block.peerIncoming ? "Received from ".concat(target) : target }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__peer-summary", children: [
+          peerIntent && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__peer-intent", children: peerIntent }),
+          content3 && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__peer-body", children: content3 })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__status", children: statusIcon })
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__status", children: statusIcon })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallImages, { images: block.peerImages }),
-      expanded && detailRows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__body", children: detailRows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: row.label }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: formatJsonIfPossible(row.value) })
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallImages, { images: block.peerImages }),
+      expanded && detailRows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__body", children: detailRows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: row.label }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: formatJsonIfPossible(row.value) })
       ] }, "".concat(row.label, ":").concat(row.value))) })
     ] });
   }
@@ -51921,48 +52004,48 @@ function ToolCallBlock({
     }
   } catch {
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call", statusClass, className), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(ToolHeader, { blocks: [block], toggle, expanded, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__icon", children: "\u2699" }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__name", title: block.name, children: explicitDisplayLabel(block.name, displayLabels?.tools) }),
-      argsPreview && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__preview", children: argsPreview }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__status", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call", statusClass, className), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(ToolHeader, { blocks: [block], toggle, expanded, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__icon", children: "\u2699" }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__name", title: block.name, children: explicitDisplayLabel(block.name, displayLabels?.tools) }),
+      argsPreview && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__preview", children: argsPreview }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__status", children: [
         statusIcon,
         " ",
         toolCompletionLabel(block)
       ] })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallImages, { images: block.images }),
-    expanded && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__body", children: [
-      argsPreview && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: "Input" }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.arguments })
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallImages, { images: block.images }),
+    expanded && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__body", children: [
+      argsPreview && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: "Input" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.arguments })
       ] }),
-      block.result && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: "Result" }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.result })
+      block.result && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: "Result" }),
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.result })
       ] })
     ] })
   ] });
 }
 function ToolCallImages({ images }) {
   if (!images || images.length === 0) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__attachments", children: images.map((image3, index3) => /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallImage, { image: image3 }, "".concat(image3.blobId || image3.imageId || image3.src, "-").concat(index3))) });
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__attachments", children: images.map((image3, index3) => /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallImage, { image: image3 }, "".concat(image3.blobId || image3.imageId || image3.src, "-").concat(index3))) });
 }
 function ToolCallImage({ image: image3 }) {
   const shown = useConversationImageSource(image3);
   if (shown.unavailable) {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__image-unavailable", children: "Image unavailable" });
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__image-unavailable", children: "Image unavailable" });
   }
   const src = shown.src;
   if (!src) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
     "button",
     {
       className: "cc-tool-call__image-button",
       onClick: () => window.open(src, "_blank", "noopener,noreferrer"),
       type: "button",
-      children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
         "img",
         {
           alt: image3.alt || "",
@@ -51986,51 +52069,51 @@ function ToolCallGroup({ blocks }) {
   const statusLabel2 = anyError ? "Failed" : blocks.some((block) => block.completionEvidence?.outcome === "interrupted") ? "Interrupted" : blocks.some((block) => block.completionEvidence?.outcome === "cancelled") ? "Cancelled" : blocks.some((block) => block.completionEvidence?.outcome === "unknown") ? "Completion unknown" : allSuccess ? "Success" : "Running";
   const statusClass = anyError ? "cc-tool-call--error" : allSuccess ? "cc-tool-call--success" : "cc-tool-call--pending";
   const name2 = blocks[0]?.name || "tool";
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--group", statusClass), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(ToolHeader, { blocks, toggle, expanded, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__icon", children: "\u2699" }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__name", title: name2, children: explicitDisplayLabel(name2, displayLabels?.tools) }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__count", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--group", statusClass), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(ToolHeader, { blocks, toggle, expanded, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__icon", children: "\u2699" }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__name", title: name2, children: explicitDisplayLabel(name2, displayLabels?.tools) }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__count", children: [
         "\xD7",
         blocks.length
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__status", children: [
         statusIcon,
         " ",
         statusLabel2
       ] })
     ] }),
-    expanded && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__body", children: blocks.map((block, i2) => {
+    expanded && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__body", children: blocks.map((block, i2) => {
       const args = block.arguments ? formatJsonIfPossible(block.arguments) : "";
       const result = block.result ? formatJsonIfPossible(block.result) : "";
       const completionLabel = toolCompletionLabel(block);
       const showCompletionLabel = ["unknown", "cancelled", "interrupted"].includes(block.completionEvidence?.outcome ?? "");
-      return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__sub", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__sub-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__sub-index", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__sub", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__sub-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__sub-index", children: [
             "#",
             i2 + 1
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(
             "span",
             {
               className: clsx_default("cc-tool-call__peer-status", "cc-tool-call__peer-status--".concat(block.status), showCompletionLabel && "cc-tool-call__peer-status--explicit"),
               role: "status",
               "aria-label": completionLabel,
               title: completionLabel,
-              children: showCompletionLabel ? completionLabel : /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { "aria-hidden": "true", children: block.status === "success" ? "\u2713" : block.status === "error" ? "\u2717" : "\u22EF" })
+              children: showCompletionLabel ? completionLabel : /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { "aria-hidden": "true", children: block.status === "success" ? "\u2713" : block.status === "error" ? "\u2717" : "\u22EF" })
             }
           )
         ] }),
-        args && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__section", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: "Input" }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: args })
+        args && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__section", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: "Input" }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: args })
         ] }),
-        result && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__section", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: "Result" }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: result })
+        result && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__section", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: "Result" }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: result })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallImages, { images: block.images })
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallImages, { images: block.images })
       ] }, block.toolCallId || i2);
     }) })
   ] });
@@ -52051,28 +52134,28 @@ function PeerToolGroup({ blocks }) {
   const isIncoming = blocks[0]?.peerIncoming;
   const arrow = isIncoming ? "\u2199" : "\u2197";
   const label2 = isIncoming ? "Received from ".concat(targets.join(", ")) : "Sent to ".concat(targets.join(", "));
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--peer-group", isIncoming && "cc-tool-call--incoming", statusClass), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)(ToolHeader, { blocks, toggle, expanded, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__icon", children: arrow }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__name", title: Array.from(peers.keys()).join(", "), children: label2 }),
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__status", children: statusIcon })
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("section", { "data-quote-exclude": true, className: clsx_default("cc-tool-call cc-tool-call--peer-group", isIncoming && "cc-tool-call--incoming", statusClass), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)(ToolHeader, { blocks, toggle, expanded, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__icon", children: arrow }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__name", title: Array.from(peers.keys()).join(", "), children: label2 }),
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__status", children: statusIcon })
     ] }),
-    expanded && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__body", children: blocks.map((block, i2) => {
+    expanded && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__body", children: blocks.map((block, i2) => {
       const peerBody = conversationRichPeerBodyForDisplay(block.peerBody, block.peerBodyFormat ?? "legacy");
       const peerIntent = conversationRichPeerIntentForDisplay(block.peerIntent, peerBody);
-      return /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__peer-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("span", { className: "cc-tool-call__peer-target", title: block.peerIdentity || block.peerTarget, children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__peer-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { className: "cc-tool-call__peer-target", title: block.peerIdentity || block.peerTarget, children: [
           isIncoming ? "\u2190" : "\u2192",
           " ",
           peerDisplayLabel(block, displayLabels?.peers)
         ] }),
-        peerIntent ? /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__peer-intent", children: peerIntent }) : null,
-        peerBody && /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__peer-body", children: peerBody }),
-        block.result && toolAttentionKey(block) && /* @__PURE__ */ (0, import_jsx_runtime59.jsxs)("div", { className: "cc-tool-call__peer-result", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("div", { className: "cc-tool-call__section-label", children: toolCompletionLabel(block) }),
-          /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.result })
+        peerIntent ? /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__peer-intent", children: peerIntent }) : null,
+        peerBody && /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__peer-body", children: peerBody }),
+        block.result && toolAttentionKey(block) && /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-tool-call__peer-result", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-tool-call__section-label", children: toolCompletionLabel(block) }),
+          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ScrollablePre, { className: "cc-tool-call__pre", children: block.result })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("span", { className: "cc-tool-call__peer-status cc-tool-call__peer-status--".concat(block.status), children: block.status === "success" ? "\u2713" : block.status === "error" ? "\u2717" : "\u22EF" })
+        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("span", { className: "cc-tool-call__peer-status cc-tool-call__peer-status--".concat(block.status), children: block.status === "success" ? "\u2713" : block.status === "error" ? "\u2717" : "\u22EF" })
       ] }, block.toolCallId || i2);
     }) })
   ] });
@@ -52086,7 +52169,7 @@ function ConversationRichContent({
 }) {
   const insideDisclosure = useInsideCompletedToolDisclosure();
   if (!insideDisclosure && canFoldCompletedTools(blocks)) {
-    return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(CompletedToolDisclosure, { blocks, children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ConversationRichContent, { blocks, markdownUrlPolicy, richStyle, Icon: Icon2, displayNormalization }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(CompletedToolDisclosure, { blocks, children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ConversationRichContent, { blocks, markdownUrlPolicy, richStyle, Icon: Icon2, displayNormalization }) });
   }
   if (blocks.length > 1 && blocks.every((b2) => b2.type === "tool-call") && (insideDisclosure || !groupRoutineToolRows(blocks, (block) => [block]).some((run) => run.tools.length >= 2))) {
     const tools = blocks;
@@ -52094,14 +52177,14 @@ function ConversationRichContent({
     if (tools.every((b2) => b2.name === firstName)) {
       const allPeer = tools.every((b2) => PEER_TOOL_NAMES.has(b2.name) || b2.peerIncoming);
       if (allPeer) {
-        return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(PeerToolGroup, { blocks: tools });
+        return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(PeerToolGroup, { blocks: tools });
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ToolCallGroup, { blocks: tools });
+      return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ToolCallGroup, { blocks: tools });
     }
   }
   const body = groupRoutineToolRows(blocks, (block) => [block]).flatMap((run) => {
     if (!insideDisclosure && run.tools.length >= 2) return [
-      /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ConversationRichContent, { blocks: run.rows, markdownUrlPolicy, richStyle, Icon: Icon2, displayNormalization }) }, "completed:".concat(run.tools[0].toolCallId))
+      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(ConversationRichContent, { blocks: run.rows, markdownUrlPolicy, richStyle, Icon: Icon2, displayNormalization }) }, "completed:".concat(run.tools[0].toolCallId))
     ];
     return run.rows.map((block) => renderBlock(block, blocks.indexOf(block), Icon2, displayNormalization, markdownUrlPolicy));
   }).filter((element2) => element2 !== null);
@@ -52111,46 +52194,46 @@ function ConversationRichContent({
   const renderedBody = richStyle === "streaming" ? body.map((element2) => (0, import_react36.cloneElement)(element2, {
     className: clsx_default(element2.props.className, "cc-rich-streaming")
   })) : body;
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(import_jsx_runtime59.Fragment, { children: renderedBody });
+  return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(import_jsx_runtime60.Fragment, { children: renderedBody });
 }
 
 // ../packages/console-components/src/conversation/delivered-context-message.tsx
-var import_jsx_runtime60 = require("react/jsx-runtime");
+var import_jsx_runtime61 = require("react/jsx-runtime");
 function QuoteCopyIcon({ name: name2 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(CopyGlyph, { state: name2 === "i-check" ? "copied" : "idle" });
+  return /* @__PURE__ */ (0, import_jsx_runtime61.jsx)(CopyGlyph, { state: name2 === "i-check" ? "copied" : "idle" });
 }
 function DeliveredContextMessage({ message }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("div", { className: "cc-delivered-context", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("p", { className: "cc-delivered-context__instruction", children: message.instruction }),
-    /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("div", { className: "cc-delivered-context__sources", "aria-label": "Quoted context", children: message.records.map((record15) => /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("figure", { className: "cc-delivered-context__source", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("figcaption", { className: "cc-delivered-context__caption", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("span", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime60.jsxs)("strong", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("div", { className: "cc-delivered-context", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("p", { className: "cc-delivered-context__instruction", children: message.instruction }),
+    /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("div", { className: "cc-delivered-context__sources", "aria-label": "Quoted context", children: message.records.map((record15) => /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("figure", { className: "cc-delivered-context__source", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("figcaption", { className: "cc-delivered-context__caption", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)("strong", { children: [
             "Quoted from ",
             record15.label
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("small", { children: "User-provided snapshot" })
+          /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("small", { children: "User-provided snapshot" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime60.jsx)(CopyButton, { Icon: QuoteCopyIcon, text: record15.quote, label: "Copy quote from ".concat(record15.label), copiedLabel: "Copied quote" })
+        /* @__PURE__ */ (0, import_jsx_runtime61.jsx)(CopyButton, { Icon: QuoteCopyIcon, text: record15.quote, label: "Copy quote from ".concat(record15.label), copiedLabel: "Copied quote" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime60.jsx)("blockquote", { className: "cc-delivered-context__quote", children: record15.quote })
+      /* @__PURE__ */ (0, import_jsx_runtime61.jsx)("blockquote", { className: "cc-delivered-context__quote", children: record15.quote })
     ] }, record15.id)) })
   ] });
 }
 
 // ../packages/console-components/src/conversation/conversation-connection-event.tsx
-var import_jsx_runtime61 = require("react/jsx-runtime");
+var import_jsx_runtime62 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/conversation/flow-run-card.tsx
 var import_react37 = require("react");
-var import_jsx_runtime62 = require("react/jsx-runtime");
+var import_jsx_runtime63 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/conversation/summary-card.tsx
-var import_jsx_runtime63 = require("react/jsx-runtime");
+var import_jsx_runtime64 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/conversation/council-card.tsx
 var import_react38 = require("react");
-var import_jsx_runtime64 = require("react/jsx-runtime");
+var import_jsx_runtime65 = require("react/jsx-runtime");
 var CARD_STATUS_LABEL = {
   completed: "Concluded",
   bounded: "Stopped at budget",
@@ -52174,30 +52257,30 @@ function exitReasonLabel(reason) {
   return reason.replace(/_/g, " ");
 }
 function ParticipantRow({ row }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
     "li",
     {
       className: "cc-council__participant".concat(row.seated ? "" : " is-unseated"),
       "data-participant-order": row.order,
       "data-seated": row.seated ? "true" : "false",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__participant-role", children: row.role }),
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__participant-identity", children: row.targetIdentity }),
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__participant-source", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__participant-role", children: row.role }),
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__participant-identity", children: row.targetIdentity }),
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__participant-source", children: [
           "from ",
           row.sourceIdentity
         ] }),
         row.seated ? null : (
           // An unseated slot is the usual cause of participant_seating_failed;
           // it is stated rather than left as an absence for the reader to spot.
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__participant-unseated", children: "never seated" })
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__participant-unseated", children: "never seated" })
         )
       ]
     }
   );
 }
 function ExchangeRow({ row }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
     "li",
     {
       className: "cc-council__exchange is-".concat(row.status),
@@ -52205,24 +52288,24 @@ function ExchangeRow({ row }) {
       "data-round": row.round,
       "data-sequence": row.sequence,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__exchange-round", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__exchange-round", children: [
           "r",
           row.round + 1
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__exchange-identity", children: row.targetIdentity }),
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__exchange-status is-".concat(row.status), children: exchangeStatusLabel(row.status) }),
-        row.text ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__exchange-text", children: row.text }) : null,
-        row.truncated ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__exchange-truncated", title: "Truncated by the receiver bound", children: "truncated" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__exchange-identity", children: row.targetIdentity }),
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__exchange-status is-".concat(row.status), children: exchangeStatusLabel(row.status) }),
+        row.text ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__exchange-text", children: row.text }) : null,
+        row.truncated ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__exchange-truncated", title: "Truncated by the receiver bound", children: "truncated" }) : null
       ]
     }
   );
 }
 function ArtifactClaimRow({ row }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("li", { className: "cc-council__claim", "data-claim-uri": row.uri, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__claim-badge", children: "claimed" }),
-    /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__claim-uri", children: row.uri }),
-    row.mediaType ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__claim-media", children: row.mediaType }) : null,
-    row.digest ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__claim-digest", children: row.digest.slice(0, 12) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("li", { className: "cc-council__claim", "data-claim-uri": row.uri, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__claim-badge", children: "claimed" }),
+    /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__claim-uri", children: row.uri }),
+    row.mediaType ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__claim-media", children: row.mediaType }) : null,
+    row.digest ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__claim-digest", children: row.digest.slice(0, 12) }) : null
   ] });
 }
 function CouncilCard({
@@ -52241,7 +52324,7 @@ function CouncilCard({
   const claims = entry.artifactClaims || [];
   const debts = entry.cleanupDebts || [];
   const hasBody = entry.participants.length > 0 || entry.exchanges.length > 0 || claims.length > 0 || Boolean(entry.mergeText);
-  return /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
     "section",
     {
       className: "cc-council is-".concat(entry.status).concat(collapsed ? " is-collapsed" : ""),
@@ -52251,11 +52334,11 @@ function CouncilCard({
       "data-exit-reason": entry.exitReason,
       "data-testid": "council-card:".concat(entry.councilId),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("header", { className: "cc-council__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__mark", "aria-hidden": "true", children: Icon2 ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(Icon2, { name: "i-branch" }) : "\u25CE" }),
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__title", children: entry.topic }),
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__meta", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("header", { className: "cc-council__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__mark", "aria-hidden": "true", children: Icon2 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(Icon2, { name: "i-branch" }) : "\u25CE" }),
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__heading", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__title", children: entry.topic }),
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__meta", children: [
               entry.participants.length,
               " participant",
               entry.participants.length === 1 ? "" : "s",
@@ -52269,7 +52352,7 @@ function CouncilCard({
               entry.exchanges.length + (entry.exchangeOverflowCount || 0) === 1 ? "" : "s"
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
             "span",
             {
               className: "cc-council__badge is-".concat(entry.status),
@@ -52277,7 +52360,7 @@ function CouncilCard({
               children: CARD_STATUS_LABEL[entry.status]
             }
           ),
-          entry.replayed ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(
+          entry.replayed ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
             "span",
             {
               className: "cc-council__replayed",
@@ -52285,7 +52368,7 @@ function CouncilCard({
               children: "replayed"
             }
           ) : null,
-          hasBody ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(
+          hasBody ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
             "button",
             {
               type: "button",
@@ -52296,52 +52379,52 @@ function CouncilCard({
             }
           ) : null
         ] }),
-        entry.status === "failed" || entry.status === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("p", { className: "cc-council__failure", role: "note", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__failure-reason", children: exitReasonLabel(entry.exitReason) }),
-          entry.exitDetail ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__failure-detail", children: entry.exitDetail }) : null
+        entry.status === "failed" || entry.status === "pending" ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("p", { className: "cc-council__failure", role: "note", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__failure-reason", children: exitReasonLabel(entry.exitReason) }),
+          entry.exitDetail ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__failure-detail", children: entry.exitDetail }) : null
         ] }) : null,
-        debts.length > 0 || entry.cleanupBudgetExhausted ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("p", { className: "cc-council__cleanup", role: "note", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__cleanup-label", children: "cleanup outstanding" }),
-          entry.cleanupBudgetExhausted ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__cleanup-budget", children: "budget exhausted" }) : null,
-          debts.map((debt) => /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__cleanup-debt", children: [
+        debts.length > 0 || entry.cleanupBudgetExhausted ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("p", { className: "cc-council__cleanup", role: "note", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__cleanup-label", children: "cleanup outstanding" }),
+          entry.cleanupBudgetExhausted ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__cleanup-budget", children: "budget exhausted" }) : null,
+          debts.map((debt) => /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__cleanup-debt", children: [
             debt.subject,
             ": ",
             debt.detail
           ] }, "".concat(debt.subject, ":").concat(debt.detail)))
         ] }) : null,
-        collapsed || !hasBody ? null : /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__body", children: [
-          entry.mergeText ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__merge", "data-merge-kind": entry.mergeKind || "", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__merge-label", children: entry.mergeFinalizer ? "Summary by ".concat(entry.mergeFinalizer) : "Summary" }),
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("p", { className: "cc-council__merge-text", children: entry.mergeText }),
-            entry.mergeTruncated ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__merge-truncated", children: "truncated" }) : null
+        collapsed || !hasBody ? null : /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__body", children: [
+          entry.mergeText ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__merge", "data-merge-kind": entry.mergeKind || "", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__merge-label", children: entry.mergeFinalizer ? "Summary by ".concat(entry.mergeFinalizer) : "Summary" }),
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("p", { className: "cc-council__merge-text", children: entry.mergeText }),
+            entry.mergeTruncated ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__merge-truncated", children: "truncated" }) : null
           ] }) : null,
-          entry.mergeKind === "no_merge" && !entry.mergeText ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("p", { className: "cc-council__no-merge", children: "Observation only: the merge policy returned provenance and confirmation, no content." }) : null,
-          entry.participants.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__section", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__section-label", children: [
+          entry.mergeKind === "no_merge" && !entry.mergeText ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("p", { className: "cc-council__no-merge", children: "Observation only: the merge policy returned provenance and confirmation, no content." }) : null,
+          entry.participants.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__section", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__section-label", children: [
               "Participants (",
               seated,
               "/",
               entry.participants.length,
               " seated)"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("ul", { className: "cc-council__participants", children: entry.participants.map((row) => /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(ParticipantRow, { row }, row.order)) })
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("ul", { className: "cc-council__participants", children: entry.participants.map((row) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(ParticipantRow, { row }, row.order)) })
           ] }) : null,
-          entry.exchanges.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__section", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__section-label", children: "Exchanges" }),
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("ul", { className: "cc-council__exchanges", children: entry.exchanges.map((row) => /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(ExchangeRow, { row }, "".concat(row.round, ":").concat(row.sequence))) }),
-            entry.exchangeOverflowCount ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__overflow", children: [
+          entry.exchanges.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__section", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__section-label", children: "Exchanges" }),
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("ul", { className: "cc-council__exchanges", children: entry.exchanges.map((row) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(ExchangeRow, { row }, "".concat(row.round, ":").concat(row.sequence))) }),
+            entry.exchangeOverflowCount ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__overflow", children: [
               "+",
               entry.exchangeOverflowCount,
               " more exchange",
               entry.exchangeOverflowCount === 1 ? "" : "s"
             ] }) : null
           ] }) : null,
-          claims.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__section", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__section-label", children: "Artifact claims (reported by participants, not verified)" }),
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("ul", { className: "cc-council__claims", children: claims.map((row) => /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(ArtifactClaimRow, { row }, row.uri)) })
+          claims.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__section", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__section-label", children: "Artifact claims (reported by participants, not verified)" }),
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("ul", { className: "cc-council__claims", children: claims.map((row) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(ArtifactClaimRow, { row }, row.uri)) })
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("div", { className: "cc-council__footer", children: [
-            entry.durability ? /* @__PURE__ */ (0, import_jsx_runtime64.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-council__footer", children: [
+            entry.durability ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
               "span",
               {
                 className: "cc-council__durability",
@@ -52349,11 +52432,11 @@ function CouncilCard({
                 children: entry.durability.replace(/_/g, " ")
               }
             ) : null,
-            entry.truncatedExchangeCount ? /* @__PURE__ */ (0, import_jsx_runtime64.jsxs)("span", { className: "cc-council__truncated-count", children: [
+            entry.truncatedExchangeCount ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-council__truncated-count", children: [
               entry.truncatedExchangeCount,
               " truncated"
             ] }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime64.jsx)("span", { className: "cc-council__id", children: entry.councilId })
+            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-council__id", children: entry.councilId })
           ] })
         ] })
       ]
@@ -52363,7 +52446,7 @@ function CouncilCard({
 
 // ../packages/console-components/src/conversation/work-graph-card.tsx
 var import_react39 = require("react");
-var import_jsx_runtime65 = require("react/jsx-runtime");
+var import_jsx_runtime66 = require("react/jsx-runtime");
 var CARD_STATUS_LABEL2 = {
   active: "Active",
   blocked: "Blocked",
@@ -52438,7 +52521,7 @@ function ItemRow({
   const dueDay = formatLocalDay(row.dueAt);
   const finishDay = formatLocalDay(row.finishBy);
   const finishPassed = !terminal && isPastTime(row.finishBy);
-  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
     "li",
     {
       className: "cc-work-graph__item is-".concat(row.status).concat(expanded ? " is-expanded" : ""),
@@ -52446,8 +52529,8 @@ function ItemRow({
       "data-item-status": row.status,
       "data-revision": row.revision,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__item-line", style: { paddingLeft: "".concat(row.depth * 18, "px") }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__item-line", style: { paddingLeft: "".concat(row.depth * 18, "px") }, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
             "button",
             {
               type: "button",
@@ -52457,21 +52540,21 @@ function ItemRow({
               onClick: hasDetail ? () => setExpanded((value) => !value) : void 0,
               "data-testid": "workgraph-item:".concat(row.itemId),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__dot is-".concat(row.status), "aria-hidden": "true" }),
-                /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__item-title", children: row.title }),
-                row.priority && row.priority !== "medium" ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__chip is-priority-".concat(row.priority), children: row.priority }) : null,
-                row.ownerLabel ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__chip is-owner", title: "Owned by ".concat(row.ownerLabel), children: row.ownerLabel }) : null,
-                row.blocked ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__chip is-blocked", children: "blocked" }) : null,
-                dueDay ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-work-graph__chip is-due", title: "Available from this day", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__dot is-".concat(row.status), "aria-hidden": "true" }),
+                /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__item-title", children: row.title }),
+                row.priority && row.priority !== "medium" ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__chip is-priority-".concat(row.priority), children: row.priority }) : null,
+                row.ownerLabel ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__chip is-owner", title: "Owned by ".concat(row.ownerLabel), children: row.ownerLabel }) : null,
+                row.blocked ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__chip is-blocked", children: "blocked" }) : null,
+                dueDay ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-work-graph__chip is-due", title: "Available from this day", children: [
                   "From ",
                   dueDay
                 ] }) : null,
-                finishDay ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__chip", title: "Target day to finish. Nothing is held back when it passes.", children: "Finish by ".concat(finishDay).concat(finishPassed ? " (passed)" : "") }) : null,
-                hasDetail ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__item-chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }) : /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__item-status", children: itemStatusLabel(row.status) })
+                finishDay ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__chip", title: "Target day to finish. Nothing is held back when it passes.", children: "Finish by ".concat(finishDay).concat(finishPassed ? " (passed)" : "") }) : null,
+                hasDetail ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__item-chevron", "aria-hidden": "true", children: expanded ? "\u25BE" : "\u25B8" }) : /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__item-status", children: itemStatusLabel(row.status) })
               ]
             }
           ),
-          canClaim ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+          canClaim ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
             "button",
             {
               type: "button",
@@ -52485,7 +52568,7 @@ function ItemRow({
               children: "Claim"
             }
           ) : null,
-          canClose ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+          canClose ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
             "button",
             {
               type: "button",
@@ -52500,9 +52583,9 @@ function ItemRow({
             }
           ) : null
         ] }),
-        hasDetail && expanded ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__item-detail", style: { marginLeft: "".concat(row.depth * 18 + 25, "px") }, children: [
-          row.description ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("p", { className: "cc-work-graph__item-description", children: row.description }) : null,
-          detailOwed ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+        hasDetail && expanded ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__item-detail", style: { marginLeft: "".concat(row.depth * 18 + 25, "px") }, children: [
+          row.description ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("p", { className: "cc-work-graph__item-description", children: row.description }) : null,
+          detailOwed ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
             "p",
             {
               className: "cc-work-graph__item-also-under",
@@ -52510,7 +52593,7 @@ function ItemRow({
               children: "The description of this item, and any labels or evidence not shown here, were not read at this version."
             }
           ) : null,
-          row.alsoUnder && row.alsoUnder.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+          row.alsoUnder && row.alsoUnder.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
             "p",
             {
               className: "cc-work-graph__item-also-under",
@@ -52521,15 +52604,15 @@ function ItemRow({
               ]
             }
           ) : null,
-          row.labels && row.labels.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("div", { className: "cc-work-graph__item-labels", children: row.labels.map((label2) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__chip is-label", children: label2 }, label2)) }) : null,
-          row.evidence && row.evidence.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("ul", { className: "cc-work-graph__evidence", children: row.evidence.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("li", { children: line }, "".concat(line, "-").concat(index3))) }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__item-meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { children: itemStatusLabel(row.status) }),
-            typeof row.revision === "number" ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { children: [
+          row.labels && row.labels.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("div", { className: "cc-work-graph__item-labels", children: row.labels.map((label2) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__chip is-label", children: label2 }, label2)) }) : null,
+          row.evidence && row.evidence.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("ul", { className: "cc-work-graph__evidence", children: row.evidence.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("li", { children: line }, "".concat(line, "-").concat(index3))) }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__item-meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { children: itemStatusLabel(row.status) }),
+            typeof row.revision === "number" ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { children: [
               "rev ",
               row.revision
             ] }) : null,
-            row.updatedAt ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { children: [
+            row.updatedAt ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { children: [
               "updated ",
               formatLocalDay(row.updatedAt),
               " ",
@@ -52596,17 +52679,17 @@ function AttentionRow({
       onClick: () => actions.onAttentionReassign?.(bindingInput)
     });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
     "li",
     {
       className: "cc-work-graph__attention-row".concat(attentionIsPaused(row) ? " is-paused" : ""),
       "data-workgraph-binding": row.bindingId,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__mode is-".concat(row.mode), children: row.mode }),
-        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__attention-status", children: row.statusLabel }),
-        row.targetLabel ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__attention-target", title: "Attention target", children: row.targetLabel }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__attention-spacer" }),
-        buttons.map((button) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__mode is-".concat(row.mode), children: row.mode }),
+        /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__attention-status", children: row.statusLabel }),
+        row.targetLabel ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__attention-target", title: "Attention target", children: row.targetLabel }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__attention-spacer" }),
+        buttons.map((button) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
           "button",
           {
             type: "button",
@@ -52631,14 +52714,14 @@ function WorkGraphEventLine({
   testId
 }) {
   if (!detail?.failed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("div", { className: "cc-work-graph__event", "data-testid": testId, children: line });
+    return /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("div", { className: "cc-work-graph__event", "data-testid": testId, children: line });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__event-group", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__event is-failed", "data-testid": testId, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(StatusMark, { tone: "crit", className: "cc-work-graph__event-mark" }),
-      /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__event-text", title: line, children: line })
+  return /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__event-group", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__event is-failed", "data-testid": testId, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(StatusMark, { tone: "crit", className: "cc-work-graph__event-mark" }),
+      /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__event-text", title: line, children: line })
     ] }),
-    detail.technical ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+    detail.technical ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
       TechnicalDetails,
       {
         className: "cc-work-graph__event-tech",
@@ -52670,7 +52753,7 @@ function WorkGraphCard({
   const hasBody = entry.items.length > 0 || entry.attention.length > 0 || Boolean(entry.recentEvents && entry.recentEvents.length > 0);
   const revisionByItemId = new Map(entry.items.map((row) => [row.itemId, row.revision]));
   const goalRevisionFor = (row) => row.itemId != null ? revisionByItemId.get(row.itemId) : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
     "section",
     {
       className: "cc-work-graph is-".concat(entry.status).concat(collapsed ? " is-collapsed" : ""),
@@ -52679,13 +52762,13 @@ function WorkGraphCard({
       "data-status": entry.status,
       "data-testid": "workgraph-card:".concat(entry.rootId),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("header", { className: "cc-work-graph__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__mark", "aria-hidden": "true", children: Icon2 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(Icon2, { name: "i-cube" }) : "\u25C8" }),
-          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("div", { className: "cc-work-graph__heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__title", children: entry.title }),
-            entry.objective ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__objective", children: entry.objective }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("header", { className: "cc-work-graph__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__mark", "aria-hidden": "true", children: Icon2 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(Icon2, { name: "i-cube" }) : "\u25C8" }),
+          /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-work-graph__heading", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__title", children: entry.title }),
+            entry.objective ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__objective", children: entry.objective }) : null
           ] }),
-          total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+          total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
             "div",
             {
               className: "cc-work-graph__progress",
@@ -52695,32 +52778,32 @@ function WorkGraphCard({
               "aria-valuenow": completed,
               "aria-label": "".concat(completed, " of ").concat(total, " work items completed"),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-work-graph__progress-count", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-work-graph__progress-count", children: [
                   completed,
                   "/",
                   total
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__progress-track", children: /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__progress-fill", style: { width: "".concat(percent, "%") } }) })
+                /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__progress-track", children: /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__progress-fill", style: { width: "".concat(percent, "%") } }) })
               ]
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("span", { className: "cc-work-graph__badge is-".concat(entry.status), children: [
-            entry.status === "active" ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__pulse", "aria-hidden": "true" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-work-graph__badge is-".concat(entry.status), children: [
+            entry.status === "active" ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__pulse", "aria-hidden": "true" }) : null,
             CARD_STATUS_LABEL2[entry.status]
           ] }),
-          entry.lastActionFailed ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+          entry.lastActionFailed ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
             "span",
             {
               className: "cc-work-graph__last-failed",
               title: "The last WorkGraph action failed",
               "data-testid": "workgraph-card:".concat(entry.rootId, ":last-action-failed"),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("span", { className: "cc-work-graph__last-failed-mark", "aria-hidden": "true", children: "\u2717" }),
+                /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("span", { className: "cc-work-graph__last-failed-mark", "aria-hidden": "true", children: "\u2717" }),
                 "Failed"
               ]
             }
           ) : null,
-          hasBody ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+          hasBody ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
             "button",
             {
               type: "button",
@@ -52733,9 +52816,9 @@ function WorkGraphCard({
             }
           ) : null
         ] }),
-        !collapsed && entry.items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)("ul", { className: "cc-work-graph__items", children: [
-          entry.items.map((row) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(ItemRow, { row, actions }, row.itemId)),
-          typeof entry.itemOverflowCount === "number" && entry.itemOverflowCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsxs)(
+        !collapsed && entry.items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("ul", { className: "cc-work-graph__items", children: [
+          entry.items.map((row) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(ItemRow, { row, actions }, row.itemId)),
+          typeof entry.itemOverflowCount === "number" && entry.itemOverflowCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
             "li",
             {
               className: "cc-work-graph__overflow",
@@ -52748,7 +52831,7 @@ function WorkGraphCard({
             }
           ) : null
         ] }) : null,
-        !collapsed && entry.attention.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("ul", { className: "cc-work-graph__attention", children: entry.attention.map((row) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+        !collapsed && entry.attention.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("ul", { className: "cc-work-graph__attention", children: entry.attention.map((row) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
           AttentionRow,
           {
             row,
@@ -52757,7 +52840,7 @@ function WorkGraphCard({
           },
           row.bindingId
         )) }) : null,
-        !collapsed && entry.recentEvents && entry.recentEvents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime65.jsx)("div", { className: "cc-work-graph__events", children: entry.recentEvents.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime65.jsx)(
+        !collapsed && entry.recentEvents && entry.recentEvents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("div", { className: "cc-work-graph__events", children: entry.recentEvents.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(
           WorkGraphEventLine,
           {
             line,
@@ -52772,9 +52855,9 @@ function WorkGraphCard({
 }
 
 // ../packages/console-components/src/conversation/conversation-message-view.tsx
-var import_jsx_runtime66 = require("react/jsx-runtime");
+var import_jsx_runtime67 = require("react/jsx-runtime");
 function OperationFeedbackView({ feedback, createdAt }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime67.jsxs)(
     "article",
     {
       className: "cc-operation-feedback",
@@ -52782,20 +52865,20 @@ function OperationFeedbackView({ feedback, createdAt }) {
       "aria-label": feedback.title,
       role: "status",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("div", { className: "cc-operation-feedback__heading", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("strong", { children: feedback.title }),
-          /* @__PURE__ */ (0, import_jsx_runtime66.jsx)(EntryTime, { iso: createdAt })
+        /* @__PURE__ */ (0, import_jsx_runtime67.jsxs)("div", { className: "cc-operation-feedback__heading", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime67.jsx)("strong", { children: feedback.title }),
+          /* @__PURE__ */ (0, import_jsx_runtime67.jsx)(EntryTime, { iso: createdAt })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("p", { children: feedback.detail }),
-        feedback.operationId ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime67.jsx)("p", { children: feedback.detail }),
+        feedback.operationId ? /* @__PURE__ */ (0, import_jsx_runtime67.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
           "Operation ",
           feedback.operationId
         ] }) : null,
-        feedback.toolCallId ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
+        feedback.toolCallId ? /* @__PURE__ */ (0, import_jsx_runtime67.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
           "Call ",
           feedback.toolCallId
         ] }) : null,
-        feedback.approvalId ? /* @__PURE__ */ (0, import_jsx_runtime66.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
+        feedback.approvalId ? /* @__PURE__ */ (0, import_jsx_runtime67.jsxs)("span", { className: "cc-operation-feedback__reference", children: [
           "Approval reference ",
           feedback.approvalId
         ] }) : null
@@ -52815,34 +52898,34 @@ function formatEntryTime(iso) {
 function EntryTime({ iso }) {
   const time4 = formatEntryTime(iso);
   if (!time4) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime66.jsx)("time", { className: "cc-message__time", dateTime: iso, title: time4.full, children: time4.short });
+  return /* @__PURE__ */ (0, import_jsx_runtime67.jsx)("time", { className: "cc-message__time", dateTime: iso, title: time4.full, children: time4.short });
 }
 
 // ../packages/console-components/src/conversation/conversation-message-group.tsx
-var import_jsx_runtime67 = require("react/jsx-runtime");
-
-// ../packages/console-components/src/conversation/turn-diff-card.tsx
 var import_jsx_runtime68 = require("react/jsx-runtime");
 
-// ../packages/console-components/src/conversation/conversation-transcript.tsx
+// ../packages/console-components/src/conversation/turn-diff-card.tsx
 var import_jsx_runtime69 = require("react/jsx-runtime");
 
-// ../packages/console-components/src/conversation/conversation-pane.tsx
+// ../packages/console-components/src/conversation/conversation-transcript.tsx
 var import_jsx_runtime70 = require("react/jsx-runtime");
 
-// ../packages/console-components/src/conversation/console-conversation-panel.tsx
+// ../packages/console-components/src/conversation/conversation-pane.tsx
 var import_jsx_runtime71 = require("react/jsx-runtime");
+
+// ../packages/console-components/src/conversation/console-conversation-panel.tsx
+var import_jsx_runtime72 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/dock/console-dock.tsx
 var import_react44 = require("react");
-var import_jsx_runtime72 = require("react/jsx-runtime");
+var import_jsx_runtime73 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/dock/browser-dock-target-host.tsx
-var import_jsx_runtime73 = require("react/jsx-runtime");
+var import_jsx_runtime74 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/pending/console-pending-stack.tsx
 var import_react45 = __toESM(require("react"));
-var import_jsx_runtime74 = require("react/jsx-runtime");
+var import_jsx_runtime75 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/dock/use-console-dock-controller.ts
 var import_react46 = require("react");
@@ -52927,11 +53010,11 @@ function useConsoleDockController({
 
 // ../packages/console-components/src/sidebar/console-sidebar.tsx
 var import_react47 = require("react");
-var import_jsx_runtime75 = require("react/jsx-runtime");
+var import_jsx_runtime76 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/topology/connection-picker.tsx
 var import_react48 = __toESM(require("react"));
-var import_jsx_runtime76 = require("react/jsx-runtime");
+var import_jsx_runtime77 = require("react/jsx-runtime");
 var DEFAULT_VISIBLE_LIMIT = 100;
 function endpointSearchText(endpoint) {
   const presentation = endpoint.presentation;
@@ -53153,28 +53236,28 @@ function ConnectionPicker({
   const health = management.health || "ready";
   const featureDisabled = management.policy.mode === "disabled";
   const resolvedDescription = description ?? (interactionMode === "direct" ? "Choose an endpoint to see or change its peer connections." : "Choose an endpoint, then inspect or change its peer connections.");
-  return /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("div", { className: "topo-edit", "data-testid": "connection-picker", "data-management-mode": management.policy.mode, children: /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__column", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__intro", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("strong", { children: title }),
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { children: resolvedDescription })
+  return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "topo-edit", "data-testid": "connection-picker", "data-management-mode": management.policy.mode, children: /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__column", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__intro", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("strong", { children: title }),
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { children: resolvedDescription })
     ] }),
-    featureDisabled ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("div", { className: "topo-edit__notice is-disabled", role: "status", children: management.policy.reason || "Connection management is disabled for this runtime." }) : null,
-    health !== "ready" ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__notice is-".concat(health), role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("strong", { children: health === "conflict" ? "Topology conflict" : "Topology degraded" }),
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { children: management.message || "The displayed topology may need reconciliation." })
+    featureDisabled ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "topo-edit__notice is-disabled", role: "status", children: management.policy.reason || "Connection management is disabled for this runtime." }) : null,
+    health !== "ready" ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__notice is-".concat(health), role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("strong", { children: health === "conflict" ? "Topology conflict" : "Topology degraded" }),
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { children: management.message || "The displayed topology may need reconciliation." })
     ] }) : null,
-    source ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("section", { className: "topo-edit__focus", "data-testid": "connection-picker-source:".concat(source.ref.id), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__focus-identity", style: endpointTone(source), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { className: "topo-edit__dot".concat(source.presentation.crossScope ? " is-cross-scope" : "") }),
-        /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("span", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("strong", { children: source.presentation.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("small", { children: source.presentation.caption || source.ref.id })
+    source ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("section", { className: "topo-edit__focus", "data-testid": "connection-picker-source:".concat(source.ref.id), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__focus-identity", style: endpointTone(source), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "topo-edit__dot".concat(source.presentation.crossScope ? " is-cross-scope" : "") }),
+        /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("strong", { children: source.presentation.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: source.presentation.caption || source.ref.id })
         ] })
       ] }),
-      allowSourceChange ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("button", { className: "topo-edit__quiet-btn", type: "button", onClick: () => selectSource(null), children: "Change" }) : null,
-      bulkActions.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("div", { className: "topo-edit__bulk-actions", "data-testid": "connection-picker-bulk-actions", children: bulkActions.map((action) => {
+      allowSourceChange ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("button", { className: "topo-edit__quiet-btn", type: "button", onClick: () => selectSource(null), children: "Change" }) : null,
+      bulkActions.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "topo-edit__bulk-actions", "data-testid": "connection-picker-bulk-actions", children: bulkActions.map((action) => {
         const reason = boundedActionReason(management, action, Boolean(onRequestBulkAction));
-        return /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
           "button",
           {
             type: "button",
@@ -53184,16 +53267,16 @@ function ConnectionPicker({
             children: [
               action.label,
               " ",
-              /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { children: action.operationCount })
+              /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { children: action.operationCount })
             ]
           },
           action.id
         );
       }) }) : null
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("div", { className: "topo-edit__notice", role: "status", children: interactionMode === "direct" ? "Pick an endpoint below to see its connections." : "Pick an endpoint below to inspect its connections." }),
-    /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("label", { className: "topo-edit__search", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)(KitGlyph, { name: "search", className: "topo-edit__search-icon" }),
-      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)(
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "topo-edit__notice", role: "status", children: interactionMode === "direct" ? "Pick an endpoint below to see its connections." : "Pick an endpoint below to inspect its connections." }),
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("label", { className: "topo-edit__search", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "search", className: "topo-edit__search-icon" }),
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
         "input",
         {
           "aria-label": "Search endpoints",
@@ -53202,15 +53285,15 @@ function ConnectionPicker({
           placeholder: "Search endpoints, scopes, and labels"
         }
       ),
-      query ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("button", { type: "button", "aria-label": "Clear connection search", onClick: () => setQuery(""), children: /* @__PURE__ */ (0, import_jsx_runtime76.jsx)(KitGlyph, { name: "close" }) }) : null
+      query ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("button", { type: "button", "aria-label": "Clear connection search", onClick: () => setQuery(""), children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "close" }) }) : null
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__roster", children: [
-      cappedCandidates.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__empty", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__roster", children: [
+      cappedCandidates.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__empty", children: [
         "No endpoints match \u201C",
         query.trim(),
         "\u201D"
-      ] }) : Array.from(sections, ([section, sectionEndpoints]) => /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("section", { className: "topo-edit__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("h3", { children: section }),
+      ] }) : Array.from(sections, ([section, sectionEndpoints]) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("section", { className: "topo-edit__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("h3", { children: section }),
         sectionEndpoints.map((endpoint) => {
           const isSource = endpoint.ref.id === source?.ref.id;
           const edge = source ? { from: source.ref.id, to: endpoint.ref.id } : null;
@@ -53240,7 +53323,7 @@ function ConnectionPicker({
           const status = inspectionAvailable ? "Not inspected" : unresolvedDirectPair ? pairIsResolving ? "Loading\u2026" : "Unavailable" : operationStatus(receipt) || stateStatus(state);
           const rawDetail = unresolvedDirectPair ? pairIsResolving ? "Loading current connection status from Meta." : "Current connection status is unavailable." : receipt?.message || affordance?.message || actionState?.reason;
           const detail = interactionMode === "direct" ? unresolvedDirectPair ? rawDetail : directConnectionDetail(state, receipt, actionState) : rawDetail;
-          return /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
             "div",
             {
               className: "topo-edit__row is-".concat(state).concat(endpoint.presentation.crossScope ? " is-cross-scope" : ""),
@@ -53248,7 +53331,7 @@ function ConnectionPicker({
               "data-connection-state": state,
               style: endpointTone(endpoint),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
                   "button",
                   {
                     className: "topo-edit__identity",
@@ -53257,18 +53340,18 @@ function ConnectionPicker({
                     disabled: !allowSourceChange && Boolean(source),
                     "aria-pressed": isSource,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { className: "topo-edit__dot".concat(endpoint.presentation.crossScope ? " is-cross-scope" : "") }),
-                      /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("span", { className: "topo-edit__identity-copy", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("strong", { children: endpoint.presentation.label }),
-                        /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("small", { children: endpoint.presentation.caption || endpoint.ref.id }),
-                        detail ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("small", { className: "topo-edit__reason", children: detail }) : null
+                      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "topo-edit__dot".concat(endpoint.presentation.crossScope ? " is-cross-scope" : "") }),
+                      /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("span", { className: "topo-edit__identity-copy", children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("strong", { children: endpoint.presentation.label }),
+                        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: endpoint.presentation.caption || endpoint.ref.id }),
+                        detail ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { className: "topo-edit__reason", children: detail }) : null
                       ] })
                     ]
                   }
                 ),
-                source && edge && inspectionAvailable ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__action", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { className: "topo-edit__status", children: status }),
-                  /* @__PURE__ */ (0, import_jsx_runtime76.jsx)(
+                source && edge && inspectionAvailable ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__action", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "topo-edit__status", children: status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
                     "button",
                     {
                       "aria-label": "Check ".concat(endpoint.presentation.label, " connection availability with ").concat(source.presentation.label),
@@ -53278,9 +53361,9 @@ function ConnectionPicker({
                       children: "Check"
                     }
                   )
-                ] }) : source && edge && unresolvedDirectPair ? /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("div", { className: "topo-edit__action", children: /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { className: "topo-edit__status".concat(pairIsResolving ? " is-running" : " is-unavailable"), children: status }) }) : source && actionState && !unresolvedDirectPair ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__action", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime76.jsx)("span", { className: "topo-edit__status is-".concat(receipt?.status || state), children: status }),
-                  /* @__PURE__ */ (0, import_jsx_runtime76.jsx)(
+                ] }) : source && edge && unresolvedDirectPair ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "topo-edit__action", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "topo-edit__status".concat(pairIsResolving ? " is-running" : " is-unavailable"), children: status }) }) : source && actionState && !unresolvedDirectPair ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__action", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "topo-edit__status is-".concat(receipt?.status || state), children: status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
                     "button",
                     {
                       className: "topo-edit__toggle is-".concat(actionState.action).concat(actionState.approvalRequired ? " requires-approval" : ""),
@@ -53311,7 +53394,7 @@ function ConnectionPicker({
           );
         })
       ] }, section)),
-      hiddenCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime76.jsxs)("div", { className: "topo-edit__overflow", role: "status", children: [
+      hiddenCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "topo-edit__overflow", role: "status", children: [
         hiddenCount,
         " more endpoints. Search to narrow the roster."
       ] }) : null
@@ -53507,7 +53590,7 @@ function VirtualRows({
 }
 
 // ../packages/console-components/src/panel-kit/search-picker.tsx
-var import_jsx_runtime77 = require("react/jsx-runtime");
+var import_jsx_runtime78 = require("react/jsx-runtime");
 var estimate = () => 44;
 function SearchPicker(props) {
   const { caption, label: label2, value, reset, className, testId, searchIcon } = props;
@@ -53519,8 +53602,8 @@ function SearchPicker(props) {
     setOpen(false);
     anchor.current?.focus({ preventScroll: true });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
       Button,
       {
         ref: anchor,
@@ -53535,13 +53618,13 @@ function SearchPicker(props) {
         "aria-haspopup": "dialog",
         onClick: () => setOpen((current) => !current),
         children: [
-          searchIcon && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "search" }),
-          /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "cc-search-picker__caption", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(NumberedName, { children: caption }) }),
-          !searchIcon && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "chevron" })
+          searchIcon && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(KitGlyph, { name: "search" }),
+          /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: "cc-search-picker__caption", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(NumberedName, { children: caption }) }),
+          !searchIcon && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(KitGlyph, { name: "chevron" })
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
       Popover,
       {
         id: popupId,
@@ -53552,7 +53635,7 @@ function SearchPicker(props) {
         onClose: () => setOpen(false),
         width: 330,
         className: "cc-search-picker",
-        children: open && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(Choices, { ...props, onDone: finish })
+        children: open && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Choices, { ...props, onDone: finish })
       }
     )
   ] });
@@ -53617,8 +53700,8 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone }) {
     setHighlighted(matches[target]?.key ?? null);
     if (target === index3) api.current?.scrollToIndex(index3, "center");
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
       SearchField,
       {
         label: "Search ".concat(noun, "s"),
@@ -53637,9 +53720,9 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone }) {
         onKeyDown: keyDown
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
-      matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
+      matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
         "div",
         {
           role: "option",
@@ -53653,26 +53736,26 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone }) {
           onClick: () => choose(i2 + start2),
           title: detail ? "".concat(label2, " \xB7 ").concat(detail) : label2,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("span", { children: [
               label2,
-              detail && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: detail })
+              detail && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("small", { children: detail })
             ] }),
-            count3 !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: count3.toLocaleString() }),
-            selected.has(key) && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "check" })
+            count3 !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("small", { children: count3.toLocaleString() }),
+            selected.has(key) && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(KitGlyph, { name: "check" })
           ]
         },
         key
       )),
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { "aria-hidden": "true", style: { height: padBottom } })
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { "aria-hidden": "true", style: { height: padBottom } })
     ] }) }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("div", { className: "cc-search-picker__count", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("span", { role: "status", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("div", { className: "cc-search-picker__count", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("span", { role: "status", children: [
         matches.length ? plural(query.trim() ? matches.length : options.length, noun) : "No matching ".concat(noun, "s"),
         multiple && selected.size ? " \xB7 ".concat(selected.size, " selected") : null
       ] }),
-      multiple && /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(Button, { size: "sm", variant: "ghost", disabled: !selected.size, onClick: onClear, children: "Clear" }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(Button, { size: "sm", onClick: onDone, children: "Done" })
+      multiple && /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Button, { size: "sm", variant: "ghost", disabled: !selected.size, onClick: onClear, children: "Clear" }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Button, { size: "sm", onClick: onDone, children: "Done" })
       ] })
     ] })
   ] });
@@ -55463,7 +55546,7 @@ function nodeAtPoint(boxes, viewport, px, py, radius, dots) {
 var import_react52 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/graph/marks.tsx
-var import_jsx_runtime78 = require("react/jsx-runtime");
+var import_jsx_runtime79 = require("react/jsx-runtime");
 var ITEM_STATUSES = /* @__PURE__ */ new Set(["open", "ready", "in_progress", "blocked", "completed", "failed", "cancelled"]);
 function itemStatusOf(status) {
   const word = (status ?? "open").toLowerCase().replace(/[\s-]+/g, "_");
@@ -55500,46 +55583,46 @@ function Badge({ kind, r: r3 }) {
   const cx6 = Math.round((r3 * 0.78 + 2.2) * 10) / 10;
   const cy = -cx6;
   if (kind === "warn") {
-    return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-badge cc-viz-badge--warn", d: "M".concat(cx6, " ").concat(cy - 3.6, "L").concat(cx6 + 3.6, " ").concat(cy + 2.6, "L").concat(cx6 - 3.6, " ").concat(cy + 2.6, "Z") });
+    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-badge cc-viz-badge--warn", d: "M".concat(cx6, " ").concat(cy - 3.6, "L").concat(cx6 + 3.6, " ").concat(cy + 2.6, "L").concat(cx6 - 3.6, " ").concat(cy + 2.6, "Z") });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-badge cc-viz-badge--crit", d: "M".concat(cx6, " ").concat(cy - 3.8, "L").concat(cx6 + 3.8, " ").concat(cy, "L").concat(cx6, " ").concat(cy + 3.8, "L").concat(cx6 - 3.8, " ").concat(cy, "Z") });
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-badge cc-viz-badge--crit", d: "M".concat(cx6, " ").concat(cy - 3.8, "L").concat(cx6 + 3.8, " ").concat(cy, "L").concat(cx6, " ").concat(cy + 3.8, "L").concat(cx6 - 3.8, " ").concat(cy, "Z") });
 }
 function MarkShape({ kind, r: r3 }) {
   switch (kind) {
     case "coordinator":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__ring", r: r3 + 3 })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark__ring", r: r3 + 3 })
       ] });
     case "helper":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow", r: r3 });
     case "person":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--person", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__dot", r: Math.max(1.6, r3 * 0.36) })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--person", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark__dot", r: Math.max(1.6, r3 * 0.36) })
       ] });
     case "source": {
       const side = r3 * 2;
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-mark cc-viz-mark--source", x: -r3, y: -r3, width: side, height: side });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-mark cc-viz-mark--source", x: -r3, y: -r3, width: side, height: side });
     }
     case "store": {
       const paths = cylinderPaths(r3 / 7);
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark cc-viz-mark--store", d: paths.body }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark__rim", d: paths.rim }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark__band", d: paths.band })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-mark cc-viz-mark--store", d: paths.body }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-mark__rim", d: paths.rim }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-mark__band", d: paths.band })
       ] });
     }
     case "external":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--external", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__dashed", r: r3 + 3 })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--external", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark__dashed", r: r3 + 3 })
       ] });
     case "unknown":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--unknown", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--unknown", r: r3 });
     case "agent":
     default:
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 });
   }
 }
 var PULSE_KINDS = /* @__PURE__ */ new Set(["agent", "coordinator", "helper", "external", "unknown"]);
@@ -55550,26 +55633,26 @@ function MarkGlyph({ node: node2, state, dot }) {
   const arc = !dot && state.memory !== "none" ? memoryArcRadius(node2.kind, r3) : 0;
   const pulses = state.live && !dot && PULSE_KINDS.has(node2.kind);
   const selectRing = geometry.outer + (dot ? 3 : pulses ? 13 : 5);
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-hit", r: dot ? Math.max(6, r3 + 3) : 12 }),
-    pulses ? /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-halo", r: r3 + 10 }),
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse", r: r3 + 5 }),
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 4 }),
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 6.5 })
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-hit", r: dot ? Math.max(6, r3 + 3) : 12 }),
+    pulses ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-halo", r: r3 + 10 }),
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-pulse", r: r3 + 5 }),
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 4 }),
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 6.5 })
     ] }) : null,
-    arc > 0 ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
+    arc > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
       "path",
       {
         className: "cc-viz-memory".concat(memoryOp2 ? " is-".concat(memoryOp2) : ""),
         d: memoryArcPath(arc)
       }
     ) : null,
-    arc > 0 && memoryOp2 === "write" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-memory__tick", d: "M".concat(-arc + 1.5, " 0L").concat(-arc - 4.5, " 0") }) : null,
-    dot ? node2.kind === "helper" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(MarkShape, { kind: node2.kind, r: r3 }),
-    state.badge && !dot ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Badge, { kind: state.badge, r: geometry.outer }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: selectRing }),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: selectRing + 3 })
+    arc > 0 && memoryOp2 === "write" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-memory__tick", d: "M".concat(-arc + 1.5, " 0L").concat(-arc - 4.5, " 0") }) : null,
+    dot ? node2.kind === "helper" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(MarkShape, { kind: node2.kind, r: r3 }),
+    state.badge && !dot ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(Badge, { kind: state.badge, r: geometry.outer }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: selectRing }),
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: selectRing + 3 })
   ] });
 }
 function StatusSquareShape({ status, size = 12, live = false }) {
@@ -55580,39 +55663,39 @@ function StatusSquareShape({ status, size = 12, live = false }) {
   const rx = 1.5 * k;
   switch (status) {
     case "ready":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-ready", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-square__dot", r: 2 * k })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-square is-ready", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-square__dot", r: 2 * k })
       ] });
     case "in_progress":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-in_progress".concat(live ? " is-live" : ""), children: [
-        live ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__pulse", x: -half - 2.5, y: -half - 2.5, width: size + 5, height: size + 5, rx: rx + 2 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-square is-in_progress".concat(live ? " is-live" : ""), children: [
+        live ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__pulse", x: -half - 2.5, y: -half - 2.5, width: size + 5, height: size + 5, rx: rx + 2 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx })
       ] });
     case "blocked":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-blocked", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-half + 2.2 * k, " ").concat(half - 2.2 * k, "L").concat(half - 2.2 * k, " ").concat(-half + 2.2 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-square is-blocked", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-half + 2.2 * k, " ").concat(half - 2.2 * k, "L").concat(half - 2.2 * k, " ").concat(-half + 2.2 * k) })
       ] });
     case "completed":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-completed", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-3 * k, " ").concat(0.2 * k, "L").concat(-0.9 * k, " ").concat(2.3 * k, "L").concat(3.2 * k, " ").concat(-2.2 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-square is-completed", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-3 * k, " ").concat(0.2 * k, "L").concat(-0.9 * k, " ").concat(2.3 * k, "L").concat(3.2 * k, " ").concat(-2.2 * k) })
       ] });
     case "failed":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-failed", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-2.4 * k, " ").concat(-2.4 * k, "L").concat(2.4 * k, " ").concat(2.4 * k, "M").concat(2.4 * k, " ").concat(-2.4 * k, "L").concat(-2.4 * k, " ").concat(2.4 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-square is-failed", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-2.4 * k, " ").concat(-2.4 * k, "L").concat(2.4 * k, " ").concat(2.4 * k, "M").concat(2.4 * k, " ").concat(-2.4 * k, "L").concat(-2.4 * k, " ").concat(2.4 * k) })
       ] });
     case "cancelled":
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-square is-cancelled", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-square is-cancelled", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }) });
     case "open":
     default:
-      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-square is-open", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-square is-open", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }) });
   }
 }
 function FlagGlyph() {
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-goal__flag", d: "M0 7V-7H10L8 -3.5L10 0H0" });
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-goal__flag", d: "M0 7V-7H10L8 -3.5L10 0H0" });
 }
 function ProgressRingShape({ done, inProgress = 0, blocked = 0, total, r: r3 = 6.5 }) {
   const circumference = 2 * Math.PI * r3;
@@ -55624,11 +55707,11 @@ function ProgressRingShape({ done, inProgress = 0, blocked = 0, total, r: r3 = 6
   const whole = Math.max(total, parts.reduce((sum, [count3]) => sum + count3, 0), 1);
   const gap = parts.length > 1 ? 1 : 0;
   let offset = 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-ring-progress", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring-progress__track", r: r3 }),
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-ring-progress", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-ring-progress__track", r: r3 }),
     parts.map(([count3, tone]) => {
       const length = Math.max(0.5, count3 / whole * circumference - gap);
-      const arc = /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
+      const arc = /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
         "circle",
         {
           className: "cc-viz-ring-progress__arc ".concat(tone),
@@ -55738,28 +55821,28 @@ function edgeTooltipLines(edge, from, to) {
 }
 
 // ../packages/console-components/src/viz/graph/controls.tsx
-var import_jsx_runtime79 = require("react/jsx-runtime");
+var import_jsx_runtime80 = require("react/jsx-runtime");
 function cx2(...parts) {
   return parts.filter(Boolean).join(" ");
 }
 function ControlGlyph({ name: name2 }) {
   const paths = {
-    minus: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M6 12h12" }),
-    plus: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M6 12h12M12 6v12" }),
-    fit: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }),
-    minimap: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { x: "3.5", y: "5.5", width: "17", height: "13", rx: "1.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { x: "11", y: "10", width: "6.5", height: "5", rx: "0.5" })
+    minus: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { d: "M6 12h12" }),
+    plus: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { d: "M6 12h12M12 6v12" }),
+    fit: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { d: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }),
+    minimap: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { x: "3.5", y: "5.5", width: "17", height: "13", rx: "1.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { x: "11", y: "10", width: "6.5", height: "5", rx: "0.5" })
     ] }),
-    collapse: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "m7 10 5 5 5-5" })
+    collapse: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { d: "m7 10 5 5 5-5" })
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-ctl__glyph", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", children: paths[name2] });
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { className: "cc-viz-ctl__glyph", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", children: paths[name2] });
 }
 function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
   const percent = "".concat(Math.round(scale * 100), "%");
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "cc-viz-controls", role: "toolbar", "aria-label": "Zoom", "aria-orientation": "horizontal", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom out", title: "Zoom out (-)", "data-testid": testIdOf?.("out"), onClick: () => onZoom("out"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "minus" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("div", { className: "cc-viz-controls", role: "toolbar", "aria-label": "Zoom", "aria-orientation": "horizontal", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom out", title: "Zoom out (-)", "data-testid": testIdOf?.("out"), onClick: () => onZoom("out"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ControlGlyph, { name: "minus" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
       "button",
       {
         type: "button",
@@ -55771,9 +55854,9 @@ function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
         children: percent
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom in", title: "Zoom in (+)", "data-testid": testIdOf?.("in"), onClick: () => onZoom("in"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "plus" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Fit to view", title: "Fit (0)", "data-testid": testIdOf?.("fit"), onClick: () => onZoom("fit"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "fit" }) }),
-    minimap?.available ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom in", title: "Zoom in (+)", "data-testid": testIdOf?.("in"), onClick: () => onZoom("in"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ControlGlyph, { name: "plus" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Fit to view", title: "Fit (0)", "data-testid": testIdOf?.("fit"), onClick: () => onZoom("fit"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ControlGlyph, { name: "fit" }) }),
+    minimap?.available ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
       "button",
       {
         type: "button",
@@ -55783,24 +55866,24 @@ function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
         title: minimap.shown ? "Hide the minimap" : "Show the minimap",
         "data-testid": testIdOf?.("minimap"),
         onClick: () => onZoom("minimap"),
-        children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "minimap" })
+        children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ControlGlyph, { name: "minimap" })
       }
     ) : null
   ] });
 }
 function RelationSample({ relation }) {
   const directed = relation === "route" || relation === "lineage" || relation === "blocks";
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 10", width: "24", height: "10", style: { width: 24, height: 10 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-edge cc-viz-edge--".concat(relation), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__line", d: directed ? "M1 5H20" : "M1 5H23" }),
-    relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__gap", d: "M1 5H23" }) : null,
-    directed ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(4.5), transform: "translate(22.5 5)" }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 10", width: "24", height: "10", style: { width: 24, height: 10 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-edge cc-viz-edge--".concat(relation), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__line", d: directed ? "M1 5H20" : "M1 5H23" }),
+    relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__gap", d: "M1 5H23" }) : null,
+    directed ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(4.5), transform: "translate(22.5 5)" }) : null
   ] }) });
 }
 function KindSample({ kind }) {
   if (kind === "item" || kind === "goal") {
-    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-card", x: "3", y: "2", width: "18", height: "10", rx: "2" }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-frame__box", x: "2", y: "2", width: "20", height: "10", rx: "2" }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-card", x: "3", y: "2", width: "18", height: "10", rx: "2" }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-frame__box", x: "2", y: "2", width: "20", height: "10", rx: "2" }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(MarkShape, { kind, r: kind === "store" ? 5.5 : kind === "coordinator" ? 4 : 4.5 }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(MarkShape, { kind, r: kind === "store" ? 5.5 : kind === "coordinator" ? 4 : 4.5 }) }) });
 }
 var RELATION_DISPLAY_ORDER = ["wired", "traffic", "route", "lineage", "cross", "blocks", "parent", "related"];
 var KIND_DISPLAY_ORDER = ["person", "source", "coordinator", "agent", "helper", "external", "unknown", "store", "goal", "item"];
@@ -55808,15 +55891,15 @@ function Legend(props) {
   const relations = RELATION_DISPLAY_ORDER.filter((relation) => props.relations.has(relation));
   const kinds = KIND_DISPLAY_ORDER.filter((kind) => props.kinds.has(kind));
   if (props.collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-legend is-collapsed", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-legend__chip", "aria-expanded": "false", onClick: () => props.onCollapsedChange(false), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-viz-legend is-collapsed", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("button", { type: "button", className: "cc-viz-legend__chip", "aria-expanded": "false", onClick: () => props.onCollapsedChange(false), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: cx2("cc-viz-legend", props.stacked && "is-stacked"), "data-testid": props.testId, role: "group", "aria-label": "Legend", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("ul", { className: "cc-viz-legend__list", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("div", { className: cx2("cc-viz-legend", props.stacked && "is-stacked"), "data-testid": props.testId, role: "group", "aria-label": "Legend", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("ul", { className: "cc-viz-legend__list", children: [
       relations.map((relation) => {
         const count3 = props.relations.get(relation) ?? 0;
         const shown = !props.hidden.has(relation);
-        return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
           "button",
           {
             type: "button",
@@ -55827,25 +55910,25 @@ function Legend(props) {
             "data-relation": relation,
             onClick: () => props.onToggle(relation),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(RelationSample, { relation }),
-              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__word", children: vizRelationWord(relation, count3) }),
-              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
+              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(RelationSample, { relation }),
+              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: "cc-viz-legend__word", children: vizRelationWord(relation, count3) }),
+              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
             ]
           }
         ) }, relation);
       }),
-      kinds.length > 0 && relations.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("li", { className: "cc-viz-legend__rule", "aria-hidden": "true" }) : null,
+      kinds.length > 0 && relations.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("li", { className: "cc-viz-legend__rule", "aria-hidden": "true" }) : null,
       kinds.map((kind) => {
         const count3 = props.kinds.get(kind) ?? 0;
-        return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("li", { className: "cc-viz-legend__row is-static", "data-testid": props.itemTestId?.("kind:".concat(kind)), "data-kind": kind, children: [
-          props.dots && (kind === "agent" || kind === "helper") ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind, " is-dot"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: kind === "helper" ? "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot" : "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: kind === "helper" ? CLUSTER_DOT.hollow + 0.6 : CLUSTER_DOT.filled + 0.6 }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(KindSample, { kind }),
-          /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__word", children: vizKindWord(kind, count3) }),
-          /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
+        return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("li", { className: "cc-viz-legend__row is-static", "data-testid": props.itemTestId?.("kind:".concat(kind)), "data-kind": kind, children: [
+          props.dots && (kind === "agent" || kind === "helper") ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind, " is-dot"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: kind === "helper" ? "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot" : "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: kind === "helper" ? CLUSTER_DOT.hollow + 0.6 : CLUSTER_DOT.filled + 0.6 }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(KindSample, { kind }),
+          /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: "cc-viz-legend__word", children: vizKindWord(kind, count3) }),
+          /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
         ] }, kind);
       })
     ] }),
-    props.note ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("p", { className: "cc-viz-legend__note", children: props.note }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-legend__collapse", "aria-label": "Collapse legend", "aria-expanded": "true", onClick: () => props.onCollapsedChange(true), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "collapse" }) })
+    props.note ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("p", { className: "cc-viz-legend__note", children: props.note }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("button", { type: "button", className: "cc-viz-legend__collapse", "aria-label": "Collapse legend", "aria-expanded": "true", onClick: () => props.onCollapsedChange(true), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ControlGlyph, { name: "collapse" }) })
   ] });
 }
 var MINIMAP = { width: 168, height: 112, pad: 6 };
@@ -55876,7 +55959,7 @@ function Minimap(props) {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-minimap", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-viz-minimap", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
     "svg",
     {
       width: MINIMAP.width,
@@ -55911,9 +55994,9 @@ function Minimap(props) {
         drag.current = null;
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-minimap__dots", d: dotPath(false) }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-minimap__live", d: dotPath(true) }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-minimap__dots", d: dotPath(false) }),
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-minimap__live", d: dotPath(true) }),
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
           "rect",
           {
             className: "cc-viz-minimap__view",
@@ -55931,7 +56014,7 @@ function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, tone }) {
   if (lines.length === 0) return null;
   const below = y4 < 72;
   const left = Math.max(8, Math.min(frameWidth - 8, x3));
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
     "div",
     {
       className: cx2("cc-viz-tooltip", below && "is-below"),
@@ -55939,8 +56022,8 @@ function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, tone }) {
       style: { left, top: below ? y4 + gap : y4 - gap },
       "data-tone": tone,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-tooltip__title", children: lines[0] }),
-        lines.slice(1).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-tooltip__line", children: line }, index3))
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-viz-tooltip__title", children: lines[0] }),
+        lines.slice(1).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-viz-tooltip__line", children: line }, index3))
       ]
     }
   );
@@ -56426,7 +56509,7 @@ function writeMinimapHidden(panel, hidden) {
 
 // ../packages/console-components/src/viz/graph/svg-layers.tsx
 var import_react53 = __toESM(require("react"));
-var import_jsx_runtime80 = require("react/jsx-runtime");
+var import_jsx_runtime81 = require("react/jsx-runtime");
 function cx3(...parts) {
   return parts.filter(Boolean).join(" ");
 }
@@ -56484,20 +56567,20 @@ function ItemCardBody({ props }) {
   const status = itemStatusOf(node2.status);
   const twoLines = Boolean(props.meta);
   const { left, top, square, titleX, titleY, metaY } = itemCardGeometry(w2, h2, twoLines);
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-card", x: left, y: top, width: w2, height: h2, rx: 4 }),
-    props.accent ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-card__rule", x: left, y: top, width: 2, height: h2 }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(square.x, " ").concat(square.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(StatusSquareShape, { status, live: props.live }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: titleX, y: titleY, children: props.title }),
-    twoLines ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
-      node2.avatar ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(left + 17, " ").concat(metaY - 3.6, ")"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { r: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3, children: node2.avatar.slice(0, 1).toUpperCase() })
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-card", x: left, y: top, width: w2, height: h2, rx: 4 }),
+    props.accent ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-card__rule", x: left, y: top, width: 2, height: h2 }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(square.x, " ").concat(square.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(StatusSquareShape, { status, live: props.live }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: titleX, y: titleY, children: props.title }),
+    twoLines ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+      node2.avatar ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(left + 17, " ").concat(metaY - 3.6, ")"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { r: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { y: 3, children: node2.avatar.slice(0, 1).toUpperCase() })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-card__meta", props.classNames?.itemMeta), x: node2.avatar ? left + 28 : left + 10, y: metaY, children: props.meta })
+      /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: cx3("cc-viz-card__meta", props.classNames?.itemMeta), x: node2.avatar ? left + 28 : left + 10, y: metaY, children: props.meta })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left - 3.5, y: top - 3.5, width: w2 + 7, height: h2 + 7, rx: 6 }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 6, y: top - 6, width: w2 + 12, height: h2 + 12, rx: 8 })
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left - 3.5, y: top - 3.5, width: w2 + 7, height: h2 + 7, rx: 6 }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 6, y: top - 6, width: w2 + 12, height: h2 + 12, rx: 8 })
   ] });
 }
 function GoalHeaderBody({ props }) {
@@ -56506,28 +56589,28 @@ function GoalHeaderBody({ props }) {
   const h2 = box.h;
   const left = -w2 / 2;
   const goal = props.goal;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-goal__hit", x: left, y: -h2 / 2, width: w2, height: h2, rx: 6 }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(left + 14, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(FlagGlyph, {}) }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-goal__title", props.classNames?.itemTitle), x: left + (goal?.titleX ?? 32), y: 4.5, children: goal?.title ?? props.title }),
-    goal?.ring ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round((left + goal.ring.cx) * 10) / 10, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ProgressRingShape, { ...goal.ring.progress }) }) : null,
-    goal?.meta ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-goal__meta", props.classNames?.itemMeta), x: Math.round((left + goal.meta.x) * 10) / 10, y: 4, children: goal.meta.text }) : null,
-    goal?.trailing ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-goal__trailing", children: [
-      goal.trailing.avatar && goal.trailing.avatarCx !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(Math.round((left + goal.trailing.avatarCx) * 10) / 10, " 0)"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { r: 8 }),
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.3, children: goal.trailing.avatar.slice(0, 1).toUpperCase() })
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-goal__hit", x: left, y: -h2 / 2, width: w2, height: h2, rx: 6 }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(left + 14, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(FlagGlyph, {}) }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: cx3("cc-viz-goal__title", props.classNames?.itemTitle), x: left + (goal?.titleX ?? 32), y: 4.5, children: goal?.title ?? props.title }),
+    goal?.ring ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(Math.round((left + goal.ring.cx) * 10) / 10, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ProgressRingShape, { ...goal.ring.progress }) }) : null,
+    goal?.meta ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: cx3("cc-viz-goal__meta", props.classNames?.itemMeta), x: Math.round((left + goal.meta.x) * 10) / 10, y: 4, children: goal.meta.text }) : null,
+    goal?.trailing ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-goal__trailing", children: [
+      goal.trailing.avatar && goal.trailing.avatarCx !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(Math.round((left + goal.trailing.avatarCx) * 10) / 10, " 0)"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { r: 8 }),
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { y: 3.3, children: goal.trailing.avatar.slice(0, 1).toUpperCase() })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { x: Math.round((left + goal.trailing.right) * 10) / 10, y: 4, textAnchor: "end", children: goal.trailing.text })
+      /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { x: Math.round((left + goal.trailing.right) * 10) / 10, y: 4, textAnchor: "end", children: goal.trailing.text })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left + 2, y: -h2 / 2 + 2, width: w2 - 4, height: h2 - 4, rx: 5 }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 3, y: -h2 / 2 - 3, width: w2 + 6, height: h2 + 6, rx: 8 })
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left + 2, y: -h2 / 2 + 2, width: w2 - 4, height: h2 - 4, rx: 5 }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 3, y: -h2 / 2 - 3, width: w2 + 6, height: h2 + 6, rx: 8 })
   ] });
 }
 var NodeView = import_react53.default.memo(function NodeView2(props) {
   const { node: node2, box } = props;
   const card = node2.kind === "item" || node2.kind === "goal";
   const interactive = !props.exiting;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
     "g",
     {
       className: nodeClass(props),
@@ -56544,11 +56627,11 @@ var NodeView = import_react53.default.memo(function NodeView2(props) {
       "aria-pressed": interactive ? props.selected : void 0,
       "aria-hidden": interactive ? void 0 : true,
       ...attributesOf(node2.attributes),
-      children: props.offscreen ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-hit", x: -box.w / 2, y: -box.h / 2, width: box.w, height: box.h }) : card ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", transform: props.glyphScale && props.glyphScale !== 1 ? "scale(".concat(props.glyphScale, ")") : void 0, children: [
-        node2.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ItemCardBody, { props }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(GoalHeaderBody, { props }),
+      children: props.offscreen ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-hit", x: -box.w / 2, y: -box.h / 2, width: box.w, height: box.h }) : card ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", transform: props.glyphScale && props.glyphScale !== 1 ? "scale(".concat(props.glyphScale, ")") : void 0, children: [
+        node2.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ItemCardBody, { props }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(GoalHeaderBody, { props }),
         props.decor
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: props.dot > 0 ? "cc-viz-glyph" : "cc-viz-glyph cc-viz-k", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(MarkGlyph, { node: node2, state: { live: props.live, memory: props.memory, memoryLit: props.memoryLit, badge: props.badge }, dot: props.dot || void 0 }),
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: props.dot > 0 ? "cc-viz-glyph" : "cc-viz-glyph cc-viz-k", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(MarkGlyph, { node: node2, state: { live: props.live, memory: props.memory, memoryLit: props.memoryLit, badge: props.badge }, dot: props.dot || void 0 }),
         props.decor
       ] })
     }
@@ -56575,7 +56658,7 @@ var EdgeView = import_react53.default.memo(function EdgeView2(props) {
   const chevron = edge.relation === "blocks" ? 8 : edge.relation === "lineage" ? 4.5 : 6;
   const mark2 = edgeMark(edge);
   const deg = (angle) => Math.round(angle * 180 / Math.PI * 10) / 10;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(
     "g",
     {
       className: cx3(
@@ -56598,41 +56681,41 @@ var EdgeView = import_react53.default.memo(function EdgeView2(props) {
       "data-testid": props.testId,
       ...attributesOf(edge.attributes),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__hit", d: geometry.d }),
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__line", d: geometry.d }),
-        edge.relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__gap", d: geometry.d }) : null,
-        props.directed ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round(geometry.end.x * 10) / 10, " ").concat(Math.round(geometry.end.y * 10) / 10, ") rotate(").concat(deg(geometry.endAngle), ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(chevron), transform: geometry.backoff ? "translate(".concat(-geometry.backoff, " 0)") : void 0 }) }) }) : null,
-        mark2 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round(geometry.mid.x * 10) / 10, " ").concat(Math.round(geometry.mid.y * 10) / 10, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: mark2 === "crit" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__mark is-crit", d: "M0 -3.5L3.5 0L0 3.5L-3.5 0Z" }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__mark is-warn", d: "M0 -3.6L3.6 2.6L-3.6 2.6Z" }) }) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__hit", d: geometry.d }),
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__line", d: geometry.d }),
+        edge.relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__gap", d: geometry.d }) : null,
+        props.directed ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(Math.round(geometry.end.x * 10) / 10, " ").concat(Math.round(geometry.end.y * 10) / 10, ") rotate(").concat(deg(geometry.endAngle), ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(chevron), transform: geometry.backoff ? "translate(".concat(-geometry.backoff, " 0)") : void 0 }) }) }) : null,
+        mark2 ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(Math.round(geometry.mid.x * 10) / 10, " ").concat(Math.round(geometry.mid.y * 10) / 10, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-k", children: mark2 === "crit" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__mark is-crit", d: "M0 -3.5L3.5 0L0 3.5L-3.5 0Z" }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-edge__mark is-warn", d: "M0 -3.6L3.6 2.6L-3.6 2.6Z" }) }) }) : null
       ]
     }
   );
 });
 var NodeLabel = import_react53.default.memo(function NodeLabel2(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
     "g",
     {
       className: cx3("cc-viz-label", props.hot && "is-hot", props.secondary && "is-secondary", props.strong && "is-strong", props.lit && "is-lit", props.retired && "is-retired"),
       transform: "translate(".concat(Math.round(props.x * 10) / 10, " ").concat(Math.round(props.y * 10) / 10, ")"),
       "data-label-for": props.id,
       "aria-hidden": "true",
-      children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { x: props.placement.dx, y: props.placement.dy, textAnchor: props.placement.anchor, children: props.text }) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { x: props.placement.dx, y: props.placement.dy, textAnchor: props.placement.anchor, children: props.text }) })
     }
   );
 });
 var EdgeLabel = import_react53.default.memo(function EdgeLabel2(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
     "g",
     {
       className: cx3("cc-viz-edge-label", props.className, props.hot && "is-hot"),
       transform: "translate(".concat(Math.round(props.x * 10) / 10, " ").concat(Math.round(props.y * 10) / 10, ")"),
       "data-edge-label-for": props.id,
       "data-testid": props.testId,
-      children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.5 - props.lift, textAnchor: "middle", children: props.text }) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { y: 3.5 - props.lift, textAnchor: "middle", children: props.text }) })
     }
   );
 });
 var FrameView = import_react53.default.memo(function FrameView2({ frame: frame2, hasHeaderNode, label: label2, testId, className, attributes }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(
     "g",
     {
       className: cx3("cc-viz-frame", frame2.collapsed && "is-collapsed", "is-depth-".concat(frame2.depth), className),
@@ -56640,8 +56723,8 @@ var FrameView = import_react53.default.memo(function FrameView2({ frame: frame2,
       "data-testid": testId,
       ...attributesOf(attributes),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-frame__box", x: frame2.x, y: frame2.y, width: frame2.w, height: frame2.h, rx: 6 }),
-        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-frame__label", x: frame2.x + 14, y: frame2.y + frame2.header / 2 + 3.6, children: label2 })
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-frame__box", x: frame2.x, y: frame2.y, width: frame2.w, height: frame2.h, rx: 6 }),
+        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: "cc-viz-frame__label", x: frame2.x + 14, y: frame2.y + frame2.header / 2 + 3.6, children: label2 })
       ]
     }
   );
@@ -56649,14 +56732,14 @@ var FrameView = import_react53.default.memo(function FrameView2({ frame: frame2,
 function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
   const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
   const at = (value) => Math.round(value * 10) / 10;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus"), children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus"), children: [
     bundles.map((bundle) => {
       const a2 = byId.get(bundle.from);
       const b2 = byId.get(bundle.to);
       if (!a2 || !b2) return null;
       if (Math.hypot(b2.cx - a2.cx, b2.cy - a2.cy) <= a2.r + b2.r + 8) return null;
       const { x0, y0, cx: qx, cy: qy, x1, y1, bowed } = bundle.route;
-      return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
         "path",
         {
           className: cx3("cc-viz-bundle", (hot.has(bundle.from) || hot.has(bundle.to)) && "is-hot"),
@@ -56682,21 +56765,21 @@ function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
       const count3 = cluster.count.toLocaleString();
       const twoLines = scale >= 0.56;
       const plate = Math.max(measure(label2), twoLines ? 8 * count3.length : 0) + 10;
-      return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(
         "g",
         {
           className: cx3("cc-viz-cluster", hot.has(cluster.id) && "is-hot"),
           transform: "translate(".concat(Math.round(cluster.cx), " ").concat(Math.round(cluster.cy + cluster.r + 12 / scale), ")"),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("title", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("title", { children: [
               cluster.label,
               " \xB7 ",
               count3
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-k", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-cluster__plate", x: -plate / 2, y: -11, width: plate, height: twoLines ? 29 : 16, rx: 3 }),
-              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-cluster__label", textAnchor: "middle", y: 0, children: label2 }),
-              twoLines && /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-cluster__count", textAnchor: "middle", y: 13, children: count3 })
+            /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-k", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-cluster__plate", x: -plate / 2, y: -11, width: plate, height: twoLines ? 29 : 16, rx: 3 }),
+              /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: "cc-viz-cluster__label", textAnchor: "middle", y: 0, children: label2 }),
+              twoLines && /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: "cc-viz-cluster__count", textAnchor: "middle", y: 13, children: count3 })
             ] })
           ]
         },
@@ -56707,30 +56790,30 @@ function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
 }
 function LanesLayer({ part: part2, lanes, viewport, width, compact: compact3, inset, measure = estimateLaneLabelWidth, testIdOf }) {
   if (part2 === "rules") {
-    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-lanes", "aria-hidden": "true", children: lanes.map((lane, index3) => {
+    return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-lanes", "aria-hidden": "true", children: lanes.map((lane, index3) => {
       const top = lane.y * viewport.scale + viewport.ty;
-      return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-lane", "data-lane-id": lane.id, "data-testid": testIdOf?.(lane), children: index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-lane__rule", d: "M0 ".concat(Math.round(top) + 0.5, "H").concat(Math.max(0, Math.round(width))) }) : null }, lane.id);
+      return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-lane", "data-lane-id": lane.id, "data-testid": testIdOf?.(lane), children: index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("path", { className: "cc-viz-lane__rule", d: "M0 ".concat(Math.round(top) + 0.5, "H").concat(Math.max(0, Math.round(width))) }) : null }, lane.id);
     }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: cx3("cc-viz-lane-labels", compact3 && "is-compact"), "aria-hidden": "true", children: lanes.map((lane) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: cx3("cc-viz-lane-labels", compact3 && "is-compact"), "aria-hidden": "true", children: lanes.map((lane) => {
     if (!lane.label) return null;
     const top = lane.y * viewport.scale + viewport.ty;
     const y4 = compact3 ? top + 14 : lane.labelY * viewport.scale + viewport.ty + 3.5;
-    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-lane__label", x: 16, y: Math.round(y4), children: inset ? fitGroupLabel(lane.label.toUpperCase(), Math.max(28, inset - 22), measure) : lane.label.toUpperCase() }, lane.id);
+    return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: "cc-viz-lane__label", x: 16, y: Math.round(y4), children: inset ? fitGroupLabel(lane.label.toUpperCase(), Math.max(28, inset - 22), measure) : lane.label.toUpperCase() }, lane.id);
   }) });
 }
 var ParticlePool = import_react53.default.forwardRef(function ParticlePool2({ size }, ref) {
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-particles", ref, "aria-hidden": "true", children: Array.from({ length: size }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-particle", style: { display: "none" }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("line", { className: "cc-viz-particle__trail" }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-particle__dot", r: 2.3 })
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-particles", ref, "aria-hidden": "true", children: Array.from({ length: size }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-particle", style: { display: "none" }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("line", { className: "cc-viz-particle__trail" }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-particle__dot", r: 2.3 })
   ] }, index3)) });
 });
 function EdgeBadge({ x: x3, y: y4, count: count3 }) {
   const text18 = "+".concat(count3);
   const width = 8 + text18.length * 6;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-edge-badge", transform: "translate(".concat(Math.round(x3 * 10) / 10, " ").concat(Math.round(y4 * 10) / 10, ")"), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-k", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { x: -width / 2, y: -7.5, width, height: 15, rx: 7.5 }),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.5, textAnchor: "middle", children: text18 })
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: "cc-viz-edge-badge", transform: "translate(".concat(Math.round(x3 * 10) / 10, " ").concat(Math.round(y4 * 10) / 10, ")"), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-k", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { x: -width / 2, y: -7.5, width, height: 15, rx: 7.5 }),
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { y: 3.5, textAnchor: "middle", children: text18 })
   ] }) });
 }
 
@@ -56887,7 +56970,7 @@ function wheelZoomFactor(event) {
 }
 
 // ../packages/console-components/src/viz/graph/graph-view.tsx
-var import_jsx_runtime81 = require("react/jsx-runtime");
+var import_jsx_runtime82 = require("react/jsx-runtime");
 var SVG_LIMITS = { nodes: 300, edges: 800 };
 var MOVE_MS = 320;
 var LANE_MIN_SCALE = 0.6;
@@ -58057,7 +58140,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
         { title: measures.card, meta: measures.meta }
       );
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
       NodeView,
       {
         node: node2,
@@ -58100,7 +58183,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       const card = isCardKind(node2.kind);
       const dot = dots.get(node2.id);
       const gap = card ? box.h / 2 * viewport.scale + 8 : (dot !== void 0 ? dot * viewport.scale : markGeometry(node2.kind, node2.size).outer) + 10;
-      tooltip = /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+      tooltip = /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
         GraphTooltip,
         {
           lines: nodeTooltipLines(node2),
@@ -58115,7 +58198,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   } else if (hover?.edge) {
     const edge = model.edgeById.get(hover.edge);
     if (edge) {
-      tooltip = /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+      tooltip = /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
         GraphTooltip,
         {
           lines: edgeTooltipLines(edge, model.byId.get(edge.from), model.byId.get(edge.to)),
@@ -58131,7 +58214,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   const worldStyle = { "--_viz-k": Math.round(k * 1e4) / 1e4 };
   const rootTestId = testIds.root ?? prefixed("graph");
   const placedFrames = layout.frames;
-  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -58170,9 +58253,9 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       onKeyDown,
       onFocus,
       children: [
-        useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("canvas", { ref: canvasRef, className: "cc-viz-graph__canvas", "aria-hidden": "true" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("svg", { ref: svgRef, className: "cc-viz-graph__svg", "data-testid": testIds.svg, width: "100%", height: "100%", children: drawable ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
-          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+        useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("canvas", { ref: canvasRef, className: "cc-viz-graph__canvas", "aria-hidden": "true" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("svg", { ref: svgRef, className: "cc-viz-graph__svg", "data-testid": testIds.svg, width: "100%", height: "100%", children: drawable ? /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
+          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
             LanesLayer,
             {
               part: "rules",
@@ -58183,10 +58266,10 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
               testIdOf: (lane) => laneTestId(laneById.get(lane.id) ?? { id: lane.id, label: lane.label })
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-world", "data-testid": testIds.viewport, transform: viewportTransform(viewport), style: worldStyle, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: "cc-viz-world", "data-testid": testIds.viewport, transform: viewportTransform(viewport), style: worldStyle, children: [
             placedFrames.map((frame2) => {
               const source = frameById.get(frame2.id);
-              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 FrameView,
                 {
                   frame: frame2,
@@ -58199,7 +58282,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                 frame2.id
               );
             }),
-            kind === "clusters" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+            kind === "clusters" ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
               ClustersLayer,
               {
                 clusters: layout.clusters,
@@ -58216,7 +58299,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
               const entry = edgeGeometry.get(edge.id);
               if (!entry) return null;
               if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 EdgeView,
                 {
                   edge,
@@ -58233,26 +58316,26 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                 edge.id
               );
             }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ParticlePool, { ref: particleRef, size: PARTICLES.max }),
-            !useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ParticlePool, { ref: particleRef, size: PARTICLES.max }),
+            !useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
               model.nodes.map((node2) => {
                 const box = boxes.get(node2.id);
                 return box ? renderNode(node2, box, false) : null;
               }),
               [...exiting.values()].map(({ node: node2, box }) => renderNode(node2, box, true))
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
               overlayIds.map((id) => {
                 const box = boxes.get(id);
                 const node2 = model.byId.get(id);
                 if (!box) return null;
                 const dot = dots.get(id);
                 const outer = dot !== void 0 ? dot : markGeometry(node2.kind, node2.size).outer;
-                return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: cx4("cc-viz-overlay-ring", selectedSet.has(id) && "is-selected", id === focusedId && "is-focused"), transform: "translate(".concat(box.x, " ").concat(box.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: dot !== void 0 ? void 0 : "cc-viz-k", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: outer + (dot !== void 0 ? 3 : 5) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: outer + (dot !== void 0 ? 5 : 8) })
+                return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("g", { className: cx4("cc-viz-overlay-ring", selectedSet.has(id) && "is-selected", id === focusedId && "is-focused"), transform: "translate(".concat(box.x, " ").concat(box.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: dot !== void 0 ? void 0 : "cc-viz-k", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: outer + (dot !== void 0 ? 3 : 5) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: outer + (dot !== void 0 ? 5 : 8) })
                 ] }) }, "ring:".concat(id));
               }),
-              proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+              proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 "g",
                 {
                   className: "cc-viz-proxy",
@@ -58262,9 +58345,9 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                   "aria-label": nodeAccessibleName(proxyNode, model.degree.get(proxyNode.id) ?? 0),
                   "aria-pressed": selectedSet.has(proxyNode.id),
                   "data-proxy-for": proxyNode.id,
-                  children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-k", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-hit", r: 12 }),
-                    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: (dots.get(proxyNode.id) ?? markGeometry(proxyNode.kind, proxyNode.size).outer) + 8 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: "cc-viz-k", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("circle", { className: "cc-viz-hit", r: 12 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: (dots.get(proxyNode.id) ?? markGeometry(proxyNode.kind, proxyNode.size).outer) + 8 })
                   ] })
                 }
               ) : null
@@ -58274,7 +58357,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
               const box = boxes.get(id);
               if (!node2 || !box) return null;
               const secondary = node2.kind === "person" || node2.kind === "source" || node2.kind === "external" || node2.kind === "unknown";
-              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 NodeLabel,
                 {
                   id,
@@ -58295,7 +58378,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
               const edge = model.edgeById.get(id);
               const entry = edgeGeometry.get(id);
               if (!entry) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 EdgeLabel,
                 {
                   id,
@@ -58313,15 +58396,15 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
             [...badges.entries()].map(([key, badge]) => {
               const entry = edgeGeometry.get(key);
               if (!entry) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(EdgeBadge, { x: entry.geometry.mid.x, y: entry.geometry.mid.y, count: badge.count }, "badge:".concat(key));
+              return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(EdgeBadge, { x: entry.geometry.mid.x, y: entry.geometry.mid.y, count: badge.count }, "badge:".concat(key));
             })
           ] }),
-          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(LanesLayer, { part: "labels", inset: laneInset, measure: measures.lane, lanes: layout.lanes, viewport, width: size.width, compact: size.width > 0 && size.width < 600 }) : null
+          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(LanesLayer, { part: "labels", inset: laneInset, measure: measures.lane, lanes: layout.lanes, viewport, width: size.width, compact: size.width > 0 && size.width < 600 }) : null
         ] }) : null }),
-        /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: "cc-viz-chrome", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-chrome", children: [
           tooltip,
-          showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
-            showLegend ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+          showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
+            showLegend ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
               Legend,
               {
                 relations: model.relations,
@@ -58342,9 +58425,9 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                 note: props.legendNote
               }
             ) : null,
-            controls ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
+            controls ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
           ] }) : null,
-          showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
+          showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
             Minimap,
             {
               bounds: layout.bounds,
@@ -58361,7 +58444,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
             }
           ) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("div", { className: "cc-viz-sr", role: "status", "aria-live": "polite", "aria-atomic": "true", children: announcement })
+        /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("div", { className: "cc-viz-sr", role: "status", "aria-live": "polite", "aria-atomic": "true", children: announcement })
       ]
     }
   );
@@ -58369,7 +58452,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
 
 // ../packages/console-components/src/viz/graph/list-twin.tsx
 var import_react55 = __toESM(require("react"));
-var import_jsx_runtime82 = require("react/jsx-runtime");
+var import_jsx_runtime83 = require("react/jsx-runtime");
 var LIST_WINDOW_THRESHOLD = 60;
 function cx5(...parts) {
   return parts.filter(Boolean).join(" ");
@@ -58439,9 +58522,9 @@ function connectionCount(degree) {
 }
 function RowMark({ node: node2 }) {
   if (isCardKind(node2.kind)) {
-    return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(StatusSquareShape, { status: itemStatusOf(node2.status), live: Boolean(node2.live) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(StatusSquareShape, { status: itemStatusOf(node2.status), live: Boolean(node2.live) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("g", { className: cx5("cc-viz-node", "cc-viz-node--".concat(node2.kind), (node2.live || node2.tone === "live") && "is-live is-hot", node2.retired && "is-retired"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(MarkShape, { kind: node2.kind, r: node2.kind === "store" ? 6 : node2.kind === "coordinator" ? 4.5 : 5 }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("g", { className: cx5("cc-viz-node", "cc-viz-node--".concat(node2.kind), (node2.live || node2.tone === "live") && "is-live is-hot", node2.retired && "is-retired"), children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(MarkShape, { kind: node2.kind, r: node2.kind === "store" ? 6 : node2.kind === "coordinator" ? 4.5 : 5 }) }) });
 }
 var SORT_LABELS = { name: "Name", group: "Group", degree: "Connections", messages: "Messages" };
 var NARROW_SORTS = [
@@ -58530,14 +58613,14 @@ function GraphList(props) {
     }
     props.onSortChange?.(sort);
   };
-  const header = (sort, className) => /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("th", { scope: "col", className, "aria-sort": sortBy === sort ? ascending ? "ascending" : "descending" : "none", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("button", { type: "button", className: cx5("cc-viz-list__sort", sortBy === sort && "is-active"), onClick: () => setSort(sort), children: [
+  const header = (sort, className) => /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("th", { scope: "col", className, "aria-sort": sortBy === sort ? ascending ? "ascending" : "descending" : "none", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("button", { type: "button", className: cx5("cc-viz-list__sort", sortBy === sort && "is-active"), onClick: () => setSort(sort), children: [
       SORT_LABELS[sort],
-      sortBy === sort && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { "aria-hidden": "true", children: ascending ? " \u2191" : " \u2193" })
+      sortBy === sort && /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { "aria-hidden": "true", children: ascending ? " \u2191" : " \u2193" })
     ] }),
-    sort === "name" && /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-list__mobile", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { children: "Name" }),
-      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+    sort === "name" && /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("div", { className: "cc-viz-list__mobile", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { children: "Name" }),
+      /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
         SelectField,
         {
           label: "Sort by",
@@ -58549,14 +58632,14 @@ function GraphList(props) {
       )
     ] })
   ] });
-  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("div", { ref: scrollRef, className: cx5("cc-viz-list", props.className), "data-testid": props.testIds?.root ?? prefixed("list"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("table", { className: "cc-viz-list__table", "aria-label": props.ariaLabel, "aria-rowcount": rows2.length + 1, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("tr", { "aria-rowindex": 1, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("div", { ref: scrollRef, className: cx5("cc-viz-list", props.className), "data-testid": props.testIds?.root ?? prefixed("list"), children: /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("table", { className: "cc-viz-list__table", "aria-label": props.ariaLabel, "aria-rowcount": rows2.length + 1, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("tr", { "aria-rowindex": 1, children: [
       header("name", "cc-viz-list__name"),
       header("group", "cc-viz-list__group"),
-      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("th", { scope: "col", className: "cc-viz-list__status", children: "Status" }),
+      /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("th", { scope: "col", className: "cc-viz-list__status", children: "Status" }),
       header("degree", "cc-viz-list__connections")
     ] }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tbody", { ref: bodyRef, onKeyDown: navigate, children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("tbody", { ref: bodyRef, onKeyDown: navigate, children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
       VirtualRows,
       {
         items,
@@ -58567,12 +58650,12 @@ function GraphList(props) {
         density: String(rowHeight),
         overscanPx: windowed ? rowHeight * 8 : Infinity,
         initialRows: windowed ? 28 : rows2.length,
-        children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
-          padTop > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padTop }, "aria-hidden": "true" }),
+        children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(import_jsx_runtime83.Fragment, { children: [
+          padTop > 0 && /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padTop }, "aria-hidden": "true" }),
           items.slice(start2, end).map(({ row }, offset) => {
             const index3 = start2 + offset;
             const { node: node2 } = row;
-            return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+            return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
               "tr",
               {
                 ref: measureRef(node2.id),
@@ -58589,11 +58672,11 @@ function GraphList(props) {
                 onDoubleClick: () => {
                   if (props.canOpen?.(node2.id) !== false) props.onOpen?.(node2.id);
                 },
-                children: props.renderRow ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { colSpan: 4, children: props.renderRow(row) }) : /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { className: "cc-viz-list__name", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-list__cell", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(RowMark, { node: node2 }),
-                    /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__titles", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+                children: props.renderRow ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("td", { colSpan: 4, children: props.renderRow(row) }) : /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(import_jsx_runtime83.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("td", { className: "cc-viz-list__name", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("div", { className: "cc-viz-list__cell", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(RowMark, { node: node2 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { className: "cc-viz-list__titles", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
                         "button",
                         {
                           type: "button",
@@ -58607,34 +58690,34 @@ function GraphList(props) {
                           title: node2.label,
                           "aria-pressed": row.selected,
                           onClick: () => props.onSelect?.(row.selected ? [] : [node2.id]),
-                          children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(NumberedName, { children: node2.label })
+                          children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(NumberedName, { children: node2.label })
                         }
                       ),
-                      /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__sub", children: [
-                        node2.sublabel && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__context", children: node2.sublabel }),
-                        /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__fold", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { className: "cc-viz-list__sub", children: [
+                        node2.sublabel && /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "cc-viz-list__context", children: node2.sublabel }),
+                        /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { className: "cc-viz-list__fold", children: [
                           node2.sublabel ? " \xB7 " : "",
                           [nodeStatusWord(node2), connectionCount(row.degree)].filter(Boolean).join(" \xB7 ")
                         ] })
                       ] })
                     ] }),
-                    props.onOpen && props.canOpen?.(node2.id) !== false ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("button", { type: "button", className: "cc-viz-list__open", "aria-label": "Open ".concat(node2.label), onClick: () => props.onOpen?.(node2.id), children: "Open" }) : null
+                    props.onOpen && props.canOpen?.(node2.id) !== false ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("button", { type: "button", className: "cc-viz-list__open", "aria-label": "Open ".concat(node2.label), onClick: () => props.onOpen?.(node2.id), children: "Open" }) : null
                   ] }) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { className: "cc-viz-list__group", children: row.laneLabel ?? "" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("td", { className: "cc-viz-list__status", children: [
-                    nodeStatusWord(node2) ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-tone", "data-tone": node2.live ? "live" : node2.tone ?? "neutral", "aria-hidden": "true" }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("td", { className: "cc-viz-list__group", children: row.laneLabel ?? "" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("td", { className: "cc-viz-list__status", children: [
+                    nodeStatusWord(node2) ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "cc-viz-tone", "data-tone": node2.live ? "live" : node2.tone ?? "neutral", "aria-hidden": "true" }) : null,
                     nodeStatusWord(node2)
                   ] }),
-                  /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("td", { className: "cc-viz-list__connections", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__count", children: row.degree.toLocaleString() }),
-                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__peers", children: connectionsSummary(row) })
+                  /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("td", { className: "cc-viz-list__connections", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "cc-viz-list__count", children: row.degree.toLocaleString() }),
+                    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "cc-viz-list__peers", children: connectionsSummary(row) })
                   ] })
                 ] })
               },
               node2.id
             );
           }),
-          padBottom > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padBottom }, "aria-hidden": "true" })
+          padBottom > 0 && /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padBottom }, "aria-hidden": "true" })
         ] })
       }
     ) })
@@ -58642,11 +58725,11 @@ function GraphList(props) {
 }
 
 // ../packages/console-components/src/viz/graph/status-square.tsx
-var import_jsx_runtime83 = require("react/jsx-runtime");
+var import_jsx_runtime84 = require("react/jsx-runtime");
 function StatusSquare({ status, live = false, size = 12, label: label2, className, testId }) {
   const item = itemStatusOf(status);
   const box = size + 6;
-  return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
     "svg",
     {
       className: className ? "cc-viz-status-square ".concat(className) : "cc-viz-status-square",
@@ -58660,7 +58743,7 @@ function StatusSquare({ status, live = false, size = 12, label: label2, classNam
       "aria-label": label2,
       "aria-hidden": label2 ? void 0 : true,
       focusable: "false",
-      children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(StatusSquareShape, { status: item, size, live })
+      children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusSquareShape, { status: item, size, live })
     }
   );
 }
@@ -59084,12 +59167,12 @@ function topologyConnectionCount(counts) {
 }
 
 // ../packages/console-components/src/topology/role-tree.tsx
-var import_jsx_runtime84 = require("react/jsx-runtime");
+var import_jsx_runtime85 = require("react/jsx-runtime");
 var COLLAPSE_THRESHOLD = 12;
 var PAGE_SIZE = 48;
 var byName = new Intl.Collator(void 0, { numeric: true });
 function Chevron({ open }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__chevron".concat(open ? " is-open" : ""), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("svg", { viewBox: "0 0 12 12", width: "10", height: "10", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("path", { d: "M4 2.5 7.5 6 4 9.5", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__chevron".concat(open ? " is-open" : ""), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("svg", { viewBox: "0 0 12 12", width: "10", height: "10", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("path", { d: "M4 2.5 7.5 6 4 9.5", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }) }) });
 }
 function RoleTree({
   graph,
@@ -59153,8 +59236,8 @@ function RoleTree({
   }, []);
   const working = (list5) => list5.filter((agent) => statusById.get(agent.id)?.working).length;
   const rootWorking = working(agents);
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { ref: tree, className: "topo-roletree", "data-testid": "topology-roles", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("div", { className: "topo-roletree__row", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("div", { ref: tree, className: "topo-roletree", "data-testid": "topology-roles", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("div", { className: "topo-roletree__row", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
       "button",
       {
         type: "button",
@@ -59162,9 +59245,9 @@ function RoleTree({
         "aria-expanded": rootOpen,
         onClick: () => setRootOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Chevron, { open: rootOpen }),
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__label", title: teamKey?.trim() || void 0, children: teamName2?.trim() || "Team" }),
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { className: "topo-roletree__count", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Chevron, { open: rootOpen }),
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__label", title: teamKey?.trim() || void 0, children: teamName2?.trim() || "Team" }),
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("span", { className: "topo-roletree__count", children: [
             plural(agents.length, "agent"),
             " \xB7 ",
             plural(grouped.length, "role"),
@@ -59181,8 +59264,8 @@ function RoleTree({
       const last = Math.min(list5.length, first + PAGE_SIZE);
       const roleName = humanizeEnum(role) || role;
       const busy = working(list5);
-      return /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { className: "topo-roletree__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("div", { className: "topo-roletree__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
           "button",
           {
             type: "button",
@@ -59190,12 +59273,12 @@ function RoleTree({
             "aria-expanded": open,
             onClick: () => setExpanded((previous3) => new Map(previous3).set(role, !open)),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Chevron, { open }),
-              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__label", title: role, children: roleName }),
-              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__count", children: list5.length.toLocaleString() }),
-              busy ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { className: "topo-roletree__busy", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusMark, { tone: "live" }),
-                /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Chevron, { open }),
+              /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__label", title: role, children: roleName }),
+              /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__count", children: list5.length.toLocaleString() }),
+              busy ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("span", { className: "topo-roletree__busy", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StatusMark, { tone: "live" }),
+                /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("span", { children: [
                   busy,
                   " working"
                 ] })
@@ -59203,8 +59286,8 @@ function RoleTree({
             ]
           }
         ),
-        open && pageCount > 1 && /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { className: "topo-roletree__pages", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+        open && pageCount > 1 && /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("div", { className: "topo-roletree__pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             Button,
             {
               size: "sm",
@@ -59215,14 +59298,14 @@ function RoleTree({
               children: "Previous"
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { role: "status", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("span", { role: "status", children: [
             (first + 1).toLocaleString(),
             "\u2013",
             last.toLocaleString(),
             " of ",
             list5.length.toLocaleString()
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             Button,
             {
               size: "sm",
@@ -59234,16 +59317,16 @@ function RoleTree({
             }
           )
         ] }),
-        open && /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("div", { className: "topo-roletree__pod", children: list5.slice(first, last).map((agent) => {
+        open && /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("div", { className: "topo-roletree__pod", children: list5.slice(first, last).map((agent) => {
           const status = statusById.get(agent.id) || { working: false };
           const presentation = topologyStatusPresentation(status);
-          const chip = /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(import_jsx_runtime84.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusMark, { tone: presentation.tone }),
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__agent-label", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(NumberedName, { children: agent.label || agent.id }) })
+          const chip = /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(import_jsx_runtime85.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StatusMark, { tone: presentation.tone }),
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__agent-label", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(NumberedName, { children: agent.label || agent.id }) })
           ] });
           const chipClass = "topo-roletree__agent".concat(status.working ? " is-busy" : "").concat(agent.kind === "helper" ? " is-helper" : "").concat(locate?.id === agent.id ? " is-found" : "");
           const chipTitle = "".concat(agent.id, " \xB7 ").concat(presentation.word);
-          return onSelectAgent ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+          return onSelectAgent ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             "button",
             {
               type: "button",
@@ -59254,7 +59337,7 @@ function RoleTree({
               children: chip
             },
             agent.id
-          ) : /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             "div",
             {
               tabIndex: locate?.id === agent.id ? -1 : void 0,
@@ -59958,7 +60041,7 @@ function deriveTopologyActivity(frames, graph) {
 }
 
 // ../packages/console-components/src/topology/topology-drawer.tsx
-var import_jsx_runtime85 = require("react/jsx-runtime");
+var import_jsx_runtime86 = require("react/jsx-runtime");
 var PHASE_WORDS = {
   generating: "Writing a reply",
   "tool-executing": "Running a tool",
@@ -60063,33 +60146,33 @@ function AgentDrawer(props) {
     ...agent.memberId && agent.memberId !== agent.id ? [{ label: "Member", value: agent.memberId }] : [],
     ...agent.agent?.session_id ? [{ label: "Session", value: agent.agent.session_id }] : []
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: agent.label,
-      mark: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: agent.label, size: 28, live: status?.working }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StatusPill, { tone: presentation.tone, children: presentation.word }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(AgentAvatar, { name: agent.label, size: 28, live: status?.working }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(StatusPill, { tone: presentation.tone, children: presentation.word }),
       subtitle,
       onClose: props.onClose,
       technical: props.editor ? void 0 : technical,
-      actions: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(import_jsx_runtime85.Fragment, { children: [
-        props.onOpenChat && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => props.onOpenChat?.(agent), "data-testid": "topology-drawer-open-chat", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(KitGlyph, { name: "chat" }),
+      actions: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(import_jsx_runtime86.Fragment, { children: [
+        props.onOpenChat && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => props.onOpenChat?.(agent), "data-testid": "topology-drawer-open-chat", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(KitGlyph, { name: "chat" }),
           "Open chat"
         ] }) : null,
-        props.onOpenDetails && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onOpenDetails?.(agent), "data-testid": "topology-drawer-details", children: "Details" }) : null,
-        props.onConnectTo && props.canConnect(agent) ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onConnectTo?.(agent), "data-testid": "topology-drawer-connect", children: "Connect to..." }) : null
+        props.onOpenDetails && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Button, { size: "sm", onClick: () => props.onOpenDetails?.(agent), "data-testid": "topology-drawer-details", children: "Details" }) : null,
+        props.onConnectTo && props.canConnect(agent) ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Button, { size: "sm", onClick: () => props.onConnectTo?.(agent), "data-testid": "topology-drawer-connect", children: "Connect to..." }) : null
       ] }),
-      children: props.editor ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("div", { className: "topo-drawer__editor", children: props.editor }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(import_jsx_runtime85.Fragment, { children: [
-        nowLine2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(DrawerSection, { label: "Now", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__now".concat(nowLine2.live ? " is-live" : ""), children: [
-            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__now-mark", "aria-hidden": "true" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { children: nowLine2.text })
+      children: props.editor ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("div", { className: "topo-drawer__editor", children: props.editor }) : /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(import_jsx_runtime86.Fragment, { children: [
+        nowLine2 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(DrawerSection, { label: "Now", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("p", { className: "topo-drawer__now".concat(nowLine2.live ? " is-live" : ""), children: [
+            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__now-mark", "aria-hidden": "true" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { children: nowLine2.text })
           ] }),
-          nowLine2.detail ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("p", { className: "topo-drawer__now-detail", children: nowLine2.detail }) : null
+          nowLine2.detail ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("p", { className: "topo-drawer__now-detail", children: nowLine2.detail }) : null
         ] }) : null,
-        activity2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Activity \xB7 24h", action: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__aside", children: plural(activity2.total, activity2.unit === "messages" ? "message" : "turn") }), children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+        activity2 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Activity \xB7 24h", action: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__aside", children: plural(activity2.total, activity2.unit === "messages" ? "message" : "turn") }), children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
           ActivityBars,
           {
             values: activity2.values,
@@ -60099,20 +60182,20 @@ function AgentDrawer(props) {
             label: "".concat(agent.label, ": ").concat(plural(activity2.total, "turn"), " in the last 24 hours")
           }
         ) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Connections", count: rows2.length, children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__empty", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Connections", count: rows2.length, children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("p", { className: "topo-drawer__empty", children: [
           "Not wired to anyone, no route feeds it and it has sent no messages ",
           TOPOLOGY_WINDOWS[props.window].phrase,
           "."
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", "data-testid": "topology-drawer-connections", children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("li", { className: "topo-drawer__connection", "data-testid": "topology-drawer-connection:".concat(row.peer), children: [
-          row.peerKind === "source" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer is-source", onClick: () => props.onSelect({ kind: "source", id: row.peer }), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("ul", { className: "topo-drawer__connections", "data-testid": "topology-drawer-connections", children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("li", { className: "topo-drawer__connection", "data-testid": "topology-drawer-connection:".concat(row.peer), children: [
+          row.peerKind === "source" ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("button", { type: "button", className: "topo-drawer__peer is-source", onClick: () => props.onSelect({ kind: "source", id: row.peer }), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
             label(graph, row.peer)
-          ] }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: row.peer }), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, row.peer), size: 18 }),
-            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__peer-name", children: label(graph, row.peer) })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: row.peer }), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(AgentAvatar, { name: label(graph, row.peer), size: 18 }),
+            /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__peer-name", children: label(graph, row.peer) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__words", children: row.words.join(" \xB7 ") }),
-          row.action ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__words", children: row.words.join(" \xB7 ") }),
+          row.action ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
             Button,
             {
               size: "sm",
@@ -60128,12 +60211,12 @@ function AgentDrawer(props) {
             }
           ) : null
         ] }, row.key)) }) }),
-        memory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+        memory ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
           DrawerSection,
           {
             label: "Memory",
-            action: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("button", { type: "button", className: "topo-drawer__link", onClick: () => props.onOpenMemory?.(agent), children: "Open in Memory" }) : void 0,
-            children: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__fact", children: [
+            action: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("button", { type: "button", className: "topo-drawer__link", onClick: () => props.onOpenMemory?.(agent), children: "Open in Memory" }) : void 0,
+            children: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("p", { className: "topo-drawer__fact", children: [
               plural(memory.records, "record"),
               memory.quarantined ? " \xB7 ".concat(memory.quarantined, " quarantined") : "",
               memoryGivenAt ? " \xB7 last given ".concat(formatRelativeTime2(memoryGivenAt, props.now)) : ""
@@ -60178,14 +60261,14 @@ function EdgeDrawer(props) {
   const comms = (edge.relation === "wired" || edge.relation === "cross") && edge.endpoints ? edge.endpoints : null;
   const action = comms && edge.state !== "pending" ? edge.state === "declared" ? edge.suppressed ? "reconnect" : "connect" : "disconnect" : null;
   const intentAvailable = Boolean(management && comms && action && onRequestMutation && topologyMutationIntent(management, action, comms, "graph"));
-  return /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: RELATION_TITLES[edge.relation],
       subtitle: edge.relation === "traffic" ? windowWords.phrase.replace(/^in /, "In ") : void 0,
       onClose: props.onClose,
-      actions: intentAvailable ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+      actions: intentAvailable ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
         Button,
         {
           size: "sm",
@@ -60198,53 +60281,53 @@ function EdgeDrawer(props) {
         }
       ) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Between", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", children: [edge.from, edge.to].map((end) => /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("li", { className: "topo-drawer__connection", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Between", children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("ul", { className: "topo-drawer__connections", children: [edge.from, edge.to].map((end) => /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("li", { className: "topo-drawer__connection", children: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(
           "button",
           {
             type: "button",
             className: "topo-drawer__peer",
             onClick: () => props.onSelect({ kind: graph.byId.has(end) ? "agent" : "source", id: end }),
             children: [
-              graph.byId.has(end) ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, end), size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
+              graph.byId.has(end) ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(AgentAvatar, { name: label(graph, end), size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
               label(graph, end)
             ]
           }
         ) }, end)) }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Details", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__facts", children: facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("li", { children: fact }, fact)) }) })
+        /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Details", children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("ul", { className: "topo-drawer__facts", children: facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("li", { children: fact }, fact)) }) })
       ]
     }
   );
 }
 function SourceDrawer(props) {
   const { source, graph } = props;
-  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: source.label,
       subtitle: source.managed ? "Channel \xB7 every member's own route" : "Channel",
       onClose: props.onClose,
-      children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Feeds", count: source.recipients.length, children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", children: source.recipients.map((recipient) => /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("li", { className: "topo-drawer__connection", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: recipient }), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, recipient), size: 18 }),
+      children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Feeds", count: source.recipients.length, children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("ul", { className: "topo-drawer__connections", children: source.recipients.map((recipient) => /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("li", { className: "topo-drawer__connection", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: recipient }), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(AgentAvatar, { name: label(graph, recipient), size: 18 }),
           label(graph, recipient)
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__words", children: source.routes.filter((route) => graph.resolve(route.recipient) === recipient).map((route) => route.key).join(", ") })
+        /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { className: "topo-drawer__words", children: source.routes.filter((route) => graph.resolve(route.recipient) === recipient).map((route) => route.key).join(", ") })
       ] }, recipient)) }) })
     }
   );
 }
 function StoreDrawer(props) {
   const { store } = props;
-  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: store.label,
       subtitle: "Memory store",
       onClose: props.onClose,
-      actions: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onOpenMemory?.(null), children: "Open in Memory" }) : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Records", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("p", { className: "topo-drawer__fact", children: typeof store.records === "number" ? plural(store.records, "record") : "Not counted" }) })
+      actions: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Button, { size: "sm", onClick: () => props.onOpenMemory?.(null), children: "Open in Memory" }) : void 0,
+      children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(DrawerSection, { label: "Records", children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("p", { className: "topo-drawer__fact", children: typeof store.records === "number" ? plural(store.records, "record") : "Not counted" }) })
     }
   );
 }
@@ -60252,22 +60335,22 @@ function TopologyDrawer(props) {
   const { target, graph } = props;
   if (target.kind === "agent") {
     const agent = graph.byId.get(target.id);
-    return agent ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentDrawer, { ...props, agent }) : null;
+    return agent ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(AgentDrawer, { ...props, agent }) : null;
   }
   if (target.kind === "edge") {
     const edge = graph.edges.find((candidate) => candidate.id === target.id);
-    return edge ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(EdgeDrawer, { ...props, edge }) : null;
+    return edge ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(EdgeDrawer, { ...props, edge }) : null;
   }
   if (target.kind === "source") {
     const source = graph.sources.find((candidate) => candidate.id === target.id);
-    return source ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(SourceDrawer, { ...props, source }) : null;
+    return source ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(SourceDrawer, { ...props, source }) : null;
   }
   const store = graph.stores.find((candidate) => "store:".concat(candidate.id) === target.id);
-  return store ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StoreDrawer, { ...props, store }) : null;
+  return store ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(StoreDrawer, { ...props, store }) : null;
 }
 
 // ../packages/console-components/src/topology/topology-glance.tsx
-var import_jsx_runtime86 = require("react/jsx-runtime");
+var import_jsx_runtime87 = require("react/jsx-runtime");
 function problemTone(problems) {
   if (problems.some((problem) => problem.tone === "crit")) return "crit";
   if (problems.length > 0) return "warn";
@@ -60289,8 +60372,8 @@ function TopologyGlance({
     counts.helpers ? "".concat(counts.helpers, " ").concat(counts.helpers === 1 ? "helper" : "helpers") : "",
     counts.working ? "".concat(counts.working, " working") : ""
   ].filter(Boolean).join(", ");
-  return /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(GlanceStrip, { ariaLabel: "Topology at a glance", testId: "topology-glance", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(GlanceStrip, { ariaLabel: "Topology at a glance", testId: "topology-glance", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       FigureTile,
       {
         hero: true,
@@ -60299,7 +60382,7 @@ function TopologyGlance({
         loading,
         live: counts.working > 0,
         testId: "topology-glance:agents",
-        meter: ({ width }) => /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+        meter: ({ width }) => /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
           BarcodeMeter,
           {
             filled: counts.longLived,
@@ -60315,7 +60398,7 @@ function TopologyGlance({
         meterMinWidth: 112
       }
     ),
-    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       FigureTile,
       {
         label: "Connections",
@@ -60325,7 +60408,7 @@ function TopologyGlance({
         foot: topologyConnectionWords(counts)
       }
     ),
-    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       FigureTile,
       {
         label: windowWords.figure,
@@ -60338,7 +60421,7 @@ function TopologyGlance({
         foot: trafficKnown ? void 0 : "No message history yet"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       FigureTile,
       {
         label: "Problems",
@@ -60353,7 +60436,7 @@ function TopologyGlance({
 }
 
 // ../packages/console-components/src/topology/topology-panel.tsx
-var import_jsx_runtime87 = require("react/jsx-runtime");
+var import_jsx_runtime88 = require("react/jsx-runtime");
 var ALL_MOBS_OPTION = "";
 var MOB_OPTION_INDENT_CAP = 4;
 var ON_OFF2 = ["on", "off"];
@@ -60728,9 +60811,9 @@ function TopologyPanel({
   };
   const viewOptions = VIEW_OPTIONS.map((option) => ({
     id: option.id,
-    label: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__view-option", title: option.help, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(KitGlyph, { name: option.glyph }),
-      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("span", { children: option.label })
+    label: /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("span", { className: "topo__view-option", title: option.help, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(KitGlyph, { name: option.glyph }),
+      /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("span", { children: option.label })
     ] }),
     ariaLabel: option.label,
     testId: "topology-view:".concat(option.id)
@@ -60804,9 +60887,9 @@ function TopologyPanel({
         { id: ALL_MOBS_OPTION, label: "All mobs", testId: "topology-mob:all" },
         ...mobChoice.mobs.map((mob) => ({
           id: mob.mobId,
-          label: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__mob-option", style: { paddingInlineStart: "".concat(Math.min(mob.depth, MOB_OPTION_INDENT_CAP) * 12, "px") }, children: [
+          label: /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("span", { className: "topo__mob-option", style: { paddingInlineStart: "".concat(Math.min(mob.depth, MOB_OPTION_INDENT_CAP) * 12, "px") }, children: [
             mob.name,
-            mob.detail ? /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__mob-option-detail", children: [
+            mob.detail ? /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("span", { className: "topo__mob-option-detail", children: [
               " ",
               mob.detail
             ] }) : null
@@ -60824,7 +60907,7 @@ function TopologyPanel({
   const summary = topologySummaryFacts(model).map((fact) => ({ key: fact.key, text: fact.text, tone: fact.tone }));
   const noAgents = !loading && graph.agents.length === 0;
   const routesNote = routesAccess === "denied" ? "Routes need routing access" : null;
-  const editor = (sourceId, allowSourceChange) => management ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+  const editor = (sourceId, allowSourceChange) => management ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
     ConnectionPicker,
     {
       endpoints,
@@ -60845,7 +60928,7 @@ function TopologyPanel({
     }
   ) : null;
   const connectAgent = connectFor ? graph.byId.get(connectFor) : void 0;
-  const drawer = selected ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+  const drawer = selected ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
     TopologyDrawer,
     {
       graph,
@@ -60882,17 +60965,17 @@ function TopologyPanel({
     }
   ) : null;
   const layout = shownView === "clusters" ? grouped || model.nodes.length > CLUSTER_THRESHOLD ? "clusters" : "force" : "lanes";
-  const map4 = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+  const map4 = /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
     EmptyState,
     {
       illustration: "agents",
       title: "No agents in this team yet",
       body: "Agents appear here when the team starts them.",
-      action: onCreateAgent ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Button, { variant: "primary", onClick: onCreateAgent, children: "Add an agent" }) : void 0,
+      action: onCreateAgent ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(Button, { variant: "primary", onClick: onCreateAgent, children: "Add an agent" }) : void 0,
       testId: "topology-empty-agents"
     }
-  ) : loading && graph.agents.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(LoadingState, { variant: "graph", label: "Loading the topology" }) : /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(import_jsx_runtime87.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+  ) : loading && graph.agents.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(LoadingState, { variant: "graph", label: "Loading the topology" }) : /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)(import_jsx_runtime88.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
       GraphView,
       {
         ref: graphRef,
@@ -60938,25 +61021,25 @@ function TopologyPanel({
         className: "topo__graph"
       }
     ),
-    !model.hasRelations ? /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("div", { className: "topo__notice", role: "status", "data-testid": "topology-empty-relations", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(EmptyIllustration, { name: "connections", size: "inline" }),
-      /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("div", { className: "topo__notice-copy", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("p", { className: "topo__notice-title", children: "No connections yet" }),
-        /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("p", { className: "topo__notice-body", children: [
+    !model.hasRelations ? /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("div", { className: "topo__notice", role: "status", "data-testid": "topology-empty-relations", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(EmptyIllustration, { name: "connections", size: "inline" }),
+      /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("div", { className: "topo__notice-copy", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("p", { className: "topo__notice-title", children: "No connections yet" }),
+        /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("p", { className: "topo__notice-body", children: [
           "These agents are not wired to each other, no route feeds them and they have not messaged each other ",
           TOPOLOGY_WINDOWS[windowId].phrase,
           "."
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("p", { className: "topo__notice-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("a", { href: wiringDocsHref, target: "_blank", rel: "noreferrer", children: "How wiring works" }),
-          canWireMembers && hasConnectionView ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("button", { type: "button", className: "topo__notice-link", onClick: () => chooseView("connections"), children: "Connect agents" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)("p", { className: "topo__notice-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("a", { href: wiringDocsHref, target: "_blank", rel: "noreferrer", children: "How wiring works" }),
+          canWireMembers && hasConnectionView ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("button", { type: "button", className: "topo__notice-link", onClick: () => chooseView("connections"), children: "Connect agents" }) : null
         ] })
       ] })
     ] }) : null
   ] }) });
   let body;
   if (shownView === "roles") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
       RoleTree,
       {
         graph,
@@ -60968,12 +61051,12 @@ function TopologyPanel({
       }
     );
   } else if (shownView === "connections" && management) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("div", { className: "topo__editor", children: editor(null, true) });
+    body = /* @__PURE__ */ (0, import_jsx_runtime88.jsx)("div", { className: "topo__editor", children: editor(null, true) });
   } else if (shownView === "list") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
       DrawerLayout,
       {
-        main: /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+        main: /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
           GraphList,
           {
             nodes: model.nodes,
@@ -61000,7 +61083,7 @@ function TopologyPanel({
       }
     );
   } else {
-    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
       DrawerLayout,
       {
         main: map4,
@@ -61012,7 +61095,7 @@ function TopologyPanel({
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
     "div",
     {
       ref: narrowRef,
@@ -61023,7 +61106,7 @@ function TopologyPanel({
       "data-live-count": liveCount,
       "data-management-mode": management?.policy.mode || "unavailable",
       "data-view": shownView,
-      children: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)(
         PanelShell,
         {
           className: "topo__frame",
@@ -61031,11 +61114,11 @@ function TopologyPanel({
           showTechnicalIds,
           ariaLabel: "Topology",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
               PanelHeader,
               {
                 title,
-                scope: mobChoiceItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Chip, { variant: "quiet", title: mobChoice?.selected ?? void 0, testId: "topology-mob-choice", children: chosenMobName ?? "All mobs" }) : teamName2 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Chip, { variant: "quiet", title: teamKey, children: teamName2 }) : void 0,
+                scope: mobChoiceItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(Chip, { variant: "quiet", title: mobChoice?.selected ?? void 0, testId: "topology-mob-choice", children: chosenMobName ?? "All mobs" }) : teamName2 ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(Chip, { variant: "quiet", title: teamKey, children: teamName2 }) : void 0,
                 summary,
                 freshness: { at: updatedAtMs ?? void 0, updating: refreshing },
                 refreshing,
@@ -61046,8 +61129,8 @@ function TopologyPanel({
                   onChange: (next) => chooseView(next),
                   testId: "topology-view"
                 },
-                tools: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(import_jsx_runtime87.Fragment, { children: [
-                  shownView !== "connections" && graph.agents.length > 3 && /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+                tools: /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)(import_jsx_runtime88.Fragment, { children: [
+                  shownView !== "connections" && graph.agents.length > 3 && /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
                     SearchPicker,
                     {
                       noun: "agent",
@@ -61061,12 +61144,12 @@ function TopologyPanel({
                       testId: "topology-find"
                     }
                   ),
-                  onRefresh && /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" })
+                  onRefresh && /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" })
                 ] }),
                 menu: { label: "More actions for Topology", items: [...mobChoiceItems, ...menuItems], triggerTestId: "topology-menu" }
               }
             ),
-            !noAgents ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+            !noAgents ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
               TopologyGlance,
               {
                 counts: model.counts,
@@ -61078,8 +61161,8 @@ function TopologyPanel({
                 narrow: width < 360
               }
             ) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(PanelBody, { className: "topo__body", children: [
-              error48 || liveUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime88.jsxs)(PanelBody, { className: "topo__body", children: [
+              error48 || liveUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime88.jsx)(
                 StatusToast,
                 {
                   error: LIVE_UNAVAILABLE,
@@ -61098,14 +61181,14 @@ function TopologyPanel({
 }
 
 // ../packages/console-components/src/workbench/console-workbench.tsx
-var import_jsx_runtime88 = require("react/jsx-runtime");
+var import_jsx_runtime89 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/composer/pending-stack.tsx
 var import_react59 = __toESM(require("react"));
-var import_jsx_runtime89 = require("react/jsx-runtime");
+var import_jsx_runtime90 = require("react/jsx-runtime");
 
 // ../packages/console-components/src/conversation/transport-status.tsx
-var import_jsx_runtime90 = require("react/jsx-runtime");
+var import_jsx_runtime91 = require("react/jsx-runtime");
 function consoleTransportLabel(state) {
   switch (state.phase) {
     case "connecting":
@@ -61131,10 +61214,10 @@ function consoleTransportLabel(state) {
 function ConsoleTransportStatus({ state, onRetry }) {
   const retryable = state.phase === "retrying" || state.phase === "offline" || state.phase === "stopped";
   const label2 = consoleTransportLabel(state);
-  return /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("div", { className: "cc-transport-status", title: label2, "data-testid": "console-transport-status", "data-phase": state.phase, role: "status", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-transport-status__dot", "aria-hidden": "true" }),
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-transport-status__label", children: label2 }),
-    retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("button", { type: "button", onClick: onRetry, children: "Reconnect" }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("div", { className: "cc-transport-status", title: label2, "data-testid": "console-transport-status", "data-phase": state.phase, role: "status", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-transport-status__dot", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-transport-status__label", children: label2 }),
+    retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("button", { type: "button", onClick: onRetry, children: "Reconnect" }) : null
   ] });
 }
 
@@ -61161,12 +61244,12 @@ function useModalDialog(initialFocus) {
 }
 
 // ../packages/console-components/src/conversation/context-chips.tsx
-var import_jsx_runtime91 = require("react/jsx-runtime");
+var import_jsx_runtime92 = require("react/jsx-runtime");
 function QuoteActionIcon({ action }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(import_jsx_runtime91.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m12.8 3.2 4 4-9 9-5 1 1-5z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m10.8 5.2 4 4" })
-  ] }) : action === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action === "up" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(import_jsx_runtime92.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("path", { d: "m12.8 3.2 4 4-9 9-5 1 1-5z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("path", { d: "m10.8 5.2 4 4" })
+  ] }) : action === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action === "up" ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
 }
 function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession }) {
   const titleId = (0, import_react61.useId)();
@@ -61193,7 +61276,7 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
       setSaving(false);
     }
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
     "dialog",
     {
       className: "cc-context-chip__editor",
@@ -61216,11 +61299,11 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("h3", { id: titleId, children: "Edit quote" }),
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("label", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("h3", { id: titleId, children: "Edit quote" }),
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("label", { children: [
           "Quote from ",
           record15.label,
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
             "textarea",
             {
               ref: input,
@@ -61237,10 +61320,10 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
             }
           )
         ] }),
-        error48 ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("p", { id: errorId, role: "alert", children: error48 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("div", { className: "cc-context-chip__edit-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(Button, { onClick: onClose, disabled: saving, "aria-label": "Cancel quote edit", children: "Cancel" }),
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(Button, { variant: "primary", onClick: () => void save(), disabled: saving, children: saving ? "Saving\u2026" : "Save quote" })
+        error48 ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("p", { id: errorId, role: "alert", children: error48 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("div", { className: "cc-context-chip__edit-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(Button, { onClick: onClose, disabled: saving, "aria-label": "Cancel quote edit", children: "Cancel" }),
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(Button, { variant: "primary", onClick: () => void save(), disabled: saving, children: saving ? "Saving\u2026" : "Save quote" })
         ] })
       ]
     }
@@ -61288,8 +61371,8 @@ function QuoteContextChips({
     }
   }, [records]);
   if (!count3) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("section", { className: "cc-context-chips", "aria-label": "Quoted context for ".concat(destinationLabel), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("section", { className: "cc-context-chips", "aria-label": "Quoted context for ".concat(destinationLabel), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
       "button",
       {
         type: "button",
@@ -61297,33 +61380,33 @@ function QuoteContextChips({
         "aria-controls": listId,
         "aria-expanded": expanded,
         onClick: () => setExpanded((value) => !value),
-        children: /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("span", { children: [
+        children: /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("span", { children: [
           count3,
           " ",
           count3 === 1 ? "quote" : "quotes",
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("span", { className: "cc-context-chips__recipient", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("span", { className: "cc-context-chips__recipient", children: [
             " for ",
             destinationLabel
           ] })
         ] })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("ul", { ref: list5, id: listId, hidden: !expanded, children: records.map((record15, index3) => /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("li", { className: "cc-context-chip", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(RowDetails, { part: "quote:".concat(record15.id), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("summary", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-context-chip__source", title: record15.label, children: record15.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-context-chip__preview", children: preview(record15.quote) })
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("ul", { ref: list5, id: listId, hidden: !expanded, children: records.map((record15, index3) => /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("li", { className: "cc-context-chip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(RowDetails, { part: "quote:".concat(record15.id), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("summary", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "cc-context-chip__source", title: record15.label, children: record15.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "cc-context-chip__preview", children: preview(record15.quote) })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("blockquote", { children: record15.quote }),
-        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("small", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("blockquote", { children: record15.quote }),
+        /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("small", { children: [
           "User-provided snapshot",
           record15.sourceRange ? "" : " \xB7 original source range unavailable"
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("div", { className: "cc-context-chip__actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("div", { className: "cc-context-chip__actions", children: [
         onReorder && count3 > 1 ? ["up", "down"].map((direction) => {
           const where = direction === "up" ? "earlier" : "later";
-          return /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+          return /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
             "button",
             {
               type: "button",
@@ -61334,12 +61417,12 @@ function QuoteContextChips({
               },
               "aria-label": "Move quote from ".concat(record15.label, " ").concat(where),
               title: "Move quote ".concat(where),
-              children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: direction })
+              children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(QuoteActionIcon, { action: direction })
             },
             direction
           );
         }) : null,
-        onEdit ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+        onEdit ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
           "button",
           {
             type: "button",
@@ -61350,10 +61433,10 @@ function QuoteContextChips({
               event.currentTarget.focus({ preventScroll: true });
               setEditing(record15.id);
             },
-            children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: "edit" })
+            children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(QuoteActionIcon, { action: "edit" })
           }
         ) : null,
-        onRemove ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+        onRemove ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
           "button",
           {
             type: "button",
@@ -61363,12 +61446,12 @@ function QuoteContextChips({
               pendingFocus.current = { id: record15.id, index: index3, remove: true };
               onRemove(record15.id);
             },
-            children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: "remove" })
+            children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(QuoteActionIcon, { action: "remove" })
           }
         ) : null
       ] })
     ] }, record15.id)) }),
-    current && onEdit ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+    current && onEdit ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
       QuoteEditor,
       {
         record: current,
@@ -62340,7 +62423,9 @@ function buildWorkGraphModel(input) {
   for (const binding of input.attention ?? []) {
     const itemId2 = binding.work_ref?.item_id;
     if (!itemId2) continue;
-    bindingsOf.set(itemId2, [...bindingsOf.get(itemId2) ?? [], binding]);
+    const entries = bindingsOf.get(itemId2);
+    if (entries) entries.push(binding);
+    else bindingsOf.set(itemId2, [binding]);
   }
   const blockersOf = /* @__PURE__ */ new Map();
   const dependentsOf = /* @__PURE__ */ new Map();
@@ -69950,7 +70035,7 @@ function useListedGatewayStates(gateways, shownId) {
 
 // src/panels/GatewayStrip.tsx
 var import_react64 = __toESM(require("react"));
-var import_jsx_runtime92 = require("react/jsx-runtime");
+var import_jsx_runtime93 = require("react/jsx-runtime");
 function listedGatewayStateWords(state) {
   switch (state?.kind) {
     case "signed_in":
@@ -70019,7 +70104,7 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow, focusOnSwit
     const shown = key === current;
     const state = states[key];
     const words3 = !key || shown ? "" : listedGatewayStateWords(state);
-    return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)(
       "button",
       {
         type: "button",
@@ -70033,15 +70118,15 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow, focusOnSwit
         onFocus: () => setFocused(key),
         onClick: () => show(key),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(NumberedName, { children: name2 }) }),
-          words3 && /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__state", children: words3 })
+          /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { className: "meta-gateway-strip__name", children: /* @__PURE__ */ (0, import_jsx_runtime93.jsx)(NumberedName, { children: name2 }) }),
+          words3 && /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { className: "meta-gateway-strip__state", children: words3 })
         ]
       },
       key
     );
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("nav", { className: "meta-gateway-nav", "aria-label": "Gateways", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("nav", { className: "meta-gateway-nav", "aria-label": "Gateways", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)(
       "div",
       {
         ...strip,
@@ -70063,7 +70148,7 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow, focusOnSwit
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime93.jsx)(
       SearchPicker,
       {
         noun: "gateway",
@@ -71534,7 +71619,7 @@ function topologyWiringRoles(capabilities) {
 
 // src/panels/ConsoleNotices.tsx
 var import_react66 = __toESM(require("react"));
-var import_jsx_runtime93 = require("react/jsx-runtime");
+var import_jsx_runtime94 = require("react/jsx-runtime");
 function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
   const stack = import_react66.default.useRef(null);
   const previous3 = import_react66.default.useRef(null);
@@ -71542,10 +71627,10 @@ function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
     if (error48 && stack.current) stack.current.scrollTop = 0;
   }, [error48]);
   if (!error48 && !update && !panelErrors.length) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { ref: stack, className: "meta-notices", children: [
-    error48 && /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { className: "meta-action-error", "data-testid": "console-action-error", role: "alert", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { children: error48 }),
-      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("div", { ref: stack, className: "meta-notices", children: [
+    error48 && /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("div", { className: "meta-action-error", "data-testid": "console-action-error", role: "alert", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("span", { children: error48 }),
+      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)(
         IconButton,
         {
           label: "Dismiss error",
@@ -71570,13 +71655,13 @@ function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
         }
       )
     ] }),
-    panelErrors.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("div", { className: "meta-action-error", role: "alert", children: /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("span", { children: [
+    panelErrors.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("div", { className: "meta-action-error", role: "alert", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("span", { children: [
       "Custom panels could not load: ",
       panelErrors.join("; ")
     ] }) }),
-    update && /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { className: "meta-update-notice", "data-testid": "console-bundle-notice", role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { children: update }),
-      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", onClick: () => window.location.reload(), children: "Reload" })
+    update && /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("div", { className: "meta-update-notice", "data-testid": "console-bundle-notice", role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("span", { children: update }),
+      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", onClick: () => window.location.reload(), children: "Reload" })
     ] })
   ] });
 }
@@ -71593,7 +71678,7 @@ function findPaneResizeRoot(handle2) {
 }
 
 // src/panels/workbench-layout.tsx
-var import_jsx_runtime94 = require("react/jsx-runtime");
+var import_jsx_runtime95 = require("react/jsx-runtime");
 function layoutFor(width) {
   return width < 560 ? "phone" : width < 1100 ? "tablet" : "desktop";
 }
@@ -71696,7 +71781,7 @@ function PaneResizer({ side, scope }) {
       root4.style.removeProperty(property);
     };
   }, [value, property]);
-  return /* @__PURE__ */ (0, import_jsx_runtime94.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(
     ResizeHandle,
     {
       ref: handle2,
@@ -72441,283 +72526,283 @@ function resolveConsoleReadOnlyOverride(input = {}) {
 }
 
 // src/icon.tsx
-var import_jsx_runtime95 = require("react/jsx-runtime");
+var import_jsx_runtime96 = require("react/jsx-runtime");
 function SpriteSheet() {
-  return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("svg", { className: "sprite-root", width: "0", height: "0", style: { position: "absolute" }, "aria-hidden": "true", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-image", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "4", width: "18", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8.5", cy: "9.5", r: "1.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 19 5-5 2 2 5-6 4 5" })
+  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("svg", { className: "sprite-root", width: "0", height: "0", style: { position: "absolute" }, "aria-hidden": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-image", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "4", width: "18", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "8.5", cy: "9.5", r: "1.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m5 19 5-5 2 2 5-6 4 5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-plus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 5v14M5 12h14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-compose", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5 4 20z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m13.5 4.5 3.5 3.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 19h11" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-plus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 5v14M5 12h14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-compose", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5 4 20z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m13.5 4.5 3.5 3.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 19h11" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-new-thread", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m9 15 5.5-5.5 2 2L11 17H9v-2z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m13 9 2 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-new-thread", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m9 15 5.5-5.5 2 2L11 17H9v-2z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m13 9 2 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-bolt", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13 2 6 13h5l-1 9 8-12h-5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sliders", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h16M4 12h16M4 18h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "12", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-bolt", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M13 2 6 13h5l-1 9 8-12h-5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-sliders", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 6h16M4 12h16M4 18h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "8", cy: "12", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-folder", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 6h7l2 2h9v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-play", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m9 7 9 5-9 5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-stop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8 8h8v8H8z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-chevron", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m7 10 5 5 5-5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-terminal", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m4 6 7 6-7 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13 18h7" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-folder", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 6h7l2 2h9v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-play", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m9 7 9 5-9 5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-stop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M8 8h8v8H8z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-chevron", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m7 10 5 5 5-5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-terminal", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m4 6 7 6-7 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M13 18h7" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-team", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "9", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "17", cy: "10", r: "2.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 19a5 5 0 0 1 10 0" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13.5 19a4 4 0 0 1 7 0" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-team", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "9", cy: "9", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "17", cy: "10", r: "2.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 19a5 5 0 0 1 10 0" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M13.5 19a4 4 0 0 1 7 0" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-branch", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 3v6a4 4 0 0 0 4 4h8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M14 7h4v4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "3", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "15", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "13", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-branch", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M6 3v6a4 4 0 0 0 4 4h8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M14 7h4v4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "6", cy: "3", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "6", cy: "15", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "18", cy: "13", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-shield", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-dot", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-clock", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 7v6l4 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-shield", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-dot", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-clock", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 7v6l4 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-cube", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 8 4.5v9L12 21l-8-4.5v-9z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 12 8-4.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 12-8-4.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-cube", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 3 8 4.5v9L12 21l-8-4.5v-9z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 12 8-4.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 12-8-4.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sidebar-toggle", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 5v14" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 12 3-3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 12 3 3" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-sidebar-toggle", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 5v14" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m14 12 3-3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m14 12 3 3" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-open", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 12V6a2 2 0 0 1 2-2h12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 4v6h-6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20 4-9 9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-open", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 12V6a2 2 0 0 1 2-2h12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M20 4v6h-6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m20 4-9 9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-swap", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M15 7h6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m18 4 3 3-3 3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 17H3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m6 14-3 3 3 3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 7H9a4 4 0 0 0-4 4v6" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-swap", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M15 7h6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m18 4 3 3-3 3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 17H3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m6 14-3 3 3 3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M21 7H9a4 4 0 0 0-4 4v6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-copy", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "11", height: "11", rx: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-copy", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "4", y: "4", width: "11", height: "11", rx: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-check", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 12 4.2 4.2L19 6.5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-archive", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 7h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 7v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 11h6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 3h4l1 2H9l1-2z" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-check", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m5 12 4.2 4.2L19 6.5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-archive", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 7h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M6 7v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 11h6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M10 3h4l1 2H9l1-2z" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-square-plus", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8v8M8 12h8" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-square-plus", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 8v8M8 12h8" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-info", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 10v6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 7h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-info", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 10v6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 7h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-refresh", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 12a9 9 0 0 1-15.4 6.4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12A9 9 0 0 1 18.4 5.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 16v-4h4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 8v4h-4" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-refresh", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M21 12a9 9 0 0 1-15.4 6.4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 12A9 9 0 0 1 18.4 5.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 16v-4h4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M21 8v4h-4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-mic", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M19 11a7 7 0 0 1-14 0" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 18v3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8 21h8" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-mic", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M19 11a7 7 0 0 1-14 0" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 18v3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M8 21h8" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-voice", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 10v4M8 5v14M12 8v8M16 3v18M20 9v6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-mic-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m3 3 18 18M9 9v3a3 3 0 0 0 5.1 2.1M9 4.5A3 3 0 0 1 15 6v4M5 11a7 7 0 0 0 12 5M19 11a7 7 0 0 1-.5 2.6M12 18v3M8 21h8" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-speaker", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-speaker-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM16 9l6 6M22 9l-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-close", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m6 6 12 12M18 6 6 18" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-ellipsis", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "5", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "19", cy: "12", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-voice", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 10v4M8 5v14M12 8v8M16 3v18M20 9v6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-mic-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m3 3 18 18M9 9v3a3 3 0 0 0 5.1 2.1M9 4.5A3 3 0 0 1 15 6v4M5 11a7 7 0 0 0 12 5M19 11a7 7 0 0 1-.5 2.6M12 18v3M8 21h8" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-speaker", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-speaker-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM16 9l6 6M22 9l-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-close", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m6 6 12 12M18 6 6 18" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-ellipsis", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "5", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "19", cy: "12", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-gear", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.2 2.2M16.9 16.9l2.2 2.2M19.1 4.9l-2.2 2.2M7.1 16.9l-2.2 2.2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-gear", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.2 2.2M16.9 16.9l2.2 2.2M19.1 4.9l-2.2 2.2M7.1 16.9l-2.2 2.2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-search", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20 20-4.35-4.35" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-search", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "11", cy: "11", r: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m20 20-4.35-4.35" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-pin", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 4 6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M11 7l6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m8 10 6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 12l6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 13-7 7" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-pin", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m14 4 6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M11 7l6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m8 10 6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M6 12l6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m11 13-7 7" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-star", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-graph", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "6", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "8", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "10", cy: "18", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8.2 6.4 15.8 7.6M6.7 8.1l2.6 7.8M16.6 9.7l-5.2 6.6" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-star", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-graph", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "6", cy: "6", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "18", cy: "8", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "10", cy: "18", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M8.2 6.4 15.8 7.6M6.7 8.1l2.6 7.8M16.6 9.7l-5.2 6.6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-lanes", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 6h4.25M10.75 6H21M3 12h10.25M16.75 12H21M3 18h2.25M8.75 18H21" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "6", r: "1.75" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "1.75" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "7", cy: "18", r: "1.75" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-lanes", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 6h4.25M10.75 6H21M3 12h10.25M16.75 12H21M3 18h2.25M8.75 18H21" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "9", cy: "6", r: "1.75" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "12", r: "1.75" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "7", cy: "18", r: "1.75" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-clusters", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8.5", cy: "9", r: "4.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "16", cy: "15.5", r: "4.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-clusters", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "8.5", cy: "9", r: "4.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "16", cy: "15.5", r: "4.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-tree", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "5", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 7v11h7M6 12h7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "18", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-tree", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "6", cy: "5", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M6 7v11h7M6 12h7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "18", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-list", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 6h11M9 12h11M9 18h11" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "6", r: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "12", r: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "18", r: "1" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-list", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 6h11M9 12h11M9 18h11" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "4.5", cy: "6", r: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "4.5", cy: "12", r: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "4.5", cy: "18", r: "1" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-fit", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-zoom-in", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20.5 20.5-4.9-4.9M11 8.5v5M8.5 11h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-fit", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-zoom-in", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m20.5 20.5-4.9-4.9M11 8.5v5M8.5 11h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-zoom-out", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20.5 20.5-4.9-4.9M8.5 11h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-zoom-out", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m20.5 20.5-4.9-4.9M8.5 11h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-minimap", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "12", y: "11", width: "6", height: "5", rx: "1" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-minimap", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "12", y: "11", width: "6", height: "5", rx: "1" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-filter", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h16M7 12h10M10 18h4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-calendar", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 10h16M9 3v4M15 3v4" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-filter", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 6h16M7 12h10M10 18h4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-calendar", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 10h16M9 3v4M15 3v4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-memory", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("ellipse", { cx: "12", cy: "6", rx: "7", ry: "2.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-memory", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("ellipse", { cx: "12", cy: "6", rx: "7", ry: "2.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-route", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "9", width: "6", height: "6", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 12h6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "12", r: "2.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-route", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "9", width: "6", height: "6", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 12h6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "18", cy: "12", r: "2.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-flag", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 21V4M5 4h11l-2 4 2 4H5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-link", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-arrow-right", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 12h14M13 6l6 6-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-expand", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-collapse", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M19 10h-5V5M14 10l6-6M5 14h5v5M10 14l-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-warning", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 4 21.5 20h-19z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 10v4M12 17h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-flag", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M5 21V4M5 4h11l-2 4 2 4H5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-link", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-arrow-right", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M5 12h14M13 6l6 6-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-expand", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-collapse", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M19 10h-5V5M14 10l6-6M5 14h5v5M10 14l-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-warning", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 4 21.5 20h-19z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 10v4M12 17h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-alert", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 9 9-9 9-9-9z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8.5V13M12 16h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-alert", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 3 9 9-9 9-9-9z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 8.5V13M12 16h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-person", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "8", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4.5 20a7.5 7.5 0 0 1 15 0" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-person", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "8", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4.5 20a7.5 7.5 0 0 1 15 0" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-minus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 12h14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-chat", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 5h16v11H9l-5 4z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-grip", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "6", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "6", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "12", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "18", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "18", r: "0.6" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-minus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M5 12h14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-chat", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 5h16v11H9l-5 4z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-grip", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "9", cy: "6", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "6", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "9", cy: "12", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "12", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "9", cy: "18", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "15", cy: "18", r: "0.6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-split-right", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 5v14" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-split-right", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 5v14" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-split-down", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h18" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-split-down", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 12h18" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sun", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-sun", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-moon", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-preference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-k-fact", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "1.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-moon", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-k-preference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-k-fact", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "12", r: "1.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-gotcha", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 4.5 20.5 19.5h-17z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-procedure", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h8M8 12h8M12 18h8" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-k-relationship", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "12", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "12", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 12h6" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-k-gotcha", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 4.5 20.5 19.5h-17z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-k-procedure", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 6h8M8 12h8M12 18h8" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-k-relationship", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "6", cy: "12", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "18", cy: "12", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 12h6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-open-loop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-reference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M7 4h10v16l-5-3.5L7 20z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-topology", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "5", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "5", cy: "18", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "19", cy: "18", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M11 6.8 6 16.2M13 6.8l5 9.4M7 18h10" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-k-open-loop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-k-reference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M7 4h10v16l-5-3.5L7 20z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-topology", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "12", cy: "5", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "5", cy: "18", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "19", cy: "18", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M11 6.8 6 16.2M13 6.8l5 9.4M7 18h10" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-today", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 19h18M7 19a5 5 0 0 1 10 0M12 8v2.5M5.6 11.6l1.6 1.6M18.4 11.6l-1.6 1.6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-approvals", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m8.5 12 2.5 2.5 4.5-5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-today", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 19h18M7 19a5 5 0 0 1 10 0M12 8v2.5M5.6 11.6l1.6 1.6M18.4 11.6l-1.6 1.6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-approvals", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m8.5 12 2.5 2.5 4.5-5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-roster", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "8.5", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 19a5 5 0 0 1 10 0M15.5 8h5M15.5 12h5M15.5 16h3.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-roster", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "8", cy: "8.5", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 19a5 5 0 0 1 10 0M15.5 8h5M15.5 12h5M15.5 16h3.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-routing", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h6l4-5h7M13 17h7M9 12l4 5M17 4l3 3-3 3M17 14l3 3-3 3" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-logs", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 4v16M8 7h12M8 12h8M8 17h10" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-health", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h4l2-5 4 10 2-5h6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-access", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "15", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m10.8 12.2 9.2-9.2M17 6l3 3M14.5 8.5l2 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-routing", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 12h6l4-5h7M13 17h7M9 12l4 5M17 4l3 3-3 3M17 14l3 3-3 3" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-logs", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M4 4v16M8 7h12M8 12h8M8 17h10" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("symbol", { id: "i-health", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M3 12h4l2-5 4 10 2-5h6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-access", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { cx: "8", cy: "15", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "m10.8 12.2 9.2-9.2M17 6l3 3M14.5 8.5l2 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-workgraph", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "4", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "15", y: "4", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "9", y: "15", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 9v1.5a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9M12 12.5V15" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-workgraph", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "3", y: "4", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "15", y: "4", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "9", y: "15", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M6 9v1.5a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9M12 12.5V15" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-workorders", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 5V3h6v2M8 11h8M8 15h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-workorders", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M9 5V3h6v2M8 11h8M8 15h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-schedules", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6M20 4v3h-3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8v4l2.5 1.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("symbol", { id: "i-schedules", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6M20 4v3h-3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { d: "M12 8v4l2.5 1.5" })
     ] })
   ] });
 }
@@ -72727,9 +72812,9 @@ function Icon({
   label: label2
 }) {
   if (label2) {
-    return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { className, role: "img", "aria-label": label2, children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("use", { href: "#".concat(name2) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("svg", { className, role: "img", "aria-label": label2, children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("use", { href: "#".concat(name2) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { className, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("use", { href: "#".concat(name2) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("svg", { className, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("use", { href: "#".concat(name2) }) });
 }
 
 // src/lib/identity-log.ts
@@ -72829,70 +72914,6 @@ function resetIdentityLogCore(log) {
 
 // src/panels/TimelinePanel.tsx
 var import_react72 = __toESM(require("react"));
-
-// ../packages/console-components/src/panel-kit/page-controls.tsx
-var import_jsx_runtime96 = require("react/jsx-runtime");
-function PageControls({ index: index3, total, onChange, label: label2, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("div", { className: "cc-pages", role: "group", "aria-label": label2, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
-      IconButton,
-      {
-        quiet: true,
-        glyph: "chevron",
-        label: "Previous ".concat(label2),
-        "aria-disabled": index3 <= 0,
-        onClick: () => {
-          if (index3 > 0) onChange(index3 - 1);
-        }
-      }
-    ),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "cc-pages__range", "aria-live": "polite", "aria-atomic": "true", children }),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
-      IconButton,
-      {
-        quiet: true,
-        glyph: "chevron",
-        label: "Next ".concat(label2),
-        "aria-disabled": index3 + 1 >= total,
-        onClick: () => {
-          if (index3 + 1 < total) onChange(index3 + 1);
-        }
-      }
-    )
-  ] });
-}
-function pageRange(count3, size, requested) {
-  const total = Math.ceil(count3 / size);
-  const index3 = Math.max(0, Math.min(requested, total - 1));
-  const start2 = index3 * size;
-  return { index: index3, total, start: start2, end: Math.min(start2 + size, count3), count: count3, size };
-}
-function groupedPageRange(pages, requested) {
-  const total = pages.length;
-  const index3 = Math.max(0, Math.min(requested, total - 1));
-  const { start: start2 = 0, end = 0 } = pages[index3] ?? {};
-  return { index: index3, total, start: start2, end, count: pages[total - 1]?.end ?? 0, pages };
-}
-function RangePager({ range, label: label2, onChange }) {
-  const { index: index3, total, start: start2, end, count: count3 } = range;
-  if (total < 2) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(PageControls, { index: index3, total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("label", { children: [
-    start2 + 1,
-    "\u2013",
-    end,
-    " of ",
-    count3,
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(KitGlyph, { name: "chevron" }),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("select", { "aria-label": "Select range of ".concat(label2), value: index3, onChange: (event) => onChange(Number(event.target.value)), children: Array.from({ length: total }, (_2, i2) => {
-      const row = "pages" in range ? range.pages[i2] : pageRange(count3, range.size, i2);
-      return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("option", { value: i2, children: [
-        row.start + 1,
-        "\u2013",
-        row.end
-      ] }, i2);
-    }) })
-  ] }) });
-}
 
 // src/lib/memory-event-words.ts
 function text15(data, key) {
@@ -77218,7 +77239,7 @@ function useRecordPages(items, describe3, { size, label: label2, testId }) {
     setPage(index3);
     setQuery(value);
     const root4 = section.current;
-    const scroller = root4?.closest(".cc-panel__body");
+    const scroller = root4?.closest(".cc-drawer__body, .cc-drawer-layout__main, .cc-panel__body");
     if (root4 && scroller) {
       const offset = root4.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
       if (offset < 0) scroller.scrollTop += offset;
@@ -95497,6 +95518,41 @@ function workGraphItemActions(item, itemId2, canManage, { onClaim, onClose, onRe
     ) : null
   ] });
 }
+function WorkGraphAgents({ className, bindings, goalRevisionOf, canManage, handlers: handlers2, subjectOf: subjectOf2 }) {
+  const directory = useAgentDirectory();
+  const describe3 = import_react107.default.useCallback((binding) => {
+    const target = workGraphBindingTarget(binding, directory);
+    return [
+      target?.name,
+      target?.key,
+      binding.binding_id,
+      binding.mode,
+      workGraphModeWord(binding.mode),
+      binding.status?.state,
+      workGraphBindingStateText(binding),
+      subjectOf2 && binding.work_ref?.item_id
+    ].join(" ");
+  }, [directory, subjectOf2]);
+  const { section, filters, visible } = useRecordPages(bindings, describe3, {
+    size: 8,
+    label: "agents",
+    testId: "workgraph-agents-search"
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { ref: section, className: "record-pages workgraph-agents ".concat(className), children: [
+    filters,
+    visible.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      WorkGraphAttentionRow,
+      {
+        binding,
+        goalRevision: goalRevisionOf(binding),
+        canManage,
+        subject: subjectOf2?.(binding),
+        handlers: handlers2
+      },
+      binding.binding_id || "binding-".concat(index3)
+    ))
+  ] });
+}
 function WorkGraphAttentionRow({
   binding,
   goalRevision,
@@ -95519,15 +95575,15 @@ function WorkGraphAttentionRow({
   const canReassign = live && binding.mode === "coordinate";
   const bindingInput = { bindingId, revision };
   const goalInput = { bindingId, revision: goalRevision };
-  if (!bindingId) return null;
+  const manageable = canManage && Boolean(bindingId);
   const state = binding.status?.state || "active";
   const target = workGraphBindingTarget(binding, directory);
   const { onAttentionPause, onAttentionResume, onGoalConfirm, onGoalRequestClose, onAttentionReassign } = handlers2;
-  const pause = canManage && onAttentionPause && isActive;
-  const resume = canManage && onAttentionResume && isPaused;
-  const confirm = canManage && onGoalConfirm && live;
-  const requestClose = canManage && onGoalRequestClose && live;
-  const reassignable = canManage && onAttentionReassign && canReassign;
+  const pause = manageable && onAttentionPause && isActive;
+  const resume = manageable && onAttentionResume && isPaused;
+  const confirm = manageable && onGoalConfirm && live;
+  const requestClose = manageable && onGoalRequestClose && live;
+  const reassignable = manageable && onAttentionReassign && canReassign;
   const closeReassign = () => {
     setReassignOpen(false);
     setReassignIdentity("");
@@ -95540,7 +95596,7 @@ function WorkGraphAttentionRow({
     closeReassign();
   };
   const pausedUntil = isPaused ? binding.status?.until : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "workgraph-binding", "data-testid": "workgraph-panel-binding:".concat(bindingId), "data-state": state, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "workgraph-binding", "data-testid": bindingId ? "workgraph-panel-binding:".concat(bindingId) : void 0, "data-state": state, children: [
     /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "workgraph-binding__line", children: [
       /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "workgraph-binding__summary", children: [
         target ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: target.name, size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusDot, { tone: statusTone(state), bound: true }),
@@ -95660,6 +95716,38 @@ function linkMeta(entry, directory) {
   const priority = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
   return joinMeta(owner?.name ?? (isWorkGraphTerminal(entry.status) ? "" : "Unassigned"), priority, workGraphStatusWord(entry.status));
 }
+function WorkGraphLinks({ ids, model, label: label2, testId, onSelect }) {
+  const directory = useAgentDirectory();
+  const describe3 = import_react107.default.useCallback((id) => {
+    const entry = model.items.get(id);
+    return entry ? [entry.title, linkMeta(entry, directory), id].join(" ") : "An item outside this view";
+  }, [directory, model]);
+  const { section, filters, visible } = useRecordPages(ids, describe3, { size: 12, label: label2, testId });
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "record-pages", ref: section, children: [
+    filters,
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__links", children: visible.map((id) => {
+      const entry = model.items.get(id);
+      return entry ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemLinkRow, { entry, meta: linkMeta(entry, directory), onSelect }, id) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
+    }) })
+  ] });
+}
+function describeEvidence(evidence) {
+  return [evidence.label || humanizeEnum(evidence.kind) || "Evidence", evidence.summary].join(" ");
+}
+function WorkGraphEvidence({ records }) {
+  const { section, filters, visible } = useRecordPages(records, describeEvidence, {
+    size: 8,
+    label: "evidence",
+    testId: "workgraph-evidence-search"
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "record-pages", ref: section, children: [
+    filters,
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__evidence", children: visible.map((evidence, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
+      evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
+    ] }, "".concat(evidence.kind ?? "", ":").concat(evidence.id ?? index3))) })
+  ] });
+}
 function timing(item) {
   const at = (value, label2, key) => value ? { key, label: label2, value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value, title: formatAbsoluteTime(value) }) } : null;
   const finishDay = formatLocalDay(item.finish_by);
@@ -95730,7 +95818,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
   const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
-  const dependents = entry?.dependentIds.map((id) => model.items.get(id)).filter((value) => Boolean(value)) ?? [];
+  const dependents = entry?.dependentIds.filter((id) => model.items.has(id)) ?? [];
   const ownerValue = owner ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(WorkGraphPerson, { person: owner, avatar: 18 }) : status === "completed" ? doneBy.get(itemId2) ? "Done by ".concat(doneBy.get(itemId2)) : "Done" : isWorkGraphTerminal(status) ? workGraphStatusWord(status) : "Unassigned";
   return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(
     DetailDrawer,
@@ -95784,24 +95872,18 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             workGraphCompletionPolicyText(item?.completion_policy, directory)
           ] })
         ] }) : null,
-        entry && entry.bindings.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: goal ? "Agents on this goal" : "Agents on this item", count: entry.bindings.length, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "workgraph-drawer__bindings", children: entry.bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
-          WorkGraphAttentionRow,
+        entry && entry.bindings.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: goal ? "Agents on this goal" : "Agents on this item", count: entry.bindings.length, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          WorkGraphAgents,
           {
-            binding,
-            goalRevision: workGraphGoalRevisionOf(binding, items),
+            className: "workgraph-drawer__bindings",
+            bindings: entry.bindings,
+            goalRevisionOf: (binding) => workGraphGoalRevisionOf(binding, items),
             canManage,
             handlers: handlers2
-          },
-          binding.binding_id || "binding-".concat(index3)
-        )) }) }) : null,
-        goal && goal.allItemIds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Items", count: goal.allItemIds.length, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__links", children: goal.allItemIds.map((id) => {
-          const child = model.items.get(id);
-          return child ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemLinkRow, { entry: child, meta: linkMeta(child, directory), onSelect: select }, id) : null;
-        }) }) }) : null,
-        blockers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Blocked by", count: blockers.length, testId: "workgraph-drawer:blocked-by", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__links", children: blockers.map((id) => {
-          const blocker = model.items.get(id);
-          return blocker ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemLinkRow, { entry: blocker, meta: linkMeta(blocker, directory), onSelect: select }, id) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
-        }) }) }) : null,
+          }
+        ) }) : null,
+        goal && goal.allItemIds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Items", count: goal.allItemIds.length, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(WorkGraphLinks, { ids: goal.allItemIds, model, label: "items", testId: "workgraph-items-search", onSelect: select }) }) : null,
+        blockers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Blocked by", count: blockers.length, testId: "workgraph-drawer:blocked-by", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(WorkGraphLinks, { ids: blockers, model, label: "blockers", testId: "workgraph-blockers-search", onSelect: select }) }) : null,
         entry?.waitsUnseen ? (
           // The runtime says the item waits, on nothing the panel holds. Over
           // the working set a failed or cancelled item is the likely cause,
@@ -95809,7 +95891,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
           // shown, and one beyond a cut read, bring the same state.
           /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld || !model.liveComplete ? "An item that is not shown here." : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items." }) })
         ) : null,
-        dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__links", children: dependents.map((dependent) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemLinkRow, { entry: dependent, meta: linkMeta(dependent, directory), onSelect: select }, dependent.id)) }) }) : null,
+        dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(WorkGraphLinks, { ids: dependents, model, label: "dependents", testId: "workgraph-dependents-search", onSelect: select }) }) : null,
         onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
           Button,
           {
@@ -95831,15 +95913,13 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             ]
           }
         ) }),
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ul", { className: "workgraph-drawer__evidence", children: item.evidence_refs.map((evidence, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
-          evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
-        ] }, "".concat(evidence.kind ?? "", ":").concat(evidence.id ?? index3))) }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(WorkGraphEvidence, { records: item.evidence_refs }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
         /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemActivity, { events, activity: activity2, itemId: itemId2, titleOf }) }),
         actions ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
-    }
+    },
+    itemId2
   );
 }
 function WorkGraphItemDrawer({
@@ -96443,16 +96523,16 @@ function ItemRow2({
         age ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
       ] }),
       actions: actions ?? void 0,
-      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "workgraph-row__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-        WorkGraphAttentionRow,
+      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        WorkGraphAgents,
         {
-          binding,
-          goalRevision: goalRevisionOf(binding),
+          className: "workgraph-row__bindings",
+          bindings,
+          goalRevisionOf,
           canManage,
           handlers: bindingHandlers
-        },
-        binding.binding_id || "binding-".concat(index3)
-      )) }) : null
+        }
+      ) : null
     }
   );
 }
@@ -96538,16 +96618,16 @@ function GoalCard({
           owner ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
         ] }),
         goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
-        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "workgraph-goal__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-          WorkGraphAttentionRow,
+        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+          WorkGraphAgents,
           {
-            binding,
-            goalRevision: goalRevisionOf(binding),
+            className: "workgraph-goal__bindings",
+            bindings,
+            goalRevisionOf,
             canManage,
             handlers: bindingHandlers
-          },
-          binding.binding_id || "binding-".concat(index3)
-        )) }) : null,
+          }
+        ) : null,
         group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
           ItemRow2,
           {
@@ -96772,6 +96852,19 @@ function WorkGraphPanel({
   };
   const [viewChoice, setViewChoice] = import_react108.default.useState(workGraphViewModeMemory);
   const [selectedId, setSelectedId] = import_react108.default.useState(null);
+  const returnRow = import_react108.default.useRef(null);
+  const closeOutlineDrawer = () => {
+    returnRow.current = listRef.current?.querySelector('button[aria-current="true"]') ?? null;
+    setSelectedId(null);
+  };
+  import_react108.default.useLayoutEffect(() => {
+    const button = returnRow.current;
+    returnRow.current = null;
+    if (!selectedId && button?.isConnected) {
+      button.focus({ preventScroll: true });
+      button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [selectedId]);
   const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
   const keptId = viewChoice === "tree" ? null : selected;
   const unheld = finishedHeld ? void 0 : data.finishedCounts ?? null;
@@ -96946,18 +97039,12 @@ function WorkGraphPanel({
   const showFigures = !data.denied && !loading && ledgerHasItems;
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
-  const bindingsByItem = /* @__PURE__ */ new Map();
-  for (const binding of data.attention) {
-    const itemId2 = binding.work_ref?.item_id;
-    if (!itemId2) continue;
-    bindingsByItem.set(itemId2, [...bindingsByItem.get(itemId2) || [], binding]);
-  }
-  const bindingsOf = (itemId2) => bindingsByItem.get(itemId2) || [];
+  const bindingsOf = (itemId2) => model.items.get(itemId2)?.bindings ?? [];
   const otherAttention = data.attention.filter((binding) => {
     const itemId2 = binding.work_ref?.item_id;
     return !itemId2 || !model.items.has(itemId2);
   });
-  const isGoal = (group) => model.items.get(group.root.itemId)?.isGoal === true || group.children.length > 0 || bindingsByItem.has(group.root.itemId);
+  const isGoal = (group) => model.items.get(group.root.itemId)?.isGoal === true || group.children.length > 0 || bindingsOf(group.root.itemId).length > 0;
   const goals = groups.filter(isGoal);
   const looseItems = groups.filter((group) => !isGoal(group));
   const isContext = (itemId2) => contextSet.has(itemId2);
@@ -96981,17 +97068,17 @@ function WorkGraphPanel({
     const title = titleOf(itemId2);
     return title || /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: itemId2, label: "Work item ID" });
   };
-  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "workgraph__attention", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-    WorkGraphAttentionRow,
+  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+    WorkGraphAgents,
     {
-      binding,
-      goalRevision: goalRevisionOf(binding),
+      className: "workgraph__attention",
+      bindings,
+      goalRevisionOf,
       canManage,
-      subject: bindingSubject(binding),
-      handlers: handlers2
-    },
-    binding.binding_id || "binding-".concat(index3)
-  )) });
+      handlers: handlers2,
+      subjectOf: bindingSubject
+    }
+  );
   const activityList = /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
     WorkGraphActivityList,
     {
@@ -97198,7 +97285,7 @@ function WorkGraphPanel({
             activity: data.activity,
             canManage,
             handlers: handlers2,
-            onSelect: select,
+            onSelect: (id) => id === null ? closeOutlineDrawer() : select(id),
             onFocus: (itemId2) => {
               showDependencies(itemId2);
               setViewMode("graph");
@@ -97206,7 +97293,7 @@ function WorkGraphPanel({
           }
         ) : null,
         open: Boolean(selected),
-        onClose: () => select(null),
+        onClose: closeOutlineDrawer,
         persistKey: "workgraph",
         backLabel: "Back to the outline",
         testId: "workgraph-outline-layout"
@@ -108938,7 +109025,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "10fc39414880".trim() : "";
+  const named = true ? "e457d2e5701c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

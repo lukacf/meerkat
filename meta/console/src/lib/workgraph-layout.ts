@@ -558,7 +558,9 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   for (const binding of input.attention ?? []) {
     const itemId = binding.work_ref?.item_id;
     if (!itemId) continue;
-    bindingsOf.set(itemId, [...(bindingsOf.get(itemId) ?? []), binding]);
+    const entries = bindingsOf.get(itemId);
+    if (entries) entries.push(binding);
+    else bindingsOf.set(itemId, [binding]);
   }
 
   // Blocks edges, deduplicated, self edges dropped.

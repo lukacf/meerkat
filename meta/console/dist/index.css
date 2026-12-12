@@ -10374,8 +10374,18 @@ textarea.cc-input {
   color: var(--_cc-foreground-meta);
   font-variant-numeric: tabular-nums;
 }
+.cc-tech--inline .cc-tech__tools {
+  flex-basis: 100%;
+  margin-top: 0;
+}
+.cc-tech__tools .cc-pages {
+  margin-right: auto;
+}
 .cc-tech__tools {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   justify-content: flex-end;
   margin: -4px -6px 4px 0;
 }
@@ -25670,6 +25680,58 @@ button.memory-flow__hit:focus-visible {
 }
 .workgraph-drawer {
   display: contents;
+}
+.workgraph-drawer .cc-drawer__body {
+  container: work-details / inline-size;
+}
+.workgraph-drawer .record-pages .record-pages__filters,
+.workgraph-agents.record-pages .record-pages__filters {
+  padding: 4px 0 8px;
+  border-bottom: 0;
+}
+.workgraph-agents.record-pages .record-pages__filters {
+  background: inherit;
+  position: static;
+}
+.workgraph .workgraph-binding + .workgraph-binding {
+  padding-top: 8px;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.workgraph .workgraph-binding__text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container work-details (max-width: 460px) {
+  .workgraph-drawer .workgraph-drawer__link {
+    grid-template-columns: 14px minmax(0, 1fr);
+    gap: 2px 6px;
+    padding-block: 6px;
+  }
+  .workgraph-drawer .workgraph-drawer__link + .workgraph-drawer__link {
+    border-top: 1px solid var(--_cc-border-soft);
+  }
+  .workgraph-drawer .workgraph-drawer__link-title,
+  .workgraph-drawer .workgraph-drawer__link-meta {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .workgraph-drawer__link-meta {
+    grid-column: 2;
+  }
+  .workgraph-drawer .record-pages__filters .cc-search__key {
+    display: none;
+  }
+  .workgraph-drawer .record-pages__filters .cc-search__input:placeholder-shown {
+    padding-right: 4px;
+  }
+}
+@container work-details (max-width: 340px) {
+  .workgraph-drawer .record-pages .record-pages__filters {
+    position: static;
+  }
+  .workgraph-drawer .record-pages__filters .cc-filterbar__search {
+    flex-basis: 100%;
+  }
 }
 .workgraph-drawer__facts {
   display: flex;

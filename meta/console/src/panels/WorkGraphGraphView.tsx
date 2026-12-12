@@ -1,4 +1,5 @@
 import React from "react";
+import { useRecordPages } from "./record-pages";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import { CopyGlyph } from "../../../packages/console-components/src/copy-glyph";
@@ -177,10 +178,48 @@ export function workGraphItemActions(
 
 // ── Attention bindings ───────────────────────────────────────────────────
 
+/** One goal can have hundreds of assignments. Page the actions along
+ * with their agents so a reassignment always names the right binding. */
+export function WorkGraphAgents({ className, bindings, goalRevisionOf, canManage, handlers, subjectOf }: {
+  className: string;
+  bindings: readonly WorkGraphWireBinding[];
+  goalRevisionOf: (binding: WorkGraphWireBinding) => number | undefined;
+  canManage: boolean;
+  handlers: WorkGraphBindingHandlers;
+  subjectOf?: (binding: WorkGraphWireBinding) => React.ReactNode;
+}) {
+  const directory = useAgentDirectory();
+  const describe = React.useCallback((binding: WorkGraphWireBinding) => {
+    const target = workGraphBindingTarget(binding, directory);
+    return [
+      target?.name, target?.key, binding.binding_id, binding.mode, workGraphModeWord(binding.mode),
+      binding.status?.state, workGraphBindingStateText(binding), subjectOf && binding.work_ref?.item_id,
+    ].join(" ");
+  }, [directory, subjectOf]);
+  const { section, filters, visible } = useRecordPages(bindings, describe, {
+    size: 8, label: "agents", testId: "workgraph-agents-search",
+  });
+  return (
+    <div ref={section} className={`record-pages workgraph-agents ${className}`}>
+      {filters}
+      {visible.map((binding, index) => (
+        <WorkGraphAttentionRow
+          key={binding.binding_id || `binding-${index}`}
+          binding={binding}
+          goalRevision={goalRevisionOf(binding)}
+          canManage={canManage}
+          subject={subjectOf?.(binding)}
+          handlers={handlers}
+        />
+      ))}
+    </div>
+  );
+}
+
 /// One attention binding: what the agent does with the goal, its state and
 /// who it rests on, then the actions (Pause or Resume, Confirm, Request
 /// close, Reassign for a coordinating binding).
-export function WorkGraphAttentionRow({
+function WorkGraphAttentionRow({
   binding,
   goalRevision,
   canManage,
@@ -212,15 +251,17 @@ export function WorkGraphAttentionRow({
   const canReassign = live && binding.mode === "coordinate";
   const bindingInput = { bindingId, revision };
   const goalInput = { bindingId, revision: goalRevision };
-  if (!bindingId) return null;
+  // The target may be known even when a partial read carries no
+  // binding ID. Show its status without offering an unaddressed action.
+  const manageable = canManage && Boolean(bindingId);
   const state = binding.status?.state || "active";
   const target = workGraphBindingTarget(binding, directory);
   const { onAttentionPause, onAttentionResume, onGoalConfirm, onGoalRequestClose, onAttentionReassign } = handlers;
-  const pause = canManage && onAttentionPause && isActive;
-  const resume = canManage && onAttentionResume && isPaused;
-  const confirm = canManage && onGoalConfirm && live;
-  const requestClose = canManage && onGoalRequestClose && live;
-  const reassignable = canManage && onAttentionReassign && canReassign;
+  const pause = manageable && onAttentionPause && isActive;
+  const resume = manageable && onAttentionResume && isPaused;
+  const confirm = manageable && onGoalConfirm && live;
+  const requestClose = manageable && onGoalRequestClose && live;
+  const reassignable = manageable && onAttentionReassign && canReassign;
   const closeReassign = () => {
     setReassignOpen(false);
     setReassignIdentity("");
@@ -234,7 +275,7 @@ export function WorkGraphAttentionRow({
   };
   const pausedUntil = isPaused ? binding.status?.until : undefined;
   return (
-    <div className="workgraph-binding" data-testid={`workgraph-panel-binding:${bindingId}`} data-state={state}>
+    <div className="workgraph-binding" data-testid={bindingId ? `workgraph-panel-binding:${bindingId}` : undefined} data-state={state}>
       <div className="workgraph-binding__line">
         <span className="workgraph-binding__summary">
           {target ? <AgentAvatar name={target.name} size={18} /> : <StatusDot tone={statusTone(state)} bound />}
@@ -403,6 +444,59 @@ function linkMeta(entry: WorkGraphModelItem, directory: ReturnType<typeof useAge
   return joinMeta(owner?.name ?? (isWorkGraphTerminal(entry.status) ? "" : "Unassigned"), priority, workGraphStatusWord(entry.status));
 }
 
+function WorkGraphLinks({ ids, model, label, testId, onSelect }: {
+  ids: readonly string[];
+  model: WorkGraphModel;
+  label: string;
+  testId: string;
+  onSelect?: (itemId: string) => void;
+}) {
+  const directory = useAgentDirectory();
+  const describe = React.useCallback((id: string) => {
+    const entry = model.items.get(id);
+    return entry ? [entry.title, linkMeta(entry, directory), id].join(" ") : "An item outside this view";
+  }, [directory, model]);
+  const { section, filters, visible } = useRecordPages(ids, describe, { size: 12, label, testId });
+  return (
+    <div className="record-pages" ref={section}>
+      {filters}
+      <ul className="workgraph-drawer__links">
+        {visible.map(id => {
+          const entry = model.items.get(id);
+          return entry
+            ? <ItemLinkRow key={id} entry={entry} meta={linkMeta(entry, directory)} onSelect={onSelect} />
+            : <li key={id} className="workgraph-drawer__link is-missing">An item outside this view</li>;
+        })}
+      </ul>
+    </div>
+  );
+}
+
+type Evidence = NonNullable<WorkGraphWireItem["evidence_refs"]>[number];
+
+function describeEvidence(evidence: Evidence): string {
+  return [evidence.label || humanizeEnum(evidence.kind) || "Evidence", evidence.summary].join(" ");
+}
+
+function WorkGraphEvidence({ records }: { records: readonly Evidence[] }) {
+  const { section, filters, visible } = useRecordPages(records, describeEvidence, {
+    size: 8, label: "evidence", testId: "workgraph-evidence-search",
+  });
+  return (
+    <div className="record-pages" ref={section}>
+      {filters}
+      <ul className="workgraph-drawer__evidence">
+        {visible.map((evidence, index) => (
+          <li key={`${evidence.kind ?? ""}:${evidence.id ?? index}`}>
+            <span className="workgraph-drawer__evidence-label">{evidence.label || humanizeEnum(evidence.kind) || "Evidence"}</span>
+            {evidence.summary ? <span className="workgraph-drawer__evidence-summary">{evidence.summary}</span> : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function timing(item: WorkGraphWireItem): Array<{ key: string; label: string; value: React.ReactNode } | null> {
   const at = (value: string | undefined, label: string, key: string) =>
     value ? { key, label, value: <RelativeTime value={value} title={formatAbsoluteTime(value)} /> } : null;
@@ -546,7 +640,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
   const select = onFollow ?? (onSelect ? (id: string) => onSelect(id) : undefined);
   const actions = item && canManage ? workGraphItemActions(item, itemId, canManage, handlers, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
-  const dependents = entry?.dependentIds.map((id) => model.items.get(id)).filter((value): value is WorkGraphModelItem => Boolean(value)) ?? [];
+  const dependents = entry?.dependentIds.filter(id => model.items.has(id)) ?? [];
   const ownerValue = owner
     ? <WorkGraphPerson person={owner} avatar={18} />
     : status === "completed"
@@ -554,6 +648,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       : isWorkGraphTerminal(status) ? workGraphStatusWord(status) : "Unassigned";
   return (
     <DetailDrawer
+      key={itemId}
       testId="workgraph-graph-detail"
       title={item?.title || (item ? "Untitled work item" : "Work item unavailable in this snapshot")}
       titleClassName="workgraph-graph__detail-title"
@@ -607,39 +702,23 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       ) : null}
       {entry && entry.bindings.length > 0 ? (
         <DrawerSection label={goal ? "Agents on this goal" : "Agents on this item"} count={entry.bindings.length}>
-          <div className="workgraph-drawer__bindings">
-            {entry.bindings.map((binding, index) => (
-              <WorkGraphAttentionRow
-                key={binding.binding_id || `binding-${index}`}
-                binding={binding}
-                goalRevision={workGraphGoalRevisionOf(binding, items)}
-                canManage={canManage}
-                handlers={handlers}
-              />
-            ))}
-          </div>
+          <WorkGraphAgents
+            className="workgraph-drawer__bindings"
+            bindings={entry.bindings}
+            goalRevisionOf={binding => workGraphGoalRevisionOf(binding, items)}
+            canManage={canManage}
+            handlers={handlers}
+          />
         </DrawerSection>
       ) : null}
       {goal && goal.allItemIds.length > 0 ? (
         <DrawerSection label="Items" count={goal.allItemIds.length}>
-          <ul className="workgraph-drawer__links">
-            {goal.allItemIds.map((id) => {
-              const child = model.items.get(id);
-              return child ? <ItemLinkRow key={id} entry={child} meta={linkMeta(child, directory)} onSelect={select} /> : null;
-            })}
-          </ul>
+          <WorkGraphLinks ids={goal.allItemIds} model={model} label="items" testId="workgraph-items-search" onSelect={select} />
         </DrawerSection>
       ) : null}
       {blockers.length > 0 ? (
         <DrawerSection label="Blocked by" count={blockers.length} testId="workgraph-drawer:blocked-by">
-          <ul className="workgraph-drawer__links">
-            {blockers.map((id) => {
-              const blocker = model.items.get(id);
-              return blocker
-                ? <ItemLinkRow key={id} entry={blocker} meta={linkMeta(blocker, directory)} onSelect={select} />
-                : <li key={id} className="workgraph-drawer__link is-missing">An item outside this view</li>;
-            })}
-          </ul>
+          <WorkGraphLinks ids={blockers} model={model} label="blockers" testId="workgraph-blockers-search" onSelect={select} />
         </DrawerSection>
       ) : null}
       {entry?.waitsUnseen ? (
@@ -657,11 +736,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       ) : null}
       {dependents.length > 0 ? (
         <DrawerSection label="Unblocks" count={dependents.length} testId="workgraph-drawer:unblocks">
-          <ul className="workgraph-drawer__links">
-            {dependents.map((dependent) => (
-              <ItemLinkRow key={dependent.id} entry={dependent} meta={linkMeta(dependent, directory)} onSelect={select} />
-            ))}
-          </ul>
+          <WorkGraphLinks ids={dependents} model={model} label="dependents" testId="workgraph-dependents-search" onSelect={select} />
         </DrawerSection>
       ) : null}
       {onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? (
@@ -690,14 +765,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       </DrawerSection>
       <DrawerSection label="Evidence" count={item?.evidence_refs?.length || undefined}>
         {item?.evidence_refs?.length ? (
-          <ul className="workgraph-drawer__evidence">
-            {item.evidence_refs.map((evidence, index) => (
-              <li key={`${evidence.kind ?? ""}:${evidence.id ?? index}`}>
-                <span className="workgraph-drawer__evidence-label">{evidence.label || humanizeEnum(evidence.kind) || "Evidence"}</span>
-                {evidence.summary ? <span className="workgraph-drawer__evidence-summary">{evidence.summary}</span> : null}
-              </li>
-            ))}
-          </ul>
+          <WorkGraphEvidence records={item.evidence_refs} />
         ) : <p className="workgraph-drawer__empty">None yet</p>}
       </DrawerSection>
       <DrawerSection label="Activity">

@@ -32,7 +32,7 @@ export function useRecordPages<T>(
     setPage(index);
     setQuery(value);
     const root = section.current;
-    const scroller = root?.closest(".cc-panel__body");
+    const scroller = root?.closest(".cc-drawer__body, .cc-drawer-layout__main, .cc-panel__body");
     // Only rewind if the reader scrolled past the start of this list.
     if (root && scroller) {
       const offset = root.getBoundingClientRect().top - scroller.getBoundingClientRect().top;

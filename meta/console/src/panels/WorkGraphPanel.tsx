@@ -99,7 +99,7 @@ import { StatusSquare } from "../../../packages/console-components/src/viz";
 import type { VizRelation } from "../../../packages/console-components/src/viz";
 import {
   WorkGraphActivityList,
-  WorkGraphAttentionRow,
+  WorkGraphAgents,
   WorkGraphGraphView,
   WorkGraphItemDrawer,
   WorkGraphPerson,
@@ -597,17 +597,13 @@ function ItemRow({
       actions={actions ?? undefined}
     >
       {bindings.length ? (
-        <div className="workgraph-row__bindings">
-          {bindings.map((binding, index) => (
-            <WorkGraphAttentionRow
-              key={binding.binding_id || `binding-${index}`}
-              binding={binding}
-              goalRevision={goalRevisionOf(binding)}
-              canManage={canManage}
-              handlers={bindingHandlers}
-            />
-          ))}
-        </div>
+        <WorkGraphAgents
+          className="workgraph-row__bindings"
+          bindings={bindings}
+          goalRevisionOf={goalRevisionOf}
+          canManage={canManage}
+          handlers={bindingHandlers}
+        />
       ) : null}
     </ListRow>
   );
@@ -732,17 +728,13 @@ function GoalCard({
         <p className="workgraph-goal__blocked">{WORKGRAPH_WAITS_UNSEEN_TEXT}</p>
       ) : null}
       {bindings.length ? (
-        <div className="workgraph-goal__bindings">
-          {bindings.map((binding, index) => (
-            <WorkGraphAttentionRow
-              key={binding.binding_id || `binding-${index}`}
-              binding={binding}
-              goalRevision={goalRevisionOf(binding)}
-              canManage={canManage}
-              handlers={bindingHandlers}
-            />
-          ))}
-        </div>
+        <WorkGraphAgents
+          className="workgraph-goal__bindings"
+          bindings={bindings}
+          goalRevisionOf={goalRevisionOf}
+          canManage={canManage}
+          handlers={bindingHandlers}
+        />
       ) : null}
       {group.children.length ? (
         <RowList className="workgraph-goal__items">
@@ -1029,6 +1021,22 @@ export function WorkGraphPanel({
   };
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const returnRow = React.useRef<HTMLButtonElement | null>(null);
+  // A dependency link can move us to a different outline page. Return
+  // to the current item, even if the original opener is still mounted
+  // (a goal heading repeats on every page of a large goal).
+  const closeOutlineDrawer = () => {
+    returnRow.current = listRef.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]') ?? null;
+    setSelectedId(null);
+  };
+  React.useLayoutEffect(() => {
+    const button = returnRow.current;
+    returnRow.current = null;
+    if (!selectedId && button?.isConnected) {
+      button.focus({ preventScroll: true });
+      button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [selectedId]);
   // A selection that left the snapshot closes its drawer.
   const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
   // The selected item stays in the Graph whatever the filters hide (a link
@@ -1273,13 +1281,7 @@ export function WorkGraphPanel({
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
 
   // ── Outline: goals as cards, plain roots in Other work ────────────────
-  const bindingsByItem = new Map<string, WorkGraphWireBinding[]>();
-  for (const binding of data.attention) {
-    const itemId = binding.work_ref?.item_id;
-    if (!itemId) continue;
-    bindingsByItem.set(itemId, [...(bindingsByItem.get(itemId) || []), binding]);
-  }
-  const bindingsOf = (itemId: string) => bindingsByItem.get(itemId) || [];
+  const bindingsOf = (itemId: string) => model.items.get(itemId)?.bindings ?? [];
   // Every loaded goal now has a page of its own. Only bindings to missing
   // goals belong here, never hundreds of bindings from other pages.
   const otherAttention = data.attention.filter(binding => {
@@ -1291,7 +1293,7 @@ export function WorkGraphPanel({
   const isGoal = (group: WorkGraphGoalGroup) =>
     model.items.get(group.root.itemId)?.isGoal === true
     || group.children.length > 0
-    || bindingsByItem.has(group.root.itemId);
+    || bindingsOf(group.root.itemId).length > 0;
   const goals = groups.filter(isGoal);
   const looseItems = groups.filter((group) => !isGoal(group));
   const isContext = (itemId: string) => contextSet.has(itemId);
@@ -1321,18 +1323,14 @@ export function WorkGraphPanel({
     return title || <TechnicalId value={itemId} label="Work item ID" />;
   };
   const attentionList = (bindings: WorkGraphWireBinding[]) => (
-    <div className="workgraph__attention">
-      {bindings.map((binding, index) => (
-        <WorkGraphAttentionRow
-          key={binding.binding_id || `binding-${index}`}
-          binding={binding}
-          goalRevision={goalRevisionOf(binding)}
-          canManage={canManage}
-          subject={bindingSubject(binding)}
-          handlers={handlers}
-        />
-      ))}
-    </div>
+    <WorkGraphAgents
+      className="workgraph__attention"
+      bindings={bindings}
+      goalRevisionOf={goalRevisionOf}
+      canManage={canManage}
+      handlers={handlers}
+      subjectOf={bindingSubject}
+    />
   );
 
   const activityList = (
@@ -1569,7 +1567,7 @@ export function WorkGraphPanel({
             activity={data.activity}
             canManage={canManage}
             handlers={handlers}
-            onSelect={select}
+            onSelect={id => id === null ? closeOutlineDrawer() : select(id)}
             // The dependencies are a picture: the Graph draws them.
             onFocus={(itemId) => {
               showDependencies(itemId);
@@ -1578,7 +1576,7 @@ export function WorkGraphPanel({
           />
         ) : null}
         open={Boolean(selected)}
-        onClose={() => select(null)}
+        onClose={closeOutlineDrawer}
         persistKey="workgraph"
         backLabel="Back to the outline"
         testId="workgraph-outline-layout"

@@ -1236,8 +1236,13 @@ textarea.cc-input {
   color: var(--_cc-foreground-meta);
   font-variant-numeric: tabular-nums;
 }
+.cc-tech--inline .cc-tech__tools { flex-basis: 100%; margin-top: 0; }
+.cc-tech__tools .cc-pages { margin-right: auto; }
 .cc-tech__tools {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   justify-content: flex-end;
   margin: -4px -6px 4px 0;
 }

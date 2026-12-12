@@ -313,6 +313,31 @@ describe("TechnicalDetails", () => {
     expect(view.getByTestId("details").querySelectorAll("dd").length).toBe(4);
   });
 
+  it("pages hundreds of IDs and copies the full record from the last page", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      const items = Array.from({ length: 520 }, (_, i) => ({ label: "Binding", value: "agent-" + i }));
+      const view = render(<TechnicalDetails items={items} testId="details" />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(0);
+      const details = view.getByTestId("details") as HTMLDetailsElement;
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+      expect(details.querySelectorAll(".cc-tech-id")).toHaveLength(24);
+      fireEvent.change(view.getByLabelText("Select range of technical fields"), { target: { value: "21" } });
+      expect(details.querySelectorAll(".cc-tech-id")).toHaveLength(16);
+      expect(details.textContent).toContain("agent-519");
+      await act(async () => fireEvent.click(view.getByText("Copy all")));
+      expect(writeText).toHaveBeenCalledWith(items.map(item => "Binding: " + item.value).join("\n"));
+      view.rerender(<TechnicalDetails items={items} inline />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(16);
+      view.rerender(<TechnicalDetails items={items.slice(0, 5)} inline />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders nothing when every value is empty", () => {
     const view = render(<div data-testid="host"><TechnicalDetails items={[{ label: "Session", value: null }]} /></div>);
     expect(view.getByTestId("host").childElementCount).toBe(0);

@@ -29,7 +29,8 @@ name: CI
 #   tlc-lane-selftest - always, beside fmt-governance: make tlc-lane-selftest
 #                     (the TLC lane's parts over a stand-in tlc)
 #   ratchets        - generated-contract freshness when contract paths
-#                     changed; machine/protocol drift when machine authority
+#                     changed; schema/SDK codegen freshness when their Rust
+#                     producers changed; machine/protocol drift when machine authority
 #                     changed; the runtime authority bypass audit when Rust,
 #                     machine authority or a dogma document changed
 #   governance-gates - the typed governance gates (rmat-audit, seam-inventory)
@@ -380,6 +381,7 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       reason: ${{ steps.plan.outputs.reason }}
       generated_contract: ${{ steps.plan.outputs.generated_contract }}
+      schema_inputs: ${{ steps.plan.outputs.schema_inputs }}
       machine_authority: ${{ steps.plan.outputs.machine_authority }}
       machine_posters: ${{ steps.plan.outputs.machine_posters }}
       governance_gates: ${{ steps.plan.outputs.governance_gates }}
@@ -941,21 +943,23 @@ jobs:
         shell: bash
         env:
           GENERATED_CONTRACT: ${{ needs.changes.outputs.generated_contract }}
+          SCHEMA_INPUTS: ${{ needs.changes.outputs.schema_inputs }}
           MACHINE_AUTHORITY: ${{ needs.changes.outputs.machine_authority }}
           MACHINE_POSTERS: ${{ needs.changes.outputs.machine_posters }}
         run: |
           echo "generated contract paths changed: ${GENERATED_CONTRACT}"
+          echo "schema producer inputs changed: ${SCHEMA_INPUTS}"
           echo "machine authority paths changed: ${MACHINE_AUTHORITY}"
           echo "machine poster inputs changed: ${MACHINE_POSTERS}"
 
       - name: Verify schema freshness
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ needs.changes.outputs.generated_contract == 'true' || needs.changes.outputs.schema_inputs == 'true' }}
         run: make verify-schema-freshness
         env:
           MEERKAT_SCHEMA_DIAGNOSTIC_DIR: ${{ github.workspace }}/schema-freshness-output
 
       - name: Upload fresh schemas after freshness failure
-        if: ${{ failure() && needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ failure() && (needs.changes.outputs.generated_contract == 'true' || needs.changes.outputs.schema_inputs == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fresh-contract-schemas
@@ -964,7 +968,7 @@ jobs:
           retention-days: 1
 
       - name: Verify SDK codegen freshness
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ needs.changes.outputs.generated_contract == 'true' || needs.changes.outputs.schema_inputs == 'true' }}
         run: make verify-sdk-codegen-freshness
 
       - name: Verify SDK event inventory
@@ -5931,6 +5935,9 @@ jobs:
           # SDK codegen, wrapper and RPC/REST surface freshness): a release
           # tag skips its own Cargo validation only when this run did.
           GENERATED_CONTRACT: ${{ needs.changes.outputs.generated_contract }}
+          # A schema producer alone adds schema and SDK codegen freshness,
+          # without claiming the broader generated-contract checks ran.
+          SCHEMA_INPUTS: ${{ needs.changes.outputs.schema_inputs }}
           MODE: ${{ needs.changes.outputs.mode }}
           PACKAGE_COUNT: ${{ needs.changes.outputs.package_count }}
           CLOSURE_COUNT: ${{ needs.changes.outputs.closure_count }}
@@ -6035,6 +6042,7 @@ jobs:
             --argjson unit_rows_on_main_count "${UNIT_ROWS_ON_MAIN_COUNT:-0}" \
             --argjson main_unit_shard_count "${MAIN_UNIT_SHARD_COUNT:-0}" \
             --argjson generated_contract "$([[ "${GENERATED_CONTRACT}" == "true" ]] && echo true || echo false)" \
+            --argjson schema_inputs "$([[ "${SCHEMA_INPUTS}" == "true" ]] && echo true || echo false)" \
             --argjson reused "${reused}" \
             --arg validation_result "${validation_result}" \
             --argjson product_evidence "${product_evidence}" \
@@ -6059,7 +6067,8 @@ jobs:
                 unit_shard_count: $unit_shard_count,
                 unit_rows_on_main_count: $unit_rows_on_main_count,
                 main_unit_shard_count: $main_unit_shard_count,
-                generated_contract: $generated_contract
+                generated_contract: $generated_contract,
+                schema_inputs: $schema_inputs
               },
               component_results: {
                 changes: $changes,

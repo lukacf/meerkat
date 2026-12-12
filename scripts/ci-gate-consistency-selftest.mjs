@@ -474,6 +474,30 @@ const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8")
 const jobs = readJobs(workflow);
 const changes = jobs.find((job) => job.name === "changes");
 assert.ok(changes?.outputs?.size > 0, "the changes job declares the planner's outputs");
+// Evaluate the actual step conditions, not just the unconditional ratchets
+// job: the schema flag adds exactly two freshness commands, leaving existing
+// Rust governance checks and the broader contract ratchets unchanged.
+{
+  const outputs = planOutputs("push", ["--", "crates/meerkat-core/src/event.rs"]);
+  assert.equal(outputs.get("schema_inputs"), "true");
+  assert.equal(outputs.get("generated_contract"), "false");
+  const ratchets = workflow.split("  ratchets:\n")[1].split(/^ {2}\S/m)[0];
+  const selected = (values) => {
+    const context = contextFor("push", changes.outputs, values, new Map());
+    return ratchets.split(/^ {6}- name: /m).slice(1).flatMap((block) => {
+      const name = block.split("\n")[0];
+      const condition = block.match(/^ {8}if: \$\{\{ (.*?) \}\}\s*$/m)?.[1];
+      // Failure uploads diagnose a command; they are not extra ratchets.
+      if (!condition || condition.includes("failure()")) return [];
+      return truthy(evaluate(condition, context)) ? [name] : [];
+    });
+  };
+  const prior = selected(new Map([...outputs, ["schema_inputs", "false"]]));
+  const added = selected(outputs).filter((name) => !prior.includes(name));
+  assert.deepEqual(added, ["Verify schema freshness", "Verify SDK codegen freshness"]);
+  assert.ok(prior.every((name) => selected(outputs).includes(name)), "no existing ratchet is removed");
+  console.log(`Core schema input adds only: ${added.join(", ")}`);
+}
 const gateJob = jobs.find((job) => job.name === "gate");
 assert.ok(gateJob, "ci.yml has a gate job");
 assert.deepEqual(

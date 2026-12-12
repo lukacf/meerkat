@@ -5167,6 +5167,23 @@ async function runGatingAuditRefreshErrorProof() {
     await error.waitFor({ timeout: 10_000 });
     assert.match(await error.innerText(), /Couldn't refresh the approval records/);
     assert.equal(await error.getAttribute("role"), "alert");
+    await page.setViewportSize({ width: 320, height: 550 });
+    const details = page.getByRole("button", { name: "Show refresh error details" });
+    // The clipped text and its icon share the same activation target.
+    const box = await error.boundingBox();
+    await page.mouse.click(box.x + 5, box.y + box.height / 2);
+    const message = page.getByRole("region", { name: "Error message" });
+    await message.waitFor();
+    assert.equal(await message.textContent(), await error.textContent());
+    assert.ok(await message.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await page.keyboard.press("Escape");
+    assert.ok(await details.evaluate(node => node === document.activeElement));
+    await page.getByRole("button", { name: "Move error to panel menu" }).click();
+    await error.waitFor({ state: "detached" });
+    await page.getByTestId("gating-menu").click();
+    await page.getByRole("menuitem", { name: "Show refresh error" }).click();
+    await error.waitFor();
+    assert.ok(await details.evaluate(node => node === document.activeElement));
     process.stdout.write("browser gating audit refresh error ok\n");
   } finally {
     if (browser) await browser.close();

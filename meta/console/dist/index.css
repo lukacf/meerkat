@@ -9495,10 +9495,10 @@ table.cc-visually-hidden caption {
   right: var(--_cc-panel-pad-x);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   box-sizing: border-box;
   min-height: 34px;
-  padding: 5px 6px 5px 12px;
+  padding: 5px 6px 5px 10px;
   border: 1px solid color-mix(in oklch, var(--_cc-negative) 34%, transparent);
   border-radius: var(--_cc-radius-md);
   background: color-mix(in srgb, var(--_cc-negative) 7%, var(--_cc-surface-card));
@@ -9507,6 +9507,14 @@ table.cc-visually-hidden caption {
   font-size: 12.5px;
   line-height: 1.4;
   animation: cc-pop-in var(--_cc-dur-enter) var(--_cc-ease-out);
+}
+.cc-status-toast__summary {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
 }
 .cc-status-toast__text {
   flex: 1 1 auto;
@@ -9523,6 +9531,81 @@ table.cc-visually-hidden caption {
 }
 .cc-status-toast__retry {
   flex: none;
+}
+.cc-status-toast .cc-status-toast__expand {
+  position: static;
+}
+.cc-status-toast__expand::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--_cc-radius-sm);
+}
+.cc-status-toast-anchor:has(~ :active) .cc-status-toast {
+  pointer-events: none;
+}
+.cc-status-toast .cc-status-toast__expand:focus-visible {
+  outline: none;
+}
+.cc-status-toast__expand:focus-visible::after {
+  outline: 2px solid var(--_cc-focus-ring);
+}
+.cc-status-toast__summary:hover .cc-status-toast__text {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.cc-status-toast .cc-status-toast__dismiss {
+  display: none;
+}
+.cc-panel:has(> .cc-panel-head .cc-panel-head__menu) .cc-status-toast__dismiss {
+  display: inline-flex;
+}
+.cc-panel-head__menu.has-badge .cc-btn__badge {
+  background: var(--_cc-negative);
+  width: 7px;
+  height: 7px;
+}
+.cc-popover.cc-status-detail {
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+  gap: 8px;
+}
+.cc-status-detail__head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.cc-status-detail__head strong {
+  margin-right: auto;
+}
+.cc-status-detail__head .cc-copy-btn {
+  width: 28px;
+  height: 28px;
+}
+.cc-status-detail__message {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.cc-status-detail__message:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: 3px;
+}
+@container cc-panel (max-width: 420px) {
+  .cc-status-toast {
+    left: 6px;
+    right: 6px;
+    gap: 4px;
+    padding: 4px 4px 4px 8px;
+  }
 }
 .cc-toolbar {
   display: flex;

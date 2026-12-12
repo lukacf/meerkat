@@ -31221,73 +31221,8 @@ var import_jsx_runtime19 = require("react/jsx-runtime");
 // ../packages/console-components/src/panel-kit/panel.tsx
 var import_react13 = require("react");
 
-// ../packages/console-components/src/panel-kit/overflow-strip.ts
-var import_react8 = require("react");
-var STRIP_FADE = 24;
-function useOverflowStrip(count3, active, activeSelector) {
-  const listRef = (0, import_react8.useRef)(null);
-  const [fade, setFade] = (0, import_react8.useState)({ start: false, end: false });
-  const updateFade = (0, import_react8.useCallback)(() => {
-    const list5 = listRef.current;
-    if (!list5) return;
-    const max = list5.scrollWidth - list5.clientWidth;
-    const next = { start: max > 1 && list5.scrollLeft > 1, end: max > 1 && list5.scrollLeft < max - 1 };
-    setFade((previous3) => previous3.start === next.start && previous3.end === next.end ? previous3 : next);
-  }, []);
-  const revealActive = (0, import_react8.useCallback)(() => {
-    const list5 = listRef.current;
-    if (!list5) return;
-    const item = activeSelector && list5.querySelector(activeSelector);
-    if (item && list5.scrollWidth > list5.clientWidth + 1) {
-      const box = list5.getBoundingClientRect();
-      const rect = (item.closest("[data-tab-item]") ?? item).getBoundingClientRect();
-      const left = rect.left - box.left + list5.scrollLeft;
-      const right = left + rect.width;
-      const view = list5.clientWidth;
-      if (left - STRIP_FADE < list5.scrollLeft) list5.scrollLeft = Math.max(0, left - STRIP_FADE);
-      else if (right + STRIP_FADE > list5.scrollLeft + view) list5.scrollLeft = Math.min(list5.scrollWidth - view, right + STRIP_FADE - view);
-    }
-    updateFade();
-  }, [activeSelector, updateFade]);
-  (0, import_react8.useLayoutEffect)(() => {
-    if (count3) revealActive();
-  }, [active, count3, revealActive]);
-  (0, import_react8.useEffect)(() => {
-    const list5 = listRef.current;
-    if (!list5 || !count3) return void 0;
-    const view = list5.ownerDocument.defaultView;
-    const onWheel = (event) => {
-      if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY || list5.scrollWidth <= list5.clientWidth) return;
-      const before = list5.scrollLeft;
-      list5.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
-      if (list5.scrollLeft !== before) event.preventDefault();
-    };
-    list5.addEventListener("wheel", onWheel, { passive: false });
-    list5.addEventListener("scroll", updateFade, { passive: true });
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => revealActive()) : null;
-    if (observer) {
-      observer.observe(list5);
-      for (const item of Array.from(list5.children)) observer.observe(item);
-    } else view?.addEventListener("resize", revealActive);
-    return () => {
-      list5.removeEventListener("wheel", onWheel);
-      list5.removeEventListener("scroll", updateFade);
-      observer?.disconnect();
-      view?.removeEventListener("resize", revealActive);
-    };
-  }, [count3, revealActive, updateFade]);
-  return {
-    ref: listRef,
-    "data-fade-start": fade.start ? "" : void 0,
-    "data-fade-end": fade.end ? "" : void 0
-  };
-}
-
-// ../packages/console-components/src/panel-kit/menu.tsx
-var import_react10 = require("react");
-
 // ../packages/console-components/src/panel-kit/popover.tsx
-var import_react9 = require("react");
+var import_react8 = require("react");
 var import_jsx_runtime20 = require("react/jsx-runtime");
 var MARGIN = 8;
 var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -31327,14 +31262,14 @@ function Popover({
   testId,
   children
 }) {
-  const popoverRef = (0, import_react9.useRef)(null);
-  const onCloseRef = (0, import_react9.useRef)(onClose);
+  const popoverRef = (0, import_react8.useRef)(null);
+  const onCloseRef = (0, import_react8.useRef)(onClose);
   onCloseRef.current = onClose;
-  const initialFocusRef = (0, import_react9.useRef)(initialFocus);
+  const initialFocusRef = (0, import_react8.useRef)(initialFocus);
   initialFocusRef.current = initialFocus;
-  const [position3, setPosition] = (0, import_react9.useState)(null);
+  const [position3, setPosition] = (0, import_react8.useState)(null);
   const topLayer = supportsTopLayer();
-  const place = (0, import_react9.useCallback)(() => {
+  const place = (0, import_react8.useCallback)(() => {
     const anchor = anchorRef.current;
     const popover = popoverRef.current;
     if (!anchor || !popover) return;
@@ -31368,7 +31303,7 @@ function Popover({
     const top = Math.min(Math.max(rawTop, viewport.top), Math.max(viewport.top, viewport.bottom - box.height));
     setPosition((previous3) => previous3 && previous3.top === top && previous3.left === left && previous3.side === side ? previous3 : { top, left, side });
   }, [anchorRef, offset, placement]);
-  (0, import_react9.useLayoutEffect)(() => {
+  (0, import_react8.useLayoutEffect)(() => {
     if (!open) return void 0;
     const popover = popoverRef.current;
     if (popover && topLayer && !popover.matches(":popover-open")) {
@@ -31405,7 +31340,7 @@ function Popover({
       observer?.disconnect();
     };
   }, [open, place]);
-  (0, import_react9.useEffect)(() => {
+  (0, import_react8.useEffect)(() => {
     if (!open) return void 0;
     const doc = anchorRef.current?.ownerDocument;
     if (!doc) return void 0;
@@ -31465,7 +31400,70 @@ function Popover({
   );
 }
 
+// ../packages/console-components/src/panel-kit/overflow-strip.ts
+var import_react9 = require("react");
+var STRIP_FADE = 24;
+function useOverflowStrip(count3, active, activeSelector) {
+  const listRef = (0, import_react9.useRef)(null);
+  const [fade, setFade] = (0, import_react9.useState)({ start: false, end: false });
+  const updateFade = (0, import_react9.useCallback)(() => {
+    const list5 = listRef.current;
+    if (!list5) return;
+    const max = list5.scrollWidth - list5.clientWidth;
+    const next = { start: max > 1 && list5.scrollLeft > 1, end: max > 1 && list5.scrollLeft < max - 1 };
+    setFade((previous3) => previous3.start === next.start && previous3.end === next.end ? previous3 : next);
+  }, []);
+  const revealActive = (0, import_react9.useCallback)(() => {
+    const list5 = listRef.current;
+    if (!list5) return;
+    const item = activeSelector && list5.querySelector(activeSelector);
+    if (item && list5.scrollWidth > list5.clientWidth + 1) {
+      const box = list5.getBoundingClientRect();
+      const rect = (item.closest("[data-tab-item]") ?? item).getBoundingClientRect();
+      const left = rect.left - box.left + list5.scrollLeft;
+      const right = left + rect.width;
+      const view = list5.clientWidth;
+      if (left - STRIP_FADE < list5.scrollLeft) list5.scrollLeft = Math.max(0, left - STRIP_FADE);
+      else if (right + STRIP_FADE > list5.scrollLeft + view) list5.scrollLeft = Math.min(list5.scrollWidth - view, right + STRIP_FADE - view);
+    }
+    updateFade();
+  }, [activeSelector, updateFade]);
+  (0, import_react9.useLayoutEffect)(() => {
+    if (count3) revealActive();
+  }, [active, count3, revealActive]);
+  (0, import_react9.useEffect)(() => {
+    const list5 = listRef.current;
+    if (!list5 || !count3) return void 0;
+    const view = list5.ownerDocument.defaultView;
+    const onWheel = (event) => {
+      if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY || list5.scrollWidth <= list5.clientWidth) return;
+      const before = list5.scrollLeft;
+      list5.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
+      if (list5.scrollLeft !== before) event.preventDefault();
+    };
+    list5.addEventListener("wheel", onWheel, { passive: false });
+    list5.addEventListener("scroll", updateFade, { passive: true });
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => revealActive()) : null;
+    if (observer) {
+      observer.observe(list5);
+      for (const item of Array.from(list5.children)) observer.observe(item);
+    } else view?.addEventListener("resize", revealActive);
+    return () => {
+      list5.removeEventListener("wheel", onWheel);
+      list5.removeEventListener("scroll", updateFade);
+      observer?.disconnect();
+      view?.removeEventListener("resize", revealActive);
+    };
+  }, [count3, revealActive, updateFade]);
+  return {
+    ref: listRef,
+    "data-fade-start": fade.start ? "" : void 0,
+    "data-fade-end": fade.end ? "" : void 0
+  };
+}
+
 // ../packages/console-components/src/panel-kit/menu.tsx
+var import_react10 = require("react");
 var import_jsx_runtime21 = require("react/jsx-runtime");
 var ITEM_SELECTOR = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
 function visibleItems(menu) {
@@ -31887,6 +31885,7 @@ function SegmentedControl({
 
 // ../packages/console-components/src/panel-kit/panel.tsx
 var import_jsx_runtime24 = require("react/jsx-runtime");
+var NoticeContext = (0, import_react13.createContext)(null);
 var PanelOptionsContext = (0, import_react13.createContext)({ density: "comfortable", showTechnicalIds: false });
 function usePanelOptions() {
   return (0, import_react13.useContext)(PanelOptionsContext);
@@ -31899,6 +31898,8 @@ function PanelShell({
   showTechnicalIds,
   children
 }) {
+  const [minimized, setMinimized] = (0, import_react13.useState)(null);
+  const notices = (0, import_react13.useMemo)(() => ({ minimized, setMinimized }), [minimized]);
   const section = /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(
     "section",
     {
@@ -31906,7 +31907,7 @@ function PanelShell({
       "data-testid": testId,
       "aria-label": ariaLabel,
       "data-density": density === "compact" ? "compact" : void 0,
-      children
+      children: /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(NoticeContext.Provider, { value: notices, children })
     }
   );
   if (density === void 0 && showTechnicalIds === void 0) return section;
@@ -32038,6 +32039,7 @@ function PanelHeader({
   className,
   testId
 }) {
+  const notice = (0, import_react13.useContext)(NoticeContext);
   const Heading = headingLevel === 3 ? "h3" : "h2";
   const facts = (summary ?? []).filter((fact) => Boolean(fact));
   const hasSummary = facts.length > 0 || Boolean(freshness && (freshness.updating || freshness.at !== void 0));
@@ -32082,8 +32084,13 @@ function PanelHeader({
           menu ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(
             OverflowMenu,
             {
-              label: menu.label,
-              items: menu.items,
+              label: notice?.minimized ? "".concat(menu.label, ", refresh failed") : menu.label,
+              badge: Boolean(notice?.minimized),
+              items: notice?.minimized ? [
+                { kind: "item", id: "refresh-error", glyph: "alert", label: "Show refresh error", onSelect: () => notice.setMinimized(null) },
+                { kind: "separator" },
+                ...menu.items
+              ] : menu.items,
               quiet: true,
               testId: menu.testId,
               triggerTestId: menu.triggerTestId,
@@ -32161,7 +32168,10 @@ function PanelTabs({
     }
   );
 }
-function StatusToast({
+function StatusToast({ error: error48, ...props }) {
+  return error48 ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(RefreshError, { error: error48, ...props }, error48) : null;
+}
+function RefreshError({
   error: error48,
   errorTestId,
   updatedAt,
@@ -32171,19 +32181,93 @@ function StatusToast({
   className,
   testId
 }) {
-  if (!error48) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("div", { className: cx("cc-status-toast-anchor", className), "data-testid": testId, children: /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: "cc-status-toast", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(StatusMark, { tone: "crit", className: "cc-status-toast__mark" }),
-    /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-status-toast__text", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { className: "cc-status-row__error cc-status-toast__error", role: "alert", title: error48, "data-testid": errorTestId, children: error48 }),
-      updatedAt !== null && updatedAt !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-status-toast__stale", children: [
-        " Showing data from ",
-        /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(RelativeTime, { value: updatedAt, title: updatedTitle }),
-        "."
-      ] }) : null
+  const panel = (0, import_react13.useContext)(NoticeContext);
+  const id = (0, import_react13.useId)();
+  const trigger = (0, import_react13.useRef)(null);
+  const [open, setOpen] = (0, import_react13.useState)(false);
+  const minimized = panel?.minimized === id;
+  const setMinimized = panel?.setMinimized;
+  const wasMinimized = (0, import_react13.useRef)(false);
+  (0, import_react13.useLayoutEffect)(() => {
+    if (wasMinimized.current && !minimized) trigger.current?.focus({ preventScroll: true });
+    wasMinimized.current = minimized;
+    if (minimized) return () => setMinimized?.(null);
+  }, [minimized, setMinimized]);
+  if (minimized) return null;
+  const age = updatedAt != null ? /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-status-toast__stale", children: [
+    " Showing data from ",
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(RelativeTime, { value: updatedAt, title: updatedTitle }),
+    "."
+  ] }) : null;
+  return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: cx("cc-status-toast-anchor", className), "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: "cc-status-toast", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(StatusMark, { tone: "crit", className: "cc-status-toast__mark" }),
+      /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: "cc-status-toast__summary", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-status-toast__text", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { className: "cc-status-row__error cc-status-toast__error", role: "alert", title: error48, "data-testid": errorTestId, children: error48 }),
+          age
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(
+          IconButton,
+          {
+            ref: trigger,
+            size: "sm",
+            glyph: "expand",
+            label: "Show refresh error details",
+            className: "cc-status-toast__expand",
+            "aria-haspopup": "dialog",
+            "aria-expanded": open,
+            "aria-controls": open ? id : void 0,
+            onClick: () => setOpen((current) => !current)
+          }
+        )
+      ] }),
+      onRetry ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(Button, { size: "sm", onClick: onRetry, className: "cc-status-toast__retry", children: retryLabel }) : null,
+      panel ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(
+        IconButton,
+        {
+          className: "cc-status-toast__dismiss",
+          size: "sm",
+          label: "Move error to panel menu",
+          glyph: "close",
+          onClick: () => {
+            const menu = trigger.current?.closest(".cc-panel")?.querySelector(".cc-panel-head__menu");
+            if (!menu) return;
+            menu.focus({ preventScroll: true });
+            setOpen(false);
+            panel.setMinimized(id);
+          }
+        }
+      ) : null
     ] }),
-    onRetry ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(Button, { size: "sm", onClick: onRetry, className: "cc-status-toast__retry", children: retryLabel }) : null
-  ] }) });
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
+      Popover,
+      {
+        id,
+        open,
+        anchorRef: trigger,
+        role: "dialog",
+        ariaLabel: "Refresh error",
+        onClose: () => setOpen(false),
+        width: 420,
+        maxWidth: 420,
+        className: "cc-status-detail",
+        initialFocus: (node2) => node2.querySelector(".cc-status-detail__message"),
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: "cc-status-detail__head", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("strong", { children: "Refresh failed" }),
+            /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(CopyButton, { text: error48, label: "Copy error" }),
+            /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(IconButton, { size: "sm", glyph: "close", label: "Close error details", onClick: () => {
+              setOpen(false);
+              trigger.current?.focus({ preventScroll: true });
+            } })
+          ] }),
+          age,
+          /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("div", { className: "cc-status-detail__message", role: "region", "aria-label": "Error message", tabIndex: 0, children: error48 })
+        ]
+      }
+    )
+  ] });
 }
 function StatusRow({
   error: error48,
@@ -111532,7 +111616,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f1849177155d".trim() : "";
+  const named = true ? "438b7b62f8a2".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

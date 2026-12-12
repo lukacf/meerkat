@@ -616,6 +616,51 @@ describe("status toast", () => {
     fireEvent.click(view.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the complete error readable and returns focus on Escape", () => {
+    const error = "Gateway unavailable. " + "trace".repeat(80);
+    const view = render(<StatusRow mode="toast" error={error} updatedAt={NOW_MS} />);
+    const trigger = view.getByRole("button", { name: "Show refresh error details" });
+    fireEvent.click(trigger);
+    const dialog = view.getByRole("dialog", { name: "Refresh error" });
+    expect(view.getByRole("region", { name: "Error message" }).textContent).toBe(error);
+    expect(view.getAllByRole("alert")).toHaveLength(1);
+    expect(trigger.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(view.getByRole("button", { name: "Copy error" })).toBeTruthy();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("restores a minimized failure from its own panel and clears it on a new failure or recovery", () => {
+    const panel = (error?: string) => (
+      <PanelShell>
+        <PanelHeader title="Memory" menu={{ label: "Memory actions", items: [] }} />
+        <StatusRow mode="toast" error={error} />
+      </PanelShell>
+    );
+    const view = render(panel("First failure"));
+    const minimize = () => fireEvent.click(view.getByRole("button", { name: "Move error to panel menu" }));
+    const menu = () => view.getByRole("button", { name: /Memory actions/ });
+    minimize();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(document.activeElement).toBe(menu());
+    expect(menu().classList.contains("has-badge")).toBe(true);
+    fireEvent.click(menu());
+    fireEvent.click(view.getByRole("menuitem", { name: "Show refresh error" }));
+    expect(view.getByRole("alert").textContent).toBe("First failure");
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Show refresh error details" }));
+    minimize();
+    view.rerender(panel("First failure"));
+    expect(view.queryByRole("alert")).toBeNull();
+    view.rerender(panel("New failure"));
+    expect(view.getByRole("alert").textContent).toBe("New failure");
+    expect(menu().classList.contains("has-badge")).toBe(false);
+    minimize();
+    view.rerender(panel());
+    expect(menu().classList.contains("has-badge")).toBe(false);
+    expect(view.queryByRole("alert")).toBeNull();
+  });
 });
 
 function DensityProbe({ kind, testId }: { kind: string; testId: string }) {

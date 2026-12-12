@@ -2,6 +2,9 @@ import {
   createContext,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithRef,
@@ -10,7 +13,9 @@ import {
   type Ref,
 } from "react";
 
-import { Button } from "./button";
+import { CopyButton } from "../copy-button";
+import { Button, IconButton } from "./button";
+import { Popover } from "./popover";
 import { useOverflowStrip } from "./overflow-strip";
 import { Count } from "./chip";
 import { cx } from "./cx";
@@ -30,6 +35,13 @@ export interface PanelOptions {
    * Technical details disclosure. */
   showTechnicalIds: boolean;
 }
+
+// Only the nearest panel's menu can take over a dismissed refresh error.
+// Keep the id here, not the gateway message or the panel's data.
+const NoticeContext = createContext<{
+  minimized: string | null;
+  setMinimized: (id: string | null) => void;
+} | null>(null);
 
 const PanelOptionsContext = createContext<PanelOptions>({ density: "comfortable", showTechnicalIds: false });
 
@@ -60,6 +72,8 @@ export function PanelShell({
   showTechnicalIds?: boolean;
   children?: ReactNode;
 }) {
+  const [minimized, setMinimized] = useState<string | null>(null);
+  const notices = useMemo(() => ({ minimized, setMinimized }), [minimized]);
   const section = (
     <section
       className={cx("cc-panel", className)}
@@ -67,7 +81,7 @@ export function PanelShell({
       aria-label={ariaLabel}
       data-density={density === "compact" ? "compact" : undefined}
     >
-      {children}
+      <NoticeContext.Provider value={notices}>{children}</NoticeContext.Provider>
     </section>
   );
   if (density === undefined && showTechnicalIds === undefined) return section;
@@ -341,6 +355,7 @@ export function PanelHeader({
   className?: string;
   testId?: string;
 }) {
+  const notice = useContext(NoticeContext);
   const Heading = headingLevel === 3 ? "h3" : "h2";
   const facts = (summary ?? []).filter((fact): fact is SummaryFact => Boolean(fact));
   const hasSummary = facts.length > 0 || Boolean(freshness && (freshness.updating || freshness.at !== undefined));
@@ -387,8 +402,13 @@ export function PanelHeader({
           {tools ? <span className="cc-panel-head__tools cc-reveal">{tools}</span> : null}
           {menu ? (
             <OverflowMenu
-              label={menu.label}
-              items={menu.items}
+              label={notice?.minimized ? `${menu.label}, refresh failed` : menu.label}
+              badge={Boolean(notice?.minimized)}
+              items={notice?.minimized ? [
+                { kind: "item", id: "refresh-error", glyph: "alert", label: "Show refresh error", onSelect: () => notice.setMinimized(null) },
+                { kind: "separator" },
+                ...menu.items,
+              ] : menu.items}
               quiet
               testId={menu.testId}
               triggerTestId={menu.triggerTestId}
@@ -514,16 +534,7 @@ export function PanelTabs<Id extends string>({
  * crit mark, the error in a role="alert" span (the panel's one alert), how
  * old the shown data is, and Retry.
  */
-export function StatusToast({
-  error,
-  errorTestId,
-  updatedAt,
-  updatedTitle,
-  onRetry,
-  retryLabel = "Retry",
-  className,
-  testId,
-}: {
+type StatusToastProps = {
   error?: string | null;
   errorTestId?: string;
   /** When the data still shown was read: "Showing data from 3m ago." */
@@ -533,29 +544,97 @@ export function StatusToast({
   retryLabel?: string;
   className?: string;
   testId?: string;
-}) {
-  if (!error) return null;
+};
+
+export function StatusToast({ error, ...props }: StatusToastProps) {
+  // A new failure gets its own announcement and a fresh disclosure.
+  return error ? <RefreshError key={error} error={error} {...props} /> : null;
+}
+
+function RefreshError({
+  error, errorTestId, updatedAt, updatedTitle, onRetry, retryLabel = "Retry", className, testId,
+}: StatusToastProps & { error: string }) {
+  const panel = useContext(NoticeContext);
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const minimized = panel?.minimized === id;
+  const setMinimized = panel?.setMinimized;
+  const wasMinimized = useRef(false);
+
+  useLayoutEffect(() => {
+    if (wasMinimized.current && !minimized) trigger.current?.focus({ preventScroll: true });
+    wasMinimized.current = minimized;
+    if (minimized) return () => setMinimized?.(null);
+  }, [minimized, setMinimized]);
+
+  if (minimized) return null;
+  const age = updatedAt != null ? (
+    <span className="cc-status-toast__stale">
+      {" Showing data from "}
+      <RelativeTime value={updatedAt} title={updatedTitle} />.
+    </span>
+  ) : null;
   return (
     <div className={cx("cc-status-toast-anchor", className)} data-testid={testId}>
       <div className="cc-status-toast">
         <StatusMark tone="crit" className="cc-status-toast__mark" />
-        <span className="cc-status-toast__text">
-          <span className="cc-status-row__error cc-status-toast__error" role="alert" title={error} data-testid={errorTestId}>
-            {error}
-          </span>
-          {updatedAt !== null && updatedAt !== undefined ? (
-            <span className="cc-status-toast__stale">
-              {" Showing data from "}
-              <RelativeTime value={updatedAt} title={updatedTitle} />.
+        <div className="cc-status-toast__summary">
+          <span className="cc-status-toast__text">
+            <span className="cc-status-row__error cc-status-toast__error" role="alert" title={error} data-testid={errorTestId}>
+              {error}
             </span>
-          ) : null}
-        </span>
+            {age}
+          </span>
+          <IconButton
+            ref={trigger}
+            size="sm"
+            glyph="expand"
+            label="Show refresh error details"
+            className="cc-status-toast__expand"
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={open ? id : undefined}
+            onClick={() => setOpen(current => !current)}
+          />
+        </div>
         {onRetry ? (
           <Button size="sm" onClick={onRetry} className="cc-status-toast__retry">
             {retryLabel}
           </Button>
         ) : null}
+        {panel ? (
+          <IconButton
+            className="cc-status-toast__dismiss"
+            size="sm"
+            label="Move error to panel menu"
+            glyph="close"
+            onClick={() => {
+              const menu = trigger.current?.closest(".cc-panel")?.querySelector<HTMLButtonElement>(".cc-panel-head__menu");
+              if (!menu) return;
+              menu.focus({ preventScroll: true });
+              setOpen(false);
+              panel.setMinimized(id);
+            }}
+          />
+        ) : null}
       </div>
+      <Popover
+        id={id} open={open} anchorRef={trigger} role="dialog" ariaLabel="Refresh error"
+        onClose={() => setOpen(false)} width={420} maxWidth={420} className="cc-status-detail"
+        initialFocus={node => node.querySelector(".cc-status-detail__message")}
+      >
+        <div className="cc-status-detail__head">
+          <strong>Refresh failed</strong>
+          <CopyButton text={error} label="Copy error" />
+          <IconButton size="sm" glyph="close" label="Close error details" onClick={() => {
+            setOpen(false);
+            trigger.current?.focus({ preventScroll: true });
+          }} />
+        </div>
+        {age}
+        <div className="cc-status-detail__message" role="region" aria-label="Error message" tabIndex={0}>{error}</div>
+      </Popover>
     </div>
   );
 }

@@ -23688,15 +23688,24 @@ mod admission_first_topology_tests {
         restore_goes_on_with_an_end_served_from_its_row("restore-past-a-placed-row-end", true).await
     }
 
-    /// The body of the two rows below: Core refuses the unwire of an edge the
-    /// topology no longer names, from a placed agent to a second agent of
-    /// the roster that is placed too, or local. Only the edge with a local
-    /// end is passed over: a wire between two placed agents delivers from
-    /// host to host, and the pass does not go on with a path the topology
-    /// took away.
+    /// What the other end of the refused edge is, beside the placed agent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OtherEnd {
+        Local,
+        Placed,
+        ExternallyBound,
+    }
+
+    /// The body of the three rows below: Core refuses the unwire of an edge
+    /// the topology no longer names, from a placed agent to a second agent
+    /// of the roster that is local, placed too, or bound to an external
+    /// runtime. Only the edge with a local end is passed over: a wire
+    /// between two placed agents delivers from host to host, an externally
+    /// bound agent is no agent of the gateway's own process, and the pass
+    /// does not go on with a path the topology took away.
     async fn restore_with_a_refused_unwire_from_a_placed_agent(
         instance: &str,
-        other_end_placed: bool,
+        other_end: OtherEnd,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let lead = AgentIdentity::parse("identity:lead-1")?;
         let member = AgentIdentity::parse("identity:member-1")?;
@@ -23704,10 +23713,13 @@ mod admission_first_topology_tests {
         let (_open_gate, gate) = watch::channel(false);
         let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
         let runtime = runtime_with(bridge.clone(), instance)?;
-        let lead_row = if other_end_placed {
-            placed(&lead)
-        } else {
-            spec(&lead)
+        let lead_row = match other_end {
+            OtherEnd::Local => spec(&lead),
+            OtherEnd::Placed => placed(&lead),
+            OtherEnd::ExternallyBound => DurableAgentSpec {
+                backend: Some(meerkat_mob::MobBackendKind::External),
+                ..spec(&lead)
+            },
         };
         let lead_rt = register_active_as(&runtime, &bridge, lead_row.clone(), 0).await?;
         let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
@@ -23732,7 +23744,7 @@ mod admission_first_topology_tests {
             "the refused edge stays wired: {live:?}"
         );
 
-        if other_end_placed {
+        if other_end != OtherEnd::Local {
             let error = match ended {
                 Ok(answered) => {
                     return Err(format!(
@@ -23772,17 +23784,36 @@ mod admission_first_topology_tests {
     #[tokio::test]
     async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_between_two_placed_agents()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        restore_with_a_refused_unwire_from_a_placed_agent("restore-ends-on-two-placed-ends", true)
-            .await
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-ends-on-two-placed-ends",
+            OtherEnd::Placed,
+        )
+        .await
     }
 
-    /// The control of the row above: the same pass goes on when the other
-    /// end of the refused edge is a local agent.
+    /// A refused unwire of a withdrawn edge between a placed agent and one
+    /// bound to an external runtime ends the restore pass, as it did: the
+    /// externally bound agent is no local agent of the gateway.
+    #[tokio::test]
+    async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_to_an_externally_bound_agent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-ends-on-an-external-end",
+            OtherEnd::ExternallyBound,
+        )
+        .await
+    }
+
+    /// The control of the two rows above: the same pass goes on when the
+    /// other end of the refused edge is a local agent.
     #[tokio::test]
     async fn a_restore_pass_goes_on_when_the_other_end_of_that_refused_unwire_is_local()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        restore_with_a_refused_unwire_from_a_placed_agent("restore-past-one-placed-end", false)
-            .await
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-past-one-placed-end",
+            OtherEnd::Local,
+        )
+        .await
     }
 
     /// The managed-edge reconcile itself still fails on an unwire Core

@@ -144,6 +144,129 @@ pub(crate) fn own_config_runtime(
     ))
 }
 
+/// Resolve a session's model for the session stored at `locator`, whose
+/// realm is the realm the session's build then runs in. Where the request
+/// names no model and no auth binding, the route that realm's chain serves
+/// the session on states the default
+/// (`meerkat::resolve_create_session_model_in_realm`); a request that names
+/// an auth binding is resolved by that binding alone. Every model resolution
+/// of this crate goes through here and hands over the storage locator its
+/// session is built from, so that none reads the routes of the reserved
+/// `global` realm, or of any other realm, for that session.
+pub(crate) fn resolve_session_model(
+    config: &Config,
+    locator: &meerkat_core::RealmLocator,
+    request: meerkat::CreateSessionModelResolutionRequest,
+) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
+    meerkat::resolve_create_session_model_in_realm(config, request, Some(&locator.realm))
+}
+
+#[cfg(test)]
+mod session_model_tests {
+    use super::*;
+    use meerkat::CreateSessionModelResolutionRequest;
+    use meerkat_core::provider_matrix::OpenAiBackendKind;
+    use meerkat_core::{Provider, RealmId};
+
+    /// A session stored in a realm whose only OpenAI binding is a GitHub
+    /// Copilot route, while the reserved `global` realm holds no route,
+    /// takes the Copilot route's default when it names no model: a session's
+    /// model is resolved in the realm of its storage locator, the realm the
+    /// session builds in. The resolution selects no auth binding.
+    #[test]
+    fn a_session_model_is_resolved_in_the_realm_the_session_builds_in() {
+        let config = Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let team = meerkat_core::RealmLocator {
+            state_root: PathBuf::from("state"),
+            realm: RealmId::parse("team").unwrap(),
+        };
+        let resolved = resolve_session_model(
+            &config,
+            &team,
+            CreateSessionModelResolutionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.model,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        assert_eq!(resolved.provider, Provider::OpenAI);
+        assert_eq!(resolved.auth_binding, None);
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm the session builds in. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm, and
+    /// the realm-taking resolver is called in one place only,
+    /// [`resolve_session_model`], which hands it the realm of the session's
+    /// storage locator. Test files and test directories are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_its_realm() {
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 2],
+            found: &mut Vec<(String, usize, usize)>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let realm_less = text.matches(needles[0].as_str()).count();
+                let realm_taking = text.matches(needles[1].as_str()).count();
+                if realm_less + realm_taking > 0 {
+                    found.push((path.display().to_string(), realm_less, realm_taking));
+                }
+            }
+        }
+        // Each call is spelled in parts so that this file holds the
+        // realm-taking call once, in `resolve_session_model`, and the
+        // realm-less call nowhere.
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+        ];
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        assert_eq!(
+            found,
+            vec![(source.join("realm.rs").display().to_string(), 0, 1)],
+            "production sources that call a model resolver, as (file, realm-less calls, \
+             realm-taking calls): only realm.rs may, once, with the realm of the session's \
+             storage locator"
+        );
+    }
+}
+
 #[cfg(test)]
 mod own_config_tests {
     use super::*;

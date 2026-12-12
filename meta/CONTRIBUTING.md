@@ -415,6 +415,42 @@ selection (or the published release) and refuse `TIER` with "TIER is only valid
 for candidate". Leave it off, and unset it if your shell still exports it from
 the candidate step: make reads `TIER` from the environment too.
 
+A promotion can add the trailing tier itself, so that no second dispatch is
+needed when the trailing candidate ends shortly after the core one. Name the
+trailing candidate's run, and its attempt when it is not the first:
+
+```bash
+make release-promote RELEASE_TAG=meta-vX.Y.Z \
+  ARTIFACT_SELECTION=/absolute/path/accepted-candidate.json \
+  TRAILING_CANDIDATE_RUN=<run id of the trailing candidate> \
+  TRAILING_CANDIDATE_ATTEMPT=<attempt; 1 when left out>
+```
+
+Once the core tier is public, the job `add_trailing_tier` reads that attempt
+for at most 20 minutes, every 30 seconds, until it has completed
+successfully. It then forms the selection that attempt printed (the id, ZIP
+digest and manifest hash of its manifest artifact, all read from the run),
+forming it again for at most 10 minutes when GitHub fails transiently
+meanwhile, and adds the tier by the same add-only recovery as
+`release-assets-recover`, with every check of that recovery. What authorizes
+the trailing bytes here
+is the run and attempt you named and the manifest's attestation by that
+attempt, not a selection file you saved: name them only if you would have
+accepted that selection. Only the named attempt is read. If the run is
+re-run after the dispatch, the newer attempt is never read and its bytes are
+never added: a named attempt that had failed adds nothing, and one whose
+artifacts the re-run removed adds nothing. No other job waits for this one
+and it never fails the run. If the candidate is late, did not succeed, or is
+not this release's trailing candidate, the job's warning and summary name
+the run and attempt it read, the time it gave up and why, and the tier is
+added as before with `release-assets-recover` and the trailing selection.
+While the job runs, the promotion's run is not over and holds the tag's
+release group: a recovery or a registry retry dispatched for the tag
+meanwhile starts once that run has ended, and GitHub keeps only the latest
+such dispatch waiting.
+`TRAILING_CANDIDATE_RUN` is refused by every other target, and a
+`REGISTRY_DRY_RUN=true` promotion skips the job.
+
 Promotion verifies the original signed provenance, including the certificate's
 source digest and workflow identity, run/attempt, artifact ZIP digests, archive
 hashes, and every inner executable hash. It also fetches Core's tag of the

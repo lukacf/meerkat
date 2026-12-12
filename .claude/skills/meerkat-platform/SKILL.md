@@ -419,7 +419,7 @@ surface, not the old live-adapter/docs-refresh snapshot:
     as absence. See `references/security.md`.
   - `rkat-rpc` shuts down gracefully on SIGTERM or an interrupt, as on stdin
     EOF (with `--tcp`, connections drain first).
-- Default hosted text selections are OpenAI `gpt-6-astra` (backend availability
+- Default hosted text selections are OpenAI `gpt-6.3-astra` (backend availability
   remains independent; Azure, Copilot, and custom support are not implied),
   Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
   Gemini API tiers only; `gemini-4-hydrogen`, in the catalog from 0.9.15, is
@@ -1163,7 +1163,7 @@ realm config; raw merge patch uses `rkat config patch --json '{...}'`.
 
 Every session resolves credentials through realm-scoped bindings. Two onramps:
 
-**Quick start - env keys**: Meerkat resolves API keys from provider-specific env vars. Anthropic: `RKAT_ANTHROPIC_API_KEY`, then `ANTHROPIC_API_KEY`. OpenAI: `RKAT_OPENAI_API_KEY`, then `OPENAI_API_KEY`. Gemini: `RKAT_GEMINI_API_KEY`, `GEMINI_API_KEY`, `RKAT_GOOGLE_API_KEY`, then `GOOGLE_API_KEY`. Azure OpenAI: `RKAT_AZURE_OPENAI_API_KEY` + `RKAT_AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` (used only when no OpenAI key is set or an `RKAT_AZURE_OPENAI_API_KEY`/`RKAT_AZURE_OPENAI_ENDPOINT` is set). Meerkat synthesizes an ephemeral env-default binding outside the persisted realm chain; it is tried last, after configured bindings for the same provider. Keys do not choose the provider: with no model/provider/binding hint the model is OpenAI `gpt-6-astra`, so pass `-m`/`-p` or set `rkat --default-model` to run on another provider's key.
+**Quick start - env keys**: Meerkat resolves API keys from provider-specific env vars. Anthropic: `RKAT_ANTHROPIC_API_KEY`, then `ANTHROPIC_API_KEY`. OpenAI: `RKAT_OPENAI_API_KEY`, then `OPENAI_API_KEY`. Gemini: `RKAT_GEMINI_API_KEY`, `GEMINI_API_KEY`, `RKAT_GOOGLE_API_KEY`, then `GOOGLE_API_KEY`. Azure OpenAI: `RKAT_AZURE_OPENAI_API_KEY` + `RKAT_AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` (used only when no OpenAI key is set or an `RKAT_AZURE_OPENAI_API_KEY`/`RKAT_AZURE_OPENAI_ENDPOINT` is set). Meerkat synthesizes an ephemeral env-default binding outside the persisted realm chain; it is tried last, after configured bindings for the same provider. Keys do not choose the provider: with no model/provider/binding hint the model is OpenAI `gpt-6.3-astra`, so pass `-m`/`-p` or set `rkat --default-model` to run on another provider's key.
 
 **Realm bindings — OAuth, cloud IAM, multi-tenant**: declare `[realm.<id>.{backend,auth,binding}]` in config and select a binding with CLI `--auth-binding <realm>:<binding>[:profile]` or the surface's typed `auth_binding` field. CLI `rkat auth login <provider>` provisions the reserved `global` realm in the HOME-rooted doc (`~/.rkat/config.toml`), inherited through the chain tail. Direct-provider OAuth writes `global:anthropic_oauth`, `global:openai_oauth`, or `global:google_oauth`; non-interactive api-key login stores only a token under `global:default_<provider>` (no backend, auth or binding config is written; add a binding whose auth profile has `source = { kind = "managed_store" }` and select it with `--auth-binding global:default_<provider>`). With `copilot` compiled (default), `rkat auth login copilot` uses GitHub device OAuth and provisions `global:copilot_openai`, `global:copilot_anthropic`, and `global:copilot_gemini`. All three share the `github_copilot` credential account and route through their provider-specific backends; Copilot is not a fourth LLM provider family. For service accounts and CI, `auth_method = "github_copilot_token"` authenticates the same routes with a GitHub token from any credential source and no device sign-in, as GitHub Copilot CLI does with `COPILOT_GITHUB_TOKEN`: `rkat auth login copilot --non-interactive --from-env` writes routes that read `COPILOT_GITHUB_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN`; without `--from-env` it checks and stores a token from `--secret` or stdin. Fine-grained tokens with Copilot Requests, OAuth and GitHub App user tokens, and App installation tokens (preview) work; classic `ghp_` tokens are refused. Credential reads inherit down the chain; a binding's owning realm is where it is DEFINED. Legacy `dev`-realm logins migrate to `global` on the run path (token + `[realm.global]` section), idempotent and no-clobber, so an existing sign-in keeps working.
 
@@ -1171,7 +1171,7 @@ Every session resolves credentials through realm-scoped bindings. Two onramps:
 rkat auth login anthropic                                     # OAuth (PKCE S256) -> global
 rkat run --auth-binding global:anthropic_oauth "ship the release notes"   # uses the binding's default_model
 rkat run -m claude-opus-5-5 "ship the release notes"          # an Anthropic model also resolves global:anthropic_oauth via the chain tail
-# A plain `rkat run` uses the global default model gpt-6-astra (OpenAI), not this login.
+# A plain `rkat run` uses the global default model gpt-6.3-astra (OpenAI), not this login.
 ```
 
 Supported auth methods:

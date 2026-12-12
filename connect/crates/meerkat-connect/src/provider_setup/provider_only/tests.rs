@@ -141,6 +141,53 @@ async fn fresh_copilot_uses_real_native_shared_account_routes() {
     );
 }
 
+/// A Copilot setup writes one route per provider on the shared account. The
+/// OpenAI route written beside a chosen route of another provider stores the
+/// Copilot OpenAI route's own default, as the model catalog states it for
+/// that backend, not the catalog default of the public API.
+#[tokio::test]
+async fn fresh_copilot_sibling_openai_route_stores_its_route_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut startup = startup(dir.path()).await;
+    let (bridge, _messages, _retire) = bridge();
+    let choices = target::catalog(&mut startup).await.unwrap();
+    let choice = choices
+        .iter()
+        .find(|c| {
+            c.enabled
+                && c.provider == meerkat_core::Provider::Anthropic
+                && NormalizedAuthMethod::parse_for_provider(c.provider, &c.auth)
+                    .and_then(NormalizedAuthMethod::persisted_auth_mode)
+                    == Some(PersistedAuthMode::GithubCopilotOauth)
+        })
+        .unwrap();
+    let prepared = target::prepare(&mut startup, choice).await.unwrap();
+    let (target, _) = prepared.commit(&mut startup, &bridge).await.unwrap();
+    assert_eq!(target.backend.provider, meerkat_core::Provider::Anthropic);
+
+    let route_default = meerkat_models::openai_route_default_model(
+        meerkat_core::provider_matrix::OpenAiBackendKind::Copilot,
+    );
+    let mut openai_routes = 0;
+    for binding in configured_choices(&startup).unwrap() {
+        let selected = resolve_explicit_auth_binding_target(&startup.config, &binding).unwrap();
+        if selected.backend.provider != meerkat_core::Provider::OpenAI {
+            continue;
+        }
+        openai_routes += 1;
+        assert_eq!(
+            selected.backend.backend_kind,
+            meerkat_core::provider_matrix::OpenAiBackendKind::Copilot.as_str()
+        );
+        assert_eq!(
+            selected.binding.default_model.as_deref(),
+            Some(route_default),
+            "the sibling OpenAI route stores the Copilot route's default"
+        );
+    }
+    assert_eq!(openai_routes, 1, "one sibling OpenAI route is written");
+}
+
 #[tokio::test]
 async fn two_roots_same_realm_binding_keep_native_credentials_separate_on_reopen() {
     let a = tempfile::tempdir().unwrap();

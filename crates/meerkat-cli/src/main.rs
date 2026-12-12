@@ -5381,7 +5381,8 @@ async fn handle_run_command(
 
     let model_was_explicit = model.is_some();
     let provider_was_explicit = provider.is_some();
-    let resolution = resolve_cli_create_session_model(&config, model, provider, auth_binding)?;
+    let resolution =
+        resolve_fresh_run_model(&config, model, provider, auth_binding, &storage_scope)?;
     let model = resolution.model;
     let resolved_provider = Provider::from_core(resolution.provider).ok_or_else(|| {
         anyhow::anyhow!(
@@ -6916,21 +6917,44 @@ async fn load_config_with_warnings(
     Ok((config, paths.root, warnings))
 }
 
+/// Resolve a fresh run's model for a session of `realm`: the realm whose
+/// chain the build walks for the run's auth binding when no flag names one
+/// (`None` reads the reserved `global` realm).
 fn resolve_cli_create_session_model(
     config: &Config,
     explicit_model: Option<String>,
     explicit_provider: Option<Provider>,
     auth_binding: Option<AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> anyhow::Result<meerkat::CreateSessionModelResolution> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model: explicit_model,
             provider: explicit_provider.map(Provider::as_core),
             auth_binding,
         },
+        realm,
     )
     .map_err(anyhow::Error::new)
+}
+
+/// Resolve a fresh run's model in the realm the run's session is stored and
+/// built in.
+fn resolve_fresh_run_model(
+    config: &Config,
+    explicit_model: Option<String>,
+    explicit_provider: Option<Provider>,
+    auth_binding: Option<AuthBindingRef>,
+    storage_scope: &RuntimeScope,
+) -> anyhow::Result<meerkat::CreateSessionModelResolution> {
+    resolve_cli_create_session_model(
+        config,
+        explicit_model,
+        explicit_provider,
+        auth_binding,
+        Some(&storage_scope.locator.realm),
+    )
 }
 
 async fn handle_config_get(
@@ -8148,12 +8172,23 @@ impl LoginProvider {
 
     /// Default model written into a freshly synthesized OAuth binding.
     ///
-    /// Routes follow the catalog default for their provider, except the
-    /// Google login: it is the Code Assist route, which keeps its own
+    /// Each login writes the default of its own route. A login whose backend
+    /// is an OpenAI route (the ChatGPT sign-in, the Copilot device sign-in)
+    /// writes what the model catalog states for that backend kind
+    /// ([`meerkat_models::openai_route_default_model`]): those routes serve
+    /// the models of a subscription or of an account, so they keep a default
+    /// of their own whatever the catalog default of the public API is. The
+    /// Google login is the Code Assist route, which keeps its own
     /// [`GOOGLE_CODE_ASSIST_SAMPLE_MODEL`] because the catalog's Gemini
     /// default is chosen for the API-key route and is not verified on Code
-    /// Assist (notably its free tier).
+    /// Assist (notably its free tier). The Anthropic login follows the
+    /// catalog default of its provider.
     fn sample_model(self) -> &'static str {
+        if let meerkat_providers::NormalizedBackendKind::OpenAi(backend) =
+            self.normalized_backend_kind()
+        {
+            return meerkat_models::openai_route_default_model(backend);
+        }
         match self {
             Self::Google => GOOGLE_CODE_ASSIST_SAMPLE_MODEL,
             Self::Anthropic | Self::OpenAi | Self::Copilot => {
@@ -8169,8 +8204,8 @@ impl LoginProvider {
     /// This is intentionally NOT a mirror of the live model catalog. It exists
     /// only to detect a stale `default_model` that an *older* CLI build wrote
     /// into a synthesized OAuth binding and heal it by redirecting to the
-    /// current route default (`sample_model`: `catalog::default_model`, or
-    /// the Code Assist route default for Google; see
+    /// current route default (`sample_model`: the route's own default where
+    /// the login's route states one, else `catalog::default_model`; see
     /// `ensure_cli_interactive_oauth_config`).
     /// Because it must match what prior builds persisted, it deliberately
     /// retains retired model IDs (e.g. `claude-opus-4-6`) that no longer exist
@@ -8814,7 +8849,9 @@ fn ensure_cli_copilot_token_config(
         if !section.binding.contains_key(route_id) {
             // Copilot serves an account-specific model list; the Gemini route
             // keeps a model it is known to serve (see
-            // COPILOT_GEMINI_SAMPLE_MODEL). The others follow the catalog.
+            // COPILOT_GEMINI_SAMPLE_MODEL). The others store none: a session
+            // that names no model on them takes the route's default when its
+            // model is resolved.
             let default_model = match route {
                 meerkat_copilot::CopilotProviderRoute::Gemini => {
                     Some(COPILOT_GEMINI_SAMPLE_MODEL.to_string())
@@ -29770,7 +29807,10 @@ mod tests {
                 .binding
                 .get("openai_oauth")
                 .and_then(|binding| binding.default_model.as_deref()),
-            meerkat_models::default_model(meerkat_core::Provider::OpenAI)
+            Some(meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::ChatGptBackend
+            )),
+            "the ChatGPT sign-in binds the ChatGPT route's default, not the API-key catalog default"
         );
     }
 
@@ -29897,6 +29937,426 @@ mod tests {
             .expect_err("reserved Copilot route conflict must fail closed");
 
         assert!(error.to_string().contains("copilot_anthropic"));
+    }
+
+    /// The device sign-in writes the Copilot OpenAI route's own default into
+    /// `copilot_openai`: what the model catalog states for the Copilot
+    /// backend, which need not be the catalog default of the public API.
+    #[cfg(all(
+        feature = "anthropic",
+        feature = "openai",
+        feature = "gemini",
+        feature = "copilot"
+    ))]
+    #[test]
+    fn test_cli_copilot_openai_route_keeps_its_route_default() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let route_default = meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot);
+        assert_eq!(
+            meerkat_models::infer_provider(route_default),
+            Some(meerkat_core::Provider::OpenAI),
+            "the Copilot OpenAI route default must stay a catalog OpenAI model"
+        );
+
+        let mut config = Config::default();
+        assert!(ensure_cli_interactive_oauth_config(LoginProvider::Copilot, &mut config).unwrap());
+        let realm = config.realm.get("global").expect("global realm");
+        assert_eq!(
+            realm
+                .binding
+                .get("copilot_openai")
+                .and_then(|binding| binding.default_model.as_deref()),
+            Some(route_default),
+            "the Copilot OpenAI route binds its route default, not the API-key catalog default"
+        );
+    }
+
+    /// No login's current route default is in its frozen list of healed
+    /// values, and a second login changes nothing: a binding that stores the
+    /// route default is left as it is.
+    #[cfg(all(feature = "anthropic", feature = "openai", feature = "gemini"))]
+    #[test]
+    fn test_cli_login_never_heals_its_current_route_default() {
+        for provider in ALL_LOGIN_PROVIDERS {
+            assert!(
+                !provider
+                    .legacy_sample_models()
+                    .contains(&provider.sample_model()),
+                "{}",
+                provider.binding_id()
+            );
+            let mut config = Config::default();
+            assert!(
+                ensure_cli_interactive_oauth_config(*provider, &mut config).unwrap(),
+                "{}",
+                provider.binding_id()
+            );
+            let written = config
+                .realm
+                .get("global")
+                .and_then(|realm| realm.binding.get(provider.binding_id()))
+                .and_then(|binding| binding.default_model.clone());
+            assert_eq!(
+                written.as_deref(),
+                Some(provider.sample_model()),
+                "{}",
+                provider.binding_id()
+            );
+            assert!(
+                !ensure_cli_interactive_oauth_config(*provider, &mut config).unwrap(),
+                "{}: a second login changes nothing",
+                provider.binding_id()
+            );
+        }
+    }
+
+    /// A run on the operator-token Copilot OpenAI route that names no model
+    /// takes the Copilot route's default, whether it names the route or
+    /// reaches it as the realm's only OpenAI binding. The route itself
+    /// stores no default model.
+    #[cfg(feature = "copilot")]
+    #[test]
+    fn test_cli_copilot_token_route_resolves_its_route_default() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let mut config = Config::default();
+        assert!(
+            ensure_cli_copilot_token_config(&mut config, CopilotTokenSource::Environment).unwrap()
+        );
+        assert_eq!(
+            config.realm["global"].binding["copilot_openai"].default_model,
+            None
+        );
+        let route_default = meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot);
+        let named = meerkat_core::AuthBindingRef {
+            realm: meerkat_core::RealmId::global(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        };
+        for auth_binding in [Some(named), None] {
+            let resolved =
+                resolve_cli_create_session_model(&config, None, None, auth_binding.clone(), None)
+                    .expect("the token route resolves");
+            assert_eq!(resolved.model, route_default, "{auth_binding:?}");
+            assert_eq!(resolved.provider, meerkat_core::Provider::OpenAI);
+        }
+    }
+
+    /// A fresh run resolves its model in the realm its session is stored and
+    /// built in. Here that realm holds the operator-token Copilot routes, so
+    /// its only OpenAI binding is a Copilot route, and the reserved `global`
+    /// realm holds no route: a run that names no model takes the Copilot
+    /// route's default, the model a run that names that route takes.
+    #[cfg(feature = "copilot")]
+    #[test]
+    fn test_fresh_run_model_is_resolved_in_the_run_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let cli = Cli::try_parse_from([
+            "rkat",
+            "--realm",
+            "team",
+            "--context-root",
+            "/tmp/example-project",
+            "--state-root",
+            "/tmp/custom-realms",
+            "run",
+            "hello",
+        ])
+        .expect("cli should parse");
+        let scope =
+            resolve_runtime_scope_with_realm(&cli, cli.realm.clone()).expect("scope resolves");
+        assert_eq!(scope.locator.realm.as_str(), "team");
+
+        let mut written = Config::default();
+        assert!(
+            ensure_cli_copilot_token_config(&mut written, CopilotTokenSource::Environment).unwrap()
+        );
+        let routes = written
+            .realm
+            .remove("global")
+            .expect("the token routes are written to the global realm");
+        let mut config = Config::default();
+        config.realm.insert("team".to_string(), routes);
+
+        let unnamed = resolve_fresh_run_model(&config, None, None, None, &scope)
+            .expect("a run that names nothing resolves");
+        let named = resolve_fresh_run_model(
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: scope.locator.realm.clone(),
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+            &scope,
+        )
+        .expect("a run that names the route resolves");
+        assert_eq!(unnamed.model, named.model);
+        assert_eq!(
+            unnamed.model,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        assert_eq!(unnamed.provider, meerkat_core::Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+    }
+
+    /// The run command resolves a fresh run's model in the realm its session
+    /// is stored and built in. Here the run's realm holds only a GitHub
+    /// Copilot OpenAI route, the reserved `global` realm holds no route, and
+    /// the run names no model, provider or auth binding: the model the run
+    /// command announces before it builds the session is the Copilot
+    /// route's default. The run is refused on its app context, which is not
+    /// JSON, before the command creates a session or builds a provider
+    /// client, so the row needs no credential; the route's token source
+    /// names a variable that no host sets.
+    #[cfg(all(feature = "copilot", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fresh_run_command_resolves_its_model_in_the_run_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut scope = test_scope(temp.path().join("state"), "team");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).expect("the project directory");
+        scope.context_root = Some(project);
+        // The realm's own configuration, where the run command loads it from.
+        let paths =
+            meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str());
+        std::fs::create_dir_all(&paths.root).expect("the realm's directory");
+        std::fs::write(
+            &paths.config_path,
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "MEERKAT_ROW_ABSENT_COPILOT_TOKEN" }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .expect("the realm's configuration");
+
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
+
+        // The command's credential-read bootstrap reads this empty store, not
+        // the host's.
+        let credentials = meerkat_providers::auth_store::ProviderAuthPersistence::new(
+            Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new()),
+            Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+        );
+        let run = Box::pin(handle_run_command(
+            "hello".to_string(),
+            // A fresh run that names no model and no provider.
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            CliOutputFormat::Text,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            // The app context the run is refused on: it is not JSON.
+            Some("not json".to_string()),
+            // No tool family.
+            Some(ToolPreset::None),
+            false,
+            false,
+            CliMcpAuthMode::Stored,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            // No comms.
+            true,
+            None,
+            Vec::new(),
+            StdinMode::Off,
+            LineFormat::Text,
+            // No auth binding.
+            None,
+            None,
+            &scope,
+            None,
+        ));
+        let run = TEST_CREDENTIAL_READ_PERSISTENCE.scope(credentials, run);
+        let refused = tokio::time::timeout(std::time::Duration::from_mins(1), run)
+            .await
+            .expect("the command returns")
+            .expect_err("a run whose app context is not JSON is refused")
+            .to_string();
+        assert!(
+            refused.starts_with("Invalid --app-context JSON"),
+            "the run is refused on its app context: {refused}"
+        );
+
+        let announced = format!(
+            "Using provider: {:?}, model: {}",
+            Provider::Openai,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.ends_with(announced.as_str())),
+            "the run command announces the model of its realm's route, `{announced}`: {captured}"
+        );
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm a fresh run builds in. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_cli_create_session_model`. The wrapper is called in one
+    /// place, `resolve_fresh_run_model`, which hands it the realm of the
+    /// run's storage scope, and that helper is called in one place, by the
+    /// run command. A file's production text is its text outside every
+    /// inline test module, which starts at a column 0 line that opens a
+    /// module below a `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute
+    /// and ends at the next line that is exactly `}`. Test files
+    /// (`tests.rs`, `*_tests.rs`) and test directories (`tests`, `*_tests`)
+    /// are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_run_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('{') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver, of the wrapper and of the helper.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 6],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    occurrences(4) - occurrences(5),
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_cli_create_session", "_model"].concat();
+        let helper = ["resolve_fresh_run", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            format!("{helper}("),
+            format!("fn {helper}("),
+        ];
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 1, 1],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, helper calls] \
+             by file: {found:?}. A fresh run's model is resolved through `{helper}`, which hands \
+             the facade the realm the run's session is built in. A new call site goes through \
+             that helper, and then the expected count in this row moves."
+        );
     }
 
     /// The routes `rkat auth login copilot --non-interactive --from-env`
@@ -30295,7 +30755,10 @@ source = { kind = "env", env = "COPILOT_GITHUB_TOKEN" }
                 .binding
                 .get("openai_oauth")
                 .and_then(|binding| binding.default_model.as_deref()),
-            meerkat_models::default_model(meerkat_core::Provider::OpenAI)
+            Some(meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::ChatGptBackend
+            )),
+            "the ChatGPT sign-in binds the ChatGPT route's default, not the API-key catalog default"
         );
     }
 
@@ -45981,7 +46444,7 @@ auth_profile = "openai_key"
         let mut config = Config::default();
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "custom-anthropic".to_string();
-        let resolved = resolve_cli_create_session_model(&config, None, None, None)
+        let resolved = resolve_cli_create_session_model(&config, None, None, None, None)
             .expect("CLI lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -45993,7 +46456,7 @@ auth_profile = "openai_key"
         config.agent.model = "gpt-5.5".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
         let resolved =
-            resolve_cli_create_session_model(&config, None, Some(Provider::Anthropic), None)
+            resolve_cli_create_session_model(&config, None, Some(Provider::Anthropic), None, None)
                 .expect("CLI provider constraint resolves");
         assert_eq!(resolved.model, "claude-sonnet-4-6");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -46101,9 +46564,14 @@ supports_reasoning = true
             )
             .expect("valid self-hosted config");
 
-        let resolved =
-            resolve_cli_create_session_model(&config, Some("gemma-4-e2b".to_string()), None, None)
-                .expect("self-hosted alias resolves");
+        let resolved = resolve_cli_create_session_model(
+            &config,
+            Some("gemma-4-e2b".to_string()),
+            None,
+            None,
+            None,
+        )
+        .expect("self-hosted alias resolves");
         assert_eq!(resolved.provider, meerkat_core::Provider::SelfHosted);
     }
 
@@ -46111,7 +46579,7 @@ supports_reasoning = true
     fn test_resolve_cli_create_session_model_rejects_uncatalogued_model_without_provider() {
         let config = Config::default();
         let error =
-            resolve_cli_create_session_model(&config, Some("gpt-4".to_string()), None, None)
+            resolve_cli_create_session_model(&config, Some("gpt-4".to_string()), None, None, None)
                 .expect_err("uncatalogued model must not silently choose a provider");
         assert!(error.to_string().contains("cannot infer provider"));
     }
@@ -46124,6 +46592,7 @@ supports_reasoning = true
             &config,
             Some("gpt-5.4".to_string()),
             Some(Provider::Anthropic),
+            None,
             None,
         )
         .expect_err("explicit provider must match catalog ownership");
@@ -46187,8 +46656,9 @@ supports_reasoning = true
             profile: None,
             origin: meerkat_core::connection::BindingOrigin::Configured,
         };
-        let resolved = resolve_cli_create_session_model(&config, None, None, Some(auth_binding))
-            .expect("inherited auth binding resolves");
+        let resolved =
+            resolve_cli_create_session_model(&config, None, None, Some(auth_binding), None)
+                .expect("inherited auth binding resolves");
 
         assert_eq!(resolved.provider, meerkat_core::Provider::Gemini);
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -46244,6 +46714,7 @@ supports_reasoning = true
             Some("gpt-5.5".to_string()),
             None,
             Some(auth_binding),
+            None,
         )
         .expect_err("explicit model/provider must match auth binding provider");
 
@@ -47045,7 +47516,7 @@ supports_reasoning = true
 
         let (config, _) = load_config(&scope).await.expect("reload config");
         assert_eq!(config.agent.model, "muse-glimmer-30b");
-        let resolved = resolve_cli_create_session_model(&config, None, None, None)
+        let resolved = resolve_cli_create_session_model(&config, None, None, None, None)
             .expect("omitted run model resolves through the configured agent default");
         assert_eq!(resolved.model, "muse-glimmer-30b");
         assert_eq!(resolved.provider, meerkat_core::Provider::SelfHosted);

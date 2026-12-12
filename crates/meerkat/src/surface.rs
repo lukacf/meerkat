@@ -5239,7 +5239,9 @@ reasoning_effort_levels = ["low", "high"]
             .iter()
             .find(|provider| provider.provider == "openai")
             .expect("OpenAI");
-        assert_eq!(openai.default_model_id, "gpt-6-astra");
+        // The catalog answer states one default per provider: the default of
+        // the provider's API route.
+        assert_eq!(openai.default_model_id, "gpt-6.3-astra");
         let astra = openai
             .models
             .iter()

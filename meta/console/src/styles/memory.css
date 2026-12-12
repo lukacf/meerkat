@@ -247,7 +247,7 @@
 }
 .memory-check--quiet { background: color-mix(in srgb, var(--_cc-surface-soft) 55%, var(--_cc-surface-card)) !important; }
 .memory-check--quiet .cc-tile__summary { color: var(--_cc-foreground-meta); }
-.memory-check .cc-tile__links { gap: 3px; }
+.memory-check .cc-tile__links { width: 100%; gap: 3px; }
 .memory-check__evidence {
   max-width: 100%;
   font-size: var(--_cc-panel-fs-meta);
@@ -285,12 +285,13 @@
 /* ── Holdings: where memory lives ────────────────────────────────────── */
 
 .memory-landscape {
-  --memory-landscape-cols: minmax(150px, 1.15fr) 92px minmax(200px, 2.6fr) 118px;
+  --memory-landscape-cols: minmax(190px, 1.35fr) 92px minmax(200px, 2.4fr) 118px;
 }
 .memory-landscape__grid {
   margin: 0 var(--_cc-panel-pad-x);
   border-top: 1px solid var(--_cc-border-soft);
 }
+.memory-landscape__grid .record-pages__filters { padding-inline: 0; }
 .memory-landscape__axis,
 .memory-landscape__row {
   display: grid;
@@ -316,12 +317,15 @@
 .memory-landscape__axis-timeline,
 .memory-landscape__timeline {
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr);
   align-items: center;
   min-width: 0;
 }
 .memory-landscape__axis-timeline { height: 100%; }
-.memory-landscape__axis-track { position: relative; height: 100%; }
+.memory-landscape__axis-track { position: relative; height: 100%; container: memory-axis / inline-size; }
+@container memory-axis (max-width: 330px) {
+  .memory-landscape__axis-week { display: none; }
+}
 .memory-landscape__axis-start,
 .memory-landscape__axis-end,
 .memory-landscape__axis-week {
@@ -372,6 +376,9 @@
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }
+.memory-landscape__axis[hidden] { display: none; }
+.memory-landscape__counts { white-space: normal; text-wrap: balance; }
+.memory-landscape__counts > span { white-space: nowrap; }
 .memory-scope-glyph {
   display: inline-flex;
   align-items: center;
@@ -425,7 +432,10 @@
   text-align: right;
   white-space: nowrap;
 }
-.memory-landscape__size { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
+.memory-landscape__size { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; min-width: 0; }
+.memory-landscape__size .cc-minibar { justify-content: flex-end; gap: 5px; }
+.memory-landscape__size .cc-minibar__track[style] { flex-shrink: 1; }
+.memory-landscape__size .cc-minibar__value { min-width: 60px; text-align: right; }
 .memory-landscape__denied { margin: 0; padding-left: 2px; padding-right: 0; }
 .memory-landscape__foot {
   display: flex;
@@ -1322,10 +1332,10 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
   .memory-checks > .memory-check.cc-tile:nth-child(n + 4) { border-top: 1px solid var(--_cc-border-soft); }
 }
 @container memory-main (max-width: 899px) {
-  .memory-landscape { --memory-landscape-cols: minmax(130px, 1fr) 64px minmax(160px, 2.2fr) 92px; }
+  .memory-landscape { --memory-landscape-cols: minmax(160px, 1.2fr) 64px minmax(160px, 2fr) 98px; }
 }
 @container memory-main (max-width: 719px) {
-  .memory-landscape { --memory-landscape-cols: minmax(120px, 1fr) minmax(140px, 1.8fr) 74px; }
+  .memory-landscape { --memory-landscape-cols: minmax(140px, 1fr) minmax(172px, 1.4fr) 74px; }
   .memory-landscape__composition,
   .memory-landscape__axis-composition { display: none; }
   .memory-landscape__size .cc-minibar__track { display: none; }
@@ -1348,9 +1358,12 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
   .memory-checks > .memory-check.cc-tile:nth-child(3n + 1) { border-left: 1px solid var(--_cc-border-soft); }
   .memory-checks > .memory-check.cc-tile:nth-child(2n + 1) { border-left: 0; }
   .memory-checks > .memory-check.cc-tile:nth-child(n + 3) { border-top: 1px solid var(--_cc-border-soft); }
-  .memory-landscape { --memory-landscape-cols: minmax(0, 1fr) 64px; }
+  .memory-landscape { --memory-landscape-cols: minmax(0, 1fr) 74px; }
   .memory-landscape__timeline,
-  .memory-landscape__axis-timeline { display: none; }
+  .memory-landscape__axis-timeline,
+  .memory-landscape__legend { display: none; }
+  .memory-landscape__row, .memory-landscape__axis { column-gap: 8px; }
+  .memory-landscape__who { gap: 7px; padding-left: 5px; }
   .memory-timeline__card { grid-template-columns: 18px minmax(0, 1fr); }
   .memory-timeline__time,
   .memory-timeline__end { display: none; }

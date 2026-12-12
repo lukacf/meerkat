@@ -33,7 +33,7 @@ import {
   HoldingsLoading,
   InProgress,
   Landscape,
-  holdingsRows,
+  useHoldings,
 } from "./holdings";
 import {
   DrawerLayout,
@@ -410,6 +410,7 @@ export function MemoryPanel({
         : null,
     [overview, operatorScopeDenied, mobScopeDenied],
   );
+  const holdings = useHoldings(overviewScopes, records);
   const tiles = React.useMemo(
     () =>
       computeVerdictTiles({
@@ -470,6 +471,9 @@ export function MemoryPanel({
   }
 
   function openRecordsFiltered(next: MemoryRecordsFilter): void {
+    // Following an explicit scope must not inherit a text, kind or trust
+    // refinement from a different agent.
+    setRefinement(NO_REFINEMENT);
     setTab("records");
     onClearDetail();
     applyFilter(next);
@@ -526,7 +530,6 @@ export function MemoryPanel({
     onRefresh(tab === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
 
   function renderHoldings(): React.JSX.Element {
-    const rows = holdingsRows(overviewScopes, records);
     return (
       <div className="memory-tab memory-holdings" data-testid="memory-holdings">
         <ChecksStrip tiles={tiles} recordTitles={recordTitles} onOpen={openTile} onOpenRecord={selectRecord} />
@@ -536,7 +539,7 @@ export function MemoryPanel({
           <HoldingsLoading />
         ) : (
           <Landscape
-            rows={rows}
+            holdings={holdings}
             records={readRecords}
             readComplete={Boolean(lattice?.complete) || (!nextCursor && !lattice)}
             readCount={readRecords.length}
@@ -620,7 +623,7 @@ export function MemoryPanel({
   }
 
   const main = (
-    <PanelBody className="memory-panel__body" tabPanel={{ idBase: tabIds, tab }}>
+    <PanelBody key={tab} className="memory-panel__body" tabPanel={{ idBase: tabIds, tab }}>
       {tab === "holdings" ? renderHoldings() : null}
       {tab === "records" ? (
         <RecordsTab

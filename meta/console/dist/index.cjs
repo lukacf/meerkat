@@ -80213,7 +80213,9 @@ function formatSize(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return "".concat(Math.round(bytes), " B");
   if (bytes < 1024 * 1024) return "".concat((bytes / 1024).toFixed(1), " KB");
-  return "".concat((bytes / (1024 * 1024)).toFixed(1), " MB");
+  if (bytes < 1024 ** 3) return "".concat((bytes / 1024 ** 2).toFixed(1), " MB");
+  if (bytes < 1024 ** 4) return "".concat((bytes / 1024 ** 3).toFixed(1), " GB");
+  return "".concat((bytes / 1024 ** 4).toFixed(1), " TB");
 }
 var KIND_LABEL = {
   preference: "Preference",
@@ -81909,7 +81911,7 @@ function RecordLink({
       type: "button",
       className: className ? "memory-link ".concat(className) : "memory-link",
       "data-testid": testId,
-      title: title ? id : void 0,
+      title: title ? "".concat(title, " \xB7 ").concat(id) : id,
       onClick: () => onOpen(realm, id),
       children: title ?? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(TechnicalId, { value: id, copy: false })
     }
@@ -83260,16 +83262,19 @@ function LandscapeRow({
                 children: agent ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(AgentName, { id: row.scopeKey }) : name2
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__sub", children: /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
+            multiRealm || !agent ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__sub", children: /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
               MetaLine,
               {
                 parts: [
-                  scopeKindLabel(row.kind),
-                  multiRealm ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { title: "Realm ".concat(row.realm), children: realmSpaceName(row.realm) }) : null,
-                  counts
+                  agent ? null : scopeKindLabel(row.kind),
+                  multiRealm ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { title: "Realm ".concat(row.realm), children: realmSpaceName(row.realm) }) : null
                 ]
               }
-            ) })
+            ) }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__sub memory-landscape__counts", children: counts.split(", ").map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(import_react84.default.Fragment, { children: [
+              index3 ? ", " : null,
+              /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { children: label2 })
+            ] }, label2)) })
           ] })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__composition", children: /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(CompositionBar, { row, maxRecords }) }),
@@ -83340,8 +83345,31 @@ function axisWeeks(window2) {
     };
   });
 }
+function useHoldings(overview, records) {
+  const nameOf = useNameOf();
+  const rows2 = import_react84.default.useMemo(() => holdingsRows(overview, records), [overview, records]);
+  const describe3 = import_react84.default.useCallback((row) => [
+    scopeOwnerName(row.kind, row.scopeKey, nameOf),
+    row.scopeKey,
+    scopeKindLabel(row.kind),
+    realmSpaceName(row.realm),
+    scopeCountsText(row),
+    row.floorPressure ? "near limit" : ""
+  ].join(" "), [nameOf]);
+  const pages = useRecordPages(rows2, describe3, { size: 20, label: "memory scopes", testId: "memory-scopes-search" });
+  const scales = import_react84.default.useMemo(() => {
+    let totalBytes = 0, maxBytes = 1, maxRecords = 1;
+    for (const row of rows2) {
+      totalBytes += row.bytes;
+      maxBytes = Math.max(maxBytes, row.bytes);
+      maxRecords = Math.max(maxRecords, row.active + row.quarantined + row.superseded + row.tombstoned);
+    }
+    return { totalBytes, maxBytes, maxRecords };
+  }, [rows2]);
+  return { ...scales, rows: rows2, pages };
+}
 function Landscape({
-  rows: rows2,
+  holdings: { rows: rows2, pages, totalBytes, maxBytes, maxRecords },
   records,
   readComplete,
   readCount,
@@ -83358,9 +83386,6 @@ function Landscape({
   const [trackRef, trackWidth] = useMeasuredWidth(480);
   const lanes = import_react84.default.useMemo(() => landscapeLanes(records, window2), [records, window2]);
   const weeks = import_react84.default.useMemo(() => axisWeeks(window2), [window2]);
-  const totalBytes = rows2.reduce((sum, row) => sum + row.bytes, 0);
-  const maxBytes = Math.max(1, ...rows2.map((row) => row.bytes));
-  const maxRecords = Math.max(1, ...rows2.map((row) => row.active + row.quarantined + row.superseded + row.tombstoned));
   const limitTitle = floors ? "Close to the per-scope limit of ".concat(floors.records ?? "?", " records or ").concat(typeof floors.bytes === "number" ? formatSize(floors.bytes) : "?", ".") : "Close to the per-scope limit.";
   return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("section", { className: "memory-block memory-landscape", "data-testid": "memory-landscape", "aria-labelledby": "memory-landscape-head", children: [
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
@@ -83373,8 +83398,10 @@ function Landscape({
       }
     ),
     !overviewLoaded ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("p", { className: "memory-caption", children: "Counts cover the ".concat(plural(records.length, "loaded record"), ", not the whole store.") }) : null,
-    rows2.length === 0 && !operatorScopeDenied && !mobScopeDenied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No memory records yet.", body: "Agents and the memory steward add facts, preferences and procedures here as they work." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "memory-landscape__grid", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "memory-landscape__axis", "aria-hidden": "true", children: [
+    rows2.length === 0 && !operatorScopeDenied && !mobScopeDenied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No memory records yet.", body: "Agents and the memory steward add facts, preferences and procedures here as they work." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "record-pages memory-landscape__grid", ref: pages.section, children: [
+      pages.filters,
+      rows2.length > 0 && !pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No memory scopes match." }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "memory-landscape__axis", "aria-hidden": "true", hidden: !pages.visible.length, children: [
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__axis-who" }),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__axis-composition", children: "Holds" }),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("span", { className: "memory-landscape__axis-timeline", children: [
@@ -83387,7 +83414,7 @@ function Landscape({
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__axis-size", children: "Size" })
       ] }),
-      rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
+      pages.visible.map((row) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
         LandscapeRow,
         {
           row,
@@ -83400,7 +83427,7 @@ function Landscape({
           maxBytes,
           maxRecords,
           trackWidth,
-          onOpen: () => onOpenScope(row.filter),
+          onOpen: () => onOpenScope(multiRealm ? { ...row.filter, realm: row.realm } : row.filter),
           onOpenRecord
         },
         row.key
@@ -83414,7 +83441,7 @@ function Landscape({
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-legend", "data-part": "quarantined", children: "quarantined" }),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-legend", "data-part": "faint", children: "replaced or discarded" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__coverage", children: readComplete ? "Each tick is a record, placed when it was written; ".concat(plural(readCount, "record"), " read.") : "Each tick is a record, placed when it was written. Latest ".concat(Math.min(readCount, LATTICE_WALK_MAX_RECORDS), " records.") })
+      /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-landscape__coverage", children: readComplete ? "Ticks show when records were written. ".concat(plural(readCount, "record"), " read.") : "Partial timeline based on ".concat(plural(readCount, "record"), " read so far.") })
     ] }) : null
   ] });
 }
@@ -83490,6 +83517,9 @@ function HarvestRow({ harvest }) {
   );
 }
 function Harvests({ harvests, denied }) {
+  const nameOf = useNameOf();
+  const describe3 = import_react84.default.useCallback((item) => [nameOf(item.identity), item.identity, humanizeEnum(item.cause ?? "")].join(" "), [nameOf]);
+  const pages = useRecordPages(harvests, describe3, { size: 12, label: "retired agents", testId: "memory-retired-search" });
   return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("section", { className: "memory-block", "data-testid": "memory-harvests", "aria-labelledby": "memory-harvests-head", children: [
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
       SectionHeader,
@@ -83499,7 +83529,10 @@ function Harvests({ harvests, denied }) {
         count: !denied && harvests.length > 0 ? harvests.length : null
       }
     ),
-    denied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Retired agents: no access." }) : harvests.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agent is waiting." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(RowList, { children: harvests.map((harvest, index3) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(HarvestRow, { harvest }, "".concat(harvest.realm, ":").concat(harvest.identity, ":").concat(index3))) })
+    denied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Retired agents: no access." }) : harvests.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agent is waiting." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
+      pages.filters,
+      !pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agents match." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(RowList, { children: pages.visible.map((harvest, index3) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(HarvestRow, { harvest }, "".concat(harvest.realm, ":").concat(harvest.identity, ":").concat(index3))) })
+    ] })
   ] });
 }
 function holdingsRows(overviewScopes, records) {
@@ -84719,6 +84752,7 @@ function MemoryPanel({
     () => overview ? sortOverviewScopes(visibleOverviewScopes(overview.scopes || [], { operatorScopeDenied, mobScopeDenied })) : null,
     [overview, operatorScopeDenied, mobScopeDenied]
   );
+  const holdings = useHoldings(overviewScopes, records);
   const tiles = import_react91.default.useMemo(
     () => computeVerdictTiles({
       records,
@@ -84771,6 +84805,7 @@ function MemoryPanel({
     void pager.loadMore({ filter, paged, baseRecords: records, baseCursor: nextCursor });
   }
   function openRecordsFiltered(next) {
+    setRefinement(NO_REFINEMENT);
     setTab("records");
     onClearDetail();
     applyFilter(next);
@@ -84815,13 +84850,12 @@ function MemoryPanel({
   };
   const refresh = () => onRefresh(tab2 === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : void 0);
   function renderHoldings() {
-    const rows2 = holdingsRows(overviewScopes, records);
     return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "memory-tab memory-holdings", "data-testid": "memory-holdings", children: [
       /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ChecksStrip, { tiles, recordTitles, onOpen: openTile, onOpenRecord: selectRecord }),
       recordsDenied ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(HoldingsDenied, {}) : !loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(HoldingsLoading, {}) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
         Landscape,
         {
-          rows: rows2,
+          holdings,
           records: readRecords,
           readComplete: Boolean(lattice?.complete) || !nextCursor && !lattice,
           readCount: readRecords.length,
@@ -84976,7 +85010,7 @@ function MemoryPanel({
         onSelectRecord: selectRecord
       }
     ) : null
-  ] });
+  ] }, tab2);
   const drawer = detail ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
     Biography,
     {
@@ -109645,7 +109679,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "37432bb51bdc".trim() : "";
+  const named = true ? "14c5741d9a6b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

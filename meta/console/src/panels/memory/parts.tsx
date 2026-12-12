@@ -205,7 +205,7 @@ export function RecordLink({
       type="button"
       className={className ? `memory-link ${className}` : "memory-link"}
       data-testid={testId}
-      title={title ? id : undefined}
+      title={title ? `${title} · ${id}` : id}
       onClick={() => onOpen(realm, id)}
     >
       {title ?? <TechnicalId value={id} copy={false} />}

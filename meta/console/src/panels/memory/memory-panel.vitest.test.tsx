@@ -171,6 +171,49 @@ describe("Memory panel v2", () => {
     expect(/mem-/.test(teamRow)).toBe(false);
   });
 
+  it("keeps a scope tied to its space when an agent works in several", async () => {
+    const queries: Record<string, unknown>[] = [];
+    const view = renderPanel({
+      realms: ["ops", "lab"],
+      overview: { scopes: [overview[0]!, { ...overview[0]!, realm: "lab" }], realms: ["ops", "lab"], floors: { records: 4000, bytes: 33554432 } },
+      onQueryRecords: async params => {
+        queries.push(params);
+        return { records: [], realms: ["lab"], next_cursor: null };
+      },
+    });
+    await act(async () => { fireEvent.click(view.getByTestId("memory-holdings-scope:identity:lab:billing")); });
+    expect(queries.at(-1)).toMatchObject({ realm: "lab", identity: "billing" });
+    expect((view.getByTestId("memory-filter:realm") as HTMLSelectElement).value).toBe("lab");
+  });
+
+  it("keeps a large scope list searchable and remembers the page across Records", () => {
+    const scopes = Array.from({ length: 521 }, (_, i) => ({
+      ...overview[0]!, scope_key: `agent-${String(i).padStart(3, "0")}`, floor_pressure: i === 520,
+    }));
+    const view = renderPanel({ overview: { scopes, realms: ["ops"], floors: { records: 4000, bytes: 33554432 } } });
+    const mounted = () => view.getByTestId("memory-landscape").querySelectorAll(".memory-landscape__row").length;
+    const search = () => view.getByTestId("memory-scopes-search");
+    const last = "memory-holdings-scope:identity:ops:agent-520";
+    expect(mounted()).toBe(20);
+    expect(view.queryByTestId(last)).toBeNull();
+    fireEvent.change(view.getByLabelText("Select range of memory scopes"), { target: { value: "26" } });
+    expect(mounted()).toBe(1);
+    fireEvent.click(view.getByTestId(last));
+    expect(view.getByTestId("memory-tab:records").getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(view.getByTestId("memory-tab:holdings"));
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).not.toBeNull();
+    fireEvent.change(search(), { target: { value: "agent-007 ops" } });
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).toBeNull();
+    fireEvent.change(search(), { target: { value: "near limit" } });
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).not.toBeNull();
+    fireEvent.change(search(), { target: { value: "absent" } });
+    expect(mounted()).toBe(0);
+    expect(text(view, "memory-landscape")).toContain("No memory scopes match");
+  });
+
   it("switches the Records view between List, Timeline and Clusters", () => {
     const view = renderPanel();
     fireEvent.click(view.getByTestId("memory-tab:records"));

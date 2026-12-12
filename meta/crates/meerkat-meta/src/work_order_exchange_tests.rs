@@ -5949,6 +5949,110 @@ async fn a_declared_member_placed_again_in_the_load_is_closed_until_an_apply_to_
     );
 }
 
+/// One member declared under both texts, its name in one row and its member
+/// id in another, stands in each of its rows as an offer to it is answered.
+/// An apply reads the member's seat once for each text. Where the member is
+/// placed again between the two reads, the two texts are pinned at two
+/// seats: an offer to the member is not applied, and neither row reads the
+/// member as pinned, though one text holds the seat the member has now. The
+/// next apply reads one seat for both texts and pins the member in both
+/// rows.
+#[tokio::test]
+async fn a_member_declared_under_both_texts_stands_in_each_row_as_an_offer_to_it_is_answered() {
+    const NAMED: &str = "team:alice";
+    let seated_as = meerkat_mob::ids::member_id_for_name(NAMED).into_owned();
+    let row = |id: &str, member: &str| {
+        format!(
+            "id = \"{id}\"\nofferer_mob = \"ops\"\nofferer_members = [\"liaison\"]\n\
+             acceptor_mob = \"research\"\nacceptor_member = \"{member}\""
+        )
+    };
+    let by_the_name = row("ops-to-the-name", NAMED);
+    let by_the_id = row("ops-to-the-id", &seated_as);
+    let launch = declaration(1, &[by_the_name.as_str(), by_the_id.as_str()]);
+    let (_record, exchange) = scripted(&launch).await;
+    let mob = incarnation();
+    let first = seat_of(mob, 1);
+    let second = seat_of(mob, 2);
+    let seats = Arc::new(Seats::default());
+    seats.seat("research", &seated_as, first);
+    let in_both_rows = |standing: MemberStanding| {
+        vec![
+            ("research".to_string(), seated_as.clone(), standing),
+            ("research".to_string(), NAMED.to_string(), standing),
+        ]
+    };
+
+    // An apply that reads one seat for both texts pins the member in both
+    // rows.
+    exchange
+        .apply_to_current_seats(&launch, Arc::clone(&seats) as Arc<dyn SeatLookup>)
+        .await
+        .expect("applied");
+    assert_eq!(
+        exchange.offer_answer("research", &seated_as),
+        OfferAnswer::AppliedInThisLoad(first)
+    );
+    assert_eq!(
+        standings(&exchange),
+        in_both_rows(MemberStanding::Pinned(first))
+    );
+
+    // The member is placed again between the two seat reads of the next
+    // apply: the first read, for the member id, sees the first seat, and
+    // the second, for the name, the seat the member has now.
+    let at_the_second_read = Arc::clone(&seats);
+    let placed_again = Arc::clone(&seats);
+    let member = seated_as.clone();
+    seats.at_the_next_read(move || {
+        at_the_second_read.at_the_next_read(move || placed_again.seat("research", &member, second));
+    });
+    let answer = exchange
+        .apply_to_current_seats(&launch, Arc::clone(&seats) as Arc<dyn SeatLookup>)
+        .await
+        .expect("applied again");
+    assert_eq!(
+        answer.members,
+        vec![
+            (
+                "research".to_string(),
+                seated_as.clone(),
+                SeatNow::Seated(first)
+            ),
+            (
+                "research".to_string(),
+                NAMED.to_string(),
+                SeatNow::Seated(second)
+            ),
+        ],
+        "the apply read two seats for the one member"
+    );
+    assert_eq!(
+        exchange.offer_answer("research", &seated_as),
+        OfferAnswer::NotApplied,
+        "two seats for one member: an offer to it is not applied"
+    );
+    assert_eq!(
+        standings(&exchange),
+        in_both_rows(MemberStanding::NotPinned),
+        "neither row reads the member as pinned where an offer to it is not applied"
+    );
+
+    // The next apply reads one seat for both texts.
+    exchange
+        .apply_to_current_seats(&launch, Arc::clone(&seats) as Arc<dyn SeatLookup>)
+        .await
+        .expect("applied to the seat the member has now");
+    assert_eq!(
+        exchange.offer_answer("research", &seated_as),
+        OfferAnswer::AppliedInThisLoad(second)
+    );
+    assert_eq!(
+        standings(&exchange),
+        in_both_rows(MemberStanding::Pinned(second))
+    );
+}
+
 /// An apply that answers an error pins nothing: a refused apply, and an
 /// apply whose record's outcome is not known. After a write whose outcome
 /// is not known, a member the apply's result newly names answers "not

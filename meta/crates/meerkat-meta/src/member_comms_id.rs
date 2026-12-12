@@ -358,6 +358,29 @@ pub(crate) fn work_order_acceptor_member_id(named: &str) -> Cow<'_, str> {
     }
 }
 
+/// The name that names the member seated under `member_id`, where that is
+/// another text than the member id itself: the name the member id spells
+/// ([`runtime_alias_str`]), and only where
+/// [`work_order_acceptor_member_id`] reads that name as this member id.
+/// `None` for a member id that is its own name (`intake`), and for one in
+/// the reserved form that the name rule does not write: `mk--desk-7` spells
+/// `desk-7`, which is its own member id and so another member's.
+///
+/// So the texts that [`work_order_acceptor_member_id`] reads as one member
+/// id are at most two: the member id, and this name. Every other text is
+/// read as another member id: a text in the reserved form is read as
+/// written, a text that is a member id is itself, and the name rule writes
+/// one member id for a name and spells one name by a member id it wrote. A
+/// record that keeps the text its host wrote for a member is therefore
+/// asked about a member id under these two texts, and under no other.
+///
+/// A pure function of the string, as the reading it inverts is.
+pub(crate) fn work_order_member_name_of(member_id: &str) -> Option<Cow<'_, str>> {
+    let name = runtime_alias_str(member_id);
+    let names_the_member = name != member_id && work_order_acceptor_member_id(&name) == member_id;
+    names_the_member.then_some(name)
+}
+
 /// Whether an input names Meta's reserved generated-runtime namespace.
 ///
 /// Raw mob surfaces may receive either the public alias (`rt:...`) or the

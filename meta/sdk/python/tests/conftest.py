@@ -190,6 +190,10 @@ _GATEWAY_CASES = {
         "test_an_offer_by_an_agent_key_that_holds_a_name_nobody_holds_is_refused_as_the_member_form_is",
         "test_a_member_offered_work_by_its_member_id_is_the_member_its_name_names",
         "test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing",
+        "test_a_declaration_by_a_members_name_holds_the_member_until_an_apply_reaches_its_seat",
+        "test_a_declaration_by_the_member_id_holds_the_member_until_an_apply_reaches_its_seat",
+        "test_a_declaration_by_a_members_name_holds_a_member_of_a_hosted_mob",
+        "test_a_declaration_by_the_member_id_holds_a_member_of_a_hosted_mob",
     ),
     "test_workgraph_finish_by_real_gateway.py": (
         "test_a_finish_by_is_created_read_set_and_cleared_through_a_real_gateway",

@@ -2092,24 +2092,29 @@ async fn resolve_default_model(state: &AppState) -> Result<String, ApiError> {
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, None, None, None)
+    resolve_rest_create_session_model(&config, None, None, None, Some(&state.realm))
         .map(|resolution| resolution.model)
         .map_err(|err| ApiError::Configuration(err.to_string()))
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_rest_create_session_model(
     config: &Config,
     model: Option<String>,
     provider: Option<Provider>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider,
             auth_binding,
         },
+        realm,
     )
 }
 
@@ -2132,7 +2137,7 @@ async fn resolve_rest_create_session_model_for_state(
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, model, provider, auth_binding)
+    resolve_rest_create_session_model(&config, model, provider, auth_binding, Some(&state.realm))
         .map_err(create_session_model_resolution_error_to_api)
 }
 
@@ -14633,7 +14638,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_rest_create_session_model(&config, None, None, None)
+        let resolved = resolve_rest_create_session_model(&config, None, None, None, None)
             .expect("REST lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, Provider::Anthropic);
@@ -14642,7 +14647,7 @@ mod tests {
     #[test]
     fn rest_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = rest_inherited_gemini_binding();
-        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding), None)
             .expect("REST resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -14665,6 +14670,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 
@@ -15418,6 +15424,224 @@ auth_profile = "openai_key"
         .expect("the host loads");
         state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
         state
+    }
+
+    /// A REST host over `root` in the realm `realm_id`, whose own
+    /// configuration is `config_toml`. The scripted model resolves no
+    /// credential.
+    async fn rest_host_in_realm(
+        root: &std::path::Path,
+        realm_id: &str,
+        config_toml: &str,
+    ) -> AppState {
+        let realms_root = root.join("realms");
+        let realm_root = realms_root.join(realm_id);
+        tokio::fs::create_dir_all(&realm_root).await.unwrap();
+        tokio::fs::write(realm_root.join("config.toml"), config_toml)
+            .await
+            .unwrap();
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.state_root = Some(realms_root);
+        bootstrap.realm.selection = meerkat_core::RealmSelection::Explicit {
+            realm_id: realm_id.to_string(),
+        };
+        bootstrap.context.context_root = Some(root.to_path_buf());
+        bootstrap.context.user_config_root = Some(root.join("user"));
+        let mut state = AppState::load_from_with_bootstrap(
+            root.to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(root),
+        )
+        .await
+        .expect("the host loads");
+        state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
+        state
+    }
+
+    /// A host in a realm whose only OpenAI binding is a GitHub Copilot route,
+    /// while the reserved `global` realm holds no route. At both places the
+    /// host resolves a session's model, the create path and the path that
+    /// rebuilds a session given no model, a request that names no model
+    /// takes the Copilot route's default: the model a request that names
+    /// that route takes.
+    #[tokio::test]
+    async fn rest_resolves_a_session_model_in_the_host_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = rest_host_in_realm(
+            temp.path(),
+            "rest-route-default-test",
+            r#"
+[realm.rest-route-default-test.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.rest-route-default-test.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.rest-route-default-test.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .await;
+        let route = meerkat_core::AuthBindingRef {
+            realm: state.realm.clone(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        };
+        let named = resolve_rest_create_session_model_for_state(&state, None, None, Some(route))
+            .await
+            .map_err(|_| "a request that names the route")
+            .unwrap();
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+
+        let created = resolve_rest_create_session_model_for_state(&state, None, None, None)
+            .await
+            .map_err(|_| "the create path")
+            .unwrap();
+        assert_eq!(created.model, named.model);
+        assert_eq!(created.provider, Provider::OpenAI);
+        assert_eq!(created.auth_binding, None);
+
+        let rebuilt = resolve_default_model(&state)
+            .await
+            .map_err(|_| "the rebuild path")
+            .unwrap();
+        assert_eq!(rebuilt, named.model);
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm the host serves. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_rest_create_session_model`. The wrapper is called in two
+    /// places, by the helper of the create path and by the helper of the
+    /// rebuild path, each on one line that ends with the host's realm. A
+    /// file's production text is its text outside every inline test module,
+    /// which starts at a column 0 line that opens a module below a
+    /// `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute and ends at the
+    /// next line that is exactly `}`. Test files (`tests.rs`, `*_tests.rs`)
+    /// and test directories (`tests`, `*_tests`) are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_host_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('{') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver and of the wrapper, and its lines
+        // that call the wrapper and end with the host's realm.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 5],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                let with_the_host_realm = text
+                    .lines()
+                    .filter(|line| line.contains(needles[2].as_str()))
+                    .filter(|line| line.ends_with(needles[4].as_str()))
+                    .count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    with_the_host_realm,
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_rest_create_session", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            ["Some(&state", ".realm))"].concat(),
+        ];
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 2, 2],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, wrapper calls \
+             on a line that ends with the host's realm] by file: {found:?}. A session's model \
+             is resolved through `resolve_rest_create_session_model_for_state` or \
+             `resolve_default_model`, which hand the facade the realm the host builds its \
+             sessions in. A new call site calls one of them. If it needs a wrapper call of its \
+             own, that call passes the host's realm on its line, and then the expected counts \
+             in this row move."
+        );
     }
 
     /// One `POST` with a JSON body on `app`: the status and the JSON answer.

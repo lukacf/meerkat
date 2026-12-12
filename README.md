@@ -126,8 +126,10 @@ or fallback Azure key/endpoint pair the OpenAI environment default.
 
 </details>
 
-The catalog defaults are `gpt-6-astra` (OpenAI, and the global default) and
-`claude-opus-5-5` (Anthropic). The Gemini default is `gemini-4-argon` from
+The catalog defaults are `gpt-6.3-astra` (OpenAI, and the global default;
+`gpt-6-astra` through 0.9.22, which GitHub Copilot, ChatGPT sign-in and Azure
+OpenAI routes keep as their own default) and `claude-opus-5-5` (Anthropic).
+The Gemini default is `gemini-4-argon` from
 0.9.1 through 0.9.17; 0.9.18 changes it to `gemini-4-neon`.
 Both Gemini defaults require paid Gemini API access; on the free tier select
 `gemini-3.8-flash` or `gemini-4-hydrogen` (available from 0.9.15).

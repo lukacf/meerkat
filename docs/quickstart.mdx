@@ -116,10 +116,14 @@ Provider-native names also work. For OAuth, Azure, cloud IAM, managed-store
 credentials, and tenant-scoped bindings, see [Auth](/guides/auth).
 
 <Warning>
-Meerkat's OpenAI/global catalog default is `gpt-6-astra`. Explicit model and
-binding defaults are preserved. Catalog support does not guarantee API access
-or support through Azure, Copilot, or custom backends. Select an available
-model explicitly or configure a binding `default_model` when needed.
+Meerkat's OpenAI/global catalog default is `gpt-6.3-astra` from 0.9.23
+(`gpt-6-astra` before). It is the default of the OpenAI API route, also when
+that route's `base_url` is an endpoint of your own; GitHub Copilot, ChatGPT
+sign-in and Azure OpenAI routes keep `gpt-6-astra` as their own default.
+Explicit model and binding defaults are preserved. Catalog support does not
+guarantee API access or support through Azure, Copilot, or custom backends.
+Select an available model explicitly or configure a binding `default_model`
+when needed.
 </Warning>
 
 ## Run A First Session

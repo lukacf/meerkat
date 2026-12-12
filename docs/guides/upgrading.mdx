@@ -88,6 +88,39 @@ summary and asks for `reasoning.encrypted_content`. After going back to
 0.9.22 the catalog has no such row again: there the model needs the entry
 back.
 
+### The OpenAI default model on the API route
+
+0.9.23 changes the OpenAI and global catalog default from `gpt-6-astra` to
+`gpt-6.3-astra`, and each OpenAI route now states its own default. What a
+session that names no model runs depends on the route that serves it:
+
+| Route | No model named, 0.9.22 | No model named, 0.9.23 |
+|---|---|---|
+| OpenAI API (an API key; also an endpoint of your own set as its `base_url`) | `gpt-6-astra` | `gpt-6.3-astra` |
+| GitHub Copilot | `gpt-6-astra` | `gpt-6-astra` |
+| ChatGPT sign-in | `gpt-6-astra` | `gpt-6-astra` |
+| Azure OpenAI | `gpt-6-astra` | `gpt-6-astra` |
+
+Nothing changes for a session that names its model, for `[agent] model` or
+`[models] openai`, for the `default_model` of a binding the request names, or
+for a session that exists: it keeps the model it recorded, also when it is
+resumed. The two catalog rows are equal in every member but the id and the
+display name, so the request Meerkat builds differs only in the model it
+names. `rkat models` and the catalog methods state one OpenAI default, the
+API route's.
+
+**Do:** on the API route, to stay on the previous model pass
+`--model gpt-6-astra` or set `[models] openai = "gpt-6-astra"`. If the
+route's `base_url` is an endpoint of your own, name the model that endpoint
+serves. On a GitHub Copilot or ChatGPT sign-in route, name `gpt-6.3-astra` to
+run it where the account offers it. An Azure OpenAI binding names its
+deployment in `default_model`.
+
+After going back to 0.9.22 the default is `gpt-6-astra` on every route
+again. A session created on 0.9.23 without a named model has recorded
+`gpt-6.3-astra`, which 0.9.22's catalog does not list (read from the source,
+not run on a stored realm).
+
 ## Upgrading to 0.9.22
 
 Before changing a deployment, back up the state root with its writers stopped.

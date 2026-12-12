@@ -12,7 +12,7 @@ methods and errors, connector OAuth clients. Models: references/providers_and_au
 The fastest path: export a key for the provider of the model you run. Keys
 are read at resolve time, and an `RKAT_` name wins over the provider-native
 name. Keys never choose the provider; the model does (the no-hint default is
-OpenAI `gpt-6-astra`, see references/providers_and_auth_models.md).
+OpenAI `gpt-6.3-astra`, see references/providers_and_auth_models.md).
 
 | Provider | Order |
 |---|---|
@@ -551,7 +551,7 @@ kept in the credential store. Built-in protocols: `slack-user-v1`,
 
 | Symptom | Cause and fix |
 |---|---|
-| Plain `rkat run` ignores a login | The run's model belongs to another provider (the default is `gpt-6-astra`). Use `--auth-binding global:<binding>` or a model of the logged-in provider. |
+| Plain `rkat run` ignores a login | The run's model belongs to another provider (the default is `gpt-6.3-astra`). Use `--auth-binding global:<binding>` or a model of the logged-in provider. |
 | `no credential binding for self-hosted server '<id>'` | Add a self-hosted binding whose backend has `server = "<id>"`. |
 | `reauth_required` | The stored refresh failed permanently; run `rkat auth login <provider>` again. |
 | `binding_inherited` | An RPC/REST credential write addressed a child realm for an inherited binding; address the realm that defines it (`rkat auth bindings`). |

@@ -136,7 +136,12 @@ fn check_preserved_realm_fields(
 }
 
 impl TargetReview {
-    fn verify(&self, config: &Config, realm: &meerkat_core::RealmId) -> Result<(), ConnectError> {
+    fn verify(
+        &self,
+        config: &Config,
+        locator: &meerkat_core::RealmLocator,
+    ) -> Result<(), ConnectError> {
+        let realm = &locator.realm;
         let target = resolve_explicit_auth_binding_target(config, &self.target.auth_binding)
             .map_err(|error| {
                 ConnectError::native("Resolve reviewed first-target identity", error)
@@ -155,13 +160,18 @@ impl TargetReview {
             ));
         }
         validate_api_key_target(config, &target)?;
-        let selected = resolve_create_session_model(config, self.request.clone())
-            .map_err(|error| ConnectError::native("Resolve reviewed first-target model", error))?;
-        let ordinary =
-            resolve_create_session_model(config, CreateSessionModelResolutionRequest::default())
-                .map_err(|error| {
-                    ConnectError::native("Resolve ordinary model after first-target setup", error)
-                })?;
+        let selected = crate::realm::resolve_session_model(config, locator, self.request.clone())
+            .map_err(|error| {
+            ConnectError::native("Resolve reviewed first-target model", error)
+        })?;
+        let ordinary = crate::realm::resolve_session_model(
+            config,
+            locator,
+            CreateSessionModelResolutionRequest::default(),
+        )
+        .map_err(|error| {
+            ConnectError::native("Resolve ordinary model after first-target setup", error)
+        })?;
         if selected.model != self.model
             || selected.provider != self.provider
             || ordinary.model != self.model
@@ -192,7 +202,7 @@ impl TargetReview {
 
     pub(super) async fn refresh(&self, startup: &mut SessionStartup) -> Result<(), ConnectError> {
         let config = crate::realm::read_config(&startup.storage).await?;
-        self.verify(&config, &startup.storage.locator.realm)?;
+        self.verify(&config, &startup.storage.locator)?;
         // Preserve the exact startup, factory, stage and native auth lease. The
         // first controller later consumes this freshly read builder config.
         startup.config = config;
@@ -232,16 +242,23 @@ async fn prepare(
             "The own-realm snapshot already contains a binding or the requested profile name. No existing profile was replaced.",
         ));
     }
-    let selected = resolve_create_session_model(&current, original_request.clone())
-        .map_err(|error| ConnectError::native("Resolve first-target requested model", error))?;
+    let selected = crate::realm::resolve_session_model(
+        &current,
+        &startup.storage.locator,
+        original_request.clone(),
+    )
+    .map_err(|error| ConnectError::native("Resolve first-target requested model", error))?;
     if selected.model != expected_model || selected.provider != expected_provider {
         return Err(invalid(
             "The native model selection changed while setup was awaiting input. No target was saved; review the model again.",
         ));
     }
-    let ordinary =
-        resolve_create_session_model(&current, CreateSessionModelResolutionRequest::default())
-            .map_err(|error| ConnectError::native("Resolve prior ordinary realm model", error))?;
+    let ordinary = crate::realm::resolve_session_model(
+        &current,
+        &startup.storage.locator,
+        CreateSessionModelResolutionRequest::default(),
+    )
+    .map_err(|error| ConnectError::native("Resolve prior ordinary realm model", error))?;
     let previous_default_model = (ordinary.model != selected.model).then_some(ordinary.model);
     let backend = direct_backend(selected.provider)?;
     let mut patch = serde_json::json!({"realm": {
@@ -297,7 +314,7 @@ async fn prepare(
         model: selected.model,
         provider: selected.provider,
     };
-    review.verify(&effective, &startup.storage.locator.realm)?;
+    review.verify(&effective, &startup.storage.locator)?;
     if own_document(startup).await? != own {
         return Err(invalid(
             "The native document changed while the first target was being prepared. Review setup again; nothing was saved by this operation.",
@@ -363,7 +380,7 @@ async fn save<I: Future<Output = io::Result<()>>, W: Write>(
             // retry, roll back, collect a secret or open a controller here.
             let reconciled = crate::realm::read_config(&startup.storage).await;
             let present = reconciled.as_ref().is_ok_and(|config|
-                prepared.review.verify(config, &startup.storage.locator.realm).is_ok());
+                prepared.review.verify(config, &startup.storage.locator).is_ok());
             let notice = writeln!(output, "Saving the native model target failed and may be partial. Reviewed target currently confirmed: {}. No credential was requested and no retry was started.", if present { "yes" } else { "no" })
                 .and_then(|()| output.flush())
                 .map_err(|error| ConnectError::native("Write first-target partial outcome", error));
@@ -401,8 +418,12 @@ pub(super) async fn present<I: Future<Output = io::Result<()>>, W: Write>(
     input
         .require_terminal()
         .map_err(|error| ConnectError::native("Require protected first-target terminal", error))?;
-    let selected = resolve_create_session_model(&startup.config, original_request.clone())
-        .map_err(|error| ConnectError::native("Resolve first-target model", error))?;
+    let selected = crate::realm::resolve_session_model(
+        &startup.config,
+        &startup.storage.locator,
+        original_request.clone(),
+    )
+    .map_err(|error| ConnectError::native("Resolve first-target model", error))?;
     direct_backend(selected.provider)?;
     writeln!(output, "No native model target is configured for this realm or its parents. Create a managed API-key target for provider: {}; model: {}; owner realm: {}.",
         selected.provider.as_str(), review_text(&selected.model), review_text(startup.storage.locator.realm.as_str()))

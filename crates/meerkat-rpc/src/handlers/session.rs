@@ -285,19 +285,41 @@ fn parse_provider_param(provider: &str) -> Result<Provider, String> {
     })
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_rpc_create_session_model(
     config: &meerkat_core::Config,
     model: Option<String>,
     provider: Option<Provider>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider,
             auth_binding,
         },
+        realm,
+    )
+}
+
+/// Resolve a create's model for a session of this runtime's realm.
+fn resolve_rpc_create_session_model_for_runtime(
+    runtime: &crate::session_runtime::SessionRuntime,
+    config: &meerkat_core::Config,
+    model: Option<String>,
+    provider: Option<Provider>,
+    auth_binding: Option<meerkat_core::AuthBindingRef>,
+) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
+    resolve_rpc_create_session_model(
+        config,
+        model,
+        provider,
+        auth_binding,
+        runtime.realm_id().as_ref(),
     )
 }
 
@@ -675,7 +697,8 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
     // Reconstruct server-owned binding provenance before the shared resolver;
     // clients carry only realm/binding/profile atoms.
     let auth_binding = params.auth_binding.clone().map(Into::into);
-    let model_resolution = match resolve_rpc_create_session_model(
+    let model_resolution = match resolve_rpc_create_session_model_for_runtime(
+        &runtime,
         &effective_config,
         params.model.clone(),
         provider,
@@ -1215,9 +1238,10 @@ mod tests {
     use super::{
         ATIF_EXPORT_MAX_EVENTS, AtifExportBounds, AtifExportBudget, AtifExportRefusal,
         CreateSessionResult, create_session_model_resolution_error_code,
-        resolve_rpc_create_session_model,
+        resolve_rpc_create_session_model, resolve_rpc_create_session_model_for_runtime,
     };
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn test_bounds(max_events: usize) -> AtifExportBounds {
         AtifExportBounds {
@@ -1544,6 +1568,347 @@ mod tests {
         assert!(err.contains("provider-shaped-cache-key"));
     }
 
+    /// A runtime in the realm `team`, whose only OpenAI binding is a GitHub
+    /// Copilot route while the reserved `global` realm holds no route: a
+    /// create that names no model takes the Copilot route's default, the
+    /// model a create that names that route takes.
+    #[tokio::test]
+    async fn rpc_create_session_resolution_reads_the_runtime_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let runtime = crate::session_runtime::SessionRuntime::new(
+            meerkat::AgentFactory::new(temp.path().join("sessions")),
+            meerkat_core::Config::default(),
+            10,
+            meerkat::PersistenceBundle::new(
+                store,
+                Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+                blob_store,
+            )
+            .expect("construct runtime authority"),
+            crate::router::NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime");
+        let team = meerkat_core::RealmId::parse("team").unwrap();
+        runtime.set_realm_context(Some(team.clone()), None, None);
+
+        let config = meerkat_core::Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let named = resolve_rpc_create_session_model_for_runtime(
+            &runtime,
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: team,
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+        )
+        .expect("a create that names the route resolves");
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+        let unnamed =
+            resolve_rpc_create_session_model_for_runtime(&runtime, &config, None, None, None)
+                .expect("a create that names nothing resolves");
+        assert_eq!(unnamed.model, named.model);
+        assert_eq!(unnamed.provider, meerkat_core::Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+    }
+
+    /// A create on a runtime in the realm `team`, whose only OpenAI binding
+    /// is a GitHub Copilot route while the reserved `global` realm holds no
+    /// route, that names no model, no provider and no auth binding records
+    /// the Copilot route's default, the model a create that names that route
+    /// takes: the create handler resolves the model in the runtime's realm.
+    /// The create is deferred, so the session is read as the handler staged
+    /// it: no turn runs, nothing is built and no credential is resolved.
+    #[tokio::test]
+    async fn rpc_create_that_names_no_model_records_the_default_of_the_runtime_realm_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = meerkat_core::Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "MEERKAT_ROW_ABSENT_COPILOT_TOKEN" }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let runtime = crate::session_runtime::SessionRuntime::new(
+            meerkat::AgentFactory::new(temp.path().join("sessions")),
+            config.clone(),
+            10,
+            meerkat::PersistenceBundle::new(
+                store,
+                Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+                blob_store,
+            )
+            .expect("construct runtime authority"),
+            crate::router::NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime");
+        let team = meerkat_core::RealmId::parse("team").unwrap();
+        runtime.set_realm_context(Some(team.clone()), None, None);
+        // The handler resolves against the runtime's effective configuration:
+        // the document of its config runtime.
+        let config_store: Arc<dyn meerkat_core::ConfigStore> = Arc::new(
+            meerkat_core::MemoryConfigStore::new(config.clone(), meerkat_models::canonical()),
+        );
+        runtime.set_config_runtime(Arc::new(meerkat_core::ConfigRuntime::new(
+            config_store,
+            temp.path().join("config_state.json"),
+        )));
+        let runtime = Arc::new(runtime);
+
+        let request = serde_json::json!({"prompt": "hello", "initial_turn": "deferred"});
+        let params: super::CreateSessionParams = serde_json::from_value(request).unwrap();
+        let sink = crate::router::NotificationSink::noop();
+        let runtime_adapter = runtime.runtime_adapter();
+        let response = Box::pin(super::create_session_with_params(
+            Some(crate::protocol::RpcId::Num(1)),
+            params,
+            Arc::clone(&runtime),
+            &sink,
+            &runtime_adapter,
+            None,
+        ))
+        .await;
+        assert!(
+            response.error.is_none(),
+            "the create is taken: {:?}",
+            response.error
+        );
+        let result = response.result.as_ref().expect("the create's result");
+        let created: super::DeferredCreateResult = serde_json::from_str(result.get()).unwrap();
+        let session_id = meerkat_core::SessionId::parse(&created.session_id).unwrap();
+        let recorded = runtime
+            .read_session_rich(&session_id)
+            .await
+            .expect("read the new session")
+            .expect("the new session is readable");
+
+        assert_eq!(
+            recorded.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            ),
+            "the session records the default of the route its realm serves it on"
+        );
+        let named = resolve_rpc_create_session_model_for_runtime(
+            &runtime,
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: team,
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+        )
+        .expect("a create that names the route resolves");
+        assert_eq!(recorded.model, named.model);
+    }
+
+    /// No production source of this crate resolves a session's model outside
+    /// the realm the session is built in. The facade's realm-taking resolver
+    /// is called in one place, the wrapper `resolve_rpc_create_session_model`;
+    /// the wrapper is called in one place, the realm helper
+    /// `resolve_rpc_create_session_model_for_runtime`, which hands it the
+    /// runtime's realm; and the helper is called in one place, the create
+    /// handler. The facade's realm-less resolver, which reads the routes of
+    /// the reserved `global` realm, is called in one place, the start of the
+    /// governed host (`main.rs`), for a request that names its auth binding:
+    /// such a request is resolved by that binding alone. A file's production
+    /// text is its text without its inline test modules: each runs from a
+    /// line at column 0 that is `#[cfg(test)]` or starts `#[cfg(all(test,`,
+    /// through any further attribute lines and the `mod` line that opens a
+    /// block, to the next line that is exactly `}`. Test files (`tests.rs`,
+    /// `*_tests.rs`) and test directories (`tests`, `*_tests`) are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_runtime_realm() {
+        /// The calls that resolve a session's model in one file's production text.
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct Calls {
+            /// Calls of the facade's realm-less resolver.
+            facade_realm_less: usize,
+            /// Those of them whose request names no auth binding.
+            facade_realm_less_naming_no_binding: usize,
+            /// Calls of the facade's realm-taking resolver.
+            facade_realm_taking: usize,
+            /// Calls of the crate's wrapper.
+            wrapper: usize,
+            /// Calls of the crate's realm helper.
+            helper: usize,
+        }
+
+        /// A file's text without its inline test modules.
+        fn production_text(text: &str) -> String {
+            let lines: Vec<&str> = text.lines().collect();
+            let mut production = String::with_capacity(text.len());
+            let mut at = 0;
+            while at < lines.len() {
+                let line = lines[at];
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    // The item's further attribute lines, then the item.
+                    let mut item = at + 1;
+                    while item < lines.len() && lines[item].starts_with(['#', ' ', ')']) {
+                        item += 1;
+                    }
+                    if item < lines.len()
+                        && lines[item].starts_with("mod ")
+                        && lines[item].ends_with('{')
+                    {
+                        // An inline test module: on to the line after its end.
+                        at = item + 1;
+                        while at < lines.len() && lines[at] != "}" {
+                            at += 1;
+                        }
+                        at += 1;
+                        continue;
+                    }
+                }
+                production.push_str(line);
+                production.push('\n');
+                at += 1;
+            }
+            production
+        }
+
+        /// The production text of every source file under `directory`.
+        fn visit(directory: &std::path::Path, sources: &mut Vec<(std::path::PathBuf, String)>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, sources);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                sources.push((path, production_text(&text)));
+            }
+        }
+
+        // Each call is spelled in parts, so that this file holds a call only
+        // where it makes one.
+        let facade = "resolve_create_session_model";
+        let wrapper = "resolve_rpc_create_session_model";
+        let realm_less = [facade, "("].concat();
+        let realm_taking = [facade, "_in_realm", "("].concat();
+        let wrapper_use = [wrapper, "("].concat();
+        let wrapper_definition = ["fn ", wrapper, "("].concat();
+        let helper_use = [wrapper, "_for_runtime", "("].concat();
+        let helper_definition = ["fn ", wrapper, "_for_runtime", "("].concat();
+
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
+        let mut sources = Vec::new();
+        visit(&source, &mut sources);
+        let mut found = BTreeMap::new();
+        for (file, production) in sources {
+            let count = |needle: &str| production.matches(needle).count();
+            // A realm-less call's own text runs to the end of its statement.
+            let naming_no_binding = production
+                .match_indices(realm_less.as_str())
+                .filter(|(at, _)| {
+                    let call = &production[*at..];
+                    let call = call.split(';').next().unwrap_or(call);
+                    !call.contains("auth_binding: Some(")
+                })
+                .count();
+            let calls = Calls {
+                facade_realm_less: count(realm_less.as_str()),
+                facade_realm_less_naming_no_binding: naming_no_binding,
+                facade_realm_taking: count(realm_taking.as_str()),
+                wrapper: count(wrapper_use.as_str()) - count(wrapper_definition.as_str()),
+                helper: count(helper_use.as_str()) - count(helper_definition.as_str()),
+            };
+            if calls != Calls::default() {
+                found.insert(file, calls);
+            }
+        }
+
+        let expected = BTreeMap::from([
+            (
+                source.join("handlers").join("session.rs"),
+                Calls {
+                    facade_realm_less: 0,
+                    facade_realm_less_naming_no_binding: 0,
+                    facade_realm_taking: 1,
+                    wrapper: 1,
+                    helper: 1,
+                },
+            ),
+            (
+                source.join("main.rs"),
+                Calls {
+                    facade_realm_less: 1,
+                    facade_realm_less_naming_no_binding: 0,
+                    facade_realm_taking: 0,
+                    wrapper: 0,
+                    helper: 0,
+                },
+            ),
+        ]);
+        assert_eq!(
+            found, expected,
+            "calls that resolve a session's model, by production source file: a session's model \
+             is resolved through the realm helper, which hands the facade the realm the session \
+             is built in; a new call site goes through the helper, and then the expected count \
+             in this row moves; the realm-less resolver is called only for a request that names \
+             its auth binding"
+        );
+    }
+
     fn inherited_gemini_binding() -> (meerkat_core::Config, meerkat_core::AuthBindingRef) {
         let mut config = meerkat_core::Config::default();
         let mut global = meerkat_core::RealmConfigSection::default();
@@ -1601,7 +1966,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_rpc_create_session_model(&config, None, None, None)
+        let resolved = resolve_rpc_create_session_model(&config, None, None, None, None)
             .expect("RPC lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -1610,7 +1975,7 @@ mod tests {
     #[test]
     fn rpc_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = inherited_gemini_binding();
-        let resolved = resolve_rpc_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_rpc_create_session_model(&config, None, None, Some(binding), None)
             .expect("RPC resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -1627,6 +1992,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 

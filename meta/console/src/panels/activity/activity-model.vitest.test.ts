@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { createAgentDirectory } from "../../../../packages/console-components/src/panel-kit/agents";
 import type { ConsoleFrame } from "../../types";
-import { buildActivityEntries, entrySentence, mergeFrameSources } from "./activity-model";
+import { forgetOwnSends, rememberOwnSend } from "../../lib/turn-origin";
+import { buildActivityEntries, createActivityProjection, createEntrySearch, entrySentence, mergeFrameSources } from "./activity-model";
 
 const NOW = Date.parse("2026-11-01T10:00:00Z");
 let serial = 0;
@@ -50,6 +51,16 @@ describe("the activity entries", () => {
     expect(message.actor).toBe("intake");
     expect(message.target).toBe("billing");
     expect(message.frames.length).toBe(2);
+
+    // Reconcile both ends before and after the late receipt. Dropping
+    // either end must also remove the resolved envelope or recipient.
+    const project = createActivityProjection({ directory });
+    for (const [live, history] of [
+      [[call], []], [[call], [notice]], [[receipt, call], [notice]],
+      [[receipt, call], []], [[call], [notice]], [[], [notice]],
+    ]) {
+      expect(project(live, history)).toEqual(buildActivityEntries(mergeFrameSources(live, history), { directory }));
+    }
     expect(entrySentence(message, nameOf)).toBe("Intake messaged Billing");
   });
 
@@ -105,5 +116,90 @@ describe("refused sends", () => {
     expect(message?.refused).toBe(true);
     const failure = entries.find((entry) => entry.severity === "warn");
     expect(failure?.title).toMatch(/failed/i);
+  });
+});
+
+describe("live activity projection", () => {
+  it("reuses unchanged events and search text while a live copy replaces its history row", () => {
+    const saved = frame("billing", "user_input", 30, { content: "Refund" }, { interactionId: "refund", sourceKind: "session_history" });
+    const first = frame("intake", "user_input", 50, { content: "Verify" }, { interactionId: "verify" });
+    const live = frame("billing", "user_input", 31, { content: "Refund in full" }, { interactionId: "refund" });
+    const project = createActivityProjection({ directory });
+    const before = project([], [saved, first]);
+    let reads = 0;
+    const search = createEntrySearch(nameOf, () => { reads++; return "detail"; });
+    expect(search(before[1], "detail")).toBe(true);
+    const after = project([live], [saved, first, live]);
+    expect(after).toEqual(buildActivityEntries([live, saved, first], { directory }));
+    expect(after[0].frame).toBe(live);
+    expect(after[1]).toBe(before[1]);
+    expect(search(after[1], "detail")).toBe(true);
+    expect(reads).toBe(1);
+    expect(before[0].frames).toEqual([saved]);
+    const fresh = frame("intake", "user_input", 3, { content: "New" });
+    expect(project([fresh, live], [saved, fresh, first, live])[1]).toBe(after[0]);
+  });
+
+  it("reconciles trimmed, reordered and revised sources with visibility applied after version selection", () => {
+    const a = frame("billing", "user_input", 2, { content: "Original" }, { interactionId: "i" });
+    const b = frame("billing", "user_input", 2, { content: "Copy" }, { interactionId: "i" });
+    const revised = { ...a, frameVersion: 1, data: { content: "Revised" } };
+    const hidden = { ...a, frameVersion: 2 };
+    const internal = frame("billing", "text_delta", 2, { delta: "Hi" });
+    const visible = (item: ConsoleFrame) => item !== hidden;
+    for (const includeInternal of [true, false]) {
+      const options = { directory, includeInternal };
+      const project = createActivityProjection(options, visible);
+      for (const [live, history] of [
+        [[], [b, a]], [[], [a, b]], [[b], [a, b]], [[a, b], [revised]],
+        [[internal, a, b], [revised]], [[internal, a], [hidden]], [[], [a]], [[], []],
+      ]) {
+        const expected = buildActivityEntries(mergeFrameSources(live, history).filter(visible), options);
+        expect(project(live, history)).toEqual(expected);
+      }
+    }
+  });
+
+  it("reconciles an interaction with repeated live copies while the oldest frames leave the buffer", () => {
+    const original = frame("billing", "user_input", 30, { content: "Refund" }, { interactionId: "i" });
+    const displaced = frame("intake", "user_input", 14, { content: "Verify" }, { interactionId: "v" });
+    const first = frame("billing", "user_input", 11, { content: "First" }, { interactionId: "i" });
+    const second = frame("billing", "user_input", 10, { content: "Second" }, { interactionId: "i" });
+    const other = frame("intake", "user_input", 7, { content: "Another" }, { interactionId: "z" });
+    const project = createActivityProjection({ directory });
+    const old = project([original, displaced], [original, displaced]);
+    const once = project([first, original], [original, displaced, first]);
+    expect(once[0]).toBe(old[0]);
+    const history = [original, displaced, first, second];
+    const twice = project([second, first, original], history);
+    expect(twice[1].frame).toBe(second);
+    expect(twice[1].frames).toEqual([original, first, second]);
+    expect(once[1].frames).toEqual([original, first]);
+    // The displaced frame participates in a tie, so its changed position
+    // in the merge must be respected. It can later leave both sources.
+    for (const [live, saved] of [
+      [[other, second, first], history],
+      [[other, second], history.slice(1)],
+      [[other], [displaced]],
+    ]) {
+      expect(project(live, saved)).toEqual(buildActivityEntries(mergeFrameSources(live, saved), { directory }));
+    }
+  });
+
+  it("re-evaluates the speaker after caller changes, including while a frame is off screen", () => {
+    const project = createActivityProjection({ directory });
+    const question = frame("billing", "user_input", 4, {
+      origin_kind: "operator", idempotency_key: "test-send", content: "Refund",
+    });
+    try {
+      expect(entrySentence(project([question])[0], nameOf)).toBe("An operator asked Billing");
+      rememberOwnSend("test-send");
+      expect(entrySentence(project([question])[0], nameOf)).toBe("You asked Billing");
+      project([]);
+      forgetOwnSends();
+      expect(entrySentence(project([question])[0], nameOf)).toBe("An operator asked Billing");
+    } finally {
+      forgetOwnSends();
+    }
   });
 });

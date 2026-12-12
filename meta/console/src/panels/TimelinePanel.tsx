@@ -39,11 +39,10 @@ import {
 } from "../../../packages/console-components/src/panel-kit";
 import { Swimlanes, type SwimlaneItem } from "../../../packages/console-components/src/viz/charts/swimlanes";
 import {
-  buildActivityEntries,
+  createActivityProjection,
   createEntrySearch,
   entrySentence,
   isProblem,
-  mergeFrameSources,
   type ActivityEntry,
 } from "./activity/activity-model";
 import {
@@ -215,8 +214,8 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const loading = history.loading;
   const loadedOnce = history.loaded;
 
-  const merged = React.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
-  const activity = React.useMemo(() => buildActivityEntries(merged, { directory }), [merged, directory]);
+  const project = React.useMemo(() => createActivityProjection({ directory }), [directory]);
+  const activity = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
   const allEntries = React.useMemo(() => {
     const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
     return approvalEntries.length ? [...approvalEntries, ...activity].sort((a, b) => b.atMs - a.atMs) : activity;
@@ -380,18 +379,6 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const canOpenAgent = Boolean(navigation?.openAgent || onOpenAgent);
   const canOpenApproval = Boolean(navigation?.openApproval || onOpenApproval);
 
-  const rowByKey = React.useMemo(() => {
-    const map = new Map<string, StoryRow>();
-    for (const hour of story) {
-      for (const row of hour.rows) {
-        map.set(row.key, row);
-        if (row.kind === "fold") for (const child of row.rows) map.set(child.key, child);
-      }
-    }
-    return map;
-  }, [story]);
-  const entryByKey = React.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
-
   const onLaneSelect = React.useCallback((item: SwimlaneItem, groupItems?: readonly SwimlaneItem[]) => {
     const group = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : undefined;
     if (item.kind === "span") {
@@ -418,7 +405,18 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 
   const selectedRow: StoryRow | undefined = (() => {
     if (!selection) return undefined;
-    if (selection.kind === "row") return rowByKey.get(selection.key);
+    if (selection.kind === "row") {
+      for (const hour of story) {
+        for (const row of hour.rows) {
+          if (row.key === selection.key) return row;
+          if (row.kind === "fold") {
+            const child = row.rows.find(item => item.key === selection.key);
+            if (child) return child;
+          }
+        }
+      }
+      return undefined;
+    }
     if (selection.kind === "span") {
       const turn = buildStory(entries.filter((entry) => entry.actor === selection.agent && (!selection.interactionId || entry.interactionId === selection.interactionId)), { nameOf })
         .flatMap((hour) => hour.rows)
@@ -426,7 +424,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         .find((row) => row.kind === "turn" && (!selection.interactionId || row.interactionId === selection.interactionId));
       return turn;
     }
-    const entry = entryByKey.get(selection.key);
+    const entry = allEntries.find(item => item.key === selection.key);
     return entry ? { kind: "event", key: `event:${entry.key}`, entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : undefined;
   })();
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span) => span.id === selection.id) : undefined;

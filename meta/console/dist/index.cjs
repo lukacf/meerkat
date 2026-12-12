@@ -21247,14 +21247,14 @@ function ConsoleMcpAppView({ locator, fallback }) {
       frame2.style.display = "none";
       frame2.title = "Closing interactive tool result";
       transport?.beginTeardown();
-      const finish = () => {
+      const finish2 = () => {
         void bridge?.close();
         frame2.removeAttribute("src");
         frame2.remove();
       };
       if (bridge && initialized) void bridge.teardownResource({}, { timeout: 500 }).catch(() => {
-      }).finally(finish);
-      else finish();
+      }).finally(finish2);
+      else finish2();
       try {
         session?.dispose?.();
       } catch {
@@ -26432,14 +26432,14 @@ function createTimelineSubscription(input) {
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onForeground);
   const wait = (ms) => new Promise((resolve) => {
     let timer3;
-    const finish = () => {
+    const finish2 = () => {
       if (timer3 !== void 0) clearTimeout(timer3);
-      if (wake2 === finish) wake2 = void 0;
+      if (wake2 === finish2) wake2 = void 0;
       resolve();
     };
-    wake2 = finish;
-    if (ms !== void 0) timer3 = setTimeout(finish, ms);
-    if (stopped) finish();
+    wake2 = finish2;
+    if (ms !== void 0) timer3 = setTimeout(finish2, ms);
+    if (stopped) finish2();
   });
   const deliver = (frame2) => {
     if (stopped) return;
@@ -36407,7 +36407,7 @@ function useConversationScrollController(options) {
         const reveal = { controller: new AbortController(), timer: null, frame: null };
         session.reveal = reveal;
         const isCurrent = () => sessionRef.current === session && session.reveal === reveal && !reveal.controller.signal.aborted;
-        const finish = () => {
+        const finish2 = () => {
           if (!isCurrent()) return;
           cancelReveal(session);
           applyLayoutRef.current();
@@ -36417,19 +36417,19 @@ function useConversationScrollController(options) {
           if (result) {
             session.awaitingAnchor = true;
             if (typeof result === "boolean") {
-              reveal.frame = window.requestAnimationFrame(finish);
+              reveal.frame = window.requestAnimationFrame(finish2);
             } else {
               const timeout2 = optionsRef.current.revealTimeoutMs;
-              reveal.timer = window.setTimeout(finish, Number.isFinite(timeout2) ? Math.max(1, Math.min(timeout2, 6e4)) : 15e3);
+              reveal.timer = window.setTimeout(finish2, Number.isFinite(timeout2) ? Math.max(1, Math.min(timeout2, 6e4)) : 15e3);
               Promise.resolve(result).then((available) => {
                 if (!isCurrent()) return;
                 if (!available) {
-                  finish();
+                  finish2();
                   return;
                 }
                 reveal.confirmed = { version: optionsRef.current.contentVersion };
                 applyLayoutRef.current();
-              }, finish);
+              }, finish2);
             }
           } else cancelReveal(session);
         } catch {
@@ -53737,7 +53737,7 @@ function SearchPicker(props) {
   const anchor = import_react50.default.useRef(null);
   const popupId = import_react50.default.useId();
   const active = typeof value === "string" ? reset && value !== reset.key : value.length > 0;
-  const finish = () => {
+  const finish2 = () => {
     setOpen(false);
     anchor.current?.focus({ preventScroll: true });
   };
@@ -53774,7 +53774,7 @@ function SearchPicker(props) {
         onClose: () => setOpen(false),
         width: 330,
         className: "cc-search-picker",
-        children: open && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Choices, { ...props, onDone: finish })
+        children: open && /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Choices, { ...props, onDone: finish2 })
       }
     )
   ] });
@@ -67873,7 +67873,7 @@ function createTimelineFold(agent, frames, options) {
     let textIndex = 0;
     return { ...entry, blocks: entry.blocks.map((block) => block.type === "markdown" ? { ...block, id: "".concat(entry.renderKey ?? entry.id, ":text:").concat(textIndex++) } : block) };
   };
-  function finish() {
+  function finish2() {
     const pending = pendingText ? pendingTextEntry(false) : null;
     const previous3 = lastRender;
     const saved = previous3?.checkpoint;
@@ -67915,7 +67915,7 @@ function createTimelineFold(agent, frames, options) {
     unloadedBeforeMs,
     orderedLength: () => orderedFrames.length,
     step,
-    finish,
+    finish: finish2,
     append(appended) {
       for (const frame2 of appended) {
         orderedFrames.push(frame2);
@@ -75756,13 +75756,17 @@ function parseJson(text18) {
     return null;
   }
 }
+function isSendResult(frame2) {
+  if (frame2.event !== "tool_result_received" && frame2.event !== "tool_execution_completed") return false;
+  const data = recordOf7(frame2.data);
+  return PEER_TOOLS3.has(textValue3(data.name) || textValue3(data.tool_name));
+}
 function learnSendResults(frames) {
   const envelopes = /* @__PURE__ */ new Map();
   const refused2 = /* @__PURE__ */ new Set();
   for (const frame2 of frames) {
-    if (frame2.event !== "tool_result_received" && frame2.event !== "tool_execution_completed") continue;
+    if (!isSendResult(frame2)) continue;
     const data = recordOf7(frame2.data);
-    if (!PEER_TOOLS3.has(textValue3(data.name) || textValue3(data.tool_name))) continue;
     const callId = textValue3(data.id) || textValue3(data.tool_call_id);
     const agent = frameAgent2(frame2);
     if (!callId || !agent) continue;
@@ -75831,7 +75835,9 @@ function copyRank(frame2, classified, end) {
   return rank2;
 }
 var SEVERITY_ORDER = { info: 0, warn: 1, crit: 2 };
-function entryOf(frame2, classified, atMs, message) {
+function plainEntry(frame2, classified, atMs, message) {
+  const interactionId = frameInteractionId(frame2);
+  const runId = frameRunId2(frame2);
   const target = message ? message.recipient || classified.target : classified.target;
   return {
     key: message?.envelope ? "message:".concat(message.envelope) : classified.eventKey,
@@ -75851,11 +75857,9 @@ function entryOf(frame2, classified, atMs, message) {
     ...target ? { target } : {},
     ...classified.span ? { span: classified.span } : {},
     ...classified.durationMs !== void 0 ? { durationMs: classified.durationMs } : {},
-    ...frameInteractionId(frame2) ? { interactionId: frameInteractionId(frame2) } : {},
-    ...frameRunId2(frame2) ? { runId: frameRunId2(frame2) } : {},
-    ...message?.refused ? { refused: true } : {},
-    message,
-    rank: copyRank(frame2, classified, message)
+    ...interactionId ? { interactionId } : {},
+    ...runId ? { runId } : {},
+    ...message?.refused ? { refused: true } : {}
   };
 }
 function merge3(into, other) {
@@ -75907,7 +75911,10 @@ function buildActivityEntries(frames, options = {}) {
     const classified = classifyFrame(frame2, options.directory);
     if (classified.internal && !options.includeInternal) continue;
     const message = messageEndOf(frame2, classified, envelopes, refused2);
-    const candidate = entryOf(frame2, classified, atMs, message);
+    const candidate = Object.assign(plainEntry(frame2, classified, atMs, message), {
+      message,
+      rank: copyRank(frame2, classified, message)
+    });
     const known = byKey.get(candidate.key);
     if (known) {
       merge3(known, candidate);
@@ -75932,23 +75939,193 @@ function buildActivityEntries(frames, options = {}) {
   for (const entry of byKey.values()) {
     if (seen.has(entry)) continue;
     seen.add(entry);
-    const { message: _message, rank: _rank, ...plain } = entry;
-    entries.push(plain);
+    entries.push(finish(entry));
   }
-  return entries.sort((a2, b2) => b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : a2.key > b2.key ? 1 : 0));
+  return entries.sort(activityOrder);
+}
+function sourceKey(frame2) {
+  return frame2.id ? "".concat(frame2.id, "\0").concat(frame2.event) : consoleFrameRowKey(frame2);
+}
+function additions(previous3, next) {
+  if (next.length < previous3.length || next.length > previous3.length + 128) return null;
+  const added = [];
+  if (previous3 !== next) {
+    let i2 = 0;
+    for (const frame2 of next) {
+      if (frame2 === previous3[i2]) i2++;
+      else if (added.length < next.length - previous3.length) added.push(frame2);
+      else return null;
+    }
+  }
+  return added;
+}
+var NO_FRAMES = [];
+function createActivityProjection(options = {}, visible) {
+  const cache2 = /* @__PURE__ */ new WeakMap();
+  let related = [];
+  let resolved = [];
+  let last;
+  const keys2 = /* @__PURE__ */ new Map();
+  let seen = /* @__PURE__ */ new Map();
+  const inputs = [];
+  function prepare(frame2) {
+    const known = cache2.get(frame2);
+    if (known !== void 0 && (!known?.sender || known.sender === turnSender(recordOf7(frame2.data)))) return known;
+    if (visible && !visible(frame2)) return null;
+    const receipt = isSendResult(frame2);
+    if (!receipt && !Number.isFinite(frame2.timestampMs)) return null;
+    const classified = classifyFrame(frame2, options.directory);
+    if (!receipt && classified.internal && !options.includeInternal) {
+      cache2.set(frame2, null);
+      return null;
+    }
+    const key = classified.eventKey;
+    const event = {
+      frame: frame2,
+      key,
+      classified,
+      sender: frame2.event === "user_input" ? turnSender(recordOf7(frame2.data)) : void 0,
+      related: receipt || classified.family === "message" || key.startsWith("message:")
+    };
+    cache2.set(frame2, event);
+    return event;
+  }
+  function single(event) {
+    return event.entry ?? (event.entry = plainEntry(event.frame, event.classified, event.frame.timestampMs, null));
+  }
+  function rollover(previous3, next, history) {
+    const count3 = previous3.length && next.indexOf(previous3[0]);
+    if (count3 < 1 || count3 > 128 || next.length < previous3.length) return null;
+    const kept = next.length - count3;
+    if (kept >= previous3.length) return null;
+    for (let i2 = 0; i2 < kept; i2++) if (previous3[i2] !== next[count3 + i2]) return null;
+    const moved = /* @__PURE__ */ new Map();
+    for (let i2 = kept; i2 < previous3.length; i2++) {
+      const frame2 = previous3[i2];
+      const event = prepare(frame2);
+      if (!frame2.id || moved.has(frame2.id) || event && keys2.get(event.key) !== event) return null;
+      moved.set(frame2.id, frame2);
+    }
+    const found = /* @__PURE__ */ new Set();
+    for (const source of [next, history]) {
+      for (const frame2 of source) {
+        const old = moved.get(frame2.id);
+        if (!old) continue;
+        if (old !== frame2) return null;
+        found.add(frame2.id);
+      }
+    }
+    return found.size === moved.size ? next.slice(0, count3) : null;
+  }
+  function append(previous3, live, history, prepended) {
+    const fresh = /* @__PURE__ */ new Map();
+    const added = indexSources([live, history]);
+    const replace2 = /* @__PURE__ */ new Set();
+    for (const [key, frame2] of added) {
+      if (seen.has(key)) return null;
+      const event = prepare(frame2);
+      if (!event) continue;
+      if (event.related || fresh.has(event.key)) return null;
+      if (keys2.has(event.key)) {
+        if (!prepended || !keys2.get(event.key) || !live.some((item) => sourceKey(item) === key)) return null;
+        replace2.add(event.key);
+      }
+      fresh.set(event.key, event);
+    }
+    for (const [key, frame2] of added) seen.set(key, frame2);
+    if (!fresh.size) return previous3;
+    const rows2 = [];
+    for (const event of fresh.values()) {
+      if (event.sender) inputs.push(event);
+      const old = keys2.get(event.key);
+      if (old) {
+        const copies = Array.isArray(old) ? [event, ...old] : [event, old];
+        rows2.push(...buildActivityEntries(copies.map((copy) => copy.frame), options));
+        keys2.set(event.key, copies);
+      } else {
+        rows2.push(single(event));
+        keys2.set(event.key, event);
+      }
+    }
+    rows2.sort(activityOrder);
+    const rest = replace2.size ? previous3.filter((row) => !replace2.has(row.key)) : previous3;
+    if (!rest.length || activityOrder(rows2[rows2.length - 1], rest[0]) < 0) return rows2.concat(rest);
+    return rest.concat(rows2).sort(activityOrder);
+  }
+  return (live, history = NO_FRAMES) => {
+    let changedSender = false;
+    for (const event of inputs) {
+      if (event.sender !== turnSender(recordOf7(event.frame.data))) {
+        cache2.delete(event.frame);
+        changedSender = true;
+      }
+    }
+    if (last && !changedSender) {
+      const first = additions(last.live, live) ?? rollover(last.live, live, history);
+      const second = first && additions(last.history, history);
+      const entries2 = first && second && append(
+        last.entries,
+        first,
+        second,
+        first.every((frame2, i2) => frame2 === live[i2])
+      );
+      if (entries2) {
+        last = { live, history, entries: entries2 };
+        return entries2;
+      }
+    }
+    const events = [];
+    keys2.clear();
+    seen = indexSources([live, history]);
+    inputs.length = 0;
+    for (const frame2 of seen.values()) {
+      const event = prepare(frame2);
+      if (!event) continue;
+      if (event.sender) inputs.push(event);
+      events.push(event);
+      const old = keys2.get(event.key);
+      if (event.related || old === null) keys2.set(event.key, null);
+      else if (Array.isArray(old)) old.push(event);
+      else keys2.set(event.key, old ? [old, event] : event);
+    }
+    const entries = [];
+    const together = [];
+    for (const event of events) {
+      if (keys2.get(event.key) !== event) together.push(event.frame);
+      else entries.push(single(event));
+    }
+    if (changedSender || related.length !== together.length || together.some((frame2, i2) => frame2 !== related[i2])) {
+      related = together;
+      resolved = buildActivityEntries(related, options);
+    }
+    for (const row of resolved) entries.push(row);
+    entries.sort(activityOrder);
+    last = { live, history, entries };
+    return entries;
+  };
+}
+function finish(entry) {
+  const { message: _message, rank: _rank, ...plain } = entry;
+  return plain;
+}
+function activityOrder(a2, b2) {
+  return b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : a2.key > b2.key ? 1 : 0);
 }
 function mergeFrameSources(...sources) {
+  return [...indexSources(sources).values()];
+}
+function indexSources(sources) {
   const byKey = /* @__PURE__ */ new Map();
   for (const source of sources) {
     for (const frame2 of source ?? []) {
-      const key = frame2.id ? "".concat(frame2.id, "\0").concat(frame2.event) : consoleFrameRowKey(frame2);
+      const key = sourceKey(frame2);
       const held = byKey.get(key);
       if (!held || (frame2.frameVersion ?? 0) > (held.frameVersion ?? 0) || (frame2.frameVersion ?? 0) === (held.frameVersion ?? 0) && (frame2.updatedAtMs ?? 0) > (held.updatedAtMs ?? 0)) {
         byKey.set(key, frame2);
       }
     }
   }
-  return [...byKey.values()];
+  return byKey;
 }
 function entrySentence(entry, nameOf) {
   return frameSentence(entry, nameOf);
@@ -76827,8 +77004,8 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
-  const merged = import_react73.default.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
-  const activity2 = import_react73.default.useMemo(() => buildActivityEntries(merged, { directory }), [merged, directory]);
+  const project = import_react73.default.useMemo(() => createActivityProjection({ directory }), [directory]);
+  const activity2 = import_react73.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
   const allEntries = import_react73.default.useMemo(() => {
     const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
     return approvalEntries.length ? [...approvalEntries, ...activity2].sort((a2, b2) => b2.atMs - a2.atMs) : activity2;
@@ -76985,17 +77162,6 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
   };
   const canOpenAgent = Boolean(navigation?.openAgent || onOpenAgent);
   const canOpenApproval = Boolean(navigation?.openApproval || onOpenApproval);
-  const rowByKey = import_react73.default.useMemo(() => {
-    const map4 = /* @__PURE__ */ new Map();
-    for (const hour of story) {
-      for (const row of hour.rows) {
-        map4.set(row.key, row);
-        if (row.kind === "fold") for (const child of row.rows) map4.set(child.key, child);
-      }
-    }
-    return map4;
-  }, [story]);
-  const entryByKey = import_react73.default.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
   const onLaneSelect = import_react73.default.useCallback((item, groupItems) => {
     const group2 = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : void 0;
     if (item.kind === "span") {
@@ -77018,12 +77184,23 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
   })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
   const selectedRow = (() => {
     if (!selection) return void 0;
-    if (selection.kind === "row") return rowByKey.get(selection.key);
+    if (selection.kind === "row") {
+      for (const hour of story) {
+        for (const row of hour.rows) {
+          if (row.key === selection.key) return row;
+          if (row.kind === "fold") {
+            const child = row.rows.find((item) => item.key === selection.key);
+            if (child) return child;
+          }
+        }
+      }
+      return void 0;
+    }
     if (selection.kind === "span") {
       const turn = buildStory(entries.filter((entry2) => entry2.actor === selection.agent && (!selection.interactionId || entry2.interactionId === selection.interactionId)), { nameOf }).flatMap((hour) => hour.rows).flatMap((row) => row.kind === "fold" ? row.rows : [row]).find((row) => row.kind === "turn" && (!selection.interactionId || row.interactionId === selection.interactionId));
       return turn;
     }
-    const entry = entryByKey.get(selection.key);
+    const entry = allEntries.find((item) => item.key === selection.key);
     return entry ? { kind: "event", key: "event:".concat(entry.key), entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : void 0;
   })();
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span2) => span2.id === selection.id) : void 0;
@@ -87144,7 +87321,7 @@ function verdictOf(value) {
   const reason = textOf6(raw?.reason);
   return { allowed: raw?.allowed === true && !present3(raw.reason), ...reason ? { reason } : {} };
 }
-function entryOf2(value) {
+function entryOf(value) {
   const raw = rawOf(value);
   const name2 = textOf6(raw?.name);
   if (!raw || !name2) return null;
@@ -87174,7 +87351,7 @@ function unitOf(value) {
   const usableReason = textOf6(usable?.reason);
   const switchReason = textOf6(switchable?.reason);
   const grants = raw.grants === void 0 ? [] : textsOrNull(raw.grants);
-  const listed2 = raw.entries === void 0 ? [] : Array.isArray(raw.entries) ? raw.entries.map(entryOf2) : null;
+  const listed2 = raw.entries === void 0 ? [] : Array.isArray(raw.entries) ? raw.entries.map(entryOf) : null;
   const entries = listed2 && listed2.every((entry) => entry !== null) ? listed2 : null;
   return {
     kind,
@@ -102313,14 +102490,11 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
   const nameOf = import_react118.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
   const liveFrames = paused?.frames ?? frames;
   const liveHistory = paused ? paused.history : historyFrames;
-  const merged = import_react118.default.useMemo(
-    () => mergeFrameSources(liveFrames, liveHistory).filter(isLogFrameVisible),
-    [liveFrames, liveHistory]
+  const project = import_react118.default.useMemo(
+    () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
+    [agentDirectory, internal]
   );
-  const entries = import_react118.default.useMemo(
-    () => buildActivityEntries(merged, { directory: agentDirectory, includeInternal: internal === "on" }),
-    [merged, agentDirectory, internal]
-  );
+  const entries = import_react118.default.useMemo(() => project(liveFrames, liveHistory), [project, liveFrames, liveHistory]);
   const newWhilePaused = import_react118.default.useMemo(() => {
     if (!paused) return 0;
     const newest = entries[0]?.atMs ?? 0;
@@ -112165,7 +112339,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "d68aa2e74b7f".trim() : "";
+  const named = true ? "e936ca4b52f0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -112941,17 +113115,17 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
   function bounded(promise2, milliseconds, signal, timeoutMessage = "Voice connection timed out. Check microphone permissions and your network, then try again.") {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const finish = (action) => {
+      const finish2 = (action) => {
         if (settled) return;
         settled = true;
         env2.clearTimeout(timer3);
         signal?.removeEventListener("abort", cancelled);
         action();
       };
-      const cancelled = () => finish(() => reject(new Cancelled()));
-      const timer3 = env2.setTimeout(() => finish(() => reject(new VoiceTimeout(timeoutMessage))), Math.max(0, milliseconds));
+      const cancelled = () => finish2(() => reject(new Cancelled()));
+      const timer3 = env2.setTimeout(() => finish2(() => reject(new VoiceTimeout(timeoutMessage))), Math.max(0, milliseconds));
       signal?.addEventListener("abort", cancelled, { once: true });
-      promise2.then((value) => finish(() => resolve(value)), (error48) => finish(() => reject(error48)));
+      promise2.then((value) => finish2(() => resolve(value)), (error48) => finish2(() => reject(error48)));
       if (signal?.aborted) cancelled();
     });
   }

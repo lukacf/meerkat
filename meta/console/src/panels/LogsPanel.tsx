@@ -33,6 +33,7 @@ import {
 import { SeverityStrip, severityBins, type TimeRange } from "../../../packages/console-components/src/viz/charts/severity-strip";
 import {
   buildActivityEntries,
+  createActivityProjection,
   createEntrySearch,
   entrySentence,
   mergeFrameSources,
@@ -183,14 +184,11 @@ const LogEvents = React.memo(function LogEvents({
 
   const liveFrames = paused?.frames ?? frames;
   const liveHistory = paused ? paused.history : historyFrames;
-  const merged = React.useMemo(
-    () => mergeFrameSources(liveFrames, liveHistory).filter(isLogFrameVisible),
-    [liveFrames, liveHistory],
+  const project = React.useMemo(
+    () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
+    [agentDirectory, internal],
   );
-  const entries = React.useMemo(
-    () => buildActivityEntries(merged, { directory: agentDirectory, includeInternal: internal === "on" }),
-    [merged, agentDirectory, internal],
-  );
+  const entries = React.useMemo(() => project(liveFrames, liveHistory), [project, liveFrames, liveHistory]);
   // While paused, the events that arrived since, for the "N new" pill.
   const newWhilePaused = React.useMemo(() => {
     if (!paused) return 0;

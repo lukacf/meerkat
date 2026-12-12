@@ -7,6 +7,7 @@
 // twice. Pure module (no React): node test bundles load it too.
 
 import type { ConsoleFrame } from "../../types";
+import { turnSender } from "../../lib/turn-origin";
 import {
   classifyFrame,
   frameSentence,
@@ -128,6 +129,12 @@ function parseJson(text: string): Data | null {
   }
 }
 
+function isSendResult(frame: ConsoleFrame): boolean {
+  if (frame.event !== "tool_result_received" && frame.event !== "tool_execution_completed") return false;
+  const data = recordOf(frame.data);
+  return PEER_TOOLS.has(textValue(data.name) || textValue(data.tool_name));
+}
+
 /** What a send's result says, per sender and call: the envelope id its
  * receipt names (the id the recipient's notice carries as its delivery id),
  * and the sends whose result refused them (nothing was sent). */
@@ -135,9 +142,8 @@ function learnSendResults(frames: readonly ConsoleFrame[]): { envelopes: Map<str
   const envelopes = new Map<string, string>();
   const refused = new Set<string>();
   for (const frame of frames) {
-    if (frame.event !== "tool_result_received" && frame.event !== "tool_execution_completed") continue;
+    if (!isSendResult(frame)) continue;
     const data = recordOf(frame.data);
-    if (!PEER_TOOLS.has(textValue(data.name) || textValue(data.tool_name))) continue;
     const callId = textValue(data.id) || textValue(data.tool_call_id);
     const agent = frameAgent(frame);
     if (!callId || !agent) continue;
@@ -247,12 +253,14 @@ interface Building extends ActivityEntry {
   rank: number;
 }
 
-function entryOf(
+function plainEntry(
   frame: ConsoleFrame,
   classified: ClassifiedFrame,
   atMs: number,
   message: MessageEnd | null,
-): Building {
+): ActivityEntry {
+  const interactionId = frameInteractionId(frame);
+  const runId = frameRunId(frame);
   const target = message ? message.recipient || classified.target : classified.target;
   return {
     key: message?.envelope ? `message:${message.envelope}` : classified.eventKey,
@@ -272,11 +280,9 @@ function entryOf(
     ...(target ? { target } : {}),
     ...(classified.span ? { span: classified.span } : {}),
     ...(classified.durationMs !== undefined ? { durationMs: classified.durationMs } : {}),
-    ...(frameInteractionId(frame) ? { interactionId: frameInteractionId(frame) } : {}),
-    ...(frameRunId(frame) ? { runId: frameRunId(frame) } : {}),
+    ...(interactionId ? { interactionId } : {}),
+    ...(runId ? { runId } : {}),
     ...(message?.refused ? { refused: true } : {}),
-    message,
-    rank: copyRank(frame, classified, message),
   };
 }
 
@@ -344,7 +350,9 @@ export function buildActivityEntries(frames: readonly ConsoleFrame[], options: B
     const classified = classifyFrame(frame, options.directory);
     if (classified.internal && !options.includeInternal) continue;
     const message = messageEndOf(frame, classified, envelopes, refused);
-    const candidate = entryOf(frame, classified, atMs, message);
+    const candidate = Object.assign(plainEntry(frame, classified, atMs, message), {
+      message, rank: copyRank(frame, classified, message),
+    });
     const known = byKey.get(candidate.key);
     if (known) {
       merge(known, candidate);
@@ -373,10 +381,212 @@ export function buildActivityEntries(frames: readonly ConsoleFrame[], options: B
   for (const entry of byKey.values()) {
     if (seen.has(entry)) continue;
     seen.add(entry);
-    const { message: _message, rank: _rank, ...plain } = entry;
-    entries.push(plain);
+    entries.push(finish(entry));
   }
-  return entries.sort((a, b) => b.atMs - a.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return entries.sort(activityOrder);
+}
+
+interface PreparedEvent {
+  frame: ConsoleFrame;
+  key: string;
+  // A message can match a receipt, a delivery or a frame under another key.
+  related: boolean;
+  classified: ClassifiedFrame;
+  sender?: ReturnType<typeof turnSender>;
+  entry?: ActivityEntry;
+}
+
+function sourceKey(frame: ConsoleFrame) {
+  return frame.id ? `${frame.id}\u0000${frame.event}` : consoleFrameRowKey(frame);
+}
+
+/** An agent log can grow in the middle of the combined history, while
+ * the live stream grows at the front. Only reuse a previous result if
+ * every old frame is present, in the same order and by reference. */
+function additions(previous: readonly ConsoleFrame[], next: readonly ConsoleFrame[]) {
+  if (next.length < previous.length || next.length > previous.length + 128) return null;
+  const added: ConsoleFrame[] = [];
+  if (previous !== next) {
+    let i = 0;
+    for (const frame of next) {
+      if (frame === previous[i]) i++;
+      else if (added.length < next.length - previous.length) added.push(frame);
+      else return null;
+    }
+  }
+  return added;
+}
+
+const NO_FRAMES: readonly ConsoleFrame[] = [];
+
+/** One projection per panel and directory. Keep unchanged event objects
+ * (and their search text) across live updates. Messages, receipts and
+ * duplicate logical events still use the ordinary resolver together, in
+ * their original order. Never mutate a published list or entry. */
+export function createActivityProjection(options: BuildActivityOptions = {}, visible?: (frame: ConsoleFrame) => boolean) {
+  const cache = new WeakMap<ConsoleFrame, PreparedEvent | null>();
+  let related: ConsoleFrame[] = [];
+  let resolved: ActivityEntry[] = [];
+  let last: { live: readonly ConsoleFrame[]; history: readonly ConsoleFrame[]; entries: ActivityEntry[] } | undefined;
+  // Copies in source order. A null group may interact with other keys
+  // (envelope IDs and peer messages), so it cannot be edited in isolation.
+  const keys = new Map<string, PreparedEvent | PreparedEvent[] | null>();
+  let seen = new Map<string, ConsoleFrame>();
+  const inputs: PreparedEvent[] = [];
+
+  function prepare(frame: ConsoleFrame) {
+    const known = cache.get(frame);
+    if (known !== undefined && (!known?.sender || known.sender === turnSender(recordOf(frame.data)))) return known;
+    if (visible && !visible(frame)) return null;
+    const receipt = isSendResult(frame);
+    if (!receipt && !Number.isFinite(frame.timestampMs)) return null;
+    const classified = classifyFrame(frame, options.directory);
+    // Even a result hidden as internal can alter a visible send.
+    if (!receipt && classified.internal && !options.includeInternal) {
+      cache.set(frame, null);
+      return null;
+    }
+    const key = classified.eventKey;
+    const event: PreparedEvent = {
+      frame, key, classified,
+      sender: frame.event === "user_input" ? turnSender(recordOf(frame.data)) : undefined,
+      related: receipt || classified.family === "message" || key.startsWith("message:"),
+    };
+    cache.set(frame, event);
+    return event;
+  }
+
+  function single(event: PreparedEvent) {
+    return event.entry ??= plainEntry(event.frame, event.classified, event.frame.timestampMs!, null);
+  }
+
+  // Once the live buffer fills, each new frame displaces an old one.
+  // Its log usually still holds that exact object. Moving it to the
+  // history part of the merge is harmless only for independent rows.
+  function rollover(previous: readonly ConsoleFrame[], next: readonly ConsoleFrame[], history: readonly ConsoleFrame[]) {
+    const count = previous.length && next.indexOf(previous[0]);
+    if (count < 1 || count > 128 || next.length < previous.length) return null;
+    const kept = next.length - count;
+    if (kept >= previous.length) return null;
+    for (let i = 0; i < kept; i++) if (previous[i] !== next[count + i]) return null;
+
+    const moved = new Map<string, ConsoleFrame>();
+    for (let i = kept; i < previous.length; i++) {
+      const frame = previous[i];
+      const event = prepare(frame);
+      if (!frame.id || moved.has(frame.id) || (event && keys.get(event.key) !== event)) return null;
+      moved.set(frame.id, frame);
+    }
+    const found = new Set<string>();
+    for (const source of [next, history]) {
+      for (const frame of source) {
+        const old = moved.get(frame.id);
+        if (!old) continue;
+        if (old !== frame) return null;
+        found.add(frame.id);
+      }
+    }
+    return found.size === moved.size ? next.slice(0, count) : null;
+  }
+
+  function append(previous: ActivityEntry[], live: ConsoleFrame[], history: ConsoleFrame[], prepended: boolean) {
+    const fresh = new Map<string, PreparedEvent>();
+    const added = indexSources([live, history]);
+    const replace = new Set<string>();
+    for (const [key, frame] of added) {
+      if (seen.has(key)) return null;
+      const event = prepare(frame);
+      if (!event) continue;
+      if (event.related || fresh.has(event.key)) return null;
+      if (keys.has(event.key)) {
+        // A live copy ahead of saved history can change the winning
+        // text or timestamp. Other insertion orders and receipts
+        // go through the full ordered resolver.
+        if (!prepended || !keys.get(event.key) || !live.some(item => sourceKey(item) === key)) return null;
+        replace.add(event.key);
+      }
+      fresh.set(event.key, event);
+    }
+    for (const [key, frame] of added) seen.set(key, frame);
+    if (!fresh.size) return previous;
+    const rows: ActivityEntry[] = [];
+    for (const event of fresh.values()) {
+      if (event.sender) inputs.push(event);
+      const old = keys.get(event.key);
+      if (old) {
+        const copies = Array.isArray(old) ? [event, ...old] : [event, old];
+        rows.push(...buildActivityEntries(copies.map(copy => copy.frame), options));
+        keys.set(event.key, copies);
+      } else {
+        rows.push(single(event));
+        keys.set(event.key, event);
+      }
+    }
+    rows.sort(activityOrder);
+    const rest = replace.size ? previous.filter(row => !replace.has(row.key)) : previous;
+    if (!rest.length || activityOrder(rows[rows.length - 1], rest[0]) < 0) return rows.concat(rest);
+    return rest.concat(rows).sort(activityOrder);
+  }
+
+  return (live: readonly ConsoleFrame[], history: readonly ConsoleFrame[] = NO_FRAMES) => {
+    // A late caller identity can change "An operator" into "You".
+    let changedSender = false;
+    for (const event of inputs) {
+      if (event.sender !== turnSender(recordOf(event.frame.data))) {
+        cache.delete(event.frame);
+        changedSender = true;
+      }
+    }
+    if (last && !changedSender) {
+      const first = additions(last.live, live) ?? rollover(last.live, live, history);
+      const second = first && additions(last.history, history);
+      const entries = first && second && append(last.entries, first, second,
+        first.every((frame, i) => frame === live[i]));
+      if (entries) {
+        last = { live, history, entries };
+        return entries;
+      }
+    }
+
+    const events: PreparedEvent[] = [];
+    keys.clear();
+    seen = indexSources([live, history]);
+    inputs.length = 0;
+    for (const frame of seen.values()) {
+      const event = prepare(frame);
+      if (!event) continue;
+      if (event.sender) inputs.push(event);
+      events.push(event);
+      const old = keys.get(event.key);
+      if (event.related || old === null) keys.set(event.key, null);
+      else if (Array.isArray(old)) old.push(event);
+      else keys.set(event.key, old ? [old, event] : event);
+    }
+
+    const entries: ActivityEntry[] = [];
+    const together: ConsoleFrame[] = [];
+    for (const event of events) {
+      if (keys.get(event.key) !== event) together.push(event.frame);
+      else entries.push(single(event));
+    }
+    if (changedSender || related.length !== together.length || together.some((frame, i) => frame !== related[i])) {
+      related = together;
+      resolved = buildActivityEntries(related, options);
+    }
+    for (const row of resolved) entries.push(row);
+    entries.sort(activityOrder);
+    last = { live, history, entries };
+    return entries;
+  };
+}
+
+function finish(entry: Building): ActivityEntry {
+  const { message: _message, rank: _rank, ...plain } = entry;
+  return plain;
+}
+
+function activityOrder(a: ActivityEntry, b: ActivityEntry) {
+  return b.atMs - a.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 
 /**
@@ -385,10 +595,14 @@ export function buildActivityEntries(frames: readonly ConsoleFrame[], options: B
  * twice keeps its newest version.
  */
 export function mergeFrameSources(...sources: ReadonlyArray<readonly ConsoleFrame[] | null | undefined>): ConsoleFrame[] {
+  return [...indexSources(sources).values()];
+}
+
+function indexSources(sources: ReadonlyArray<readonly ConsoleFrame[] | null | undefined>) {
   const byKey = new Map<string, ConsoleFrame>();
   for (const source of sources) {
     for (const frame of source ?? []) {
-      const key = frame.id ? `${frame.id}\u0000${frame.event}` : consoleFrameRowKey(frame);
+      const key = sourceKey(frame);
       const held = byKey.get(key);
       if (!held || (frame.frameVersion ?? 0) > (held.frameVersion ?? 0)
         || ((frame.frameVersion ?? 0) === (held.frameVersion ?? 0) && (frame.updatedAtMs ?? 0) > (held.updatedAtMs ?? 0))) {
@@ -396,7 +610,7 @@ export function mergeFrameSources(...sources: ReadonlyArray<readonly ConsoleFram
       }
     }
   }
-  return [...byKey.values()];
+  return byKey;
 }
 
 /** The sentence in words, agents named by `nameOf` ("System" for none). */

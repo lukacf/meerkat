@@ -12,7 +12,15 @@
   min-width: 0;
   padding: 10px var(--_cc-panel-pad-x) 0;
 }
-.gating-inbox__cards > [data-approval-id] { min-width: 0; outline: none; }
+.gating-inbox__cards > [data-approval-id] {
+  min-width: 0;
+  border-radius: var(--_cc-radius-md);
+  scroll-margin-block: 8px;
+}
+.gating-inbox__cards > [data-approval-id]:is(.is-selected, :focus) {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: 2px;
+}
 .gating-inbox__cards .cc-approval { margin: 0; }
 /* Recorded events and requests without the approval resource: the action,
    its decision and time, then the recorded facts, each one "Label: value"
@@ -147,7 +155,7 @@
   text-transform: uppercase;
   color: var(--_cc-foreground-meta);
 }
-.gating-inbox__content > .gating-day > .cc-rows { margin-top: 0; }
+.gating-day > .cc-rows { margin-top: 0; }
 /* The risk bar shrinks with its tile, then drops under the figure. */
 .gating-glance__risk .cc-figure__fig { flex-wrap: wrap; row-gap: 4px; }
 .gating-glance__risk .cc-figure__meter { flex: 1 1 64px; min-width: 0; max-width: 96px; }

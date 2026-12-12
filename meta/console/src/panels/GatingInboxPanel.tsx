@@ -8,7 +8,8 @@ import { countedAlerts } from "../../../packages/console-core/src/pending-alerts
 import type { GatingAuditEntryView } from "../../../packages/console-core/src/control-plane";
 import type { ConsoleAttentionItem, ConsoleAttentionSnapshot } from "../../../packages/console-core/src/console-attention";
 import { hostDecideLinks, type HostAttentionSnapshot, type HostAttentionSourceConfig } from "../../../packages/console-core/src/host-attention";
-import type { PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
+import { useRecordPages } from "./record-pages";
+import type { PendingApproval, PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
 import {
   Button,
   Chip,
@@ -268,8 +269,94 @@ function recordFacts(
   return facts;
 }
 
-/// One recorded event (Audit and Auto) or one pending request without the
-/// shared approval resource. The row opens to its technical details.
+/// Recorded events (Audit and Auto) or pending requests without the shared
+/// approval resource. The fallback keys never double as decision targets.
+function GatingRecordList({ rows, now, tab, titles, expandedId, toggle, onDecide }: {
+  rows: AuditRow[];
+  now: number;
+  tab: "pending" | "audit" | "auto";
+  titles: Map<string, string>;
+  expandedId: string | null;
+  toggle: (key: string) => void;
+  onDecide?: GatingInboxPanelProps["onDecide"];
+}) {
+  const directory = useAgentDirectory();
+  const pending = tab === "pending";
+  const describe = React.useCallback(({ raw, record }: AuditRow) => {
+    const actor = record.actorId || (pending ? textOf(raw.agent) || textOf(raw.identity) || textOf(raw.actor) : "");
+    return [
+      record.auditId, record.pendingId, record.actionId, actionTitle(raw, record, titles),
+      record.eventType, record.decision, record.recordedRiskTier,
+      record.approverId, record.decidingPrincipal, actor, textOf(recordOf(raw.detail).policy),
+      pending ? "" : recordVerdict(record)?.label,
+      ...recordFacts(record, actor, directory, !pending),
+    ].join(" ");
+  }, [titles, directory, pending]);
+  const today = startOfDay(now);
+  // Sort once before paging. Ties keep their original order within a day.
+  const groups = React.useMemo(() => pending
+    ? [{ key: "pending", label: "", rows }]
+    : groupByDay(rows, today), [rows, today, pending]);
+  const ordered = React.useMemo(() => groups.flatMap(group => group.rows), [groups]);
+  const page = useRecordPages(ordered, describe, {
+    size: 25, label: pending ? "approvals" : "records", testId: "gating-search",
+  });
+  const visible = new Set(page.visible);
+  return (
+    <div ref={page.section} className="record-pages">
+      {page.filters}
+      {!page.visible.length ? <EmptyState inline title="No records match this search." /> : null}
+      {groups.map(group => {
+        const items = group.rows.filter(row => visible.has(row));
+        if (!items.length) return null;
+        return (
+          <section key={group.key} className={pending ? undefined : "gating-day"} data-testid={pending ? undefined : `gating-day:${group.key}`}>
+            {!pending ? (
+              <div className="gating-day__label">
+                {group.label}
+                <Count value={items.length} />
+              </div>
+            ) : null}
+            <RowList>
+              {items.map(row => {
+                const { raw, record } = row;
+                const id = pending ? record.pendingId : record.auditId;
+                const pid = id || `item-${pending ? "" : group.key + "-"}${group.rows.indexOf(row)}`;
+                const key = `${tab}:${pid}`;
+                return (
+                  <GatingRecordRow
+                    key={pid}
+                    pid={pid}
+                    raw={raw}
+                    record={record}
+                    kind={pending ? "pending" : "audit"}
+                    expanded={expandedId === key}
+                    onToggle={() => toggle(key)}
+                    titles={titles}
+                    actions={pending && onDecide && id ? (
+                      <>
+                        <Button size="sm" variant="positive" data-testid={`gating-action:${id}:approve`} onClick={() => onDecide(id, "approve")}>
+                          Approve
+                        </Button>
+                        <Button size="sm" variant="danger" data-testid={`gating-action:${id}:reject`} onClick={() => onDecide(id, "reject")}>
+                          Reject
+                        </Button>
+                        <Button size="sm" data-testid={`gating-action:${id}:escalate`} onClick={() => onDecide(id, "escalate")}>
+                          Escalate
+                        </Button>
+                      </>
+                    ) : undefined}
+                  />
+                );
+              })}
+            </RowList>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 function GatingRecordRow({
   pid,
   raw,
@@ -296,7 +383,7 @@ function GatingRecordRow({
   const facts = recordFacts(record, actor, directory, kind === "audit");
   const payload = kind === "pending" ? payloadSummary(raw) : "";
   if (payload) facts.push(`Details: ${payload}`);
-  const recordedAt = toEpochMs(raw.timestamp_ms as number | undefined);
+  const recordedAt = toEpochMs((raw.timestamp_ms ?? raw.decided_at_ms ?? raw.recorded_at_ms) as number | undefined);
   const waited = kind === "pending" ? waitedMs(raw) : null;
   const policy = textOf(recordOf(raw.detail).policy);
   return (
@@ -525,7 +612,7 @@ export function GatingInboxPanel({
   const [expandedId, setExpandedId] = React.useState<string | null>(null);
   const [density, setDensity] = usePanelDensity("gating");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("gating");
-  const listRef = React.useRef<HTMLDivElement>(null);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
   const pendingRequests = React.useMemo(() => resource?.requests.filter((request) =>
     request.status === "pending" && resource.decisions[request.pendingId]?.phase !== "settled",
   ), [resource]);
@@ -534,21 +621,56 @@ export function GatingInboxPanel({
   // showing counts that cannot apply to it.
   const approvalsUnsupported = resource?.status === "unsupported";
   const pendingCount = pendingRequests ? pendingRequests.length : pending.length;
-  const selectedRequestAvailable = resource?.requests.some((request) => request.pendingId === selectedPendingId) === true;
-  React.useEffect(() => { if (selectedPendingId) { setSelectedId(selectedPendingId); setTab("pending"); } }, [selectedPendingId]);
-  // Needs you opens the inbox on Pending, where its items are listed: a pane
-  // that already shows the inbox would keep its tab otherwise.
-  React.useEffect(() => { if (showPending) setTab("pending"); }, [showPending]);
-  React.useEffect(() => {
-    if (tab !== "pending" || !selectedPendingId || !selectedRequestAvailable) return;
-    const selected = Array.from(listRef.current?.querySelectorAll<HTMLElement>("[data-approval-id]") || [])
-      .find((element) => element.dataset.approvalId === selectedPendingId);
-    selected?.scrollIntoView?.({ block: "nearest" });
-    selected?.focus({ preventScroll: true });
-  }, [selectedPendingId, selectedRequestAvailable, tab]);
+  const directory = useAgentDirectory();
+  const cards = React.useMemo(() => byDeadline(resource?.requests ?? []), [resource?.requests]);
+  const describeRequest = React.useCallback((request: PendingApproval) => [
+    request.pendingId, request.actionId, humanizeEnum(request.actionId), request.action,
+    request.rationale, request.requestedApprover, request.approvalRecipient, request.approvalChannel,
+    request.riskTier, riskTierWord(request.riskTier), request.actorId, request.origin?.identity,
+    request.actorId && agentDisplayName(request.actorId, directory),
+    request.origin && agentDisplayName(request.origin.identity, directory),
+  ].join(" "), [directory]);
+  const queue = useRecordPages(cards, describeRequest, { size: 12, label: "approvals", testId: "gating-search" });
+  const selectedRef = React.useRef<HTMLDivElement>(null);
+  const target = React.useRef<string | null>(null);
+  const focusRequest = React.useRef<string | null>(null);
+  // Accept a fresh Review even for the same ID. The resource can arrive
+  // later. Once revealed, refreshes must not steal focus or reset a search.
+  React.useLayoutEffect(() => {
+    if (!selectedPendingId && !showPending) return;
+    setTab("pending");
+    setSelectedId(null);
+    focusRequest.current = null;
+    target.current = selectedPendingId ?? null;
+    if (!selectedPendingId) {
+      queue.reveal(0);
+      if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    }
+  }, [selectedPendingId, showPending, queue.reveal]);
+  React.useLayoutEffect(() => {
+    if (tab !== "pending" || !target.current) return;
+    const index = cards.findIndex(request => request.pendingId === target.current);
+    if (index < 0) return;
+    queue.reveal(index);
+    setSelectedId(target.current);
+    focusRequest.current = target.current;
+    target.current = null;
+  }, [tab, cards, selectedPendingId, showPending, queue.reveal]);
+  React.useLayoutEffect(() => {
+    if (tab !== "pending") {
+      focusRequest.current = selectedId;
+      return;
+    }
+    const selected = selectedRef.current;
+    if (!selected || selected.dataset.approvalId !== focusRequest.current) return;
+    focusRequest.current = null;
+    selected.scrollIntoView?.({ block: "nearest" });
+    selected.focus({ preventScroll: true });
+  });
 
   const auditEntries = React.useMemo(() => auditRows(audit), [audit]);
-  const automaticallyAllowed = auditEntries.filter((entry) => entry.record.automaticAllowance);
+  const legacyRequests = React.useMemo(() => resource ? [] : auditRows(pending), [resource, pending]);
+  const automaticallyAllowed = React.useMemo(() => auditEntries.filter(entry => entry.record.automaticAllowance), [auditEntries]);
   const automaticCount = automaticallyAllowed.length;
   const auditCapped = auditLimit !== undefined && audit.length >= auditLimit;
   // Titles seen in this session stay known: a request decided here leaves
@@ -655,9 +777,6 @@ export function GatingInboxPanel({
   let content: React.ReactNode;
   if (tab === "pending" && resource) {
     const state = resource.status === "ready" ? null : RESOURCE_STATE[resource.status];
-    // Soonest deadline first; a request decided here stays in place until
-    // the owner drops it.
-    const cards = byDeadline(resource.requests);
     // Requests decided elsewhere that waited for this viewer (all of them
     // while the viewer is unknown) stay, saying who decided them.
     const departed = (resource.departed ?? []).filter((item) => !viewer || approvalAudience(item.request, viewer).kind === "you");
@@ -681,26 +800,34 @@ export function GatingInboxPanel({
           />
         ) : null}
         {cards.length ? (
-          <div className="gating-inbox__cards">
-            {cards.map((request) => (
-              <div
-                key={request.pendingId}
-                tabIndex={-1}
-                data-approval-id={request.pendingId}
-                data-selected={selectedId === request.pendingId}
-                className={selectedId === request.pendingId ? "is-selected" : undefined}
-              >
-                <ApprovalCard
-                  request={request}
-                  resourceStatus={resource.status}
-                  decision={resource.decisions[request.pendingId]}
-                  readOnly={readOnly || resource.readOnly}
-                  readOnlyReason={readOnly ? undefined : resource.readOnlyReason}
-                  decideLinks={readOnly || resource.readOnly ? hostDecideLinks(hostDecideSources, request.pendingId) : undefined}
-                  onDecide={onDecide}
-                />
+          <div ref={queue.section} className="record-pages">
+            {queue.filters}
+            {queue.visible.length === 0 ? (
+              <EmptyState inline title="No approvals match this search." />
+            ) : (
+              <div className="gating-inbox__cards">
+                {queue.visible.map((request) => (
+                  <div
+                    key={request.pendingId}
+                    ref={selectedId === request.pendingId ? selectedRef : undefined}
+                    tabIndex={-1}
+                    data-approval-id={request.pendingId}
+                    data-selected={selectedId === request.pendingId}
+                    className={selectedId === request.pendingId ? "is-selected" : undefined}
+                  >
+                    <ApprovalCard
+                      request={request}
+                      resourceStatus={resource.status}
+                      decision={resource.decisions[request.pendingId]}
+                      readOnly={readOnly || resource.readOnly}
+                      readOnlyReason={readOnly ? undefined : resource.readOnlyReason}
+                      decideLinks={readOnly || resource.readOnly ? hostDecideLinks(hostDecideSources, request.pendingId) : undefined}
+                      onDecide={onDecide}
+                    />
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         ) : null}
         {departed.length ? (
@@ -714,8 +841,7 @@ export function GatingInboxPanel({
   } else if (tab === "policies") {
     content = <EmptyState kind="unavailable" role="status" title="Policy details are not available in this console." />;
   } else if (tab === "pending") {
-    const rows = pending.map((raw, index) => ({ raw: recordOf(raw), record: auditRows([raw])[0].record, index }));
-    const showActions = !readOnly;
+    const rows = legacyRequests;
     content = (
       <>
         {alertList}
@@ -723,44 +849,14 @@ export function GatingInboxPanel({
         {rows.length === 0 ? (
           <EmptyState title="No pending items." inline={hostShown || listsShown} />
         ) : (
-          <RowList>
-            {rows.map(({ raw, record, index }) => {
-              const pid = record.pendingId || `item-${index}`;
-              const key = `pending:${pid}`;
-              return (
-                <GatingRecordRow
-                  key={pid}
-                  pid={pid}
-                  raw={raw}
-                  record={record}
-                  kind="pending"
-                  expanded={expandedId === key}
-                  onToggle={() => toggle(key)}
-                  titles={titles}
-                  actions={showActions ? (
-                    <>
-                      <Button size="sm" variant="positive" data-testid={`gating-action:${pid}:approve`} onClick={() => onDecide(pid, "approve")}>
-                        Approve
-                      </Button>
-                      <Button size="sm" variant="danger" data-testid={`gating-action:${pid}:reject`} onClick={() => onDecide(pid, "reject")}>
-                        Reject
-                      </Button>
-                      <Button size="sm" data-testid={`gating-action:${pid}:escalate`} onClick={() => onDecide(pid, "escalate")}>
-                        Escalate
-                      </Button>
-                    </>
-                  ) : undefined}
-                />
-              );
-            })}
-          </RowList>
+          <GatingRecordList rows={rows} now={now} tab={tab} titles={titles} expandedId={expandedId} toggle={toggle}
+            onDecide={readOnly ? undefined : onDecide} />
         )}
         {hostList}
       </>
     );
   } else {
     const rows: AuditRow[] = tab === "auto" ? automaticallyAllowed : auditEntries;
-    const groups = groupByDay(rows, now);
     const stripEvents = tab === "auto"
       ? automaticallyAllowed.flatMap(({ record, at, raw }, index) => (at === null ? [] : [{
         id: record.auditId || `auto-${index}`,
@@ -775,7 +871,7 @@ export function GatingInboxPanel({
         {rows.length > 0 ? <DecisionsStrip events={stripEvents as ReadonlyArray<DecisionEvent | { id: string; at: number; kind: "auto"; title: string }>} now={now} automatic={tab === "auto"} /> : null}
         {auditCapped ? (
           <p className="gating-inbox__window" data-testid="gating-audit-window">
-            {`The newest ${auditLimit} records. ${tab === "auto" ? `${automaticCount} of them were allowed automatically.` : "Older records are not loaded."}`}
+            {`The newest ${audit.length} records. ${tab === "auto" ? `${automaticCount} of them were allowed automatically.` : "Older records are not loaded."}`}
           </p>
         ) : null}
         {auditRetention === "process" ? (
@@ -786,32 +882,7 @@ export function GatingInboxPanel({
         {rows.length === 0 ? (
           <EmptyState title={`No ${tab} items.`} inline={hostShown} />
         ) : (
-          groups.map((group) => (
-            <section key={group.key} className="gating-day" data-testid={`gating-day:${group.key}`}>
-              <div className="gating-day__label">
-                {group.label}
-                <Count value={group.rows.length} />
-              </div>
-              <RowList>
-                {group.rows.map(({ raw, record }, index) => {
-                  const pid = record.auditId || `item-${group.key}-${index}`;
-                  const key = `${tab}:${pid}`;
-                  return (
-                    <GatingRecordRow
-                      key={pid}
-                      pid={pid}
-                      raw={raw}
-                      record={record}
-                      kind="audit"
-                      expanded={expandedId === key}
-                      onToggle={() => toggle(key)}
-                      titles={titles}
-                    />
-                  );
-                })}
-              </RowList>
-            </section>
-          ))
+          <GatingRecordList key={tab} rows={rows} now={now} tab={tab} titles={titles} expandedId={expandedId} toggle={toggle} />
         )}
         {hostList}
       </>
@@ -827,7 +898,7 @@ export function GatingInboxPanel({
     ? `Couldn't refresh the approval records (${auditError}). Showing the ones loaded before.`
     : null;
 
-  const automaticWords = `${automaticCount} allowed automatically${auditCapped ? ` in the last ${auditLimit} records` : ""}`;
+  const automaticWords = `${automaticCount} allowed automatically${auditCapped ? ` in the last ${audit.length} records` : ""}`;
   const summary: Array<SummaryFact | null> = approvalsUnsupported
     ? [{ key: "unsupported", text: "Not available on this connection", announce: false }]
     : [
@@ -871,7 +942,7 @@ export function GatingInboxPanel({
             decidedToday.timeout ? `${decidedToday.timeout} timed out` : null,
           )
           : "no decisions yet today"}
-        title={auditCapped ? `Counted in the newest ${auditLimit} records` : undefined}
+        title={auditCapped ? `Counted in the newest ${audit.length} records` : undefined}
         testId="gating-glance:decided"
       />
       <FigureTile
@@ -927,8 +998,8 @@ export function GatingInboxPanel({
         ]}
       />
       <StatusRow mode="toast" error={errorShown} errorTestId="gating-audit-error" updatedAt={updatedShown ?? undefined} onRetry={refreshShown} />
-      <PanelBody className="gating-inbox__body">
-        <PanelTabPanel className="gating-inbox__content" ref={listRef} idBase={tabIds} tab={tab}>{content}</PanelTabPanel>
+      <PanelBody className="gating-inbox__body" scrollRef={bodyRef}>
+        <PanelTabPanel className="gating-inbox__content" idBase={tabIds} tab={tab}>{content}</PanelTabPanel>
       </PanelBody>
     </PanelShell>
   );

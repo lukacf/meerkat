@@ -9,6 +9,65 @@ afterEach(cleanup);
 const request = normalizePendingApproval({ pending_id: "p1", action_id: "a1", action: "Deploy release", rationale: "Publish reviewed changes" })!;
 const snapshot = (status: PendingApprovalSnapshot["status"]): PendingApprovalSnapshot => ({ scopeKey: "scope", status, requests: [request], decisions: {}, readOnly: false });
 describe("GatingInboxPanel shared resource", () => {
+  it("finds the right request across pages, repeated Review and a late first read", () => {
+    const requests = Array.from({ length: 174 }, (_, i) => ({
+      ...request, pendingId: `item-${i}`, actorId: `agent-${i}`, riskTier: i === 99 ? "r3" : "r1",
+      createdAtMs: 1_000 + i, raw: { private: "excluded" },
+    }));
+    const last = requests[173];
+    const props = { pending: [], audit: [], onDecide: vi.fn(), selectedPendingId: last.pendingId, showPending: 1 };
+    const resource = { ...snapshot("ready"), requests };
+    const view = render(<GatingInboxPanel {...props} resource={{ ...resource, requests: [], status: "loading" }} />);
+    view.rerender(<GatingInboxPanel {...props} resource={resource} />);
+    const selected = () => view.getByTestId(`gating-pending:${last.pendingId}`).parentElement;
+    const search = view.getByTestId("gating-search") as HTMLInputElement;
+    const cards = () => view.container.querySelectorAll("[data-approval-id]").length;
+    expect(cards()).toBe(6);
+    expect(document.activeElement).toBe(selected());
+    fireEvent.click(view.getByLabelText("Previous approvals"));
+    expect(cards()).toBe(12);
+    search.focus();
+    fireEvent.change(search, { target: { value: "HIGH agent-99" } });
+    expect(cards()).toBe(1);
+    expect(view.getByTestId("gating-pending:item-99")).toBeTruthy();
+    view.rerender(<GatingInboxPanel {...props} resource={{ ...resource, requests: [...requests] }} />);
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "excluded" } });
+    expect(cards()).toBe(0);
+    expect(view.getByText("No approvals match this search.")).toBeTruthy();
+    view.rerender(<GatingInboxPanel {...props} showPending={2} resource={resource} />);
+    expect(search.value).toBe("");
+    expect(document.activeElement).toBe(selected());
+    expect(props.onDecide).not.toHaveBeenCalled();
+    view.rerender(<GatingInboxPanel {...props} selectedPendingId={undefined} showPending={3} resource={resource} />);
+    expect(view.getByTestId("gating-pending:item-0")).toBeTruthy();
+    expect(view.container.querySelector(".is-selected[data-approval-id]")).toBeNull();
+  });
+
+  it("paginates day groups after sorting, including older undated records", () => {
+    const audit = Array.from({ length: 54 }, (_, i) => ({
+      audit_id: `record-${i}`, action_id: `task-${i}`, actor_id: `reviewer-${i}`,
+      recorded_at_ms: i ? 1_730_000_000_000 + i * 120_000 : undefined,
+    }));
+    const view = render(<GatingInboxPanel audit={audit} auditLimit={50} pending={[]} onDecide={vi.fn()} />);
+    fireEvent.click(view.getByTestId("gating-tab:audit"));
+    expect(view.getByTestId("gating-audit-window").textContent).toContain("newest 54 records");
+    expect(view.container.querySelector(".gitem")?.getAttribute("data-testid")).toBe("gating-audit:record-53");
+    expect(view.container.querySelectorAll(".gitem").length).toBe(25);
+    fireEvent.change(view.getByLabelText("Select range of records"), { target: { value: "2" } });
+    expect(view.container.querySelectorAll(".gitem").length).toBe(4);
+    expect(view.getByText("Time not recorded")).toBeTruthy();
+    fireEvent.change(view.getByTestId("gating-search"), { target: { value: "reviewer-42" } });
+    expect(view.container.querySelectorAll(".gitem").length).toBe(1);
+    expect(view.getByTestId("gating-audit:record-42")).toBeTruthy();
+  });
+
+  it("never treats a positional fallback key as a decision ID", () => {
+    const view = render(<GatingInboxPanel pending={[{ action_id: "request" }]} audit={[]} onDecide={vi.fn()} />);
+    expect(view.getByTestId("gating-pending:item-0")).toBeTruthy();
+    expect(view.queryByTestId("gating-action:item-0:approve")).toBeNull();
+  });
+
   it("does not mistake unavailable data for an empty inbox", () => {
     const view = render(<GatingInboxPanel pending={[]} audit={[]} onDecide={vi.fn()} resource={{ ...snapshot("unavailable"), requests: [] }} />);
     expect(view.getByText("Approvals unavailable")).toBeTruthy();

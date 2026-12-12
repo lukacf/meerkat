@@ -414,3 +414,34 @@
 .console-confirm h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; }
 .console-confirm p { margin: 8px 0 18px; font-size: 13px; line-height: 1.5; color: var(--_cc-foreground-muted); overflow-wrap: anywhere; }
 .console-confirm .cc-btn-row { justify-content: flex-end; flex-wrap: wrap; }
+
+/* Search and page only the list below this bar. In short panes the bar
+   scrolls away with the list, leaving room to read a complete card. */
+.record-pages { min-width: 0; }
+.record-pages .record-pages__filters {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding-block: 8px;
+  background: var(--_cc-surface-card);
+}
+.record-pages__filters .cc-filterbar__search {
+  flex: 1 1 126px;
+  min-width: 0;
+  max-width: 352px;
+}
+.record-pages__filters :is(.cc-search__box, .cc-search__input) { width: 100%; }
+.record-pages__filters :is(.cc-pages, .record-pages__count) { margin-left: auto; }
+.record-pages__count {
+  color: var(--_cc-foreground-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+@container cc-pane (min-height: 520px) and (min-width: 360px) {
+  .record-pages .record-pages__filters { position: sticky; top: 0; z-index: 3; }
+  .record-pages__filters ~ * :is(button, summary, a, [tabindex], input) { scroll-margin-block-start: 52px; }
+}
+@container cc-panel (max-width: 439px) {
+  .record-pages__filters .cc-search__key { display: none; }
+  .record-pages__filters .cc-search__input:placeholder-shown { padding-right: 4px; }
+}

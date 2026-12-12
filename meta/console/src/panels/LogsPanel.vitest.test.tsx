@@ -105,6 +105,53 @@ describe("Logs v2", () => {
     }
   });
 
+  it("counts late arrivals once while paused, holds the same row, and jumps back to live", () => {
+    const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
+    const stream = view.container.querySelector<HTMLElement>(".logs__stream")!;
+    stream.scrollTop = 470;
+    fireEvent.scroll(stream);
+    fireEvent.click(view.getByTestId("logs-follow"));
+    const updated = { ...frames[0], frameVersion: 3, timestampMs: at(1) };
+    const arrival = (id: string, time: number): ConsoleFrame => ({
+      id, identity: "shipping", event: "interaction_complete", runId: id, interactionId: id,
+      timestampMs: time, data: { result: id },
+    });
+    const late = arrival("late", at(175));
+    const same = arrival("same", frames[0].timestampMs!);
+    view.rerender(<LogsPanel frames={[same, updated, late, ...frames]} historyFrames={[late]} agentDirectory={directory} />);
+    expect(view.getByTestId("logs-follow").textContent).toContain("2 new");
+    expect(view.queryByTestId("log-line:late")).toBeNull();
+    expect(view.queryByTestId("log-line:same")).toBeNull();
+    expect(stream.scrollTop).toBe(470);
+    const jump = view.getByRole("button", { name: "Resume live updates, 2 new events" });
+    jump.focus();
+    fireEvent.click(jump);
+    expect(document.activeElement).toBe(view.getByTestId("logs-follow"));
+    expect(stream.scrollTop).toBe(0);
+    expect(view.getByTestId("log-line:late")).toBeTruthy();
+    expect(view.getByTestId("log-line:same")).toBeTruthy();
+    expect(view.queryByTestId("logs-new")).toBeNull();
+  });
+
+  it("offers a jump for new matching events while reading older rows in the live list", () => {
+    const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
+    fireEvent.click(view.getByTestId("logs-level:error"));
+    const stream = view.container.querySelector<HTMLElement>(".logs__stream")!;
+    stream.scrollTop = 260;
+    fireEvent.scroll(stream);
+    const additional = frames.slice(0, 3).map((frame, i) => ({
+      ...frame, id: "new-" + i, runId: "new-" + i, interactionId: "new-" + i, timestampMs: at(1),
+    }));
+    view.rerender(<LogsPanel frames={[...additional, ...frames]} agentDirectory={directory} />);
+    expect(view.getByTestId("logs-new").getAttribute("aria-label")).toBe("Jump to latest, 1 new event");
+    expect(view.getByTestId("logs-follow").textContent).toBe("Pause");
+    view.getByTestId("logs-new").focus();
+    fireEvent.click(view.getByTestId("logs-new"));
+    expect(document.activeElement).toBe(view.getByTestId("logs-follow"));
+    expect(stream.scrollTop).toBe(0);
+    expect(view.queryByTestId("logs-new")).toBeNull();
+  });
+
   it("keeps the complete snapshot at pause time when the internal filter changes", () => {
     const token = (id: string): ConsoleFrame => ({
       id, identity: "billing", event: "text_delta", timestampMs: at(1), data: { delta: id },
@@ -119,7 +166,7 @@ describe("Logs v2", () => {
     fireEvent.click(view.getByTestId("logs-menu:internal"));
     expect(view.getByTestId("log-line:before")).toBeTruthy();
     expect(view.queryByTestId("log-line:after")).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: "Resume live updates" }));
+    fireEvent.click(view.getByRole("button", { name: /^Resume live updates/ }));
     expect(view.getByTestId("log-line:after")).toBeTruthy();
     window.localStorage.removeItem("meta-console-logs-internal:default");
   });

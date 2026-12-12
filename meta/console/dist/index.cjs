@@ -33186,22 +33186,6 @@ function FilterBar({
 
 // ../packages/console-components/src/panel-kit/live.tsx
 var import_jsx_runtime34 = require("react/jsx-runtime");
-function NewItemsPill({
-  count: count3,
-  onClick,
-  noun = "event",
-  plural: plural5,
-  placement = "top",
-  className,
-  testId
-}) {
-  if (count3 <= 0) return null;
-  const words3 = "".concat(count3, " new ").concat(count3 === 1 ? noun : plural5 ?? "".concat(noun, "s"));
-  return /* @__PURE__ */ (0, import_jsx_runtime34.jsxs)("button", { type: "button", className: cx("cc-new-pill", className), "data-placement": placement, "data-testid": testId, onClick, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime34.jsx)(KitGlyph, { name: "arrow-right", className: "cc-new-pill__arrow" }),
-    words3
-  ] });
-}
 
 // ../packages/console-components/src/panel-kit/split-detail.tsx
 var import_react20 = require("react");
@@ -53566,11 +53550,17 @@ function listOffset(scroller, list5) {
 function anchorShift(before, after, top) {
   const start2 = firstAfter(before.offsets, top);
   const shifts = [];
-  for (let i2 = start2; i2 < Math.min(before.items.length, start2 + 3); i2++) {
+  let previous3 = -1;
+  let reordered = false;
+  for (let i2 = Math.max(0, start2 - 1); i2 < Math.min(before.items.length, start2 + 3); i2++) {
     const key = before.items[i2].key;
     const j2 = after.items[i2]?.key === key ? i2 : after.items.findIndex((item) => item.key === key);
-    if (j2 >= 0) shifts.push(after.offsets[j2] - before.offsets[i2]);
+    if (j2 < 0) continue;
+    if (j2 < previous3) reordered = true;
+    previous3 = j2;
+    if (i2 >= start2) shifts.push(after.offsets[j2] - before.offsets[i2]);
   }
+  if (!reordered) return shifts[0] ?? 0;
   shifts.sort((a2, b2) => a2 - b2);
   return shifts[Math.floor(shifts.length / 2)] ?? 0;
 }
@@ -76372,9 +76362,6 @@ function finish(entry) {
 }
 function activityOrder(a2, b2) {
   return b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : a2.key > b2.key ? 1 : 0);
-}
-function mergeFrameSources(...sources) {
-  return [...indexSources(sources).values()];
 }
 function indexSources(sources) {
   const byKey = /* @__PURE__ */ new Map();
@@ -103305,6 +103292,7 @@ function inLogRange(ms, range) {
 var LEVEL_TONE = { info: "neutral", warn: "warn", error: "crit" };
 var STRIP_BINS = 60;
 var ROW_HEIGHT = { comfortable: 30, compact: 24 };
+var NARROW_ROW_HEIGHT = { comfortable: 44, compact: 36 };
 function levelTone(level) {
   return LEVEL_TONE[level];
 }
@@ -103329,6 +103317,12 @@ function DetailFacts({ entry, directory }) {
       /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("time", { dateTime: new Date(entry.atMs).toISOString(), title: formatAbsoluteTime(entry.atMs), children: "".concat(formatShortDate(entry.atMs), " ").concat(formatLogTime(entry.atMs)) })
     ] }) : null
   ] });
+}
+function logWords(entry, actor, sentence3, nameOf) {
+  const subject = entry.segments[0];
+  if (!actor || !subject || typeof subject === "string" || subject.agent !== actor) return sentence3;
+  const predicate = sentence3.slice(nameOf(actor).length);
+  return predicate.startsWith(" ") && predicate.trim() ? predicate.trimStart() : sentence3;
 }
 function LogsPanel({ historyFrames: source, ...props }) {
   const [internal, setInternal] = usePanelPreference("meta-console-logs-internal", "off", ["on", "off"]);
@@ -103362,21 +103356,24 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
   const history = useHistoryBackfill(agents, paused ? void 0 : loadHistory, loadedMobs, agent);
   const apiRef = import_react118.default.useRef(null);
   const scrolled = import_react118.default.useRef(false);
+  const [reading, setReading] = import_react118.default.useState(null);
   const streamRef = import_react118.default.useRef(null);
+  const followRef = import_react118.default.useRef(null);
   const nameOf = import_react118.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
-  const liveFrames = paused?.frames ?? frames;
-  const liveHistory = paused ? paused.history : historyFrames;
   const project = import_react118.default.useMemo(
     () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
     [agentDirectory, internal]
   );
-  const entries = import_react118.default.useMemo(() => project(liveFrames, liveHistory), [project, liveFrames, liveHistory]);
-  const newWhilePaused = import_react118.default.useMemo(() => {
-    if (!paused) return 0;
-    const newest = entries[0]?.atMs ?? 0;
-    const current = mergeFrameSources(frames, historyFrames).filter((frame2) => isLogFrameVisible(frame2) && (frame2.timestampMs ?? 0) > newest);
-    return buildActivityEntries(current, { directory: agentDirectory, includeInternal: internal === "on" }).length;
-  }, [paused, entries, frames, historyFrames, agentDirectory, internal]);
+  const live = import_react118.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  const frozen2 = import_react118.default.useMemo(() => {
+    if (!paused) return null;
+    if (paused.internal === internal) return paused.entries;
+    return createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible)(
+      paused.frames,
+      paused.history
+    );
+  }, [paused, internal, agentDirectory]);
+  const entries = frozen2 ?? live;
   const loaded2 = import_react118.default.useMemo(() => {
     if (!entries.length) return null;
     const oldest = entries[entries.length - 1].atMs;
@@ -103410,6 +103407,23 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
     () => level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level),
     [inRange, level]
   );
+  const baseline = frozen2 ?? reading;
+  const known = import_react118.default.useMemo(() => baseline && new Set(baseline.map((entry) => entry.key)), [baseline]);
+  const current = frozen2 ? live : rows2;
+  const arrivals = import_react118.default.useMemo(() => {
+    if (!known || current === baseline) return 0;
+    let count3 = 0;
+    for (const entry of current) if (!known.has(entry.key)) count3++;
+    return count3;
+  }, [known, baseline, current]);
+  const newWhilePaused = paused ? arrivals : 0;
+  const resume = () => {
+    if (streamRef.current) streamRef.current.scrollTop = 0;
+    scrolled.current = false;
+    setReading(null);
+    setPaused(null);
+    followRef.current?.focus({ preventScroll: true });
+  };
   const totals = import_react118.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
   const bins = import_react118.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
   const stripCounts = import_react118.default.useMemo(() => bins.reduce((counts2, bin) => ({
@@ -103432,18 +103446,30 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
     }
     return list5;
   }, [rows2, grouped, openGroups]);
-  const rowHeight = ROW_HEIGHT[density];
+  const [measureBody, width] = useMeasuredWidth2();
+  const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
   const estimate2 = import_react118.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
   import_react118.default.useLayoutEffect(() => {
     if (!scrolled.current || !streamRef.current) return;
     streamRef.current.scrollTop = 0;
     scrolled.current = false;
+    setReading(null);
   }, [needle, agent, level, range, grouped, internal]);
   import_react118.default.useEffect(() => {
     if (!target) return void 0;
     const timer3 = setTimeout(() => setTarget(null), 1600);
     return () => clearTimeout(timer3);
   }, [target]);
+  const makeRoom = (item, button) => {
+    const stream = streamRef.current;
+    if (!stream || !apiRef.current) return;
+    const viewport = stream.getBoundingClientRect();
+    const row = button.getBoundingClientRect();
+    const needed = item.kind === "group" ? Math.min(3, item.group.entries.length) * rowHeight : 180;
+    if (row.top >= viewport.top && row.bottom + needed <= viewport.bottom) return;
+    const index3 = items.indexOf(item);
+    if (index3 >= 0) apiRef.current.scrollToIndex(index3);
+  };
   const toggle = (key) => setExpanded((prev) => {
     const next = new Set(prev);
     if (next.has(key)) next.delete(key);
@@ -103540,7 +103566,10 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
             {
               type: "button",
               className: "logline__row",
-              onClick: () => toggle(item.key),
+              onClick: (event) => {
+                if (!isOpen) makeRoom(item, event.currentTarget);
+                toggle(item.key);
+              },
               "aria-expanded": isOpen,
               "data-testid": "log-line:".concat(lineId, ":toggle"),
               children: [
@@ -103552,11 +103581,11 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
                 ] }),
                 /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "cc-agent logline__src", title: identity || void 0, children: [
                   identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(AgentAvatar, { name: nameOf(identity), size: 18 }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-agent__name", children: identity && identity !== "_system" ? nameOf(identity) : "System" })
+                  /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NumberedName, { children: identity && identity !== "_system" ? nameOf(identity) : "System" }) })
                 ] }),
                 /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
                 /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__sentence", children: sentence3 }),
+                  /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity, sentence3, nameOf) }),
                   entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
                   hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
                 ] }),
@@ -103610,7 +103639,10 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
       {
         className: ["logs__group", "logs__group--".concat(group.level), open ? "is-open" : "", target === item.key ? "is-target" : ""].filter(Boolean).join(" "),
         "data-testid": "logs-group:".concat(group.interactionId ?? group.key),
-        children: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: () => toggleGroup(group.key), children: [
+        children: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
+          if (!open) makeRoom(item, event.currentTarget);
+          toggleGroup(group.key);
+        }, children: [
           /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
           /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
           /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
@@ -103619,9 +103651,9 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "cc-agent logline__src", children: [
             actor ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(AgentAvatar, { name: nameOf(actor), size: 18 }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-agent__name", children: actor ? nameOf(actor) : "System" })
+            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NumberedName, { children: actor ? nameOf(actor) : "System" }) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logs__group-words", children: entrySentence(lead, nameOf) }),
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor, entrySentence(lead, nameOf), nameOf) }),
           /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "logs__group-meta", children: [
             plural(group.entries.length, "event"),
             span2 >= 1e3 ? " \xB7 ".concat(formatLogDuration(span2)) : ""
@@ -103638,7 +103670,7 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
     totals.error ? { key: "error", text: plural(totals.error, "error"), tone: "crit" } : null,
     {
       key: "follow",
-      text: follow ? "Live" : newWhilePaused ? "Paused, ".concat(plural(newWhilePaused, "new event")) : "Paused",
+      text: follow ? "Live" : "Paused",
       tone: follow ? "live" : void 0,
       announce: false
     }
@@ -103667,22 +103699,40 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
               ]
             }
           ) : null,
+          follow && reading && arrivals > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+            Button,
+            {
+              size: "sm",
+              className: "logs__jump",
+              "aria-label": "Jump to latest, ".concat(plural(arrivals, "new event")),
+              title: "Jump to the latest matching event",
+              onClick: resume,
+              "data-testid": "logs-new",
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "arrow-right" }),
+                arrivals.toLocaleString(),
+                " new"
+              ]
+            }
+          ) : null,
           /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
             Button,
             {
               size: "sm",
               className: "logs__follow",
+              ref: followRef,
               title: follow ? "Pause here while new events arrive" : "Resume following new events",
-              "aria-label": follow ? "Pause live updates" : "Resume live updates",
+              "aria-label": follow ? "Pause live updates" : newWhilePaused ? "Resume live updates, ".concat(plural(newWhilePaused, "new event")) : "Resume live updates",
               onClick: () => {
-                setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
+                if (paused) resume();
+                else setPaused({ frames, history: typeof source === "function" ? source(true) : source, entries, internal });
               },
               "data-testid": "logs-follow",
               children: [
                 /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
                 follow ? "Pause" : "Resume",
                 !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "cc-count", children: [
-                  newWhilePaused,
+                  newWhilePaused.toLocaleString(),
                   " new"
                 ] }) : null
               ]
@@ -103751,40 +103801,32 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
         onClear: clearFilters
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__body", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
-      "div",
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__body", ref: measureBody, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__stream", ref: streamRef, onScroll: (event) => {
+      const away = event.currentTarget.scrollTop > 0;
+      if (away === scrolled.current) return;
+      scrolled.current = away;
+      setReading(away ? rows2 : null);
+    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
+      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
+    ] }) }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      EmptyState,
       {
-        className: "logs__stream",
-        ref: streamRef,
-        onScroll: (event) => {
-          scrolled.current = event.currentTarget.scrollTop > 0;
-        },
-        children: [
-          follow ? null : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NewItemsPill, { count: newWhilePaused, onClick: () => setPaused(null), testId: "logs-new" }),
-          items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
-            items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
-          ] }) }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
-            EmptyState,
-            {
-              kind: "filtered",
-              illustration: "search",
-              title: "No matching events",
-              body: historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters.",
-              action: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
-            }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
-            EmptyState,
-            {
-              illustration: "timeline",
-              title: "No events yet",
-              body: "Events from agents and the console appear here as they happen."
-            }
-          )
-        ]
+        kind: "filtered",
+        illustration: "search",
+        title: "No matching events",
+        body: historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters.",
+        action: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
       }
-    ) })
+    ) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      EmptyState,
+      {
+        illustration: "timeline",
+        title: "No events yet",
+        body: "Events from agents and the console appear here as they happen."
+      }
+    ) }) })
   ] });
 });
 
@@ -113215,7 +113257,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8d75acd8cf3c".trim() : "";
+  const named = true ? "c2d669fc5566".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -8,7 +8,6 @@ import {
   FilterBar,
   GlanceStrip,
   KitGlyph,
-  NewItemsPill,
   PanelHeader,
   PanelShell,
   SelectField,
@@ -32,11 +31,9 @@ import {
 } from "../../../packages/console-components/src/panel-kit";
 import { SeverityStrip, severityBins, type TimeRange } from "../../../packages/console-components/src/viz/charts/severity-strip";
 import {
-  buildActivityEntries,
   createActivityProjection,
   createEntrySearch,
   entrySentence,
-  mergeFrameSources,
   type ActivityEntry,
 } from "./activity/activity-model";
 import {
@@ -53,6 +50,8 @@ import {
   type LogGroup,
   type LogLevel,
 } from "./activity/logs-model";
+import { useMeasuredWidth } from "../lib/use-element-width";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { VirtualRows, type VirtualRowsApi } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import { ActivityAgentPicker } from "./activity/agent-picker";
 import { historyFact, historyHint } from "./activity/history-coverage";
@@ -92,6 +91,7 @@ function inLogRange(ms: number, range: LogRange): boolean {
 const LEVEL_TONE: Readonly<Record<LogLevel, Tone>> = { info: "neutral", warn: "warn", error: "crit" };
 const STRIP_BINS = 60;
 const ROW_HEIGHT = { comfortable: 30, compact: 24 } as const;
+const NARROW_ROW_HEIGHT = { comfortable: 44, compact: 36 } as const;
 
 type ListItem =
   | { kind: "row"; key: string; entry: ActivityEntry; group?: LogGroup }
@@ -137,6 +137,15 @@ function DetailFacts({ entry, directory }: { entry: ActivityEntry; directory: Ag
   );
 }
 
+/** The source already has a column. Keep other speakers and recipients
+ * in the sentence, including an operator asking the source to act. */
+function logWords(entry: ActivityEntry, actor: string | null, sentence: string, nameOf: (id: string) => string) {
+  const subject = entry.segments[0];
+  if (!actor || !subject || typeof subject === "string" || subject.agent !== actor) return sentence;
+  const predicate = sentence.slice(nameOf(actor).length);
+  return predicate.startsWith(" ") && predicate.trim() ? predicate.trimStart() : sentence;
+}
+
 // Resolve the requested projection outside the expensive panel. When a
 // neighbouring chat streams, its hidden text fragments do not render Logs.
 export function LogsPanel({ historyFrames: source, ...props }: LogsPanelProps) {
@@ -173,29 +182,35 @@ const LogEvents = React.memo(function LogEvents({
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
   const [openGroups, setOpenGroups] = React.useState<Set<string>>(() => new Set());
   const [target, setTarget] = React.useState<string | null>(null);
-  // Paused keeps the frames shown when the operator paused, so rows stop
-  // moving while they read; following live shows every new frame.
-  const [paused, setPaused] = React.useState<{ frames: ConsoleFrame[]; history?: readonly ConsoleFrame[] } | null>(null);
+  // A paused list keeps its rows even when the live log corrects the
+  // same event. Keep the unfiltered snapshot for "Show internal events".
+  const [paused, setPaused] = React.useState<{
+    frames: ConsoleFrame[];
+    history?: readonly ConsoleFrame[];
+    entries: ActivityEntry[];
+    internal: "on" | "off";
+  } | null>(null);
   const history = useHistoryBackfill(agents, paused ? undefined : loadHistory, loadedMobs, agent);
   const apiRef = React.useRef<VirtualRowsApi>(null);
   const scrolled = React.useRef(false);
+  const [reading, setReading] = React.useState<readonly ActivityEntry[] | null>(null);
   const streamRef = React.useRef<HTMLDivElement | null>(null);
+  const followRef = React.useRef<HTMLButtonElement | null>(null);
   const nameOf = React.useCallback((key: string) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
 
-  const liveFrames = paused?.frames ?? frames;
-  const liveHistory = paused ? paused.history : historyFrames;
   const project = React.useMemo(
     () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
     [agentDirectory, internal],
   );
-  const entries = React.useMemo(() => project(liveFrames, liveHistory), [project, liveFrames, liveHistory]);
-  // While paused, the events that arrived since, for the "N new" pill.
-  const newWhilePaused = React.useMemo(() => {
-    if (!paused) return 0;
-    const newest = entries[0]?.atMs ?? 0;
-    const current = mergeFrameSources(frames, historyFrames).filter((frame) => isLogFrameVisible(frame) && (frame.timestampMs ?? 0) > newest);
-    return buildActivityEntries(current, { directory: agentDirectory, includeInternal: internal === "on" }).length;
-  }, [paused, entries, frames, historyFrames, agentDirectory, internal]);
+  const live = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  const frozen = React.useMemo(() => {
+    if (!paused) return null;
+    if (paused.internal === internal) return paused.entries;
+    return createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible)(
+      paused.frames, paused.history,
+    );
+  }, [paused, internal, agentDirectory]);
+  const entries = frozen ?? live;
 
   const loaded = React.useMemo(() => {
     if (!entries.length) return null;
@@ -235,6 +250,26 @@ const LogEvents = React.memo(function LogEvents({
     () => (level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level)),
     [inRange, level],
   );
+  // Arrival order can differ from event time. Corrections and duplicate
+  // live/history copies share a logical key. A live reader away from the
+  // top only needs to know about arrivals that match the current filters.
+  const baseline = frozen ?? reading;
+  const known = React.useMemo(() => baseline && new Set(baseline.map(entry => entry.key)), [baseline]);
+  const current = frozen ? live : rows;
+  const arrivals = React.useMemo(() => {
+    if (!known || current === baseline) return 0;
+    let count = 0;
+    for (const entry of current) if (!known.has(entry.key)) count++;
+    return count;
+  }, [known, baseline, current]);
+  const newWhilePaused = paused ? arrivals : 0;
+  const resume = () => {
+    if (streamRef.current) streamRef.current.scrollTop = 0;
+    scrolled.current = false;
+    setReading(null);
+    setPaused(null);
+    followRef.current?.focus({ preventScroll: true });
+  };
   const totals = React.useMemo(() => level === "all" ? counts : levelCounts(rows), [counts, rows, level]);
   const bins = React.useMemo(() => (loaded
     ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level)
@@ -262,7 +297,8 @@ const LogEvents = React.memo(function LogEvents({
     return list;
   }, [rows, grouped, openGroups]);
 
-  const rowHeight = ROW_HEIGHT[density];
+  const [measureBody, width] = useMeasuredWidth<HTMLDivElement>();
+  const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
   const estimate = React.useCallback((item: ListItem) =>
     item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
 
@@ -270,6 +306,7 @@ const LogEvents = React.memo(function LogEvents({
     if (!scrolled.current || !streamRef.current) return;
     streamRef.current.scrollTop = 0;
     scrolled.current = false;
+    setReading(null);
   }, [needle, agent, level, range, grouped, internal]);
 
   React.useEffect(() => {
@@ -278,6 +315,18 @@ const LogEvents = React.memo(function LogEvents({
     return () => clearTimeout(timer);
   }, [target]);
 
+  // A group or detail at the bottom can be taller than the viewport.
+  // Align its header before expanding so it keeps focus as rows mount.
+  const makeRoom = (item: ListItem, button: HTMLButtonElement) => {
+    const stream = streamRef.current;
+    if (!stream || !apiRef.current) return;
+    const viewport = stream.getBoundingClientRect();
+    const row = button.getBoundingClientRect();
+    const needed = item.kind === "group" ? Math.min(3, item.group.entries.length) * rowHeight : 180;
+    if (row.top >= viewport.top && row.bottom + needed <= viewport.bottom) return;
+    const index = items.indexOf(item);
+    if (index >= 0) apiRef.current.scrollToIndex(index);
+  };
   const toggle = (key: string) =>
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -378,7 +427,10 @@ const LogEvents = React.memo(function LogEvents({
         <button
           type="button"
           className="logline__row"
-          onClick={() => toggle(item.key)}
+          onClick={event => {
+            if (!isOpen) makeRoom(item, event.currentTarget);
+            toggle(item.key);
+          }}
           aria-expanded={isOpen}
           data-testid={`log-line:${lineId}:toggle`}
         >
@@ -390,11 +442,11 @@ const LogEvents = React.memo(function LogEvents({
           </span>
           <span className="cc-agent logline__src" title={identity || undefined}>
             {identity && identity !== "_system" ? <AgentAvatar name={nameOf(identity)} size={18} /> : null}
-            <span className="cc-agent__name">{identity && identity !== "_system" ? nameOf(identity) : "System"}</span>
+            <span className="cc-agent__name"><NumberedName>{identity && identity !== "_system" ? nameOf(identity) : "System"}</NumberedName></span>
           </span>
           <span className="logline__fam" title={frame.event}>{entry.familyWord}</span>
           <span className="logline__msg" title={entry.snippet ? `${sentence}: ${entry.snippet}` : sentence}>
-            <span className="logline__sentence">{sentence}</span>
+            <span className="logline__sentence">{logWords(entry, identity, sentence, nameOf)}</span>
             {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
             {hasStructuredOutput(frame) ? <span className="logline__badge" title="Carries structured output">structured</span> : null}
           </span>
@@ -447,7 +499,10 @@ const LogEvents = React.memo(function LogEvents({
         className={["logs__group", `logs__group--${group.level}`, open ? "is-open" : "", target === item.key ? "is-target" : ""].filter(Boolean).join(" ")}
         data-testid={`logs-group:${group.interactionId ?? group.key}`}
       >
-        <button type="button" className="logs__group-row" aria-expanded={open} onClick={() => toggleGroup(group.key)}>
+        <button type="button" className="logs__group-row" aria-expanded={open} onClick={event => {
+          if (!open) makeRoom(item, event.currentTarget);
+          toggleGroup(group.key);
+        }}>
           <span className="logline__chevron" aria-hidden="true" />
           <span className="logline__t">{formatLogTime(group.endMs)}</span>
           <span className={`logline__lvl logline__lvl--${group.level}`}>
@@ -456,10 +511,10 @@ const LogEvents = React.memo(function LogEvents({
           </span>
           <span className="cc-agent logline__src">
             {actor ? <AgentAvatar name={nameOf(actor)} size={18} /> : null}
-            <span className="cc-agent__name">{actor ? nameOf(actor) : "System"}</span>
+            <span className="cc-agent__name"><NumberedName>{actor ? nameOf(actor) : "System"}</NumberedName></span>
           </span>
           <span className="logs__group-words">
-            {entrySentence(lead, nameOf)}
+            {logWords(lead, actor, entrySentence(lead, nameOf), nameOf)}
           </span>
           <span className="logs__group-meta">
             {plural(group.entries.length, "event")}
@@ -477,7 +532,7 @@ const LogEvents = React.memo(function LogEvents({
     totals.error ? { key: "error", text: plural(totals.error, "error"), tone: "crit" as const } : null,
     {
       key: "follow",
-      text: follow ? "Live" : newWhilePaused ? `Paused, ${plural(newWhilePaused, "new event")}` : "Paused",
+      text: follow ? "Live" : "Paused",
       tone: follow ? ("live" as const) : undefined,
       announce: false,
     },
@@ -505,21 +560,34 @@ const LogEvents = React.memo(function LogEvents({
                 <KitGlyph name="close" />
               </Button>
             ) : null}
+            {follow && reading && arrivals > 0 ? (
+              <Button
+                size="sm"
+                className="logs__jump"
+                aria-label={`Jump to latest, ${plural(arrivals, "new event")}`}
+                title="Jump to the latest matching event"
+                onClick={resume}
+                data-testid="logs-new"
+              >
+                <KitGlyph name="arrow-right" />
+                {arrivals.toLocaleString()} new
+              </Button>
+            ) : null}
             <Button
               size="sm"
               className="logs__follow"
+              ref={followRef}
               title={follow ? "Pause here while new events arrive" : "Resume following new events"}
-              aria-label={follow ? "Pause live updates" : "Resume live updates"}
+              aria-label={follow ? "Pause live updates" : newWhilePaused ? `Resume live updates, ${plural(newWhilePaused, "new event")}` : "Resume live updates"}
               onClick={() => {
-                // Capture both views so showing internal events while paused
-                // never pulls in anything that happened after the pause.
-                setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
+                if (paused) resume();
+                else setPaused({ frames, history: typeof source === "function" ? source(true) : source, entries, internal });
               }}
               data-testid="logs-follow"
             >
               <StatusMark tone={follow ? "live" : "neutral"} />
               {follow ? "Pause" : "Resume"}
-              {!follow && newWhilePaused ? <span className="cc-count">{newWhilePaused} new</span> : null}
+              {!follow && newWhilePaused ? <span className="cc-count">{newWhilePaused.toLocaleString()} new</span> : null}
             </Button>
           </>
         )}
@@ -572,15 +640,16 @@ const LogEvents = React.memo(function LogEvents({
         modified={filtered}
         onClear={clearFilters}
       />
-      <div className="logs__body">
-        <div className="logs__stream" ref={streamRef}
-          onScroll={event => { scrolled.current = event.currentTarget.scrollTop > 0; }}>
-          {follow ? null : (
-            <NewItemsPill count={newWhilePaused} onClick={() => setPaused(null)} testId="logs-new" />
-          )}
+      <div className="logs__body" ref={measureBody}>
+        <div className="logs__stream" ref={streamRef} onScroll={event => {
+          const away = event.currentTarget.scrollTop > 0;
+          if (away === scrolled.current) return;
+          scrolled.current = away;
+          setReading(away ? rows : null);
+        }}>
           {items.length > 0 ? (
             <div className="logs__list" role="list" aria-label="Events, newest first">
-              <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef}>
+              <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef} preserveAnchor>
                 {({ start, end, padTop, padBottom, measureRef }) => (
                   <>
                     <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />

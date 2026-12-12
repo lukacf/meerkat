@@ -2322,6 +2322,37 @@ async function runLargeColonyProof() {
     await page.setViewportSize({ width: 1400, height: 900 });
     await id("nav:logs").click();
     await history.filter({ hasText: "49/520" }).waitFor();
+    // Hold the operator's place during a burst, then include an older
+    // arrival without counting the same event twice in live and history.
+    const stream = page.locator(".logs__stream");
+    const reading = () => stream.evaluate(node => {
+      const top = node.getBoundingClientRect().top;
+      const row = Array.from(node.querySelectorAll("[data-virtual-key]"))
+        .find(item => item.getBoundingClientRect().top - top >= 60);
+      return row && { key: row.dataset.virtualKey, y: Math.round(row.getBoundingClientRect().top - top) };
+    });
+    await stream.evaluate(node => { node.scrollTop = 3200; });
+    await page.waitForFunction(() => Number(document.querySelector(".logs__item")?.getAttribute("aria-posinset")) > 2);
+    const anchor = await reading();
+    assert.ok(anchor?.key);
+    const arrival = (i, time) => ({
+      ...timelineFramesByIdentity[agents[i].identity][0],
+      id: "update-" + i, run_id: "later-" + i, interaction_id: "later-" + i,
+      cursor: "console:" + (++ordinal), timestamp_ms: time, payload: { content: "Update " + i },
+    });
+    assert.ok(server.emitTimelineStreamFrames(Array.from({ length: 16 }, (_, i) => arrival(i, now))) > 0);
+    const jump = id("logs-new");
+    await jump.filter({ hasText: "16 new" }).waitFor();
+    assert.deepEqual(await reading(), anchor);
+    await jump.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".logs__stream").scrollTop === 0);
+    assert.ok(await id("logs-follow").evaluate(node => document.activeElement === node));
+    await id("logs-follow").click();
+    assert.ok(server.emitTimelineStreamFrames([arrival(16, now), arrival(17, now - 30_000)]) > 0);
+    await id("logs-follow").filter({ hasText: "2 new" }).waitFor();
+    assert.equal(await id("log-line:update-16").count(), 0);
+    await id("logs-follow").click();
+    await id("log-line:update-16").waitFor();
     await pick(id("logs-agent-filter"), 518);
     await history.filter({ hasText: "50/520" }).waitFor();
     await id("logs-follow").click();

@@ -56,16 +56,25 @@ interface RowLayout {
   offsets: readonly number[];
 }
 
-/** Follow a surviving neighbour too: a row may move to the front of a
- * live feed or disappear as a request is decided elsewhere. */
+/** Prefer the first surviving row when the same neighbours stay in
+ * order. Expanding it can move every following row down. If an event
+ * itself moved to the front, use its neighbours to hold the viewport. */
 function anchorShift(before: RowLayout, after: RowLayout, top: number): number {
   const start = firstAfter(before.offsets, top);
   const shifts: number[] = [];
-  for (let i = start; i < Math.min(before.items.length, start + 3); i++) {
+  let previous = -1;
+  let reordered = false;
+  // Include the row immediately above the viewport as an ordering
+  // reference. The first visible item may itself have jumped ahead of it.
+  for (let i = Math.max(0, start - 1); i < Math.min(before.items.length, start + 3); i++) {
     const key = before.items[i].key;
     const j = after.items[i]?.key === key ? i : after.items.findIndex(item => item.key === key);
-    if (j >= 0) shifts.push(after.offsets[j] - before.offsets[i]);
+    if (j < 0) continue;
+    if (j < previous) reordered = true;
+    previous = j;
+    if (i >= start) shifts.push(after.offsets[j] - before.offsets[i]);
   }
+  if (!reordered) return shifts[0] ?? 0;
   shifts.sort((a, b) => a - b);
   return shifts[Math.floor(shifts.length / 2)] ?? 0;
 }

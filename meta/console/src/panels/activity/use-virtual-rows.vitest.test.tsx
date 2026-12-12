@@ -75,6 +75,26 @@ describe("VirtualRows", () => {
     expect(scrollRef.current.scrollTop).toBe(0);
   });
 
+  it("holds the first visible heading while its children open or its details grow", () => {
+    const scrollRef = scroller();
+    const rows = (items: { key: string; height: number }[]) => (
+      <VirtualRows items={items} estimate={row => row.height} scrollRef={scrollRef}
+        density="comfortable" preserveAnchor overscanPx={180}>
+        {() => null}
+      </VirtualRows>
+    );
+    const items = Array.from({ length: 240 }, (_, i) => ({ key: String(i), height: 40 }));
+    const view = render(rows(items));
+    fireEvent.scroll(scrollRef.current, { target: { scrollTop: 4_000 } });
+    const children = Array.from({ length: 50 }, (_, i) => ({ key: "child-" + i, height: 40 }));
+    view.rerender(rows([...items.slice(0, 101), ...children, ...items.slice(101)]));
+    expect(scrollRef.current.scrollTop).toBe(4_000);
+    view.rerender(rows(items.map((item, i) => i === 100 ? { ...item, height: 420 } : item)));
+    expect(scrollRef.current.scrollTop).toBe(4_000);
+    view.rerender(rows([...children, ...items]));
+    expect(scrollRef.current.scrollTop).toBe(6_000);
+  });
+
   it("reuses offsets while scrolling and moves the mounted window only after using some overscan", () => {
     const scrollRef = scroller();
     const estimate = vi.fn(() => 40);

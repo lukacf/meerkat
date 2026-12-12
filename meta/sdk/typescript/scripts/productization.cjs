@@ -109,6 +109,8 @@ function runGatewayCases() {
     "the offerer reads the result the other side closed with",
     "a member whose name is no member id is offered work by its name",
     "a colleague offers work to a member by the key of its name",
+    "an offer by an agent key that holds a name alone reaches the member",
+    "an offer by an agent key that holds a name nobody holds is refused as the member form is",
     "a member offered work by its member id is the member its name names",
     "an offer to a name no member holds is refused and writes nothing",
     "a presentation given as a record is recorded by the gateway",

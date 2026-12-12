@@ -182,6 +182,8 @@ _GATEWAY_CASES = {
         "test_the_offerer_reads_the_result_the_other_side_closed_with",
         "test_a_member_whose_name_is_no_member_id_is_offered_work_by_its_name",
         "test_a_colleague_offers_work_to_a_member_by_the_key_of_its_name",
+        "test_an_offer_by_an_agent_key_that_holds_a_name_alone_reaches_the_member",
+        "test_an_offer_by_an_agent_key_that_holds_a_name_nobody_holds_is_refused_as_the_member_form_is",
         "test_a_member_offered_work_by_its_member_id_is_the_member_its_name_names",
         "test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing",
     ),

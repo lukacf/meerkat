@@ -607,6 +607,18 @@ settled yet is refused, in every mob: HTTP **409**
 is marked `delivery_failed` under its mob; send the steer again once the
 member has started.
 
+A send to an agent placed on a
+[member host](/api/rpc#an-agent-placed-on-a-member-host) is refused before
+anything is recorded: HTTP **400** with
+`{"error":"invalid_request","message":"..."}` (`-32602` on the request
+door). For a plain message the text says that a person's message is not
+delivered to an agent on another host. A message with selected skills or
+with a `notice` is refused with that refusal's own text, under the same
+status and code. No frame is written, and the same send repeated under its
+`idempotency_key` is refused the same way. A governed send is not judged at
+this door: it goes to the host's binder. A limit of this release: a host
+sends to a placed agent with `meta/send`.
+
 ### `POST /console/send/recover`
 
 REST twin of [`meta/console/recover_send`](/api/rpc):

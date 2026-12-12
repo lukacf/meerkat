@@ -60,7 +60,7 @@ impl Pack for RctPack {
                 "implementer",
                 "rct-implementer-skill",
                 "Implementation agent",
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 tools_with_shell.clone(),
             ),
             (

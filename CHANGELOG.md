@@ -493,6 +493,33 @@ them.
   the Interactions API. No wire type, schema or SDK changes; the image
   generation guide lists the model.
 
+- OpenAI `gpt-6.3-astra` (GPT-6.3 Astra) is in the catalog as a Recommended
+  OpenAI model: a 1,050,000-token context window with a separate
+  922,000-token input ceiling, 128,000 output tokens, text and image input,
+  text output, and the reasoning effort levels `low`, `medium`, `high`,
+  `xhigh` and `max`. Every other member of its row is that of
+  `gpt-6.2-astra` (web search, structured output, images in tool results, a
+  system message after the first turn, a forced tool choice, the GPT-6
+  Responses prompt-cache defaults with the `30m` and `12h` lifetimes, a
+  600 s call timeout), so the request Meerkat builds for it is the request
+  for `gpt-6.2-astra` under its own id. A request that names no level is
+  sent at `medium`, as for every OpenAI reasoning model. A request that
+  names `none`, a reasoning mode or a reasoning context for it is refused
+  before the provider is asked, as for every value a catalog row does not
+  list. Not offered: the audio input OpenAI lists for the model, and
+  persistent reasoning, for which OpenAI has a request leave the effort
+  out. OpenAI names Pro mode and the Ultrafast service tier as unsupported
+  for the model; Meerkat sends neither `reasoning.mode` nor `service_tier`
+  for it. It is not a realtime model: OpenAI lists the Realtime endpoint as
+  not supported, so it is not in the catalog for live sessions. Direct
+  OpenAI support does not establish the model on Azure, GitHub Copilot, a
+  ChatGPT sign-in or a custom endpoint; a GitHub Copilot account serves it
+  only when the account's own model list names it. A configuration that
+  already defines the id itself must drop that entry (see Upgrade notes).
+  (The limits, the modalities, the endpoints, the features and the efforts
+  are from OpenAI's model page, the two unsupported request members from
+  its guide to the latest model, both as read on 2026-12-11.)
+
 - Gemini 4 Hydrogen takes the `xhigh` reasoning effort. Google documents
   four thinking levels for `gemini-4-hydrogen`: low, medium, high (its
   default) and xhigh. A session, a turn or a mob profile that sets the
@@ -1845,11 +1872,26 @@ them.
   it is not running, and while a stop, complete or reset of the mob is under
   way.
 
+- A host bind on a mob that is not running is refused with an invalid state
+  transition. `mob/bind_host` (`rkat mob bind-host`) for a host the mob had
+  not bound answered an internal error on a stopped mob, on a completed mob,
+  and on a running mob whose stop was waiting for a member's turn; the text
+  quoted the mob's state machine, the host's id and its address. It now
+  answers `invalid state transition: Stopped -> Running` (`Completed ->
+  Running`, or `Running -> Running` while a stop is under way), as a revoke
+  of a completed mob's host does. The JSON-RPC error code is unchanged
+  (`-32602`), nothing of the bind is recorded or sent, as before, and the
+  repeat of a bind of a host that is already bound is answered as it was.
+  Every release from 0.8.0 through 0.9.22 has this defect on a stopped or
+  completed mob, and every release from 0.8.50 through 0.9.22 while a stop
+  waits.
+
 - A placed member's forwarded tool call is sent again while the route to
   its controlling host is being republished. A member placed on another
   host reaches the controlling host through one route, and its host
   republishes that route for every command of the controlling host the
-  member takes, as a removal followed by an addition. A forwarded call (a
+  member takes but the revoke and the observation of a supervisor rotation;
+  the republishing was a removal followed by an addition. A forwarded call (a
   mob operator tool of a placed member, and from this release its four work
   order tools) whose send fell between the two found no route and ended at
   once as `upcall send failed: peer not found: <the controlling host's peer
@@ -1858,9 +1900,32 @@ them.
   id, at most five times with a pause of 20 ms before each, within the
   call's budget. Every other send error ends the call at its first send, as
   before, and a controlling host whose route stays missing ends the call as
-  the same error after those sends. The route is still republished in two
-  steps, as in 0.9.22; this change has the forwarder wait the gap out. No
-  type, wire format, schema or SDK changes.
+  the same error after those sends. This change has the forwarder wait the
+  gap out; the entry on the route's republishing removes the gap for a
+  route that did not change. No type, wire format, schema or SDK changes.
+
+- A member's host no longer takes the route to the controlling host away
+  while it republishes it. Every command of the controlling host a placed
+  member takes, the revoke and the observation of a supervisor rotation
+  alone excepted, publishes that route to the member's trust store (among
+  them deliver input, interrupt, hold and release run starts, wire, unwire,
+  stop run, read history, visible tools, poll events and the live channel
+  verbs), and the publish removed the row and added it again in two steps,
+  also when nothing had changed. A send from the member to the controlling
+  host between the two steps found no route: the forwarded tool call of the
+  entry on the forwarder's re-send. A reply of the controlling host that
+  arrived between the two steps was dropped as from an unknown sender, and
+  the call it answered was sent again only when its attempt's time ran
+  out. The publish now adds first. The trust store answers an add of the
+  row it already holds, with the same key, address and privacy, without
+  touching it, so a route that did not change is never removed. The row is
+  removed and added again only when the store refuses the add, as it does
+  for a controlling host that came back at another address. Such a real
+  change of route still takes two steps: the repeated send of the entry on
+  the forwarder's re-send covers a call that falls between them, and a
+  reply that does is still dropped. No type, wire format, schema or SDK
+  changes, and no machine change. By source the two steps are in 0.8.0
+  through 0.9.22 (read at the tags, not run there).
 
 - A mob member's work graph call no longer waits on a read of the member's
   own session. A work graph tool call whose answer depends on its caller
@@ -2723,6 +2788,31 @@ them.
   stopped mob first (`mob/lifecycle` with `resume`), then reconcile; a
   completed mob is not reconciled. Nothing stored changes, and a store
   written by this release is read by 0.9.22 as before.
+
+- A configuration that defines `gpt-6.3-astra` itself (a
+  `[models."gpt-6.3-astra"]` entry in a realm or project configuration or
+  in a mob definition, for example because you ran the model before the
+  catalog listed it) must drop that entry when upgrading. Model ids are
+  unique across the catalog, `[models.<id>]` entries and self-hosted
+  models, and the catalog now has the id (see Added): a registry with a
+  second definition is refused with "model id 'gpt-6.3-astra' must be
+  unique across built-in, custom, and self-hosted entries". The 0.9.17
+  notes describe the same refusal for `gpt-6.2-astra` and `gpt-6.2-sol`:
+  where it comes (when the configuration is loaded, so nothing starts
+  until the entry is gone; for a mob definition when one of its members is
+  built) and the two ways to take an entry out. Without the entry the
+  catalog row serves the model with its own limits and effort levels, and
+  the request changes form. Through an entry of your own, which cannot
+  declare reasoning, a request carried no `reasoning` member and no
+  `include` member. Through the catalog row it states a reasoning effort
+  (`medium` when none is named), asks for a reasoning summary
+  (`summary: "auto"`) and asks for `reasoning.encrypted_content`. After
+  going back to 0.9.22 the catalog has no such row again, and the model
+  needs the entry back. (The refusal is pinned by a row for this id, and
+  the two forms of the request by the request rows, run on a tree without
+  the catalog row and on one with it. Where the refusal comes is taken from
+  the 0.9.17 notes and the source, not run on a stored realm. Not shown:
+  whether the provider answers the two forms differently.)
 
 ### Known issues
 

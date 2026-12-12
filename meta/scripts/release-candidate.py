@@ -19,6 +19,20 @@ always null for the trailing tier). A promotion reuses it instead of building
 the same crates against the same published Core again, but only while every
 input it binds still holds (floor-reuse); anything else runs the floor build.
 
+A promotion may add the trailing tier itself (add-trailing). Told the
+trailing candidate's run at dispatch, and which attempt of it (the first
+unless said otherwise), it waits a bounded time for that attempt, forms the
+accepted-candidate selection the attempt's own collection printed (the id,
+ZIP digest and manifest hash of its manifest artifact, read from the run) and
+adds the tier by the same add-only recovery, which verifies that selection as
+it verifies one typed in. What authorizes those bytes is therefore the run
+and attempt the dispatch named and the manifest's attestation by that
+attempt; no digest saved beforehand takes part. Only the named attempt is
+read: a re-run of the run after the dispatch makes a newer attempt, whose
+bytes are never added. No publication depends on this addition, and every
+outcome but "added" leaves the tier to assets-mode recovery, which is
+unchanged.
+
 Selections are strict JSON objects (all hashes are lowercase SHA-256 hex):
   accepted-candidate: schema_version=1, kind, repository, run_id, run_attempt,
     manifest_artifact={id, digest, manifest_sha256}; schema_version=2, 3 and 4
@@ -138,6 +152,10 @@ MAX_MEMBER = 2 * 1024**3
 # that misses an artifact, stays immediate.
 RUN_REREAD_ATTEMPTS = 40
 RUN_REREAD_DELAY = 15
+# How long a promotion waits for the trailing candidate run its dispatch
+# named, and how often it reads that run.
+TRAILING_WAIT_MINUTES = 20
+TRAILING_POLL_SECONDS = 30
 # api() runs `gh api` once, and run() reports a failure as "gh api failed: ...".
 TRANSIENT_API = re.compile(r"gh api failed: .*(?:\bHTTP 5[0-9][0-9]\b|error connecting to|connection reset|"
                            r"connection refused|timeout|timed out|deadline exceeded|\bEOF\b|GOAWAY|broken pipe)",
@@ -812,11 +830,29 @@ def selection_tier(selected):
     return None if selected["schema_version"] == 1 else selected["tier"]
 
 
+def valid_run_id(value):
+    return bool(re.fullmatch("[1-9][0-9]{0,18}", value))
+
+
+def valid_attempt(value):
+    return bool(re.fullmatch("[1-9][0-9]{0,3}", value))
+
+
+def named_trailing_candidate(mode, run, attempt, run_name, attempt_name):
+    """The trailing candidate a promotion names: its run and the one attempt
+    of it that is read, 1 unless said otherwise. Both empty outside that."""
+    require(mode == "promote" or not (run or attempt), f"{run_name} is only valid for promote")
+    require(run or not attempt, f"{attempt_name} names an attempt of {run_name}")
+    require(not run or valid_run_id(run), f"{run_name} must be a run id")
+    require(not attempt or valid_attempt(attempt), f"{attempt_name} must be an attempt number")
+    return run, (attempt or "1") if run else ""
+
+
 def resolve():
     repository()
     event, ref = os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_REF", "")
     head = digest(git("rev-parse", "HEAD"), "checkout SHA", 40)
-    tier = ""
+    tier = trailing_run = trailing_attempt = ""
     if event == "push" and ref.startswith(f"refs/tags/{TAG_PREFIX}"):
         mode, tag, publish, dry = "tag", valid_tag(ref.removeprefix("refs/tags/")), False, False
     else:
@@ -828,6 +864,10 @@ def resolve():
         selected = os.environ.get("ARTIFACT_SELECTION", "")
         tier = os.environ.get("RELEASE_TIER", "")
         publish, dry = env_bool("PUBLISH_RELEASE_PACKAGES"), env_bool("REGISTRY_DRY_RUN")
+        # Only a promotion may add the trailing tier itself (add-trailing).
+        trailing_run, trailing_attempt = named_trailing_candidate(
+            mode, os.environ.get("TRAILING_CANDIDATE_RUN", ""), os.environ.get("TRAILING_CANDIDATE_ATTEMPT", ""),
+            "a trailing candidate run", "a trailing candidate attempt")
         if mode == "candidate":
             require(ref == MAIN, "candidate dispatch must use main")
             require(not tag and not selected and not publish and not dry, "contradictory candidate inputs")
@@ -872,6 +912,11 @@ def resolve():
         "publish_packages": str(publish).lower(), "dry_run": str(dry).lower(),
         "ci_bypass": str(mode == "existing" and not tag and publish and dry).lower(),
         "tier": tier,
+        # The trailing candidate a promotion was told of ("" otherwise): its
+        # run, and the one attempt of it add_trailing_tier reads. The job
+        # runs only when the run is set.
+        "trailing_candidate_run": trailing_run,
+        "trailing_candidate_attempt": trailing_attempt,
         # build_binaries skips outside candidate mode before reading its
         # matrix; it still receives a valid one.
         "build_matrix": json.dumps(build_matrix(tier or "core"), separators=(",", ":"), sort_keys=True),
@@ -1236,21 +1281,28 @@ def collect(args):
     print(f"collected exact {tier or 'schema 1'} candidate {run_id}/{attempt}; no release or tag writes")
 
 
-def selection(args):
-    manifest = validate_manifest(read_json(args.manifest_file))
+def selection_value(manifest, manifest_file, artifact_id, artifact_digest):
+    """The accepted-candidate selection of a validated manifest and the
+    artifact that carries it."""
     tier = schema_tier(manifest)
-    require(args.manifest_file.name == tier_proof_names(tier)[1], "manifest file name does not match its tier")
+    require(manifest_file.name == tier_proof_names(tier)[1], "manifest file name does not match its tier")
     value = {
         "schema_version": manifest["schema_version"], "kind": "accepted-candidate", "repository": manifest["repository"],
         "run_id": manifest["run_id"], "run_attempt": manifest["run_attempt"],
-        "manifest_artifact": {"id": args.artifact_id, "digest": digest(args.artifact_digest),
-                              "manifest_sha256": assets.sha256(args.manifest_file)},
+        "manifest_artifact": {"id": artifact_id, "digest": digest(artifact_digest),
+                              "manifest_sha256": assets.sha256(manifest_file)},
     }
     if tier is not None:
         value["tier"] = tier
     validate_selection(value)
-    require(args.artifact_id not in {item["id"] for item in manifest["artifacts"]},
+    require(artifact_id not in {item["id"] for item in manifest["artifacts"]},
             "manifest artifact ID duplicates target artifact")
+    return value
+
+
+def selection(args):
+    manifest = validate_manifest(read_json(args.manifest_file))
+    value = selection_value(manifest, args.manifest_file, args.artifact_id, args.artifact_digest)
     encoded = json_bytes(value).decode()
     print(encoded, end="")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -1825,11 +1877,10 @@ def trailing_upload_order(names):
     return sorted(names, key=rank)
 
 
-def recover(_args=None):
-    require(os.environ.get("RELEASE_MODE") == "assets"
-            and not env_bool("REGISTRY_DRY_RUN") and not env_bool("PUBLISH_RELEASE_PACKAGES"),
-            "recover requires assets mode and both publication booleans false")
-    selected = selection_env(original=True)
+def add_selected_assets(selected):
+    """Add the selected original assets the existing release of the resolved
+    tag lacks, add-only: every file already there keeps its ID, bytes and
+    metadata. Returns the tag."""
     sha, version, tag = source_context()
     verify_remote_tag(tag, sha)
     release = release_for_tag(tag)
@@ -1867,7 +1918,150 @@ def recover(_args=None):
             verify_remote_tag(tag, sha)
             upload(tag, additions[name])
         readback(release, expected, original, work, sha, tag)
+    return tag
+
+
+def recover(_args=None):
+    require(os.environ.get("RELEASE_MODE") == "assets"
+            and not env_bool("REGISTRY_DRY_RUN") and not env_bool("PUBLISH_RELEASE_PACKAGES"),
+            "recover requires assets mode and both publication booleans false")
+    tag = add_selected_assets(selection_env(original=True))
     print(f"recovered explicitly selected original assets for {tag}; existing IDs/bytes/metadata preserved")
+
+
+def trailing_candidate_state(run_id, attempt, sha):
+    """What the attempt a promotion named is doing, by that attempt's own
+    record, never the run's (which answers its latest attempt): "green" once
+    it completed successfully, "running" while it still may, and "unusable"
+    when it cannot: it is no dispatch of this workflow on main at the release
+    commit, or it ended otherwise. With the state comes why. A re-run of the
+    run makes a newer attempt, which is not read. A read that fails
+    transiently counts as running; any other failed read propagates."""
+    try:
+        value = api(repo_endpoint(f"actions/runs/{run_id}/attempts/{attempt}"))
+    except ProtocolError as error:
+        if not TRANSIENT_API.match(str(error)):
+            raise
+        return "running", "the attempt could not be read: " + " ".join(str(error).split())
+    require(isinstance(value, dict) and value.get("id") == run_id and value.get("run_attempt") == attempt,
+            "run identity/attempt changed")
+    if not (value["repository"]["full_name"] == repository()
+            and value["head_repository"]["full_name"] == repository()
+            and value["head_sha"] == sha and value["head_branch"] == "main"
+            and value["event"] == "workflow_dispatch" and value["path"] == WORKFLOW):
+        return "unusable", f"it is not a dispatch of {WORKFLOW} on main at the release commit {sha}"
+    if value["status"] != "completed":
+        return "running", f"it is {value['status']}"
+    if value["conclusion"] != "success":
+        return "unusable", f"it concluded {value['conclusion']}"
+    return "green", "it completed successfully"
+
+
+def trailing_selection(run_id, attempt, sha, work):
+    """The accepted-candidate selection the trailing candidate run's own
+    collection printed, formed again from the run: the id and ZIP digest of
+    its manifest artifact, from the run's artifact listing, and the hash of
+    the manifest inside it. Nothing here authorizes the bytes: the addition
+    verifies this selection as it verifies one typed in."""
+    info = verify_run(run_id, attempt, sha)
+    name = f"meta-candidate-manifest-{attempt}"
+    pages = api(repo_endpoint(f"actions/runs/{run_id}/artifacts?per_page=100"), pages=True)
+    found = [item for page in pages for item in page["artifacts"] if item["name"] == name]
+    require(len(found) == 1, f"run {run_id} attempt {attempt} has no single manifest artifact {name}")
+    require(isinstance(found[0].get("digest"), str) and found[0]["digest"].startswith("sha256:"),
+            "missing manifest artifact ZIP digest")
+    identity = {"id": found[0]["id"], "name": name, "digest": found[0]["digest"][7:]}
+    packed = download_artifact(identity, info, work)
+    with zipfile.ZipFile(packed) as archive:
+        present = {member.filename for member in zip_members(archive)}
+    require(present == manifest_members("trailing"),
+            f"run {run_id} attempt {attempt} is not a trailing candidate: its manifest artifact holds "
+            + ", ".join(sorted(present)))
+    folder = unpack_artifact(packed, work / "named-manifest", sorted(present))
+    manifest_file = folder / tier_proof_names("trailing")[1]
+    manifest = validate_manifest(read_json(manifest_file))
+    require(manifest["run_id"] == run_id and manifest["run_attempt"] == attempt,
+            "the manifest names another run or attempt than the run that holds it")
+    return selection_value(manifest, manifest_file, identity["id"], identity["digest"])
+
+
+def wait_for_trailing(run_id, attempt, sha, wait_minutes):
+    """(selection, None) once the named attempt is green, read every
+    TRAILING_POLL_SECONDS for at most wait_minutes; otherwise (None, why
+    not). The reads are counted, not timed: the wait is the sleeps between
+    them. Once the attempt is green its selection is formed, and formed
+    again, each time in a workspace of its own, when GitHub fails
+    transiently meanwhile (reread): one failed read of the artifact listing
+    would otherwise leave the tier of a promotion whose publications all
+    succeeded to a second dispatch. Any other refusal of the selection
+    propagates at once."""
+    reads = wait_minutes * 60 // TRAILING_POLL_SECONDS + 1
+    for read in range(1, reads + 1):
+        state, detail = trailing_candidate_state(run_id, attempt, sha)
+        if state == "green":
+            def selection():
+                with workspace() as work:
+                    return trailing_selection(run_id, attempt, sha, work)
+            return reread(f"trailing candidate run {run_id} selection", selection), None
+        if state == "unusable":
+            return None, detail
+        print(f"trailing candidate run {run_id} attempt {attempt}: read {read}/{reads}: {detail}", file=sys.stderr)
+        if read < reads:
+            time.sleep(TRAILING_POLL_SECONDS)
+    return None, f"it was not green within {wait_minutes} minutes: {detail}"
+
+
+def report_trailing(run_id, attempt, tag, selected, reason):
+    """Say what add-trailing did, on stdout and in the step summary. A tier
+    that was not added is a warning that names the run and attempt it looked
+    at, the time it gave up, why, and the command that adds the tier."""
+    run_url = f"https://github.com/{repository()}/actions/runs/{run_id}/attempts/{attempt}"
+    encoded = "" if selected is None else json_bytes(selected).decode()
+    if reason is None:
+        print(f"added the trailing tier of {tag} from candidate run {run_id}/{attempt}; "
+              "existing IDs/bytes/metadata preserved")
+        summary = (f"## Trailing tier added\n\nFrom candidate run {run_id} attempt {attempt} ({run_url}), "
+                   f"by the selection that attempt printed:\n\n```json\n{encoded}```\n")
+    else:
+        gave_up = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        command = (f"make -C meta release-assets-recover RELEASE_TAG={tag} "
+                   "ARTIFACT_SELECTION=<file holding the trailing candidate's selection>")
+        print(f"::warning title=Trailing tier not added::looked at candidate run {run_id} attempt {attempt}, "
+              f"gave up at {gave_up}: {reason}. The release is complete without it; add the tier with: {command}")
+        summary = (f"## Trailing tier not added\n\nLooked at candidate run {run_id} attempt {attempt} ({run_url}) "
+                   f"and gave up at {gave_up}: {reason}.\n\nNothing published depends on the trailing tier. Once "
+                   f"its candidate is green, add it with assets-mode recovery, which adds only what the release "
+                   f"lacks:\n\n```\n{command}\n```\n\n")
+        summary += ("The selection is in the candidate run's own summary.\n" if selected is None else
+                    f"The selection this job formed, the one that attempt printed:\n\n```json\n{encoded}```\n")
+    write_summary(summary)
+
+
+def add_trailing(args):
+    """A promotion's own addition of the trailing tier (see the module
+    docstring). It never fails for what the candidate did or did not do: an
+    attempt that is late, red or not this release's trailing candidate, or
+    whose bytes do not verify, leaves the tier to assets-mode recovery, and
+    the report names the run and attempt it read, when it gave up, why, and
+    that recovery's command."""
+    require(os.environ.get("RELEASE_MODE") == "promote" and not env_bool("REGISTRY_DRY_RUN"),
+            "add-trailing requires real promote mode")
+    named, named_attempt = os.environ.get("TRAILING_CANDIDATE_RUN", ""), os.environ.get("TRAILING_CANDIDATE_ATTEMPT", "")
+    require(valid_run_id(named) and valid_attempt(named_attempt),
+            "add-trailing requires the trailing candidate's run id and attempt")
+    require(0 <= args.wait_minutes <= TRAILING_WAIT_MINUTES,
+            f"add-trailing waits at most {TRAILING_WAIT_MINUTES} minutes")
+    run_id, attempt = int(named), int(named_attempt)
+    sha, _version, tag = source_context()
+    selected = None
+    try:
+        selected, reason = wait_for_trailing(run_id, attempt, sha, args.wait_minutes)
+        if selected is not None:
+            add_selected_assets(selected)
+    except (ProtocolError, assets.ReleaseAssetError, OSError, ValueError, KeyError, TypeError,
+            tarfile.TarError, zipfile.BadZipFile) as error:
+        reason = " ".join(str(error).split()) or type(error).__name__
+    report_trailing(run_id, attempt, tag, selected, reason)
 
 
 def dispatch(args):
@@ -1876,6 +2070,9 @@ def dispatch(args):
     path = os.environ.get("ARTIFACT_SELECTION_FILE", "")
     publish, dry = env_bool("PUBLISH_RELEASE_PACKAGES"), env_bool("REGISTRY_DRY_RUN")
     tier = os.environ.get("RELEASE_TIER", "")
+    trailing_run, trailing_attempt = named_trailing_candidate(
+        mode, os.environ.get("TRAILING_CANDIDATE_RUN", ""), os.environ.get("TRAILING_CANDIDATE_ATTEMPT", ""),
+        "TRAILING_CANDIDATE_RUN", "TRAILING_CANDIDATE_ATTEMPT")
     selected = ""
     if mode == "candidate":
         digest(source, "SOURCE_SHA", 40)
@@ -1898,6 +2095,11 @@ def dispatch(args):
     inputs = {"release_mode": mode, "source_sha": source, "release_tag": tag,
               "artifact_selection": selected, "publish_release_packages": str(publish).lower(),
               "registry_dry_run": str(dry).lower(), "candidate_tier": tier}
+    if trailing_run:
+        # Named only by a promotion that is to add the trailing tier itself:
+        # the run, and the one attempt of it that is read.
+        inputs["trailing_candidate_run"] = trailing_run
+        inputs["trailing_candidate_attempt"] = trailing_attempt
     env = os.environ.copy()
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_API_TOKEN", None)
@@ -1934,6 +2136,10 @@ def parse_args(argv=None):
     publish_parser.add_argument("--proof-dir", type=Path, required=True)
     commands.add_parser("verify-published")
     commands.add_parser("recover")
+    trailing_parser = commands.add_parser("add-trailing")
+    trailing_parser.add_argument("--wait-minutes", type=int, default=TRAILING_WAIT_MINUTES,
+                                 help="how long to wait for the named trailing candidate run "
+                                      f"(at most, and by default, {TRAILING_WAIT_MINUTES})")
     commands.add_parser("floor-index")
     bind_parser = commands.add_parser("floor-bind")
     bind_parser.add_argument("--floor-dir", type=Path, required=True)
@@ -1952,7 +2158,8 @@ def main(argv=None):
     args = parse_args(argv)
     handlers = {"resolve": lambda _: resolve(), "collect": collect, "selection": selection,
                 "stage": stage, "publish": publish, "verify-published": verify_published,
-                "recover": recover, "dispatch": dispatch, "floor-index": floor_index, "floor-bind": floor_bind,
+                "recover": recover, "add-trailing": add_trailing, "dispatch": dispatch,
+                "floor-index": floor_index, "floor-bind": floor_bind,
                 "floor-record": floor_record, "floor-reuse": floor_reuse}
     try:
         handlers[args.command](args)

@@ -220,11 +220,12 @@ WORK_JOBS = (
 )
 # meta-release.yml's jobs in dependency order: the published-floor check
 # needs the CI gate; collection needs the floor check and the crate
-# checksums; the GitHub release and the crates need the floor check.
+# checksums; the GitHub release and the crates need the floor check; the
+# trailing tier's addition needs the GitHub release, and nothing needs it.
 META_JOBS = (
     "resolve_release", "build_binaries", "require_ci_green", "release_validate", "floor_check",
     "verify_release_assets", "verify_crate_packages", "collect_candidate", "publish_github_release",
-    "publish_sdk_packages", "publish_registries",
+    "add_trailing_tier", "publish_sdk_packages", "publish_registries",
 )
 # Its jobs that publish something (to GitHub or a registry).
 META_PUBLICATION_JOBS = (
@@ -264,12 +265,14 @@ def release_results(context, failures=None, *, workflow: Path | None = None, job
     return results
 
 
-def meta_context(mode="promote", publish=True, dry=False, *, event="workflow_dispatch", tier="core", record=""):
+def meta_context(mode="promote", publish=True, dry=False, *, event="workflow_dispatch", tier="core", record="",
+                 trailing_run=""):
     """protocol_context for meta-release.yml's jobs and its meta-v tags: a
-    candidate's tier, and the floor record its floor check bound ('' for
-    none)."""
+    candidate's tier, the floor record its floor check bound ('' for none),
+    and the trailing candidate's run a promotion was told of ('' for none)."""
     context = protocol_context(mode, publish, dry, event=event, tag="meta-v0.8.31", jobs=META_JOBS)
-    context.update(needs_resolve_release_outputs_tier=tier, needs_floor_check_outputs_record=record)
+    context.update(needs_resolve_release_outputs_tier=tier, needs_floor_check_outputs_record=record,
+                   needs_resolve_release_outputs_trailing_candidate_run=trailing_run)
     return context
 
 
@@ -2141,6 +2144,140 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
     def test_asset_recovery_adds_to_a_published_release_without_a_floor_check(self):
         results = meta_results(meta_context("assets", False, False))
         self.assertEqual((results["floor_check"], results["publish_github_release"]), ("skipped", "success"))
+
+    def test_only_a_real_promotion_told_its_trailing_run_adds_the_tier_and_only_after_the_core_tier_is_public(self):
+        for event, mode, publish, dry, run in itertools.product(
+            ("push", "workflow_dispatch"), ("tag", "candidate", "promote", "existing", "assets"),
+            (False, True), (False, True), ("", "102"),
+        ):
+            with self.subTest(event=event, mode=mode, publish=publish, dry=dry, run=run):
+                results = meta_results(meta_context(mode, publish, dry, event=event, trailing_run=run))
+                told = event == "workflow_dispatch" and mode == "promote" and not dry and run != ""
+                self.assertEqual(results["add_trailing_tier"], "success" if told else "skipped")
+                if told:
+                    self.assertEqual(results["publish_github_release"], "success")
+        self.assertEqual(self.needs("add_trailing_tier"), ["resolve_release", "publish_github_release"])
+        self.assertIn("!cancelled()", self.condition("add_trailing_tier"))
+        for gate, status in itertools.product(
+            ("require_ci_green", "release_validate", "floor_check", "verify_release_assets", "publish_github_release"),
+            ("failure", "cancelled", "skipped"),
+        ):
+            with self.subTest(gate=gate, status=status):
+                results = meta_results(meta_context("promote", True, False, trailing_run="102"), {gate: status})
+                self.assertEqual(results["add_trailing_tier"], "skipped")
+        # Each conjunct of its own condition, with every other one satisfied:
+        # a rehearsal's publisher never runs today, and the job refuses a
+        # rehearsal even if it did.
+        told = meta_context("promote", True, False, trailing_run="102")
+
+        def runs(**changes):
+            return job_runs("add_trailing_tier", workflow=META_RELEASE_WORKFLOW, jobs=META_JOBS,
+                            **{**told, **changes})
+
+        self.assertTrue(runs())
+        for changes in (
+            {"github_event_name": "push"},
+            {"needs_resolve_release_result": "failure"},
+            {"needs_resolve_release_outputs_mode": "assets"},
+            {"needs_resolve_release_outputs_mode": "existing"},
+            {"needs_resolve_release_outputs_mode": "candidate"},
+            {"needs_resolve_release_outputs_dry_run": "true"},
+            {"needs_resolve_release_outputs_trailing_candidate_run": ""},
+            {"needs_publish_github_release_result": "skipped"},
+            {"needs_publish_github_release_result": "failure"},
+            {"needs_publish_github_release_result": "cancelled"},
+            {"run_cancelled": True},
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(runs(**changes))
+
+    def test_no_job_waits_for_the_trailing_addition_and_its_outcome_changes_no_other_job(self):
+        """The core publication neither waits for the trailing tier nor fails
+        because of it: no job needs add_trailing_tier, it alone may fail
+        without failing the run, and the registries publish whatever it did."""
+        text = META_RELEASE_WORKFLOW.read_text().split("\njobs:\n", 1)[1]
+        every = re.findall(r"(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$", text)
+        self.assertEqual(sorted(every), sorted(META_JOBS))
+        for job in every:
+            with self.subTest(job=job):
+                self.assertNotIn("add_trailing_tier", job_needs(job, META_RELEASE_WORKFLOW))
+                self.assertEqual(bool(re.search(r"\n    continue-on-error: true\n", job_block(job, META_RELEASE_WORKFLOW))),
+                                 job == "add_trailing_tier")
+        expected = meta_results(meta_context("promote", True, False))
+        for status in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(status=status):
+                results = meta_results(meta_context("promote", True, False, trailing_run="102"),
+                                       {"add_trailing_tier": status})
+                self.assertEqual(results["add_trailing_tier"], status)
+                for job in META_JOBS:
+                    if job != "add_trailing_tier":
+                        self.assertEqual(results[job], expected[job], job)
+
+    def test_the_trailing_addition_runs_the_workflow_tools_on_the_resolvers_word_inside_its_bound(self):
+        block = job_block("add_trailing_tier", META_RELEASE_WORKFLOW) + "\n"
+        step = step_block("Wait for the trailing candidate and add its tier", "add_trailing_tier",
+                          META_RELEASE_WORKFLOW)
+        self.assertIn("run: python3 .release-tools/meta/scripts/release-candidate.py add-trailing", step)
+        self.assertEqual(block.count("scripts/release-candidate.py "), 1)
+        # The job outlasts the script's wait and the addition itself, and is
+        # cut before it could hold the tag's concurrency group for an hour.
+        timeout = int(re.search(r"\n    timeout-minutes: (\d+)\n", block).group(1))
+        self.assertEqual(release_candidate.TRAILING_WAIT_MINUTES, 20)
+        self.assertGreaterEqual(timeout, release_candidate.TRAILING_WAIT_MINUTES + 20)
+        self.assertLess(timeout, 60)
+        # The step has a limit of its own under the job's: a step cut at its
+        # limit is a failed step, which the job's `continue-on-error` covers,
+        # while a job at its own limit is cancelled and the run with it. The
+        # step's limit holds the counted wait, the re-reads of the selection
+        # and the addition.
+        self.assertRegex(block, r"\n    continue-on-error: true\n")
+        limits = re.findall(r"(?m)^        timeout-minutes: (\d+)$", step)
+        self.assertEqual(len(limits), 1, "the waiting step has one limit of its own")
+        rereads = release_candidate.RUN_REREAD_ATTEMPTS * release_candidate.RUN_REREAD_DELAY // 60
+        self.assertEqual(rereads, 10)
+        self.assertGreaterEqual(int(limits[0]), release_candidate.TRAILING_WAIT_MINUTES + rereads + 10)
+        self.assertLess(int(limits[0]), timeout)
+        self.assertNotIn("continue-on-error", step)
+        for line in (
+            "GH_TOKEN: ${{ github.token }}",
+            "RELEASE_MODE: ${{ needs.resolve_release.outputs.mode }}",
+            "RELEASE_SHA: ${{ needs.resolve_release.outputs.sha }}",
+            "RELEASE_VERSION: ${{ needs.resolve_release.outputs.version }}",
+            "RELEASE_TAG: ${{ needs.resolve_release.outputs.tag }}",
+            "REGISTRY_DRY_RUN: ${{ needs.resolve_release.outputs.dry_run }}",
+            "TRAILING_CANDIDATE_RUN: ${{ needs.resolve_release.outputs.trailing_candidate_run }}",
+            "TRAILING_CANDIDATE_ATTEMPT: ${{ needs.resolve_release.outputs.trailing_candidate_attempt }}",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(f"\n      {line}\n", block)
+        # It reads no dispatch input, no selection and no secret: the run and
+        # attempt it adds from are the ones the resolver validated.
+        for text in ("inputs.", "secrets.", "ARTIFACT_SELECTION"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, block)
+        self.assertEqual(ReleasePermissionsTests.permissions(block, "    "), {"actions": "read", "contents": "write"})
+        source = step_block("Checkout immutable source", "add_trailing_tier", META_RELEASE_WORKFLOW)
+        self.assertIn("ref: ${{ needs.resolve_release.outputs.sha }}", source)
+        self.assertIn("fetch-depth: 0", source)
+        self.assertNotIn("persist-credentials", source)
+        tools = step_block("Checkout immutable workflow tools", "add_trailing_tier", META_RELEASE_WORKFLOW)
+        self.assertIn("ref: ${{ github.workflow_sha }}", tools)
+        self.assertIn("path: .release-tools", tools)
+
+    def test_the_resolver_alone_reads_the_trailing_candidate_inputs(self):
+        text = META_RELEASE_WORKFLOW.read_text()
+        resolver = job_block("resolve_release", META_RELEASE_WORKFLOW)
+        script = (ROOT / "scripts/release-candidate.py").read_text()
+        for name in ("trailing_candidate_run", "trailing_candidate_attempt"):
+            with self.subTest(name=name):
+                declared = text.split(f"\n      {name}:\n", 1)[1].split("\n      trailing_candidate_attempt:\n", 1)[0]
+                declared = declared.split("\npermissions:", 1)[0]
+                self.assertIn('required: false\n        default: ""\n        type: string\n', declared + "\n")
+                self.assertEqual(text.count(f"inputs.{name}"), 1)
+                self.assertIn(f"          {name.upper()}: ${{{{ inputs.{name} }}}}\n", resolver)
+                self.assertIn(f"      {name}: ${{{{ steps.resolve.outputs.{name} }}}}\n", resolver)
+                # What the dispatch facade sends is an input the workflow declares.
+                self.assertIn(f'inputs["{name}"] = ', script)
 
     FLOOR_STEPS = (
         "Check once whether every Core crate is on crates.io",

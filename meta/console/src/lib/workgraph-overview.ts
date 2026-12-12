@@ -1,7 +1,7 @@
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import type { VizRelation } from "../../../packages/console-components/src/viz";
 import { workGraphHolderOf } from "./workgraph-filter";
-import { workGraphStatusWord } from "./workgraph-layout";
+import { isWorkGraphTerminal, workGraphBlockerResolved, workGraphStatusWord } from "./workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "./workgraph-layout";
 
 // Above this size, skip the initial canvas layout entirely.
@@ -134,11 +134,13 @@ export function indexWorkGraphLinks(links: readonly WorkGraphModelLink[], model:
     }
     return entry;
   };
+  let hasImpact = false;
   const path = new Set(model.criticalPath.edgeIds);
   for (const link of links) {
     row(link.from).after.push(link);
     row(link.to).before.push(link);
     path.delete(link.id);
+    if (!hasImpact && activeDependency(model, link)) hasImpact = true;
   }
   const route = path.size === 0 && model.criticalPath.itemIds.length > 2 ? model.criticalPath.itemIds : [];
   // Prefer an item with work on both sides. A highly connected hub wins
@@ -153,5 +155,125 @@ export function indexWorkGraphLinks(links: readonly WorkGraphModelLink[], model:
     }
   }
   if (route.length && best < 10) start = neighbors.get(route[1]!);
-  return { neighbors, start, route, hasBranches: best > 1 };
+  return { neighbors, start, route, hasBranches: best > 1, hasImpact };
+}
+
+/** A failed or cancelled prerequisite still blocks other work. It does
+ * not itself count as unfinished work waiting on a prerequisite. */
+function activeDependency(model: WorkGraphModel, link: WorkGraphModelLink) {
+  return link.relation === "blocks" && !workGraphBlockerResolved(model.items.get(link.from)?.item)
+    && !isWorkGraphTerminal(model.items.get(link.to)!.status);
+}
+
+export interface WorkImpact {
+  item: WorkGraphModelItem;
+  direct: number;
+  sole: number;
+  downstream: number;
+}
+
+/** Rank only the links in the current picture. Multiple paths to the same
+ * item contribute once. Test for other prerequisites against the full
+ * snapshot, including references beyond the loaded or filtered items. */
+export function workGraphImpact(model: WorkGraphModel, links: readonly WorkGraphModelLink[]): WorkImpact[] {
+  const keys = new Map<string, number>();
+  const edges: number[][] = [];
+  const key = (id: string) => {
+    const index = keys.get(id);
+    if (index !== undefined) return index;
+    keys.set(id, edges.length);
+    return edges.push([]) - 1;
+  };
+  const rows = new Map<number, WorkImpact>();
+  for (const link of links) {
+    if (!activeDependency(model, link)) continue;
+    const source = key(link.from);
+    edges[source]!.push(key(link.to));
+    let row = rows.get(source);
+    if (!row) {
+      row = { item: model.items.get(link.from)!, direct: 0, sole: 0, downstream: 0 };
+      rows.set(source, row);
+    }
+    row.direct++;
+    if (model.items.get(link.to)!.unresolvedBlockerIds.length === 1) row.sole++;
+  }
+
+  const reach = downstreamCounts(edges);
+  for (const [source, row] of rows) row.downstream = reach[source]!;
+  return [...rows.values()];
+}
+
+/** Collapse dependency cycles, then merge downstream sets from leaves to
+ * roots. A bit per item keeps diamonds exact and avoids re-walking a long
+ * chain for each of its steps. Only used while the Impact view is open. */
+function downstreamCounts(edges: number[][]): Uint32Array {
+  // Iterative Kosaraju. The first pass records DFS finish order.
+  const n = edges.length;
+  const parents: number[][] = Array.from({ length: n }, () => []);
+  const next = new Uint32Array(n);
+  const seen = new Uint8Array(n);
+  const order: number[] = [];
+  const stack: number[] = [];
+  for (let root = 0; root < n; root++) {
+    if (seen[root]) continue;
+    stack.push(root);
+    seen[root] = 1;
+    while (stack.length) {
+      const current = stack[stack.length - 1]!;
+      const offset = next[current]!;
+      const child = edges[current]![offset];
+      if (child === undefined) {
+        order.push(current);
+        stack.pop();
+        continue;
+      }
+      next[current] = offset + 1;
+      parents[child]!.push(current);
+      if (seen[child]) continue;
+      stack.push(child);
+      seen[child] = 1;
+    }
+  }
+
+  // Visit predecessors in reverse finish order. All items in a cycle can
+  // reach exactly the same set (including themselves).
+  const groups: number[][] = [];
+  const sets: Uint32Array[] = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const root = order[i]!;
+    if (sets[root]) continue;
+    const set = new Uint32Array(Math.ceil(n / 32));
+    const members = [root];
+    groups.push(members);
+    sets[root] = set;
+    for (let j = 0; j < members.length; j++) {
+      const id = members[j]!;
+      set[id >>> 5]! |= 1 << (id & 31);
+      for (const parent of parents[id]!) {
+        if (sets[parent]) continue;
+        sets[parent] = set;
+        members.push(parent);
+      }
+    }
+  }
+
+  const counts = new Uint32Array(n);
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const members = groups[i]!;
+    const set = sets[members[0]!]!;
+    for (const id of members) {
+      for (const child of edges[id]!) {
+        // Already reached by a longer path, or in this same cycle.
+        if (set[child >>> 5]! & (1 << (child & 31))) continue;
+        const descendants = sets[child]!;
+        for (let j = 0; j < set.length; j++) set[j]! |= descendants[j]!;
+      }
+    }
+    let count = 0;
+    for (const word of set) {
+      for (let bits = word; bits; bits &= bits - 1) count++;
+    }
+    for (const id of members) counts[id] = count - 1; // Exclude the item itself.
+  }
+  return counts;
 }

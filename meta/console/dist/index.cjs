@@ -97245,11 +97245,13 @@ function indexWorkGraphLinks(links, model) {
     }
     return entry;
   };
+  let hasImpact = false;
   const path2 = new Set(model.criticalPath.edgeIds);
   for (const link3 of links) {
     row(link3.from).after.push(link3);
     row(link3.to).before.push(link3);
     path2.delete(link3.id);
+    if (!hasImpact && activeDependency(model, link3)) hasImpact = true;
   }
   const route = path2.size === 0 && model.criticalPath.itemIds.length > 2 ? model.criticalPath.itemIds : [];
   let start2;
@@ -97262,13 +97264,108 @@ function indexWorkGraphLinks(links, model) {
     }
   }
   if (route.length && best < 10) start2 = neighbors.get(route[1]);
-  return { neighbors, start: start2, route, hasBranches: best > 1 };
+  return { neighbors, start: start2, route, hasBranches: best > 1, hasImpact };
+}
+function activeDependency(model, link3) {
+  return link3.relation === "blocks" && !workGraphBlockerResolved(model.items.get(link3.from)?.item) && !isWorkGraphTerminal(model.items.get(link3.to).status);
+}
+function workGraphImpact(model, links) {
+  const keys2 = /* @__PURE__ */ new Map();
+  const edges = [];
+  const key = (id) => {
+    const index3 = keys2.get(id);
+    if (index3 !== void 0) return index3;
+    keys2.set(id, edges.length);
+    return edges.push([]) - 1;
+  };
+  const rows2 = /* @__PURE__ */ new Map();
+  for (const link3 of links) {
+    if (!activeDependency(model, link3)) continue;
+    const source = key(link3.from);
+    edges[source].push(key(link3.to));
+    let row = rows2.get(source);
+    if (!row) {
+      row = { item: model.items.get(link3.from), direct: 0, sole: 0, downstream: 0 };
+      rows2.set(source, row);
+    }
+    row.direct++;
+    if (model.items.get(link3.to).unresolvedBlockerIds.length === 1) row.sole++;
+  }
+  const reach = downstreamCounts(edges);
+  for (const [source, row] of rows2) row.downstream = reach[source];
+  return [...rows2.values()];
+}
+function downstreamCounts(edges) {
+  const n2 = edges.length;
+  const parents = Array.from({ length: n2 }, () => []);
+  const next = new Uint32Array(n2);
+  const seen = new Uint8Array(n2);
+  const order2 = [];
+  const stack = [];
+  for (let root4 = 0; root4 < n2; root4++) {
+    if (seen[root4]) continue;
+    stack.push(root4);
+    seen[root4] = 1;
+    while (stack.length) {
+      const current = stack[stack.length - 1];
+      const offset = next[current];
+      const child = edges[current][offset];
+      if (child === void 0) {
+        order2.push(current);
+        stack.pop();
+        continue;
+      }
+      next[current] = offset + 1;
+      parents[child].push(current);
+      if (seen[child]) continue;
+      stack.push(child);
+      seen[child] = 1;
+    }
+  }
+  const groups = [];
+  const sets = [];
+  for (let i2 = n2 - 1; i2 >= 0; i2--) {
+    const root4 = order2[i2];
+    if (sets[root4]) continue;
+    const set3 = new Uint32Array(Math.ceil(n2 / 32));
+    const members = [root4];
+    groups.push(members);
+    sets[root4] = set3;
+    for (let j2 = 0; j2 < members.length; j2++) {
+      const id = members[j2];
+      set3[id >>> 5] |= 1 << (id & 31);
+      for (const parent of parents[id]) {
+        if (sets[parent]) continue;
+        sets[parent] = set3;
+        members.push(parent);
+      }
+    }
+  }
+  const counts = new Uint32Array(n2);
+  for (let i2 = groups.length - 1; i2 >= 0; i2--) {
+    const members = groups[i2];
+    const set3 = sets[members[0]];
+    for (const id of members) {
+      for (const child of edges[id]) {
+        if (set3[child >>> 5] & 1 << (child & 31)) continue;
+        const descendants = sets[child];
+        for (let j2 = 0; j2 < set3.length; j2++) set3[j2] |= descendants[j2];
+      }
+    }
+    let count3 = 0;
+    for (const word of set3) {
+      for (let bits = word; bits; bits &= bits - 1) count3++;
+    }
+    for (const id of members) counts[id] = count3 - 1;
+  }
+  return counts;
 }
 
 // src/panels/WorkGraphLinks.tsx
 var import_jsx_runtime133 = require("react/jsx-runtime");
 var import_react111 = require("react");
 var MODES = [{ id: "trace", label: "Trace" }, { id: "list", label: "List" }];
+var WITH_IMPACT = [MODES[0], { id: "impact", label: "Impact", title: "Rank blockers by dependent work" }, MODES[1]];
 var BRANCH_SIZE = 3;
 function isDirected(link3) {
   return link3.relation === "blocks" || link3.kind === "supersedes" || link3.kind === "derived_from";
@@ -97313,7 +97410,7 @@ function LinkPages({ range, label: label2, onChange }) {
   ] });
   if (range.total <= 60) return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RangePager, { range, label: label2, onChange });
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "work-links__jump", children: [
-    "Page",
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "work-links__page-label", children: "Page" }),
     /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(JumpNumber, { value: range.index + 1, max: range.total, label: "Page of ".concat(label2), onChange: (value) => onChange(value - 1) }),
     "of ",
     range.total
@@ -97321,6 +97418,76 @@ function LinkPages({ range, label: label2, onChange }) {
 }
 function Arrow2({ directed }) {
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("svg", { className: "work-links__tip", width: "8", height: "12", viewBox: "0 0 8 12", "aria-hidden": "true", children: directed ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("path", { d: "M1 1L6 6L1 11", fill: "none", stroke: "currentColor", strokeWidth: "1.6" }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("circle", { cx: "5", cy: "6", r: "2.5", fill: "currentColor" }) });
+}
+var IMPACT_METRICS = [
+  { value: "downstream", label: "Downstream", hint: "Open items that depend on this work, counted once each." },
+  { value: "direct", label: "Direct", hint: "Open items with a direct dependency." },
+  { value: "sole", label: "Only blocker", hint: "Direct dependents with no other known blocker." }
+];
+function ImpactRows({ model, links, card, view, change, trace, restore }) {
+  const { order: order2, page } = view;
+  const counts = import_react110.default.useMemo(() => workGraphImpact(model, links), [model, links]);
+  const rows2 = import_react110.default.useMemo(() => [...counts].sort((a2, b2) => b2[order2] - a2[order2] || b2.downstream - a2.downstream || b2.direct - a2.direct || b2.sole - a2.sole), [counts, order2]);
+  const maximum = rows2[0]?.[order2] || 1;
+  const range = pageRange(rows2.length, 6, page);
+  const root4 = import_react110.default.useRef(null);
+  import_react110.default.useLayoutEffect(() => {
+    if (!restore.current) return;
+    const buttons = root4.current?.querySelectorAll(".work-impact__trace");
+    const button = Array.from(buttons ?? []).find((el) => el.dataset.source === restore.current);
+    const target = button ?? root4.current?.querySelector("select");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    restore.current = null;
+  }, [restore]);
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-impact", ref: root4, "data-testid": "workgraph-impact", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("strong", { children: plural(rows2.length, "blocker") }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+        SelectField,
+        {
+          variant: "chip",
+          label: "Rank by",
+          ariaLabel: "Rank blockers by",
+          options: IMPACT_METRICS,
+          value: order2,
+          onChange: (value) => change({ order: value, page: 0 })
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LinkPages, { range, label: "blockers", onChange: (page2) => change({ order: order2, page: page2 }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "work-impact__hint", children: IMPACT_METRICS.find((metric) => metric.value === order2)?.hint }),
+    rows2.slice(range.start, range.end).map((row) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-impact__row", children: [
+      card(row.item),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
+        "button",
+        {
+          type: "button",
+          className: "work-impact__trace",
+          "data-source": row.item.id,
+          title: "Trace this item\u2019s links",
+          onClick: () => trace(row.item.id),
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-visually-hidden", children: [
+              "Trace from ",
+              row.item.title,
+              ". "
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "work-impact__counts", children: IMPACT_METRICS.map(({ value, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-ranked": value === order2 || void 0, children: value === "sole" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+              "Only blocker for ",
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("b", { children: row.sole.toLocaleString() })
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("b", { children: row[value].toLocaleString() }),
+              " ",
+              label2.toLowerCase()
+            ] }) }, value)) }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "work-impact__bar", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { style: { width: "".concat(100 * row[order2] / maximum, "%") } }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "graph" })
+          ]
+        }
+      )
+    ] }, row.item.id))
+  ] });
 }
 function LinkList({ model, links, card, critical, highlightCriticalPath }) {
   const [page, setPage] = import_react110.default.useState(0);
@@ -97441,6 +97608,8 @@ function WorkGraphLinks(props) {
   const directory = useAgentDirectory();
   const index3 = import_react110.default.useMemo(() => indexWorkGraphLinks(links, model), [links, model]);
   const [mode, setMode] = import_react110.default.useState(null);
+  const [impact, setImpact] = import_react110.default.useState({ order: "downstream", page: 0 });
+  const restoreImpact = import_react110.default.useRef(null);
   const [trail2, setTrail] = import_react110.default.useState([]);
   const [cursor, setCursor] = import_react110.default.useState(null);
   const offsets = import_react110.default.useRef(/* @__PURE__ */ new Map());
@@ -97450,7 +97619,8 @@ function WorkGraphLinks(props) {
   const moveFocus = import_react110.default.useRef(false);
   const current = index3.neighbors.get(cursor ?? initialId ?? "") ?? index3.start;
   const trace = Boolean(initialId) || links.length > 3;
-  const showTrace = trace && (mode ? mode === "trace" : !!initialId || index3.hasBranches);
+  const showImpact = trace && mode === "impact" && index3.hasImpact;
+  const showTrace = trace && !showImpact && mode !== "list" && (mode === "trace" || !!initialId || index3.hasBranches);
   import_react110.default.useLayoutEffect(() => {
     if (!moveFocus.current) return;
     moveFocus.current = false;
@@ -97466,20 +97636,23 @@ function WorkGraphLinks(props) {
   }, [props.reveal]);
   if (!current) return null;
   const choose = (id, fromGraph = false) => {
-    moveFocus.current = fromGraph && id !== current.id;
-    if (id !== current.id) setTrail((history) => [...history.slice(-31), current.id]);
+    moveFocus.current = fromGraph && (id !== current.id || !showTrace);
+    if (id !== current.id || showImpact) {
+      setTrail((history) => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? id : void 0 }]);
+    }
     setCursor(id);
     setMode("trace");
   };
   let last = trail2.length - 1;
-  while (last >= 0 && !index3.neighbors.has(trail2[last])) last--;
+  while (last >= 0 && !index3.neighbors.has(trail2[last].id)) last--;
   const hasBefore = current.before.length > 0;
   const hasAfter = current.after.length > 0;
   const active = model.items.get(current.id);
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { "data-section": "links", ref: measure, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-map__head", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-map__head", "data-link-modes": trace || void 0, children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("h4", { children: [
-        "Linked work ",
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: "Linked work" }),
+        " ",
         /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("small", { children: plural(links.length, "link") })
       ] }),
       trace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
@@ -97513,19 +97686,25 @@ function WorkGraphLinks(props) {
           SegmentedControl,
           {
             ariaLabel: "Linked work",
-            options: MODES,
-            value: showTrace ? "trace" : "list",
+            options: index3.hasImpact ? WITH_IMPACT : MODES,
+            value: showImpact ? "impact" : showTrace ? "trace" : "list",
             onChange: setMode,
             testId: "workgraph-link-mode"
           }
         )
       ] }) : null
     ] }),
-    showTrace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+    showImpact ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(ImpactRows, { ...props, view: impact, change: setImpact, trace: (id) => choose(id, true), restore: restoreImpact }) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "work-links__navigation", children: [
         last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
-          moveFocus.current = true;
-          setCursor(trail2[last]);
+          const previous3 = trail2[last];
+          if (previous3.fromImpact && index3.hasImpact) {
+            restoreImpact.current = previous3.fromImpact;
+            setMode("impact");
+          } else {
+            moveFocus.current = true;
+          }
+          setCursor(previous3.id);
           setTrail(trail2.slice(0, last));
         }, "data-testid": "workgraph-trace-back", children: [
           /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "arrow-right" }),
@@ -111616,7 +111795,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "438b7b62f8a2".trim() : "";
+  const named = true ? "2c86aecbb5a6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

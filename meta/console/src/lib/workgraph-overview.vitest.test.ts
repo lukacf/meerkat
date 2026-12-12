@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 import { buildWorkGraphModel, workGraphDependencies } from "./workgraph-layout";
-import { buildWorkGraphOverview, groupBreakdown, orderedGroupItems } from "./workgraph-overview";
+import { buildWorkGraphOverview, groupBreakdown, orderedGroupItems, workGraphImpact } from "./workgraph-overview";
 
 function ledger(count: number, holders = 12) {
   const items: WorkGraphWireItem[] = Array.from({ length: count }, (_, i) => ({
@@ -98,5 +98,49 @@ describe("WorkGraph overview", () => {
     expect(map.links.map(link => link.from).slice(0, 2)).toEqual(["3", "10"]);
     expect(map.links).toHaveLength(5);
     expect(buildWorkGraphOverview(model, new Set(model.order), undefined, ["blocks"]).links).toHaveLength(3);
+  });
+});
+
+describe("dependency impact", () => {
+  const block = (from_id: string, to_id: string): WorkGraphWireEdge => ({ kind: "blocks", from_id, to_id });
+
+  it("counts converging paths once and excludes completed links, terminal targets and unrelated work", () => {
+    const { items } = ledger(10);
+    items[4]!.status = "completed";
+    items[5]!.status = "failed";
+    items[6]!.status = "cancelled";
+    const model = buildWorkGraphModel({ items, edges: [
+      block("0", "1"), block("0", "1"), block("0", "2"), block("1", "3"), block("2", "3"),
+      block("3", "4"), block("4", "1"), block("0", "5"), block("0", "6"),
+      block("5", "7"), block("6", "8"), block("missing", "8"), { kind: "related", from_id: "8", to_id: "9" },
+    ] });
+    const counts = (links = model.links) => workGraphImpact(model, links).map(
+      row => [row.item.id, row.downstream, row.direct, row.sole]);
+    expect(counts()).toEqual([
+      ["0", 3, 2, 2], ["1", 1, 1, 0], ["2", 1, 1, 0], ["5", 1, 1, 1], ["6", 1, 1, 0],
+    ]);
+    // Filtering the other parent out must not promote 1 to sole blocker of 3.
+    expect(counts(model.links.filter(link => link.to !== "2" && link.from !== "2"))[1]).toEqual(["1", 1, 1, 0]);
+  });
+
+  it("does not count the starting point in a cycle or multiply the downstream tail", () => {
+    const { items } = ledger(6);
+    const model = buildWorkGraphModel({ items, edges: [
+      block("0", "1"), block("1", "2"), block("2", "1"), block("2", "3"), block("1", "4"),
+      block("3", "5"), block("4", "5"),
+    ] });
+    const reach = workGraphImpact(model, model.links).map(row => [row.item.id, row.downstream]);
+    expect(reach).toEqual([["0", 5], ["1", 4], ["2", 4], ["3", 1], ["4", 1]]);
+  });
+
+  it("counts the full 1,000-item chain across word boundaries even with shortcuts", () => {
+    const { items } = ledger(1_000);
+    const edges = items.slice(1).flatMap((item, i) => [
+      block(String(i), item.id!), block(String(Math.max(0, i - 33)), item.id!),
+    ]);
+    const model = buildWorkGraphModel({ items, edges });
+    const rows = workGraphImpact(model, model.links);
+    expect(rows).toHaveLength(999);
+    expect(rows.map(row => row.downstream)).toEqual(Array.from({ length: 999 }, (_, i) => 999 - i));
   });
 });

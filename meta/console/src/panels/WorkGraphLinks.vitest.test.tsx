@@ -27,6 +27,38 @@ function graph(shape: "chain" | "hub") {
 }
 
 describe("tracing linked work", () => {
+  it("ranks blockers on demand, traces one and returns to the same controls", () => {
+    const { view, center } = graph("chain");
+    const rows = () => view.container.querySelectorAll<HTMLButtonElement>(".work-impact__trace");
+    expect(rows()).toHaveLength(0);
+    fireEvent.click(view.getByRole("button", { name: "Impact" }));
+    expect(rows()).toHaveLength(6);
+    expect(rows()[0]!.textContent).toContain("999 downstream");
+    fireEvent.change(view.getByLabelText("Rank blockers by"), { target: { value: "sole" } });
+    fireEvent.click(view.getByLabelText("Next blockers"));
+    expect(rows()[0]!.dataset.source).toBe("7");
+    fireEvent.click(rows()[0]!);
+    expect(center()).toBe("Work 7");
+    fireEvent.click(view.getByTestId("workgraph-trace-back"));
+    expect(rows()[0]!.dataset.source).toBe("7");
+    expect(document.activeElement).toBe(rows()[0]);
+    expect((view.getByLabelText("Rank blockers by") as HTMLSelectElement).value).toBe("sole");
+  });
+
+  it("offers a single source for 999 direct dependents without adding the whole fan", () => {
+    const { view, center } = graph("hub");
+    fireEvent.click(view.getByRole("button", { name: "Impact" }));
+    expect(view.container.querySelectorAll(".work-impact__trace")).toHaveLength(1);
+    const trace = view.getByRole("button", { name: /Trace from Work 1\./ });
+    expect(trace.textContent).toContain("999 direct");
+    fireEvent.click(trace);
+    expect(center()).toBe("Work 1");
+    expect(view.getByTestId("workgraph-trace-center").contains(document.activeElement)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-trace-back"));
+    expect(view.getByTestId("workgraph-impact")).toBeTruthy();
+  });
+
+
   it("follows a long chain by step or neighbor without drawing the whole path", () => {
     const { view, center, neighbors, ui, links } = graph("chain");
     const slider = view.getByRole("slider");

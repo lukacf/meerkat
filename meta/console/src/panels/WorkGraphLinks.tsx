@@ -1,12 +1,12 @@
 import React from "react";
-import { Button, IconButton, KitGlyph, SegmentedControl, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
+import { Button, IconButton, KitGlyph, SegmentedControl, SelectField, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { PageControls, RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { useMeasuredWidth } from "../lib/use-element-width";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
 import { workGraphEdgeWord } from "../lib/workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
-import { indexWorkGraphLinks, workState, workStateLabel } from "../lib/workgraph-overview";
+import { indexWorkGraphLinks, workGraphImpact, workState, workStateLabel } from "../lib/workgraph-overview";
 
 type LinksProps = {
   model: WorkGraphModel;
@@ -19,6 +19,7 @@ type LinksProps = {
 };
 
 const MODES = [{ id: "trace", label: "Trace" }, { id: "list", label: "List" }] as const;
+const WITH_IMPACT = [MODES[0], { id: "impact", label: "Impact", title: "Rank blockers by dependent work" }, MODES[1]] as const;
 const BRANCH_SIZE = 3;
 
 function isDirected(link: WorkGraphModelLink) {
@@ -68,7 +69,7 @@ function LinkPages({ range, label, onChange }: {
   return (
     <PageControls index={range.index} total={range.total} label={label} onChange={onChange}>
       <span className="work-links__jump">
-        Page
+        <span className="work-links__page-label">Page</span>
         <JumpNumber value={range.index + 1} max={range.total} label={`Page of ${label}`} onChange={value => onChange(value - 1)} />
         of {range.total}
       </span>
@@ -82,6 +83,75 @@ function Arrow({ directed }: { directed: boolean }) {
       {directed ? <path d="M1 1L6 6L1 11" fill="none" stroke="currentColor" strokeWidth="1.6" />
         : <circle cx="5" cy="6" r="2.5" fill="currentColor" />}
     </svg>
+  );
+}
+
+type ImpactOrder = "downstream" | "direct" | "sole";
+type ImpactView = { order: ImpactOrder; page: number };
+
+const IMPACT_METRICS = [
+  { value: "downstream", label: "Downstream", hint: "Open items that depend on this work, counted once each." },
+  { value: "direct", label: "Direct", hint: "Open items with a direct dependency." },
+  { value: "sole", label: "Only blocker", hint: "Direct dependents with no other known blocker." },
+] as const;
+
+function ImpactRows({ model, links, card, view, change, trace, restore }: LinksProps & {
+  view: ImpactView;
+  change: (view: ImpactView) => void;
+  trace: (id: string) => void;
+  restore: React.MutableRefObject<string | null>;
+}) {
+  const { order, page } = view;
+  const counts = React.useMemo(() => workGraphImpact(model, links), [model, links]);
+  const rows = React.useMemo(() => [...counts].sort((a, b) => b[order] - a[order] ||
+    b.downstream - a.downstream || b.direct - a.direct || b.sole - a.sole), [counts, order]);
+  const maximum = rows[0]?.[order] || 1;
+  const range = pageRange(rows.length, 6, page);
+  const root = React.useRef<HTMLDivElement>(null);
+
+  React.useLayoutEffect(() => {
+    if (!restore.current) return;
+    const buttons = root.current?.querySelectorAll<HTMLButtonElement>(".work-impact__trace");
+    const button = Array.from(buttons ?? []).find(el => el.dataset.source === restore.current);
+    const target = button ?? root.current?.querySelector("select");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    restore.current = null;
+  }, [restore]);
+
+  return (
+    <div className="work-impact" ref={root} data-testid="workgraph-impact">
+      <div className="work-impact__tools">
+        <strong>{plural(rows.length, "blocker")}</strong>
+        <SelectField variant="chip" label="Rank by" ariaLabel="Rank blockers by"
+          options={IMPACT_METRICS} value={order}
+          onChange={value => change({ order: value as ImpactOrder, page: 0 })} />
+        <LinkPages range={range} label="blockers" onChange={page => change({ order, page })} />
+      </div>
+      <p className="work-impact__hint">{IMPACT_METRICS.find(metric => metric.value === order)?.hint}</p>
+      {rows.slice(range.start, range.end).map(row => (
+        <div className="work-impact__row" key={row.item.id}>
+          {card(row.item)}
+          <button type="button" className="work-impact__trace" data-source={row.item.id}
+            title="Trace this item’s links" onClick={() => trace(row.item.id)}>
+            <span className="cc-visually-hidden">Trace from {row.item.title}. </span>
+            <span className="work-impact__counts">
+              {IMPACT_METRICS.map(({ value, label }) => (
+                <span key={value} data-ranked={value === order || undefined}>
+                  {value === "sole" ? (
+                    <>Only blocker for <b>{row.sole.toLocaleString()}</b></>
+                  ) : <><b>{row[value].toLocaleString()}</b> {label.toLowerCase()}</>}
+                </span>
+              ))}
+            </span>
+            <span className="work-impact__bar" aria-hidden="true">
+              <span style={{ width: `${100 * row[order] / maximum}%` }} />
+            </span>
+            <KitGlyph name="graph" />
+          </button>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -199,8 +269,10 @@ export function WorkGraphLinks(props: LinksProps) {
   const { model, links, card, initialId, highlightCriticalPath } = props;
   const directory = useAgentDirectory();
   const index = React.useMemo(() => indexWorkGraphLinks(links, model), [links, model]);
-  const [mode, setMode] = React.useState<"trace" | "list" | null>(null);
-  const [trail, setTrail] = React.useState<string[]>([]);
+  const [mode, setMode] = React.useState<"trace" | "impact" | "list" | null>(null);
+  const [impact, setImpact] = React.useState<ImpactView>({ order: "downstream", page: 0 });
+  const restoreImpact = React.useRef<string | null>(null);
+  const [trail, setTrail] = React.useState<{ id: string; fromImpact?: string }[]>([]);
   const [cursor, setCursor] = React.useState<string | null>(null);
   // Remember the first neighbor, not just its page. A drawer can change
   // the number of cards that fit on each side while traversing the graph.
@@ -211,7 +283,8 @@ export function WorkGraphLinks(props: LinksProps) {
   const moveFocus = React.useRef(false);
   const current = index.neighbors.get(cursor ?? initialId ?? "") ?? index.start;
   const trace = Boolean(initialId) || links.length > 3;
-  const showTrace = trace && (mode ? mode === "trace" : !!initialId || index.hasBranches);
+  const showImpact = trace && mode === "impact" && index.hasImpact;
+  const showTrace = trace && !showImpact && mode !== "list" && (mode === "trace" || !!initialId || index.hasBranches);
   React.useLayoutEffect(() => {
     if (!moveFocus.current) return;
     moveFocus.current = false;
@@ -227,20 +300,22 @@ export function WorkGraphLinks(props: LinksProps) {
   }, [props.reveal]);
   if (!current) return null;
   const choose = (id: string, fromGraph = false) => {
-    moveFocus.current = fromGraph && id !== current.id;
-    if (id !== current.id) setTrail(history => [...history.slice(-31), current.id]);
+    moveFocus.current = fromGraph && (id !== current.id || !showTrace);
+    if (id !== current.id || showImpact) {
+      setTrail(history => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? id : undefined }]);
+    }
     setCursor(id);
     setMode("trace");
   };
   let last = trail.length - 1;
-  while (last >= 0 && !index.neighbors.has(trail[last]!)) last--;
+  while (last >= 0 && !index.neighbors.has(trail[last]!.id)) last--;
   const hasBefore = current.before.length > 0;
   const hasAfter = current.after.length > 0;
   const active = model.items.get(current.id)!;
   return (
     <section data-section="links" ref={measure}>
-      <div className="work-map__head">
-        <h4>Linked work <small>{plural(links.length, "link")}</small></h4>
+      <div className="work-map__head" data-link-modes={trace || undefined}>
+        <h4><span>Linked work</span> <small>{plural(links.length, "link")}</small></h4>
         {trace ? (
           <>
             <SearchPicker noun="linked item" label="Find a linked item" caption="Find item"
@@ -256,18 +331,27 @@ export function WorkGraphLinks(props: LinksProps) {
                   search: [node.id, item.title, detail].join(" ").toLowerCase(),
                 };
               })} />
-            <SegmentedControl ariaLabel="Linked work" options={MODES} value={showTrace ? "trace" : "list"}
+            <SegmentedControl ariaLabel="Linked work" options={index.hasImpact ? WITH_IMPACT : MODES}
+              value={showImpact ? "impact" : showTrace ? "trace" : "list"}
               onChange={setMode} testId="workgraph-link-mode" />
           </>
         ) : null}
       </div>
-      {showTrace ? (
+      {showImpact ? (
+        <ImpactRows {...props} view={impact} change={setImpact} trace={id => choose(id, true)} restore={restoreImpact} />
+      ) : showTrace ? (
         <>
           <div className="work-links__navigation">
             {last >= 0 ? (
               <Button size="sm" variant="ghost" onClick={() => {
-                moveFocus.current = true;
-                setCursor(trail[last]!);
+                const previous = trail[last]!;
+                if (previous.fromImpact && index.hasImpact) {
+                  restoreImpact.current = previous.fromImpact;
+                  setMode("impact");
+                } else {
+                  moveFocus.current = true;
+                }
+                setCursor(previous.id);
                 setTrail(trail.slice(0, last));
               }} data-testid="workgraph-trace-back">
                 <KitGlyph name="arrow-right" /> Back

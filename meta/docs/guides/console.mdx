@@ -1998,6 +1998,15 @@ of a chain of three or more are visible and highlighted. Drag it, use
 the arrow keys or type a step number to jump along the chain. **List**
 shows pairs of linked items, with the critical path first.
 
+Choose **Impact** to rank blockers in a busy graph. **Downstream**
+counts each open item reached by following visible dependencies once,
+even when two paths reach it. **Direct** counts just the first step.
+**Only blocker** counts direct dependents with no other known blocker.
+This check includes blockers outside the filter. An item can still have
+other requirements before it becomes ready. Select a bar to trace the
+links or the item beside it to open the details. **Back** from a trace
+returns to the same ranking and page.
+
 Select an item to inspect it. Each item
 counts once in the groups below, even if it has several links. A goal
 includes its own item and its descendants. Group work outside goals by

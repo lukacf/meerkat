@@ -2977,6 +2977,16 @@ them.
   back was read from the source, not run on a stored realm.) See "The OpenAI
   default model on the API route" in `docs/guides/upgrading.mdx`.
 
+- Mobs whose members hold no WorkGraph tool, when going back to 0.9.22. A
+  member built on this release without a WorkGraph tool is preloaded
+  `mob-communication-core` (see Fixed), and 0.9.22 has no such skill. A
+  resumed build there leaves a stored skill it cannot resolve out, with a
+  `skill_resolution_failed` event where the build has an event stream and a
+  warning in the log, so such a member is resumed without a mob communication
+  text. Spawn the member again on 0.9.22: every member spawned there is given
+  the stock `mob-communication` text. (Read from the source at both versions,
+  not run.)
+
 ### Known issues
 
 - A WorkGraph wait whose caller goes away while the wait is being stored

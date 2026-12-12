@@ -32251,6 +32251,101 @@ mod memory_vocabulary_tests {
     }
 }
 
+#[cfg(all(test, feature = "skills", not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
+mod workgraph_workflow_text_tests {
+    use meerkat_core::skills::{SkillKey, SkillName, SkillSource};
+
+    /// What a rule of the WorkGraph workflow text begins with when it names
+    /// a tool of another family.
+    const CONDITION: &str = "If your tools include";
+
+    /// The words of `rule` that name a tool of `other_tools`. A word is a
+    /// run of letters, digits and `_`; one that a `*` follows names every
+    /// tool beginning with it. Inside backticks every word counts, so a
+    /// pair that holds several names is read name by name; outside them
+    /// only a word with an underscore, so that plain words stay out.
+    fn other_family_names<'a>(rule: &'a str, other_tools: &[&str]) -> Vec<&'a str> {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for (index, part) in rule.split('`').enumerate() {
+            let in_backticks = index % 2 == 1;
+            let mut rest = part;
+            while let Some(start) = rest.find(is_word) {
+                let run = &rest[start..];
+                let len = run.find(|c| !is_word(c)).unwrap_or(run.len());
+                let word = &run[..len];
+                let named = if other_tools.contains(&word) {
+                    Some(word)
+                } else if run[len..].starts_with('*')
+                    && other_tools.iter().any(|tool| tool.starts_with(word))
+                {
+                    Some(&run[..=len])
+                } else {
+                    None
+                };
+                found.extend(named.filter(|_| in_backticks || word.contains('_')));
+                rest = &run[len..];
+            }
+        }
+        found
+    }
+
+    /// The WorkGraph workflow is given to a session that holds a WorkGraph
+    /// tool, whatever else it holds, so a tool of another family may be
+    /// named there only under a condition. The text is held against this
+    /// crate's own vocabulary table, every family in it but `workgraph`, so
+    /// a family added to the table is inside the row: a name of one of
+    /// them, or a pattern over them such as `task_*`, must stand in a rule
+    /// that begins with the condition.
+    #[tokio::test]
+    async fn the_workgraph_workflow_names_another_familys_tools_only_under_a_condition() {
+        let body = meerkat_skills::EmbeddedSkillSource::new()
+            .load(&SkillKey::builtin(
+                SkillName::parse("workgraph-workflow").expect("valid builtin skill name"),
+            ))
+            .await
+            .expect("workgraph-workflow should load from the builtin source")
+            .body;
+
+        let other_tools: Vec<&str> = super::builtin_tool_vocabulary()
+            .into_iter()
+            .filter_map(|(source, names)| match source {
+                meerkat_core::ToolVocabularySource::Family(family) if family != "workgraph" => {
+                    Some(names)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+
+        let mut found = Vec::new();
+        let mut without_a_condition = Vec::new();
+        // One rule of the text: a list item, or what stands before the first.
+        for rule in body.split("\n- ") {
+            let named = other_family_names(rule, &other_tools);
+            if named.is_empty() {
+                continue;
+            }
+            let rule_text = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !rule_text.starts_with(CONDITION) {
+                without_a_condition.push((named.clone(), rule_text));
+            }
+            found.extend(named);
+        }
+        assert!(
+            without_a_condition.is_empty(),
+            "workgraph-workflow names tools of another family in rules that state no \
+             condition: {without_a_condition:#?}"
+        );
+        assert_eq!(
+            found,
+            ["task_*", "meerkat_schedule_*", "memory_search"],
+            "the other families' tools workgraph-workflow names"
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_agent_tests {

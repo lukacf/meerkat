@@ -14770,6 +14770,51 @@ svg[data-svg=fit],
     margin-top: 0;
   }
 }
+@media (max-height: 480px) {
+  @container meta-console (min-width: 560px) and (max-width: 720px) {
+    .meta-topbar {
+      flex-wrap: nowrap;
+    }
+    .meta-topbar__brand {
+      max-width: 12cqw;
+    }
+    .meta-topbar__team-chevron {
+      display: none;
+    }
+    .meta-topbar__mob {
+      padding-inline: 5px;
+      gap: 4px;
+    }
+    .meta-topbar__env {
+      max-width: 10cqw;
+      padding-inline: 4px;
+    }
+    .meta-topbar > .cc-transport-status:not([data-phase=live]) {
+      order: 0;
+      flex: 0 1 auto;
+      width: auto;
+      max-width: max(240px, 41cqw);
+      padding-inline: 6px;
+      border: 0;
+      background: none;
+    }
+    .meta-topbar > .cc-transport-status:not([data-phase=live]) .cc-transport-status__label {
+      max-width: 22ch;
+    }
+  }
+  @container meta-console (min-width: 560px) and (max-width: 659px) {
+    .meta-topbar__brand {
+      max-width: none;
+    }
+    .meta-topbar__brand span:last-child {
+      display: none;
+    }
+    .meta-topbar__util {
+      gap: 0;
+      padding-inline: 2px;
+    }
+  }
+}
 
 /* src/styles/shell.css */
 .meta-shell {
@@ -17113,6 +17158,57 @@ svg[data-svg=fit],
 }
 .pane-switcher button:last-child svg {
   transform: rotate(-90deg);
+}
+@container cc-pane (max-height: 360px) or ((max-height: 460px) and (max-width: 720px)) {
+  .pane__body .cc-panel {
+    position: relative;
+  }
+  .pane__body .cc-panel > .cc-panel-head--v2:is(:first-child, .roster__measure + *):not(:has(.cc-panel-head__lead, .cc-panel-head__scope)):has(+ .cc-glance-toggle) {
+    display: grid;
+    grid-template-columns: 102px minmax(0, 1fr);
+    gap: 4px 6px;
+    min-height: 40px;
+    padding-block: 5px;
+    align-items: center;
+    & .cc-panel-head__text {
+      display: contents;
+    }
+    & .cc-panel-head__title,
+    &:has(+ .cc-glance-toggle[aria-expanded=false]) .cc-panel-head__sub {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    & .cc-panel-head__actions {
+      display: flex;
+      grid-area: 1 / 2;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      max-width: 100%;
+      gap: 4px;
+    }
+    & .cc-panel-head__view {
+      margin-right: 0;
+    }
+    & .cc-panel-head__sub {
+      grid-area: 2 / 1 / auto / -1;
+      margin: 0;
+    }
+    & + .cc-glance-toggle {
+      position: absolute;
+      inset: 5px auto auto var(--_cc-panel-pad-x);
+      height: 28px;
+      width: 102px;
+      padding: 0 2px;
+      border: none;
+      border-radius: var(--_cc-radius-sm);
+      white-space: nowrap;
+      color: var(--_cc-foreground-muted);
+      font-weight: 500;
+    }
+  }
 }
 
 /* src/styles/signals.css */

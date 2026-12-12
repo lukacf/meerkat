@@ -1426,6 +1426,17 @@ async function runCompactWorkbenchProof() {
     await summary.waitFor();
     const rows = page.locator(".roster__layout");
     assert.ok((await rows.boundingBox()).height >= 160);
+    // At short heights, the summary trigger shares the heading row
+    // with the view controls. Test the actual reading area, not just
+    // the height of a scrollport extending past the bottom of the pane.
+    assert.ok(await summary.evaluate(button => {
+      const row = button.closest(".cc-panel").querySelector(".cc-panel-head").getBoundingClientRect();
+      const bounds = button.getBoundingClientRect();
+      return bounds.y >= row.y && bounds.bottom <= row.bottom
+        && button.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    }));
+    assert.ok(await rows.evaluate(list =>
+      list.closest(".cc-panel").getBoundingClientRect().bottom - list.getBoundingClientRect().top >= 120));
     await summary.click();
     await page.getByRole("button", { name: "Hide summary" }).click();
     assert.ok((await rows.boundingBox()).height >= 160);

@@ -446,3 +446,50 @@
 }
 .pane-switcher button:first-child svg { transform: rotate(90deg); }
 .pane-switcher button:last-child svg { transform: rotate(-90deg); }
+/* The pane bar already names the active panel. In a short split, give
+   that second title's column to the summary disclosure. Keep the same
+   button, reading order, page position and keyboard state across resizes.
+   This applies only to a leading header immediately followed by a strip.
+   A scope picker or agent profile needs its own row. */
+@container cc-pane (max-height: 360px) or ((max-height: 460px) and (max-width: 720px)) {
+  .pane__body .cc-panel { position: relative; }
+  .pane__body .cc-panel > .cc-panel-head--v2:is(:first-child, .roster__measure + *):not(:has(.cc-panel-head__lead, .cc-panel-head__scope)):has(+ .cc-glance-toggle) {
+    display: grid;
+    grid-template-columns: 102px minmax(0, 1fr);
+    gap: 4px 6px;
+    min-height: 40px;
+    padding-block: 5px;
+    align-items: center;
+    & .cc-panel-head__text { display: contents; }
+    & .cc-panel-head__title,
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    & .cc-panel-head__actions {
+      display: flex;
+      grid-area: 1 / 2;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      max-width: 100%;
+      gap: 4px;
+    }
+    & .cc-panel-head__view { margin-right: 0; }
+    & .cc-panel-head__sub { grid-area: 2 / 1 / auto / -1; margin: 0; }
+    & + .cc-glance-toggle {
+      position: absolute;
+      inset: 5px auto auto var(--_cc-panel-pad-x);
+      height: 28px;
+      width: 102px;
+      padding: 0 2px;
+      border: none;
+      border-radius: var(--_cc-radius-sm);
+      white-space: nowrap;
+      color: var(--_cc-foreground-muted);
+      font-weight: 500;
+    }
+  }
+}

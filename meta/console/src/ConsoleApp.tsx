@@ -329,7 +329,7 @@ import {
   type SidebarNavAttention,
 } from "./panels/Sidebar";
 import { SignalsRail } from "./panels/SignalsRail";
-import { feedHistoryToLedger, historyFramesOf } from "./panels/activity/history-frames";
+import { feedHistoryToLedger, historyFramesOf, LiveActivityHistory } from "./panels/activity/history-frames";
 import { railPresetsFromActivityFeed } from "./panels/activity/signals-model";
 import { ChatPane, imagesLimitedReason, interactiveViewsLimitedReason, type ChatTeamNotLoaded, type StagedAttachment } from "./panels/ChatPane";
 import { MetaDock } from "./panels/MetaDock";
@@ -3121,8 +3121,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return frames;
   }
 
-  // Activity rail (global, unchanged)
-  const activityRef = React.useRef<ConsoleFrame[]>([]);
   // Unfiltered recent-frames ring for topology-class panels that need to
   // see tool calls (peer-comms send_*, etc.) in addition to interaction
   // lifecycle. The activity rail filters tool events out; this buffer
@@ -5987,9 +5985,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // operator reconnects: the new subscription's recent page then delivers
   // only frames this console has not accepted, never the buffered ones a
   // second time.
-  const timelineScopeRef = React.useRef<{ owner: object; dedupe: ConsoleTimelineDedupe; ledger: ActivityLedger } | null>(null);
+  const timelineScopeRef = React.useRef<{ owner: object; dedupe: ConsoleTimelineDedupe; ledger: ActivityLedger; activity: LiveActivityHistory } | null>(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
-    timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger() };
+    timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger(), activity: new LiveActivityHistory() };
   }
   const timelineScope = timelineScopeRef.current;
   const bufferScopeRef = React.useRef(timelineScope);
@@ -6054,7 +6052,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (bufferScopeRef.current !== scope) {
       // Another controller is another scope: its buffers start empty.
       bufferScopeRef.current = scope;
-      activityRef.current = [];
       commitLiveFrames([]);
     }
     // Seed activity with recent history (only on mount) — apply same
@@ -6083,7 +6080,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // a frame: a copy delivered again replaces an older version of it in
       // place, and is ignored otherwise.
       if (!ACTIVITY_SKIP_EVENTS.has(frame.event)) {
-        activityRef.current = insertConsoleFrame(activityRef.current, frame, 200) ?? activityRef.current;
+        scope.activity.add(frame);
       }
 
       // Topology-class buffer keeps tool events (peer-comms etc.) which
@@ -8270,7 +8267,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return (
         <TimelinePanel
           onBrowseAgents={browseAgents}
-          frames={activityRef.current}
+          frames={timelineScope.activity.history()}
           historyFrames={historyFramesOf(identityLogRef.current, false)}
           agents={agents}
           approvals={activeApprovals?.requests}
@@ -8338,7 +8335,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target.kind === "logs")
       return (
         <LogsPanel
-          frames={activityRef.current}
+          frames={timelineScope.activity.history()}
           historyFrames={historyForLogs}
           agentDirectory={agentDirectory}
           agents={agents}
@@ -8422,7 +8419,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           dreamRunsDenied={memoryData.dreamRunsDenied}
           auditVerdicts={memoryData.auditVerdicts}
           auditVerdictsDenied={memoryData.auditVerdictsDenied}
-          liveFrames={framesForPanelRuntime(activityRef.current, experience?.panel_runtimes ? panelRuntimeKey : undefined)}
+          liveFrames={framesForPanelRuntime(timelineScope.activity.recent(), experience?.panel_runtimes ? panelRuntimeKey : undefined)}
           onRefresh={(record) => {
             if (record) {
               void loadMemoryRecordDetail(record.realm, record.memoryId, true);
@@ -8665,7 +8662,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           inactive={layout.drawer === "rail"}
           agents={sidebarAgents}
           selectedMemberId={focusedMemberId}
-          recentActivity={activityRef.current}
+          recentActivity={timelineScope.activity.recent()}
           collapsed={sidebarCollapsed}
           visibleControls={visibleControls}
           customButtons={experience?.console_config?.sidebar?.buttons}
@@ -8745,7 +8742,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           <SignalsRail
             onExpand={layout.toggleRail}
             onNavigate={layout.drawer ? layout.navigate : undefined}
-            frames={activityRef.current}
+            frames={timelineScope.activity.recent()}
             collapsed={railCollapsed}
             filterPresets={railFilterPresets}
             approvals={activeApprovals?.requests}

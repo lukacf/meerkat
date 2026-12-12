@@ -11,11 +11,13 @@ import {
   type RefObject,
 } from "react";
 
+import { NumberedName } from "../../panel-kit/numbered-name";
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
 import { StatusMark } from "../../panel-kit/status-mark";
 import type { Tone } from "../../panel-kit/tone";
 import { createTimeScale, nowMarker } from "./time-axis";
+import { groupLaneMarks, MESSAGES, MIN_BAR, toolTickXs, type Placed } from "./swimlane-layout";
 
 // Day swimlanes (console v2 spec B4): one lane per agent on a shared time
 // axis. Turns are span bars (ink when done, the accent while open, the
@@ -34,6 +36,8 @@ export interface SwimlaneLane {
   title?: string;
   /** Working now: a live mark before the label. */
   live?: boolean;
+  /** A lane the user located by name. */
+  highlighted?: boolean;
   /** The folded lane of quieter agents: spans draw as ticks. */
   folded?: boolean;
   /** Makes the label a button (open the agent). */
@@ -84,17 +88,7 @@ export type SwimlaneItem =
 const PROBLEMS = "__problems";
 const AXIS_H = 20;
 const HIT_PX = 6;
-const MIN_SPAN_W = 3;
 const NO_ITEMS = [] as const;
-
-interface Placed {
-  item: SwimlaneItem;
-  lane: string;
-  /** Sort time. */
-  t: number;
-  x: number;
-  y: number;
-}
 
 function useElementWidth(fallback: number): [RefObject<HTMLDivElement | null>, number] {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -148,10 +142,11 @@ export function Swimlanes({
   end,
   now,
   label,
-  labelWidth = 136,
+  labelWidth: preferredWidth = 136,
   laneHeight = 28,
   defaultWidth = 720,
   onSelect,
+  onSelectGroup,
   selectedId,
   testIdPrefix,
   className,
@@ -170,11 +165,13 @@ export function Swimlanes({
   now?: number;
   /** The chart in words ("6 agents, 46 turns, 2 problems"). */
   label: string;
-  labelWidth?: number;
+  labelWidth?: number | "auto";
   laneHeight?: number;
   /** The width before the first measure (and without ResizeObserver). */
   defaultWidth?: number;
   onSelect?: (item: SwimlaneItem) => void;
+  /** A time bucket can stand for several selectable events. */
+  onSelectGroup?: (item: SwimlaneItem, group: readonly SwimlaneItem[]) => void;
   selectedId?: string | null;
   testIdPrefix?: string;
   className?: string;
@@ -186,13 +183,22 @@ export function Swimlanes({
   const [focusId, setFocusId] = useState<string | null>(null);
   const tid = (part: string, id?: string) => (testIdPrefix ? `${testIdPrefix}-${part}${id === undefined ? "" : `:${id}`}` : undefined);
 
+  const labelWidth = preferredWidth === "auto"
+    ? Math.min(196, Math.max(104, Math.floor(measured * 0.26)), Math.max(124, 38 + 7 * Math.max(0, ...lanes.map(lane =>
+        typeof lane.label === "string" ? lane.label.length : 16))))
+    : preferredWidth;
+  const plotW = Math.max(100, measured - labelWidth);
+  // Dense routes obscure the turns and each other. Keep their volume
+  // on the same axis and trace one exact handoff on hover or focus.
+  const messageRow = links.length > Math.max(8, plotW / 34) || links.some(link => link.from === link.to);
   const showProblems = Boolean(problems && problems.length > 0);
   const rows = useMemo(() => {
     const list: Array<{ id: string; lane: SwimlaneLane | null }> = [];
     if (showProblems) list.push({ id: PROBLEMS, lane: null });
+    if (messageRow) list.push({ id: MESSAGES, lane: null });
     for (const lane of lanes) list.push({ id: lane.id, lane });
     return list;
-  }, [lanes, showProblems]);
+  }, [lanes, showProblems, messageRow]);
   const problemsH = Math.round(laneHeight * 0.8);
   const rowTop = useMemo(() => {
     const tops = new Map<string, number>();
@@ -205,11 +211,10 @@ export function Swimlanes({
   }, [rows, laneHeight, problemsH]);
   const height = AXIS_H + rows.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id: string) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
-  const plotW = Math.max(120, measured - labelWidth);
   const scale = useMemo(() => createTimeScale({ start, end, range: [8, plotW - 8] }), [start, end, plotW]);
   const nowMs = now ?? end;
   const marker = nowMarker(scale, nowMs);
-  const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 14 && tick.x < plotW - (marker ? 34 : 14));
+  const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 19 && tick.x < plotW - 19 && (!marker || Math.abs(marker.x - tick.x) > 46));
   const laneIds = useMemo(() => new Set(lanes.map((lane) => lane.id)), [lanes]);
   const folded = useMemo(() => new Set(lanes.filter((lane) => lane.folded).map((lane) => lane.id)), [lanes]);
 
@@ -219,18 +224,10 @@ export function Swimlanes({
       if (!laneIds.has(span.lane)) continue;
       out.push({ item: { kind: "span", id: span.id, span }, lane: span.lane, t: span.start, x: scale.x(span.start), y: rowCenter(span.lane) });
     }
-    // Messages between one pair in one pixel column (a burst) draw once,
-    // with their count.
-    const bursts = new Map<string, { link: SwimlaneLink; count: number }>();
     for (const link of links) {
       if (!laneIds.has(link.from) || !laneIds.has(link.to)) continue;
-      const key = `${link.from}\u0000${link.to}\u0000${Math.round(scale.x(link.at) / 4)}`;
-      const burst = bursts.get(key);
-      if (burst) burst.count += 1;
-      else bursts.set(key, { link, count: 1 });
-    }
-    for (const { link, count } of bursts.values()) {
-      out.push({ item: { kind: "link", id: link.id, link, count }, lane: link.from, t: link.at, x: scale.x(link.at), y: rowCenter(link.from) });
+      const lane = messageRow ? MESSAGES : link.from;
+      out.push({ item: { kind: "link", id: link.id, link, count: 1 }, lane, t: link.at, x: scale.x(link.at), y: rowCenter(lane) });
     }
     for (const mark of marks) {
       if (!laneIds.has(mark.lane)) continue;
@@ -245,7 +242,7 @@ export function Swimlanes({
     return out.sort((a, b) => (order.get(a.lane)! - order.get(b.lane)!) || a.t - b.t || (a.item.id < b.item.id ? -1 : 1));
     // The scale and centres follow from these inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [spans, links, marks, problems, showProblems, laneIds, rows, start, end, plotW, laneHeight]);
+  }, [spans, links, marks, problems, showProblems, messageRow, laneIds, rows, start, end, plotW, laneHeight]);
   const { byId, byLane } = useMemo(() => {
     const byId = new Map<string, Placed>();
     const byLane = new Map<string, Placed[]>();
@@ -260,31 +257,17 @@ export function Swimlanes({
   const tabStop = focusId && byId.has(focusId) ? focusId : placed[0]?.item.id ?? null;
 
   const spanEnd = (span: SwimlaneSpan) => scale.x(span.end ?? Math.min(nowMs, end));
-  // Many short turns can occupy exactly the same pixels at day scale.
-  // Draw that bar once per state. The full time-ordered set still drives
-  // arrow keys, so a reader can inspect and select every individual turn.
-  const { painted, overlaps } = useMemo(() => {
-    const painted: Placed[] = [];
-    const columns = new Map<string, { count: number }>();
-    const overlaps = new Map<string, { count: number }>();
-    for (const entry of placed) {
-      const { item, x, y } = entry;
-      if (item.kind === "span" && !item.span.ticks?.length) {
-        const right = Math.max(x + MIN_SPAN_W, scale.x(item.span.end ?? Math.min(nowMs, end)));
-        const column = [y, Math.round(x), Math.round(right), item.span.state].join("/");
-        let group = columns.get(column);
-        if (!group) {
-          group = { count: 0 };
-          columns.set(column, group);
-        }
-        group.count++;
-        overlaps.set(item.id, group);
-        if (group.count > 1) continue;
-      }
-      painted.push(entry);
-    }
-    return { painted, overlaps };
-  }, [placed, scale, nowMs, end]);
+  const combineTurns = Boolean(onSelectGroup);
+  const { painted, groups } = useMemo(
+    () => groupLaneMarks(placed, byLane, folded, scale, nowMs, combineTurns),
+    [placed, byLane, folded, scale, nowMs, combineTurns],
+  );
+  const choose = (item: SwimlaneItem) => {
+    const group = groups.get(item.id)?.items;
+    if (onSelectGroup && group && group.length > 1) onSelectGroup(item, group);
+    else if (item.kind === "link" && group && group.length > 1) onSelect?.({ ...item, count: group.length });
+    else onSelect?.(item);
+  };
   const bars = useMemo(() => {
     const visible = new Set(painted.map(entry => entry.item.id));
     const extra: Placed[] = [];
@@ -298,12 +281,17 @@ export function Swimlanes({
     return extra.length ? [...painted, ...extra] : painted;
   }, [painted, selectedId, tabStop, byId]);
   const itemLabel = (item: SwimlaneItem) => {
+    const group = groups.get(item.id)!;
+    const count = group.items.length;
     if (item.kind === "span") {
-      const count = overlaps.get(item.id)?.count ?? 1;
-      return count > 1 ? `${count} turns here. ${item.span.label}` : item.span.label;
+      if (count === 1) return item.span.label;
+      const failed = group.failed ? `, ${group.failed} failed` : "";
+      const live = group.live ? `, ${group.live} running` : "";
+      return `${count} turns here${failed}${live}. ${item.span.label}`;
     }
-    if (item.kind === "link") return item.count > 1 ? `${item.count} messages. ${item.link.label}` : item.link.label;
-    return item.mark.label;
+    if (item.kind === "link") return count > 1 ? `${count} messages. ${item.link.label}` : item.link.label;
+    const label = item.kind === "problem" ? "problems" : "events";
+    return count > 1 ? `${count} ${label} here. ${item.mark.label}` : item.mark.label;
   };
 
   const hitTest = (target: EventTarget, clientX: number, clientY: number): string | null => {
@@ -321,9 +309,13 @@ export function Swimlanes({
     for (const entry of painted) {
       const { item } = entry;
       let distance = Infinity;
-      if (item.kind === "span" && !folded.has(entry.lane)) {
+      const cell = groups.get(item.id)?.cell;
+      if (cell) {
+        const dy = Math.abs(y - entry.y);
+        if (dy <= laneHeight / 2) distance = Math.abs(x - cell.x - cell.width / 2) + dy / 6;
+      } else if (item.kind === "span" && !folded.has(entry.lane)) {
         const x0 = entry.x;
-        const x1 = Math.max(x0 + MIN_SPAN_W, spanEnd(item.span));
+        const x1 = Math.max(x0 + MIN_BAR, spanEnd(item.span));
         const dy = Math.abs(y - entry.y);
         if (dy <= laneHeight / 2) distance = x < x0 ? x0 - x : x > x1 ? x - x1 : 0;
         distance += dy / 4;
@@ -378,7 +370,7 @@ export function Swimlanes({
       case " ":
         if (onSelect) {
           event.preventDefault();
-          onSelect(current.item);
+          choose(current.item);
         }
         return;
       case "Escape":
@@ -409,9 +401,38 @@ export function Swimlanes({
     },
   });
 
+  function connector(link: SwimlaneLink, at: number, count: number) {
+    const x = Math.round(at) + 0.5;
+    const source = rowCenter(link.from);
+    const target = rowCenter(link.to);
+    if (source === target) return <circle className="cc-lanes__link-end" cx={x} cy={source} r={4} />;
+    const sign = target > source ? 1 : -1;
+    const gap = Math.min(7, laneHeight / 4);
+    const y0 = source + sign * gap;
+    const y1 = target - sign * gap;
+    const wing = y1 - 3 * sign;
+    const alignRight = x + 24 > plotW;
+    return (
+      <>
+        <line className="cc-lanes__link-hit" x1={x} x2={x} y1={y0} y2={y1} />
+        <line className="cc-lanes__link" x1={x} x2={x} y1={y0} y2={y1} />
+        <circle className="cc-lanes__link-end" cx={x} cy={y0} r={1.5} />
+        <path className="cc-lanes__chevron" d={`M${x - 3} ${wing}L${x} ${y1}L${x + 3} ${wing}`} />
+        {count > 1 ? (
+          <text className="cc-lanes__count" x={x + (alignRight ? -5 : 5)} textAnchor={alignRight ? "end" : "start"} y={y0 + sign * (laneHeight / 2 - gap) + 3}>
+            {count}
+          </text>
+        ) : null}
+      </>
+    );
+  }
+
   const activeEntry = active ? byId.get(active) : undefined;
-  const tooltipX = activeEntry ? labelWidth + (activeEntry.item.kind === "span" ? (activeEntry.x + Math.max(activeEntry.x + MIN_SPAN_W, spanEnd(activeEntry.item.span))) / 2 : activeEntry.x) : 0;
-  const tooltipY = activeEntry ? (activeEntry.item.kind === "link" ? Math.min(rowCenter(activeEntry.item.link.from), rowCenter(activeEntry.item.link.to)) : activeEntry.y) - 6 : 0;
+  const emphasis = activeEntry ?? (selectedId ? byId.get(selectedId) : undefined);
+  const route = emphasis?.item.kind === "link" ? emphasis.item.link : undefined;
+  const activeCell = activeEntry && groups.get(activeEntry.item.id)?.cell;
+  const tooltipX = labelWidth + (activeCell ? activeCell.x + activeCell.width / 2 : activeEntry ? activeEntry.x : 0);
+  const tooltipY = activeEntry ? activeEntry.y - 6 : 0;
 
   return (
     <div
@@ -424,6 +445,13 @@ export function Swimlanes({
         {rows.map((row) => {
           const top = rowTop.get(row.id) ?? 0;
           const h = row.id === PROBLEMS ? problemsH : laneHeight;
+          if (row.id === MESSAGES) {
+            return (
+              <div key={row.id} className="cc-lanes__label cc-lanes__label--messages" style={{ top, height: h }} data-testid={tid("lane", "messages")}>
+                <span className="cc-lanes__label-text">Messages</span>
+              </div>
+            );
+          }
           if (row.id === PROBLEMS) {
             return (
               <div key={row.id} className="cc-lanes__label cc-lanes__label--problems" style={{ top, height: h }} data-testid={tid("lane", "problems")}>
@@ -436,7 +464,8 @@ export function Swimlanes({
           return (
             <div
               key={row.id}
-              className={cx("cc-lanes__label", lane.folded && "cc-lanes__label--folded", lane.live && "is-live")}
+              className={cx("cc-lanes__label", lane.folded && "cc-lanes__label--folded", lane.live && "is-live", lane.highlighted && "is-located",
+                (row.id === emphasis?.lane || row.id === route?.from || row.id === route?.to) && "is-highlighted")}
               style={{ top, height: h }}
               title={words}
               data-testid={tid("lane", lane.id)}
@@ -445,10 +474,10 @@ export function Swimlanes({
               {lane.live ? <StatusMark tone="live" className="cc-lanes__live" /> : null}
               {lane.onActivate ? (
                 <button type="button" className="cc-lanes__label-btn" onClick={lane.onActivate} aria-label={lane.activateLabel}>
-                  <span className="cc-lanes__label-text">{lane.label}</span>
+                  <span className="cc-lanes__label-text"><NumberedName>{lane.label}</NumberedName></span>
                 </button>
               ) : (
-                <span className="cc-lanes__label-text">{lane.label}</span>
+                <span className="cc-lanes__label-text"><NumberedName>{lane.label}</NumberedName></span>
               )}
             </div>
           );
@@ -471,7 +500,7 @@ export function Swimlanes({
           const entry = id ? byId.get(id) : undefined;
           if (entry) {
             setFocusId(entry.item.id);
-            onSelect(entry.item);
+            choose(entry.item);
           }
         }}
         onKeyDown={onKeyDown}
@@ -502,53 +531,68 @@ export function Swimlanes({
           </g>
         ) : null}
 
-        {/* Messages: a connector from the sender's lane to the recipient's, a chevron at the recipient. */}
-        {painted.map(({ item, x }) => {
-          if (item.kind !== "link") return null;
-          const y0 = rowCenter(item.link.from);
-          const y1 = rowCenter(item.link.to);
-          const down = y1 > y0;
-          const tipY = down ? y1 - 4 : y1 + 4;
+        {/* Only the closest distinct tool calls need ticks at this zoom. */}
+        {bars.map(({ item, lane, x, y }) => {
+          if (item.kind !== "span") return null;
+          const span = item.span;
+          const { cell, items, failed, live } = groups.get(item.id)!;
+          const state = failed === items.length ? "failed" : live ? "live" : failed ? "done" : span.state;
+          const mixedFailure = failed > 0 && failed < items.length;
+          const props = common(item, "span");
+          const level = Math.min(4, Math.floor(Math.log2(items.length)));
+          if (folded.has(lane)) {
+            const h = 5 + level * 2;
+            return (
+              <g key={item.id}>
+                <rect {...props} data-state={state} className={cx("cc-lanes__fold-tick", props.className)}
+                  x={cell?.x ?? x - 1} y={Math.round(y - h / 2)} width={cell?.width ?? 2} height={h} rx={1.5} />
+                {mixedFailure && <rect className="cc-lanes__failure" x={cell?.x ?? x - 1}
+                  y={Math.round(y - h / 2)} width={cell?.width ?? 2} height={3} rx={1} />}
+              </g>
+            );
+          }
+          const endX = Math.round(spanEnd(span));
+          const brief = endX - x < MIN_BAR;
+          const left = cell?.x ?? Math.round(brief ? x - MIN_BAR / 2 : x);
+          const width = cell?.width ?? Math.max(MIN_BAR, endX - left);
+          const barH = cell ? 6 + 2 * level : brief ? 8 : Math.max(8, Math.round(laneHeight * 0.36));
+          const ticks = cell ? NO_ITEMS : toolTickXs(span.ticks, scale, left, endX);
           return (
-            <g key={item.id} {...common(item, "link")}>
-              <line className="cc-lanes__link-hit" x1={x} x2={x} y1={y0} y2={y1} />
-              <line className="cc-lanes__link" x1={x} x2={x} y1={y0} y2={tipY} />
-              <circle className="cc-lanes__link-end" cx={x} cy={y0} r={1.75} />
-              <path className="cc-lanes__chevron" d={down ? `M${x - 3} ${tipY - 3.5}L${x} ${tipY}L${x + 3} ${tipY - 3.5}` : `M${x - 3} ${tipY + 3.5}L${x} ${tipY}L${x + 3} ${tipY + 3.5}`} />
-              {item.count > 1 ? (
-                <text className="cc-lanes__count" x={x + 4} y={(y0 + y1) / 2 + 3}>
-                  {item.count}
-                </text>
-              ) : null}
+            <g key={item.id} {...props} data-state={state} data-volume={cell ? level : undefined}>
+              <rect className="cc-lanes__span" x={left} y={y - barH / 2} width={width} height={barH} rx={1.5} />
+              {mixedFailure && <rect className="cc-lanes__failure" x={left} y={y - barH / 2} width={width} height={3} rx={1} />}
+              {ticks.map(tx => (
+                <line key={tx} className="cc-lanes__tick" x1={tx} x2={tx} y1={y - barH / 2} y2={y + barH / 2} />
+              ))}
+              {state === "live" ? <circle className="cc-lanes__live-end" cx={items.length > 1 ? scale.x(Math.min(nowMs, end)) : endX} cy={y} r={3.5} /> : null}
             </g>
           );
         })}
 
-        {/* Turns. */}
-        {bars.map(({ item, lane, x, y }) => {
-          if (item.kind !== "span") return null;
-          const span = item.span;
-          if (folded.has(lane)) {
-            const props = common(item, "span");
-            return <rect key={item.id} {...props} data-state={span.state} className={cx("cc-lanes__fold-tick", props.className)} x={x - 0.5} y={y - 5} width={1} height={10} />;
+        {/* Short routes end outside the two bars. When there is no
+            separation left, show a time histogram and trace the route
+            below it only for the active or selected message. */}
+        {bars.map(({ item, x, y }) => {
+          if (item.kind !== "link") return null;
+          const { cell, items } = groups.get(item.id)!;
+          const count = items.length;
+          if (cell) {
+            const h = Math.min(laneHeight - 7, 5 + Math.round(4 * Math.log2(count)));
+            return (
+              <g key={item.id} {...common(item, "link")}>
+                <rect className="cc-lanes__volume" x={cell.x} y={y + laneHeight / 2 - 4 - h} width={cell.width} height={h} rx={1.5} />
+              </g>
+            );
           }
-          const x1 = Math.max(x + MIN_SPAN_W, spanEnd(span));
-          const barH = Math.max(6, Math.round(laneHeight * 0.36));
           return (
-            <g key={item.id} {...common(item, "span")} data-state={span.state}>
-              <rect className="cc-lanes__span" x={x} y={y - barH / 2} width={x1 - x} height={barH} rx={2} />
-              {(span.ticks ?? []).map((t, index) => {
-                const tx = scale.x(t);
-                if (tx <= x + 1 || tx >= x1 - 1) return null;
-                return <line key={index} className="cc-lanes__tick" x1={tx} x2={tx} y1={y - barH / 2} y2={y + barH / 2} />;
-              })}
-              {span.state === "live" ? <circle className="cc-lanes__live-end" cx={x1} cy={y} r={3} /> : null}
+            <g key={item.id} {...common(item, "link")}>
+              {connector(item.link, x, count)}
             </g>
           );
         })}
 
         {/* Approvals, lifecycle events and problems. */}
-        {painted.map(({ item, x, y }) => {
+        {bars.map(({ item, x, y }) => {
           if (item.kind !== "mark" && item.kind !== "problem") return null;
           const mark = item.mark;
           const props = common(item, item.kind);
@@ -563,9 +607,14 @@ export function Swimlanes({
             />
           );
         })}
+        {messageRow && route && (
+          <g className="cc-lanes__trace" aria-hidden="true" pointerEvents="none">
+            {connector(route, scale.x(route.at), 1)}
+          </g>
+        )}
       </svg>
       {activeEntry ? (
-        <ChartTooltip x={tooltipX} y={tooltipY} width={labelWidth + plotW}>
+        <ChartTooltip x={tooltipX} y={tooltipY} width={measured} className={tooltipY < 70 ? "is-below" : undefined}>
           {itemLabel(activeEntry.item)}
         </ChartTooltip>
       ) : null}

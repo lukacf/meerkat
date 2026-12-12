@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 import { cx } from "./cx";
 
@@ -26,8 +26,11 @@ export function ChartTooltip({
   className?: string;
 }) {
   const align = x < width * 0.2 ? "start" : x > width * 0.8 ? "end" : "center";
+  const style = {
+    left: x, top: y, "--_cc-tip-x": `${x}px`, "--_cc-tip-right": `${width - x}px`,
+  } as CSSProperties;
   return (
-    <span className={cx("cc-chart-tip", className)} data-align={align} style={{ left: x, top: y }} aria-hidden="true">
+    <span className={cx("cc-chart-tip", className)} data-align={align} style={style} aria-hidden="true">
       {children}
     </span>
   );

@@ -1,3 +1,4 @@
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import React from "react";
 import { collectConsoleDockPanelIds, consoleCustomPanelTarget, type ConsolePanelDefinition } from "@console-core";
 import { Button, EmptyState, IconButton, PanelShell, Popover, ResizeHandle, SearchField, StatusMark, splitTechnicalId, useTabStrip } from "@console-components";
@@ -97,7 +98,7 @@ function WorkspaceTabs({
                 title={title}
               >
                 <span className="wstab__mark" aria-hidden="true" />
-                <span className="wstab__name">{title}</span>
+                <span className="wstab__name"><NumberedName>{title}</NumberedName></span>
                 {count > 1 ? (
                   <span className="wstab__count" title={`${count} panes`}>
                     {count}
@@ -405,7 +406,7 @@ function PaneView({
           title={shortcutHint("Choose a view or agent", "K")}
         >
           {icon ? <Icon name={icon} className="pane__title-icon" /> : null}
-          <span className="pane__title-text" title={subId}>{title}</span>
+          <span className="pane__title-text" title={subId}><NumberedName>{title}</NumberedName></span>
           <Icon name="i-chevron" className="pane__caret" />
         </button>
         <PaneMenu
@@ -782,7 +783,7 @@ function PaneMenuBody({
                     tone={health.problem ? health.tone : working ? "live" : health.tone}
                     className="pane-menu__mark"
                   />
-                  <span className="pane-menu__name">{row.title}</span>
+                  <span className="pane-menu__name"><NumberedName>{row.title}</NumberedName></span>
                   <PaneMenuIdentity value={row.agent.identity || row.agent.member_id} />
                 </div>
               );

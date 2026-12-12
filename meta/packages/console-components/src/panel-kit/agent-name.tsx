@@ -1,3 +1,4 @@
+import { NumberedName } from "./numbered-name";
 import { createContext, useContext, type ReactNode } from "react";
 
 import {
@@ -113,14 +114,14 @@ export function AgentName({
         }}
       >
         {avatar ? <AgentAvatar name={resolved} size={avatar} live={live} /> : null}
-        <span className="cc-agent__name">{resolved}</span>
+        <span className="cc-agent__name"><NumberedName>{resolved}</NumberedName></span>
       </button>
     );
   }
   return (
     <span className={cx("cc-agent", className)} title={raw || undefined} data-testid={testId}>
       {avatar ? <AgentAvatar name={resolved} size={avatar} live={live} /> : null}
-      <span className="cc-agent__name">{resolved}</span>
+      <span className="cc-agent__name"><NumberedName>{resolved}</NumberedName></span>
     </span>
   );
 }

@@ -5,8 +5,39 @@
 // list is rebuilt only when a log's version moves. The same history feeds
 // the activity ledger, each frame version once. Pure module (no React).
 
-import { consoleFrameRowKey, createConsoleTimelineDedupe, type ConsoleTimelineDedupe } from "../../../../packages/console-core/src/timeline-recovery";
+import { consoleFrameRowKey, createConsoleTimelineDedupe, isNewerFrameVersion, type ConsoleTimelineDedupe } from "../../../../packages/console-core/src/timeline-recovery";
 import type { ConsoleFrame } from "../../types";
+
+/** Some events (for example a worker joining the colony) have no chat
+ * transcript. Today and Logs need to retain them beyond the short feed.
+ * The controller owns this in-memory buffer. Arrival is O(1), and panels
+ * share immutable snapshots made only when they actually render. */
+export class LiveActivityHistory {
+  private entries = new Map<string | number, ConsoleFrame>();
+  private anonymous = 0;
+  private full: ConsoleFrame[] | null = null;
+  private feed: ConsoleFrame[] | null = null;
+
+  constructor(private readonly capacity = 5_000) {}
+
+  add(frame: ConsoleFrame) {
+    const key = frame.id ? `${frame.id}\u0000${frame.event}` : ++this.anonymous;
+    const held = this.entries.get(key);
+    if (held && !isNewerFrameVersion(frame, held)) return;
+    this.entries.set(key, frame);
+    if (this.entries.size > this.capacity) this.entries.delete(this.entries.keys().next().value!);
+    this.full = null;
+    this.feed = null;
+  }
+
+  history(): ConsoleFrame[] {
+    return this.full ??= Array.from(this.entries.values()).reverse();
+  }
+
+  recent(): ConsoleFrame[] {
+    return this.feed ??= this.history().slice(0, 200);
+  }
+}
 
 export interface HistoryLogLike {
   readonly events: readonly ConsoleFrame[];

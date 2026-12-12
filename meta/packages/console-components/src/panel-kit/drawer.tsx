@@ -246,7 +246,7 @@ export function DetailDrawer({
   };
   const Heading = headingLevel === 2 ? "h2" : headingLevel === 4 ? "h4" : "h3";
   return (
-    <aside
+    <section
       ref={rootRef}
       className={cx("cc-drawer", className)}
       aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)}
@@ -279,7 +279,7 @@ export function DetailDrawer({
         {actions ? <div className="cc-drawer__actions">{actions}</div> : null}
         {technical ? <TechnicalDetails items={technical} className="cc-drawer__tech" /> : null}
       </div>
-    </aside>
+    </section>
   );
 }
 

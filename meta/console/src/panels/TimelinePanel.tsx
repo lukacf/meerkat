@@ -62,7 +62,8 @@ import {
   type StoryRow,
   type TodayView,
 } from "./activity/story-model";
-import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
+import { ActivityAgentPicker } from "./activity/agent-picker";
+import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 import { VirtualRows } from "./activity/use-virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
 
@@ -124,10 +125,37 @@ type StoryItem =
   | { kind: "hour"; key: string; startMs: number; count: number }
   | { kind: "row"; key: string; row: StoryRow; depth: 0 | 1 };
 
-type Selection =
+type Selection = (
   | { kind: "row"; key: string }
   | { kind: "span"; id: string; agent: string; interactionId?: string; runId?: string }
-  | { kind: "entry"; key: string };
+  | { kind: "entry"; key: string }
+) & { group?: { items: readonly SwimlaneItem[]; index: number } };
+
+/** Keep the same two target positions when changing pages, including
+ * at the ends. A keyboard user can reverse direction without losing focus. */
+function ActivityPager({ index, total, onChange, label, children }: {
+  index: number;
+  total: number;
+  onChange: (index: number) => void;
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="today__pages" role="group" aria-label={label}>
+      <IconButton quiet glyph="chevron" label={`Previous ${label}`} aria-disabled={index <= 0}
+        onClick={() => { if (index > 0) onChange(index - 1); }} />
+      <span className="today__page" aria-live="polite" aria-atomic="true">{children}</span>
+      <IconButton quiet glyph="chevron" label={`Next ${label}`} aria-disabled={index + 1 >= total}
+        onClick={() => { if (index + 1 < total) onChange(index + 1); }} />
+    </div>
+  );
+}
+
+function markerLabel(item: SwimlaneItem): string {
+  if (item.kind === "span") return item.span.label;
+  if (item.kind === "link") return item.link.label;
+  return item.mark.label;
+}
 
 function severityMarkTone(row: StoryRow): Tone {
   if (row.severity === "crit") return "crit";
@@ -168,6 +196,10 @@ function Sentence({ entry, link }: { entry: Pick<ActivityEntry, "segments">; lin
   );
 }
 
+// Typing in the story, expanding a turn and paging through a drawer
+// should leave the chart and its keyboard selection alone.
+const ActivityChart = React.memo(Swimlanes);
+
 export const TimelinePanel = React.memo(function TimelinePanel({
   frames,
   historyFrames,
@@ -196,7 +228,8 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const nowMs = ledger.nowMs;
 
   // Load the day's history of the most active agents, four at a time.
-  const history = useHistoryBackfill(agents, loadHistory, loadedMobs);
+  const [located, setLocated] = React.useState("");
+  const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
 
@@ -234,10 +267,52 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     const openRun = ledger.hasOpenRun(identity);
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
+  const [lanePage, setLanePage] = React.useState(0);
+  const [bodyHeight, setBodyHeight] = React.useState(0);
+  const [chartOpen, setChartOpen] = React.useState(true);
+  const chartId = React.useId();
+  const reposition = React.useRef(true);
+  const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
+  // Leave room for the filters and a story row even on a short screen.
+  // Reserve one more lane for agents on the other pages.
+  const rowSpace = Math.min(bodyHeight * 0.43, bodyHeight - 300);
+  const laneLimit = bodyHeight ? Math.max(3, Math.min(12, Math.floor(rowSpace / laneHeight) - 1)) : 12;
+  // A large roster must leave space to reach the story and its filters.
+  // The drawer's main scrollport is independent of the chart height.
+  React.useLayoutEffect(() => {
+    const target = storyRef.current?.closest<HTMLElement>(".cc-drawer-layout__main");
+    if (!target || typeof ResizeObserver === "undefined") return;
+    const moved = () => { reposition.current = true; };
+    target.addEventListener("scroll", moved, { passive: true });
+    const observer = new ResizeObserver(([entry]) => {
+      moved();
+      const height = entry?.contentRect.height ?? 0;
+      if (height > 0) setBodyHeight(Math.round(height));
+    });
+    observer.observe(target);
+    return () => {
+      observer.disconnect();
+      target.removeEventListener("scroll", moved);
+    };
+  }, []);
+
+  const workingAgents = React.useMemo(() => (agents ?? []).flatMap(agent => {
+    const id = agent.identity || agent.member_id;
+    return id && isAgentWorking(agent) ? [id] : [];
+  }), [agents]);
   const lanes = React.useMemo(
-    () => buildLaneModel({ entries, runs, tools, window: range, nameOf, isLive }),
-    [entries, runs, tools, range, nameOf, isLive],
+    () => buildLaneModel({ entries, runs, tools, window: range, nameOf, isLive, workingAgents,
+      pinned: located ? [located] : undefined, maxLanes: laneLimit, page: lanePage }),
+    [entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
   );
+  const firstLane = lanes.page * laneLimit + 1;
+  const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
+  const showPager = lanes.pages > 1;
+  const showPicker = showPager || Boolean(located) || (agents?.length ?? 0) > BACKFILL_AGENTS;
+  const movePage = React.useCallback((page: number) => {
+    setLanePage(page);
+    setChartOpen(true);
+  }, []);
 
   // Glance figures: the ledger counts turns, tools and messages (once per
   // message); the entries count problems.
@@ -249,13 +324,22 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   );
   const traffic = React.useMemo(() => ledger.traffic({ sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const messageCount = traffic.reduce((sum, pair) => sum + pair.count, 0);
-  const crit = entries.filter((entry) => entry.severity === "crit");
-  const warn = entries.filter((entry) => entry.severity === "warn");
-  const failedTurns = crit.filter((entry) => entry.family === "turn").length;
-  const activeAgents = new Set(entries.map((entry) => entry.actor).filter(Boolean)).size;
-  const workingNow = lanes.lanes.filter((lane) => lane.live).length;
-  const toolProblems = entries.filter((entry) => (entry.family === "tool" || entry.family === "workgraph") && isProblem(entry)).length;
-  const counts = React.useMemo(() => filterCounts(entries), [entries]);
+  const activeAgents = lanes.active;
+  const workingNow = lanes.working;
+  const { crit, warn, failedTurns, toolProblems, counts } = React.useMemo(() => {
+    let crit = 0;
+    let warn = 0;
+    let failedTurns = 0;
+    let toolProblems = 0;
+    for (const entry of entries) {
+      if (entry.severity === "crit") {
+        crit++;
+        if (entry.family === "turn") failedTurns++;
+      } else if (entry.severity === "warn") warn++;
+      if ((entry.family === "tool" || entry.family === "workgraph") && isProblem(entry)) toolProblems++;
+    }
+    return { crit, warn, failedTurns, toolProblems, counts: filterCounts(entries) };
+  }, [entries]);
 
   const search = React.useMemo(() => createEntrySearch(nameOf), [nameOf]);
   const story = React.useMemo(() => buildStory(entries, { filter, query, nameOf, search }), [entries, filter, query, nameOf, search]);
@@ -278,29 +362,35 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   });
   const estimate = React.useCallback((item: StoryItem) =>
     item.kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density], [density]);
+  const searching = filter !== "all" || Boolean(query);
+  React.useLayoutEffect(() => {
+    reposition.current = true;
+  }, [searching, filter, view, density, chartOpen, laneLimit]);
   React.useLayoutEffect(() => {
     // When filtering a long story, bring the newest match just below
     // the sticky filters. Leave the chart visible if it was in view.
     const scroller = scrollRef.current;
     const list = storyRef.current;
-    if (!scroller || !list) return;
-    const searching = filter !== "all" || Boolean(query);
+    if (!scroller || !list || !reposition.current) return;
+    // Keep an aligned viewport until it moves. Reading layout on every
+    // character otherwise forces a synchronous reflow of the results.
+    reposition.current = false;
     if (!scroller.scrollTop && !searching) return;
     const inset = list.previousElementSibling?.getBoundingClientRect().height ?? 0;
     const top = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
     if (top < inset || (searching && top + HOUR_ESTIMATE + ROW_ESTIMATE[density] > scroller.clientHeight)) {
       scroller.scrollTop += top - inset;
     }
-  }, [filter, query, view, density]);
+  }, [filter, query, view, density, searching]);
 
   const openChat = (identity: string) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "chat");
     else onOpenAgent?.(identity, "chat");
   };
-  const openDetails = (identity: string) => {
+  const openDetails = React.useCallback((identity: string) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "details");
     else onOpenAgent?.(identity, "details");
-  };
+  }, [navigation, onOpenAgent]);
   const openApproval = (pendingId: string) => {
     if (navigation?.openApproval) navigation.openApproval(pendingId);
     else onOpenApproval?.(pendingId);
@@ -320,17 +410,29 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   }, [story]);
   const entryByKey = React.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
 
-  const onLaneSelect = (item: SwimlaneItem) => {
+  const onLaneSelect = React.useCallback((item: SwimlaneItem, groupItems?: readonly SwimlaneItem[]) => {
+    const group = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : undefined;
     if (item.kind === "span") {
       const span = lanes.spans.find((candidate) => candidate.id === item.id);
-      if (span) setSelection({ kind: "span", id: span.id, agent: span.agent, interactionId: span.interactionId, runId: span.runId });
+      if (span) setSelection({ kind: "span", id: span.id, agent: span.agent, interactionId: span.interactionId, runId: span.runId, group });
       return;
     }
     const key = item.kind === "link"
       ? lanes.links.find((link) => link.id === item.id)?.entryKey
       : [...lanes.marks, ...lanes.problems].find((mark) => mark.id === item.id)?.entryKey;
-    if (key) setSelection({ kind: "entry", key });
-  };
+    if (key) setSelection({ kind: "entry", key, group });
+  }, [lanes]);
+
+  const laneRows = React.useMemo(() => lanes.lanes.map((lane) => ({
+    id: lane.id,
+    label: lane.label,
+    title: lane.agents ? `${lane.label} · ${lane.agents.slice(0, 5).map(nameOf).join(", ")}${lane.agents.length > 5 ? "…" : ""}` : lane.label,
+    ...(lane.agents ? { onActivate: () => movePage((lanes.page + 1) % lanes.pages), activateLabel: "Show other agents" } : {}),
+    live: lane.live,
+    highlighted: lane.id === located,
+    folded: Boolean(lane.agents),
+    ...(lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent!), activateLabel: `Open ${lane.label}'s details` } : {}),
+  })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
 
   const selectedRow: StoryRow | undefined = (() => {
     if (!selection) return undefined;
@@ -390,6 +492,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const oldestLoaded = allEntries.length ? allEntries[allEntries.length - 1].atMs : null;
   const partial = Boolean(oldestLoaded && oldestLoaded > range.start + 5 * 60_000 && !loadHistory);
   const firstLoad = loading && !loadedOnce && entries.length === 0;
+  const hasChart = lanes.lanes.length > 0 || firstLoad;
 
   const toggleOpen = (key: string) => setOpen((prev) => {
     const next = new Set(prev);
@@ -513,8 +616,31 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     );
   };
 
+  const group = selection?.group;
+  let nearby: React.ReactNode;
+  if (group) {
+    const { items: marks, index } = group;
+    const kind = marks[0].kind;
+    const label = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
+    const move = (position: number) => onLaneSelect(marks[position], marks);
+    nearby = (
+      <div className="today__nearby">
+        <ActivityPager index={index} total={marks.length} label={label} onChange={move}>
+          <label>
+            {label[0].toUpperCase() + label.slice(1)} {index + 1} of {marks.length}
+            <KitGlyph name="chevron" />
+            <select aria-label={`Select ${label} at this time`} value={index} onChange={event => move(Number(event.target.value))}>
+              {marks.map((mark, i) => <option key={mark.id} value={i}>{i + 1}. {markerLabel(mark)}</option>)}
+            </select>
+          </label>
+        </ActivityPager>
+      </div>
+    );
+  }
+
   const drawer = selection ? (
     <TodayDrawer
+      nearby={nearby}
       row={selectedRow}
       span={selectedSpan}
       nameOf={nameOf}
@@ -530,18 +656,32 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 
   const main = (
     <div className="today__main">
-      {lanes.lanes.length || firstLoad ? (
+      {hasChart || showPicker ? (
       <section className="today__lanes" aria-label="Day lanes">
+        {showPicker || !chartOpen ? (
+          <div className="today__lane-controls">
+            {hasChart ? (
+              <button type="button" aria-expanded={chartOpen} aria-controls={chartId} onClick={() => setChartOpen(open => !open)}>
+                <KitGlyph name="chevron" /> Agent activity
+              </button>
+            ) : <span>Agent activity</span>}
+            {showPicker && (
+              <ActivityAgentPicker
+                agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
+                onChange={agent => { setLocated(agent); movePage(0); }}
+              />
+            )}
+            {showPager && (
+              <ActivityPager index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
+                {firstLane}–{lastLane} of {lanes.ranked.length}
+              </ActivityPager>
+            )}
+          </div>
+        ) : null}
+        <div id={chartId} hidden={!chartOpen || !hasChart}>
         {lanes.lanes.length ? (
-          <Swimlanes
-            lanes={lanes.lanes.map((lane) => ({
-              id: lane.id,
-              label: lane.label,
-              title: lane.agents ? `${lane.label}: ${lane.agents.map(nameOf).join(", ")}` : lane.label,
-              live: lane.live,
-              folded: Boolean(lane.agents),
-              ...(lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent!), activateLabel: `Open ${lane.label}'s details` } : {}),
-            }))}
+          <ActivityChart
+            lanes={laneRows}
             spans={lanes.spans}
             links={lanes.links}
             marks={lanes.marks}
@@ -549,15 +689,18 @@ export const TimelinePanel = React.memo(function TimelinePanel({
             start={range.start}
             end={range.end}
             now={nowMs}
-            laneHeight={density === "compact" ? 22 : 28}
+            laneHeight={laneHeight}
+            labelWidth="auto"
             label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}`}
             onSelect={onLaneSelect}
+            onSelectGroup={onLaneSelect}
             selectedId={selectedLaneId}
             testIdPrefix="timeline"
           />
-        ) : (
+        ) : firstLoad ? (
           <LoadingState variant="timeline" label="Loading today's activity" />
-        )}
+        ) : null}
+        </div>
       </section>
       ) : null}
       {partial ? (
@@ -636,7 +779,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         summaryTestId="timeline-summary"
         freshness={{ at: updatedAt.current.at, updating: loading }}
         refreshing={loading}
-        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: setView, testId: "timeline-view" }}
+        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: next => { setView(next); setLanePage(0); }, testId: "timeline-view" }}
         tools={loadHistory ? (
           <IconButton label="Refresh today" glyph="refresh" onClick={history.refresh} data-testid="timeline-refresh" />
         ) : undefined}
@@ -666,10 +809,10 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         />
         <FigureTile
           label="Problems"
-          tone={crit.length ? "crit" : warn.length ? "warn" : undefined}
-          value={crit.length + warn.length}
-          foot={crit.length + warn.length
-            ? joinWords([crit.length ? plural(crit.length, "failure") : null, warn.length ? plural(warn.length, "warning") : null])
+          tone={crit ? "crit" : warn ? "warn" : undefined}
+          value={crit + warn}
+          foot={crit + warn
+            ? joinWords([crit ? plural(crit, "failure") : null, warn ? plural(warn, "warning") : null])
             : "nothing went wrong"}
           onActivate={() => setFilter(filter === "problems" ? "all" : "problems")}
           pressed={filter === "problems"}
@@ -739,6 +882,7 @@ function spanStateWords(state: string | undefined): { word: string; tone: Tone }
 /** The day's detail drawer: a turn (its request, what it did, how it
  * ended), an event, or a folded run of events. */
 function TodayDrawer({
+  nearby,
   row,
   span,
   nameOf,
@@ -750,6 +894,7 @@ function TodayDrawer({
   onOpenDetails,
   onOpenApproval,
 }: {
+  nearby?: React.ReactNode;
   row?: StoryRow;
   span?: { id: string; agent: string; start: number; end?: number; state: string; ticks: number[]; runId?: string; interactionId?: string };
   nameOf: (key: string) => string;
@@ -804,6 +949,7 @@ function TodayDrawer({
         ]}
         testId="timeline-drawer"
       >
+        {nearby}
         {turn?.request ? (
           <DrawerSection label="Request">
             <p className="today__drawer-text"><Sentence entry={turn.request} link={canLink} /></p>
@@ -897,6 +1043,7 @@ function TodayDrawer({
         ]}
         testId="timeline-drawer"
       >
+        {nearby}
         <DrawerSection label="What happened">
           <p className="today__drawer-text"><Sentence entry={entry} link={canLink} /></p>
           {entry.snippet ? <p className="today__drawer-quote">{entry.snippet}</p> : null}
@@ -916,6 +1063,7 @@ function TodayDrawer({
 
   return (
     <DetailDrawer title="Not in view" onClose={onClose} testId="timeline-drawer">
+      {nearby}
       <p className="today__drawer-text">This event is outside the time span shown.</p>
     </DetailDrawer>
   );

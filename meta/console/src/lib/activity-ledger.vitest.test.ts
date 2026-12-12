@@ -26,6 +26,31 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("reading a large colony", () => {
+  it("indexes aliases once per roster and refreshes the index as identities change", () => {
+    const ledger = ledgerAt();
+    const agents = Array.from({ length: 520 }, (_, i) => `domain:billing-${i}`);
+    ledger.ingestMany(agents.map((identity) => frame("run_started", NOW, {}, { identity, runId: identity })));
+    let resolutions = 0;
+    ledger.setResolver((key) => {
+      resolutions++;
+      return key;
+    });
+    for (const agent of agents) {
+      expect(ledger.hasOpenRun(agent)).toBe(true);
+      expect(ledger.totals(agent).turnsStarted).toBe(1);
+    }
+    expect(resolutions).toBeLessThan(agents.length * 5);
+
+    ledger.setResolver((key) => key === agents[0] || key === "new-alias" ? agents[1] : key);
+    expect(ledger.totals(agents[0]).turnsStarted).toBe(2);
+    ledger.ingest(frame("run_started", NOW, {}, { identity: "new-alias", runId: "later" }));
+    expect(ledger.totals(agents[1]).turnsStarted).toBe(3);
+    ledger.reset();
+    expect(ledger.hasOpenRun(agents[1])).toBe(false);
+  });
+});
+
 describe("per agent per minute", () => {
   it("counts turns started and finished, failures, tool calls and events in minute bins", () => {
     const ledger = ledgerAt();

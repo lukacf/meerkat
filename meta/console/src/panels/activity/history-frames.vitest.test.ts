@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createActivityLedger } from "../../lib/activity-ledger";
 import type { ConsoleFrame } from "../../types";
-import { feedHistoryToLedger, historyFramesOf } from "./history-frames";
+import { feedHistoryToLedger, historyFramesOf, LiveActivityHistory } from "./history-frames";
 
 const NOW = Date.parse("2026-11-01T12:00:00Z");
 const RUN = "01900000-0000-7000-8000-00000000d0a1";
@@ -21,6 +21,46 @@ function page(identity: string | undefined = "billing"): ConsoleFrame[] {
     { ...base, id: "h-5", event: "interaction_complete", timestampMs: at(28), interactionId: TURN, runId: RUN, data: { result: "Refunded 1,240 EUR." } },
   ] as ConsoleFrame[];
 }
+
+describe("live activity history", () => {
+  it("keeps a large burst of worker events beyond the short Signals feed", () => {
+    const live = new LiveActivityHistory();
+    for (let index = 0; index < 520; index++) {
+      live.add({ id: String(index), identity: `worker-${index}`, event: "member_ready", data: {} });
+    }
+    const before = live.history();
+    const feed = live.recent();
+    expect(before).toHaveLength(520);
+    expect(before[519].identity).toBe("worker-0");
+    expect(feed).toEqual(before.slice(0, 200));
+    live.add({ ...before[1] });
+    expect(live.history()).toBe(before);
+    expect(live.recent()).toBe(feed);
+
+    const correction = { ...before[1], identity: "corrected", frameVersion: 2 };
+    live.add(correction);
+    live.add({ ...before[1], frameVersion: 1 });
+    expect(live.history()[1]).toBe(correction);
+    expect(live.recent()[1]).toBe(correction);
+    expect(feed[1].identity).toBe("worker-518");
+    expect(before[1]).toBe(feed[1]);
+  });
+
+  it("bounds anonymous events and distinguishes events with the same id", () => {
+    const live = new LiveActivityHistory(3);
+    const first = { id: "1", event: "member_ready", data: {} };
+    const other = { ...first, event: "member_retired" };
+    const anonymous = { ...first, id: "" };
+    live.add(first);
+    live.add(other);
+    live.add(anonymous);
+    const full = live.history();
+    expect(full).toEqual([anonymous, other, first]);
+    live.add(anonymous);
+    expect(live.history()).toEqual([anonymous, anonymous, other]);
+    expect(full[2]).toBe(first);
+  });
+});
 
 describe("history in the activity ledger", () => {
   it("lands once, however often its page loads", () => {

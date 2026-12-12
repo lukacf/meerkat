@@ -405,6 +405,13 @@ export interface LaneModel {
   marks: MarkSpec[];
   /** The PROBLEMS lane's marks. */
   problems: MarkSpec[];
+  /** A located agent can have no activity in this window. */
+  active: number;
+  /** All agents with activity, as well as a direct selection. */
+  ranked: string[];
+  working: number;
+  page: number;
+  pages: number;
   /** Agents in the folded lane. */
   quieter: string[];
 }
@@ -419,6 +426,10 @@ export interface LaneModelInput {
   isLive?: (agent: string) => boolean;
   /** At most this many lanes before the folded one (12). */
   maxLanes?: number;
+  /** Zero-based page of individually named agents. */
+  page?: number;
+  /** Working agents the roster knows about before their first event here. */
+  workingAgents?: readonly string[];
   /** Agents whose lanes show even when quiet (a selection). */
   pinned?: readonly string[];
 }
@@ -440,6 +451,22 @@ const SPAN_WORDS: Readonly<Record<SpanState, string>> = {
 function clock(atMs: number): string {
   const date = new Date(atMs);
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+// A busy agent can have thousands of calls. Index the sorted list
+// once so each turn scans only its own interval, inclusive of both ends.
+function ticksIn(times: readonly number[] | undefined, start: number, end: number): number[] {
+  if (!times?.length) return [];
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (times[mid] < start) lo = mid + 1;
+    else hi = mid;
+  }
+  let until = lo;
+  while (until < times.length && times[until] <= end) until++;
+  return times.slice(lo, until);
 }
 
 /**
@@ -464,20 +491,29 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
   };
   for (const entry of entries) bump(entry.actor);
   for (const run of runs) bump(run.identity, 2);
+  for (const agent of input.workingAgents ?? []) bump(agent, 0);
+  const active = activity.size;
   for (const agent of input.pinned ?? []) if (!activity.has(agent)) activity.set(agent, 0);
   const ranked = [...activity.entries()]
     .sort(([a, x], [b, y]) => y - x || nameOf(a).localeCompare(nameOf(b)))
     .map(([agent]) => agent);
   const pinned = new Set(input.pinned ?? []);
-  const shown = ranked.length > maxLanes + 1
-    ? [...ranked.slice(0, maxLanes), ...ranked.slice(maxLanes).filter((agent) => pinned.has(agent))]
-    : ranked;
+  // A directly located agent stays on the first page even as new
+  // events change the activity order.
+  if (input.page !== undefined && pinned.size) {
+    ranked.sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
+  }
+  const pages = ranked.length > maxLanes + 1 ? Math.ceil(ranked.length / maxLanes) : 1;
+  const page = Math.max(0, Math.min(input.page ?? 0, pages - 1));
+  const shown = pages === 1 ? ranked : ranked.slice(page * maxLanes, (page + 1) * maxLanes);
+  if (input.page === undefined) for (const agent of pinned) if (!shown.includes(agent)) shown.push(agent);
+  const working = ranked.reduce((count, agent) => count + (input.isLive?.(agent) ? 1 : 0), 0);
   const shownSet = new Set(shown);
   const quieter = ranked.filter((agent) => !shownSet.has(agent));
   const laneOf = (agent: string | null | undefined): string | null => {
     if (!agent) return null;
     if (shownSet.has(agent)) return agent;
-    return quieter.includes(agent) ? QUIETER_LANE : null;
+    return activity.has(agent) ? QUIETER_LANE : null;
   };
   const lanes: LaneSpec[] = shown.map((agent) => ({
     id: agent,
@@ -486,7 +522,10 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
     ...(input.isLive?.(agent) ? { live: true } : {}),
   }));
   if (quieter.length) {
-    lanes.push({ id: QUIETER_LANE, agent: null, label: `+${quieter.length} quieter ${quieter.length === 1 ? "agent" : "agents"}`, agents: quieter });
+    const label = input.page === undefined
+      ? `+${quieter.length} quieter ${quieter.length === 1 ? "agent" : "agents"}`
+      : `+${quieter.length} ${quieter.length === 1 ? "other" : "others"}`;
+    lanes.push({ id: QUIETER_LANE, agent: null, label, agents: quieter });
   }
 
   const toolsByAgent = new Map<string, number[]>();
@@ -497,6 +536,7 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
     if (list) list.push(at);
     else toolsByAgent.set(tool.identity, [at]);
   }
+  for (const times of toolsByAgent.values()) times.sort((a, b) => a - b);
   const spans: SpanSpec[] = [];
   for (const run of runs) {
     const lane = laneOf(run.identity);
@@ -505,7 +545,7 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
     const start = Math.max(window.start, run.startMs ?? run.endMs ?? window.start);
     const end = run.endMs === undefined ? undefined : Math.min(window.end, run.endMs);
     const until = end ?? window.end;
-    const ticks = (toolsByAgent.get(run.identity) ?? []).filter((at) => at >= start && at <= until);
+    const ticks = ticksIn(toolsByAgent.get(run.identity), start, until);
     const name = nameOf(run.identity);
     const duration = end !== undefined && run.startMs !== undefined ? ` · ${Math.max(1, Math.round((end - run.startMs) / 1000))} s` : "";
     spans.push({
@@ -529,7 +569,9 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
     if (entry.family === "message" && entry.actor && entry.target && !entry.refused) {
       const from = laneOf(entry.actor);
       const to = laneOf(entry.target);
-      if (from && to && from !== to) {
+      // Two different agents can both be represented by the folded
+      // lane. Their messages still belong to the time overview.
+      if (from && to && entry.actor !== entry.target) {
         links.push({
           id: `link:${entry.key}`,
           from,
@@ -558,5 +600,5 @@ export function buildLaneModel(input: LaneModelInput): LaneModel {
       });
     }
   }
-  return { lanes, spans, links, marks, problems, quieter };
+  return { lanes, spans, links, marks, problems, quieter, ranked, active, working, page, pages };
 }

@@ -121,7 +121,7 @@ export function formatDuration(ms: number | null | undefined): string {
 /** A counted noun with a real plural: "1 record", "2 records", "3 policies". */
 export function plural(count: number, singular: string, pluralForm?: string): string {
   const many = pluralForm ?? `${singular}s`;
-  return `${count} ${count === 1 ? singular : many}`;
+  return `${count.toLocaleString()} ${count === 1 ? singular : many}`;
 }
 
 /** Sentence-case words for a raw enum: "decision_recorded" reads "Decision

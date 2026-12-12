@@ -266,6 +266,8 @@ table.cc-visually-hidden caption { white-space: normal; overflow-wrap: anywhere;
   margin-right: 6px;
   vertical-align: 0;
 }
+.cc-panel-head__fact > .cc-mark[data-tone="crit"] { margin-right: 6px; }
+.cc-panel-head__fact > .cc-mark[data-tone="live"] { margin-inline-start: 3px; }
 .cc-panel-head__fact > .cc-mark[data-tone="warn"] { vertical-align: 0.5px; }
 .cc-panel-head__sep { color: var(--_cc-foreground-meta); }
 .cc-panel-head--v2 .cc-panel-head__actions {
@@ -1271,6 +1273,14 @@ textarea.cc-input {
   max-width: 100%;
   vertical-align: bottom;
 }
+.cc-numbered-name {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre;
+}
+.cc-numbered-name > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.cc-numbered-name > :last-child { flex: none; font-variant-numeric: tabular-nums; }
 .cc-agent__name {
   min-width: 0;
   overflow: hidden;
@@ -2175,12 +2185,19 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   font-size: 11px;
   font-weight: 500;
   line-height: 1.35;
-  white-space: nowrap;
+  max-width: min(260px, calc(100% - 12px));
+  width: max-content;
+  white-space: normal;
+  overflow-wrap: anywhere;
   pointer-events: none;
-  transform: translate(-50%, calc(-100% - 6px));
+  /* Percentages on translate resolve against the tip itself. Clamp to
+     both edges of the actual plot even when labels are long. */
+  transform: translate(
+    clamp(6px - var(--_cc-tip-x), -50%, var(--_cc-tip-right) - 100% - 6px),
+    var(--_cc-tip-y, calc(-100% - 6px))
+  );
 }
-.cc-chart-tip[data-align="start"] { transform: translate(-8px, calc(-100% - 6px)); }
-.cc-chart-tip[data-align="end"] { transform: translate(calc(-100% + 8px), calc(-100% - 6px)); }
+.cc-chart-tip.is-below { --_cc-tip-y: 20px; }
 
 .cc-minibar {
   display: inline-flex;

@@ -1,3 +1,4 @@
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { ApprovalAttention, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import { copyTextToClipboard } from "../../../packages/console-components/src/shared";
@@ -2040,7 +2041,7 @@ function renderSidebarDragPreviewRows(rows: SidebarVirtualRow[]): React.JSX.Elem
       >
         <StatusMark tone={agentRowStatus(row.row.agent).tone} className="agent__mark" />
         <span className="sidebar__drag-preview-agent-body">
-          <span className="agent__name">{sidebarAgentTitle(row.row.agent)}</span>
+          <span className="agent__name"><NumberedName>{sidebarAgentTitle(row.row.agent)}</NumberedName></span>
           {agentKindLabel(row.row.agent) ? <span className="agent__detail">{agentKindLabel(row.row.agent)}</span> : null}
         </span>
       </div>
@@ -2222,7 +2223,7 @@ function renderAgentRow({
         <StatusMark tone={status.tone} className="agent__mark" testId={`sidebar-agent-mark:${agent.member_id}`} />
         <span className="agent__body">
           <span className="agent__title-line">
-            <span className="agent__name">{title}</span>
+            <span className="agent__name"><NumberedName>{title}</NumberedName></span>
             {badges.length > 0 || agent.side_chat_of ? (
               <span className="agent__badges">
                 {agent.side_chat_of ? (

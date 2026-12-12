@@ -61,6 +61,8 @@ describe("Logs v2", () => {
     expect(agent.tagName).toBe("SELECT");
     fireEvent.change(agent, { target: { value: "billing" } });
     expect(rows(view.container).length).toBe(2);
+    expect(view.getByTestId("logs-summary").textContent).toContain("2 of 4 events");
+    expect(view.getByTestId("logs-summary").textContent).not.toMatch(/warning|error/);
     fireEvent.change(agent, { target: { value: "" } });
     // Keyboard on the strip: Space picks the focused bin as the range.
     const strip = view.getByTestId("logs-severity-strip").querySelector("svg")!;

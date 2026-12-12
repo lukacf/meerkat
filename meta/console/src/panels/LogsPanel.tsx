@@ -54,7 +54,8 @@ import {
   type LogLevel,
 } from "./activity/logs-model";
 import { VirtualRows, type VirtualRowsApi } from "./activity/use-virtual-rows";
-import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
+import { ActivityAgentPicker } from "./activity/agent-picker";
+import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 
 export { isLogFrameVisible, logIdentityLabel, sanitizeLogFrameData, summarizeLogFrame } from "./activity/logs-model";
 
@@ -153,8 +154,6 @@ const LogEvents = React.memo(function LogEvents({
   setInternal: (value: "on" | "off") => void;
 }): React.JSX.Element {
   const navigation = useConsoleNavigation();
-  // The record of the day: the agents' history joins the live buffer.
-  const history = useHistoryBackfill(agents, loadHistory, loadedMobs);
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference<"on" | "off">("meta-console-logs-group", "off", ["on", "off"]);
@@ -168,7 +167,9 @@ const LogEvents = React.memo(function LogEvents({
   // Paused keeps the frames shown when the operator paused, so rows stop
   // moving while they read; following live shows every new frame.
   const [paused, setPaused] = React.useState<{ frames: ConsoleFrame[]; history?: readonly ConsoleFrame[] } | null>(null);
+  const history = useHistoryBackfill(agents, loadHistory, loadedMobs, paused ? undefined : agent);
   const apiRef = React.useRef<VirtualRowsApi>(null);
+  const scrolled = React.useRef(false);
   const streamRef = React.useRef<HTMLDivElement | null>(null);
   const nameOf = React.useCallback((key: string) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
 
@@ -202,9 +203,14 @@ const LogEvents = React.memo(function LogEvents({
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
       if (key && key !== "_system") seen.set(key, (seen.get(key) ?? 0) + 1);
+      const actor = entry.actor;
+      if (actor && actor !== key && actor !== "_system") seen.set(actor, (seen.get(actor) ?? 0) + 1);
     }
     return [...seen.entries()].sort(([a], [b]) => nameOf(a).localeCompare(nameOf(b)));
   }, [entries, nameOf]);
+
+  const activityKeys = React.useMemo(() => agentOptions.map(([key]) => key), [agentOptions]);
+  const activityCounts = React.useMemo(() => new Map(agentOptions), [agentOptions]);
 
   // Filters before the level: the level chips count within them, and the
   // strip draws them.
@@ -223,7 +229,7 @@ const LogEvents = React.memo(function LogEvents({
     () => (level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level)),
     [inRange, level],
   );
-  const totals = React.useMemo(() => levelCounts(entries), [entries]);
+  const totals = React.useMemo(() => level === "all" ? counts : levelCounts(rows), [counts, rows, level]);
   const stripCounts = React.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
   const bins = React.useMemo(() => (loaded
     ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level)
@@ -251,7 +257,9 @@ const LogEvents = React.memo(function LogEvents({
     item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
 
   React.useLayoutEffect(() => {
-    if (streamRef.current) streamRef.current.scrollTop = 0;
+    if (!scrolled.current || !streamRef.current) return;
+    streamRef.current.scrollTop = 0;
+    scrolled.current = false;
   }, [needle, agent, level, range, grouped, internal]);
 
   React.useEffect(() => {
@@ -523,6 +531,10 @@ const LogEvents = React.memo(function LogEvents({
             <IconButton size="sm" glyph="close" label="Clear the time range" onClick={() => setRange(null)} />
           </span>
         ) : null}
+        {Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? (
+          <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
+            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)} />
+        ) : (
         <SelectField
           label="Agent"
           showLabel={false}
@@ -536,9 +548,11 @@ const LogEvents = React.memo(function LogEvents({
             ...agentOptions.map(([key, count]) => ({ value: key, label: `${nameOf(key)} (${count})` })),
           ]}
         />
+        )}
       </FilterBar>
       <div className="logs__body">
-        <div className="logs__stream" ref={streamRef}>
+        <div className="logs__stream" ref={streamRef}
+          onScroll={event => { scrolled.current = event.currentTarget.scrollTop > 0; }}>
           {follow ? null : (
             <NewItemsPill count={newWhilePaused} onClick={() => setPaused(null)} testId="logs-new" />
           )}

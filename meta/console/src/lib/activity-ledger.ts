@@ -363,6 +363,9 @@ function commsBlocksOf(data: Data): Data[] {
 class Ledger implements ActivityLedger {
   version = 0;
   private identityRecords = new Map<string, IdentityRecord>();
+  // Lookup occurs for each live mark, chart row and agent card. Keep an
+  // index of references, so changes inside a record need no invalidation.
+  private recordsByName: Map<string, IdentityRecord[]> | null = null;
   /** Messages by key, and the keys of their other ends. */
   private messages = new Map<string, MessageRecord>();
   private messageAliases = new Map<string, string>();
@@ -399,12 +402,14 @@ class Ledger implements ActivityLedger {
 
   setResolver(resolver: LedgerResolver | null): void {
     this.resolver = resolver;
+    this.recordsByName = null;
     this.peersVersion += 1;
     this.changed();
   }
 
   reset(): void {
     this.identityRecords.clear();
+    this.recordsByName = null;
     this.messages.clear();
     this.messageAliases.clear();
     this.callResults.clear();
@@ -476,6 +481,7 @@ class Ledger implements ActivityLedger {
       if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
       record = { buckets: new Map(), lastMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(), openModelCalls: new Map(), lifecycleEnds: [] };
       this.identityRecords.set(identity, record);
+      this.recordsByName = null;
     }
     if (atMs > record.lastMs) record.lastMs = atMs;
     return record;
@@ -904,6 +910,7 @@ class Ledger implements ActivityLedger {
       }
       if (record.buckets.size === 0 && record.runs.size === 0 && record.lastMs < nowMs - LEDGER_WINDOW_MS) {
         this.identityRecords.delete(identity);
+        this.recordsByName = null;
       }
     }
     for (const [key, message] of this.messages) {
@@ -945,21 +952,30 @@ class Ledger implements ActivityLedger {
   }
 
   identities(): string[] {
-    return [...this.identityRecords.entries()]
+    const ordered = [...this.identityRecords.entries()]
       .sort(([, a], [, b]) => b.lastMs - a.lastMs)
-      .map(([identity]) => this.canonical(identity) || identity)
-      .filter((identity, index, all) => all.indexOf(identity) === index);
+      .map(([identity]) => this.canonical(identity) || identity);
+    return [...new Set(ordered)];
   }
 
   /** The records an identity's reads cover: its own, and any kept under another name that now resolves to it. */
   private recordsFor(identity: string | null): IdentityRecord[] {
     if (identity === null) return [...this.identityRecords.values()];
-    const canonical = this.canonical(identity) || identity;
-    const out: IdentityRecord[] = [];
-    for (const [key, record] of this.identityRecords) {
-      if (key === identity || key === canonical || this.canonical(key) === canonical) out.push(record);
+    if (!this.recordsByName) {
+      const index = new Map<string, IdentityRecord[]>();
+      const add = (name: string, record: IdentityRecord) => {
+        const group = index.get(name);
+        if (group) group.push(record);
+        else index.set(name, [record]);
+      };
+      for (const [key, record] of this.identityRecords) {
+        add(key, record);
+        const resolved = this.canonical(key);
+        if (resolved && resolved !== key) add(resolved, record);
+      }
+      this.recordsByName = index;
     }
-    return out;
+    return this.recordsByName.get(this.canonical(identity) || identity) ?? [];
   }
 
   series(identity: string | null, metric: LedgerMetric, window: LedgerSeriesWindow): number[] {

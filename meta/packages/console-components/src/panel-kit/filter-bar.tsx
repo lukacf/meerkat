@@ -36,7 +36,7 @@ export function FilterChip({ label, count, pressed, onToggle, tone, glyph, ariaL
     >
       {tone ? <StatusMark tone={tone} /> : glyph ? <KitGlyph name={glyph} className="cc-filter-chip__glyph" /> : null}
       <span className="cc-filter-chip__label">{label}</span>
-      {count !== null && count !== undefined && count !== "" ? <span className="cc-count">{count}</span> : null}
+      {count !== null && count !== undefined && count !== "" ? <span className="cc-count">{typeof count === "number" ? count.toLocaleString() : count}</span> : null}
     </button>
   );
 }

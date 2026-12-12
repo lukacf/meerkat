@@ -61,6 +61,7 @@ describe("span pairing", () => {
       ...turn("billing", "run-done", 30, 25),
       ...turn("billing", "run-failed", 20, 19, "failed"),
       ...turn("orders", "run-open", 10, null),
+      ...[25, 30, 27, 24, 31].map(time => frame("billing", "tool_execution_started", time, { name: "check", id: "check-" + time })),
       frame("orders", "tool_call_requested", 9, { name: "pull_export", id: "call-1" }, { runId: "run-open", interactionId: "turn-run-open" }),
       frame("orders", "tool_execution_started", 9, { name: "pull_export", id: "call-1" }, { runId: "run-open" }),
     ];
@@ -78,6 +79,8 @@ describe("span pairing", () => {
     expect(byRun.get("run-done")?.state).toBe("done");
     expect(byRun.get("run-done")?.start).toBe(NOW - 30 * 60_000);
     expect(byRun.get("run-done")?.end).toBe(NOW - 25 * 60_000);
+    expect(byRun.get("run-done")?.ticks).toEqual([30, 27, 25].map(time => NOW - time * 60_000));
+    expect(byRun.get("run-failed")?.ticks).toEqual([]);
     expect(byRun.get("run-failed")?.state).toBe("failed");
     expect(byRun.get("run-open")?.state).toBe("live");
     expect(byRun.get("run-open")?.end).toBeUndefined();
@@ -99,6 +102,36 @@ describe("span pairing", () => {
     expect(folded.id).toBe(QUIETER_LANE);
     expect(folded.label).toBe("+3 quieter agents");
     expect(model.quieter.length).toBe(3);
+  });
+
+  it("counts every working agent and keeps handoffs between folded agents on the chart", () => {
+    const ids = Array.from({ length: 520 }, (_, i) => `worker-${String(i).padStart(3, "0")}`);
+    const frames = ids.map(id => frame(id, "member_ready", 10));
+    frames.push(frame(ids[519], "tool_call_requested", 8, {
+      name: "send_message", id: "c-1", args: { to: ids[518], body: "Ticket 1" },
+    }, { interactionId: "t-1" }));
+    const events = buildActivityEntries(frames);
+    const input = {
+      entries: events, runs: [], tools: [], window: todayWindow("1h", NOW), nameOf,
+      isLive: (agent: string) => Number(agent.slice(-3)) % 4 === 0,
+      maxLanes: 8,
+    };
+    const last = buildLaneModel({ ...input, page: 200 });
+    expect(last.working).toBe(130);
+    expect(last.page).toBe(64);
+    expect(last.pages).toBe(65);
+    expect(last.quieter.length).toBe(512);
+    expect(last.lanes.map(lane => lane.agent)).toContain(ids[518]);
+    const middle = buildLaneModel({ ...input, page: 15 });
+    expect(middle.links.map(link => [link.from, link.to])).toEqual([[QUIETER_LANE, QUIETER_LANE]]);
+    const located = buildLaneModel({ ...input, pinned: [ids[518]], page: 0 });
+    expect(located.lanes[0].id).toBe(ids[518]);
+    expect(located.links[0].to).toBe(ids[518]);
+    expect(located.lanes).toHaveLength(9);
+    expect(located.working).toBe(last.working);
+    const quiet = buildLaneModel({ ...input, pinned: ["new-agent"], page: 0 });
+    expect(quiet.lanes[0].id).toBe("new-agent");
+    expect(quiet.active).toBe(520);
   });
 
   it("connects a message's sender and recipient lanes", () => {

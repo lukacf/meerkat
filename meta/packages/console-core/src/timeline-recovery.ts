@@ -275,7 +275,7 @@ export function consoleFrameRowKey(frame: ConsoleFrame): string {
   return key;
 }
 
-function isNewerFrameVersion(candidate: ConsoleFrame, held: ConsoleFrame): boolean {
+export function isNewerFrameVersion(candidate: ConsoleFrame, held: ConsoleFrame): boolean {
   const candidateVersion = candidate.frameVersion ?? 0;
   const heldVersion = held.frameVersion ?? 0;
   if (candidateVersion !== heldVersion) return candidateVersion > heldVersion;

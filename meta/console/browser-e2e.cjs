@@ -1711,6 +1711,95 @@ async function runToolDisclosureProof() {
   }, { isMobile: true, hasTouch: true });
 }
 
+// A colony of 100 persistent agents plus a burst of 420 short-lived
+// workers. A selected worker can be outside the initial history budget.
+async function runLargeColonyProof() {
+  const now = Date.now();
+  const agents = Array.from({ length: 520 }, (_, i) => {
+    const identity = "operator-" + (i + 1);
+    const worker = i >= 100;
+    return {
+      identity, member_id: identity, agent_id: identity, kind: "identity", state: "active",
+      label: (worker ? "Transfer worker " : "Quality reviewer ") + (i + 1),
+      group: worker ? "Workers" : "Team", last_activity_ms: now - 1000 - i * 10,
+      response_phase: i % 4 === 0 ? "tool-executing" : null,
+      addressable: true, affordances: { can_send_message: true },
+    };
+  });
+  const timelineFramesByIdentity = {};
+  let ordinal = 0;
+  const live = [];
+  for (const [i, { identity }] of agents.entries()) {
+    const frames = timelineFramesByIdentity[identity] = [];
+    const frame = (kind, payload, offset) => ({
+      identity, kind, id: "frame-" + (++ordinal), cursor: "console:" + ordinal, timestamp_ms: now - 60000 + offset,
+      run_id: "run-" + i, interaction_id: "turn-" + i, session_id: identity, payload,
+    });
+    frames.push(frame("user_input", { content: "Check manifest " + (i + 1) }, 0));
+    frames.push(frame("run_started", { run_id: "run-" + i }, 1));
+    if (i < 24) {
+      frames.push(frame("tool_call_requested", {
+        name: "send_message", id: "call-" + i, args: { to: agents[(i + 1) % 24].identity, body: "Handoff " + i },
+      }, 1000));
+    } else {
+      live.push(frame("member_ready", {}, 2000 + i));
+    }
+  }
+  await withWorkbench({ width: 1440, height: 900 }, {
+    sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
+  }, async (page, server) => {
+    const id = name => page.getByTestId(name);
+    await id("nav:timeline").click();
+    await id("timeline-view:3h").click();
+    const summary = id("timeline-summary");
+    await summary.filter({ hasText: /130 working now/ }).waitFor();
+    await page.locator(".cc-lanes__volume").first().waitFor();
+    assert.ok(server.emitTimelineStreamFrames(live) > 0);
+    await summary.filter({ hasText: /520 agents active/ }).waitFor();
+    assert.match(await summary.textContent(), /130 working now/);
+    assert.ok(await page.locator(".cc-lanes__label").count() < 20);
+    const first = await page.locator(".cc-lanes__label-btn").first().textContent();
+    await page.getByRole("button", { name: "Next agents" }).click();
+    assert.notEqual(await page.locator(".cc-lanes__label-btn").first().textContent(), first);
+    await page.getByRole("button", { name: "Previous agents" }).click();
+    const pick = async (control, worker) => {
+      await control.click();
+      const input = page.getByRole("combobox", { name: "Search agents" });
+      await input.press("End");
+      await page.waitForFunction(() => {
+        const node = document.querySelector(".activity-agent input");
+        const selected = document.getElementById(node.getAttribute("aria-activedescendant"));
+        return selected?.getAttribute("aria-posinset") === selected?.getAttribute("aria-setsize") && !!selected;
+      });
+      assert.ok(await page.locator(".activity-agent [role=option]").count() < 50);
+      await input.fill("transfer " + worker);
+      await input.press("Enter");
+      assert.ok(await control.evaluate(node => node === document.activeElement));
+    };
+    await page.setViewportSize({ width: 390, height: 812 });
+    await pick(id("timeline-agent-picker"), 519);
+    await id("timeline-lane:operator-519").filter({ hasText: "Transfer worker 519" }).waitFor();
+    const number = id("timeline-lane:operator-519").locator(".cc-numbered-name > :last-child");
+    assert.ok(await number.evaluate(span => span.getBoundingClientRect().right <= span.closest(".cc-lanes__label").getBoundingClientRect().right));
+    await id("timeline-span:run-518").waitFor();
+    const volume = page.locator(".cc-lanes__volume").first();
+    await volume.hover();
+    await page.locator(".cc-lanes__trace").waitFor();
+    await volume.click();
+    await id("timeline-drawer").waitFor();
+    const stepper = page.locator(".today__nearby");
+    await stepper.getByRole("button", { name: "Next message" }).click();
+    assert.equal(await stepper.locator("select").inputValue(), "1");
+    await page.keyboard.press("Escape");
+    await id("timeline-drawer").waitFor({ state: "hidden" });
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await id("nav:logs").click();
+    await pick(id("logs-agent-filter"), 518);
+    await page.locator(".logs__list").getByText(/Check manifest 518/).first().waitFor();
+    assert.equal(await page.locator(".logs__list").getByText(/Check manifest 519/).count(), 0);
+  });
+}
+
 async function runQuoteContextProof() {
   const identity = "identity:luka";
   const texts = Array.from({ length: 8 }, (_, i) => "Delivery window " + (i + 1));
@@ -7162,6 +7251,7 @@ const allScenarios = [
     { id: "compact-workbench", family: "console", backend: "mock", run: runCompactWorkbenchProof },
     { id: "workspace-keyboard", family: "console", backend: "mock", run: runWorkspaceKeyboardProof },
     { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
+    { id: "large-colony", family: "console", backend: "mock", run: runLargeColonyProof },
     { id: "activity-window", family: "console", backend: "mock", run: runActivityWindowProof },
     { id: "tool-disclosure", family: "console", backend: "mock", run: runToolDisclosureProof },
     { id: "quote-context", family: "console", backend: "mock", run: runQuoteContextProof },

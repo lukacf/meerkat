@@ -15,6 +15,21 @@ afterEach(cleanup);
 const agent = (identity: string, state: string): ConsoleAgent => ({ identity, member_id: identity, state } as unknown as ConsoleAgent);
 
 describe("the day's history of an agent whose mob is not loaded", () => {
+  it("loads an explicitly located worker outside the initial batch only once and keeps the automatic limit", async () => {
+    const agents = Array.from({ length: 520 }, (_, i) => agent(`agent-${i}`, "running"));
+    const read: string[] = [];
+    const loadHistory = async (identity: string) => { read.push(identity); };
+    const hook = renderHook((selected: string) => useHistoryBackfill(agents, loadHistory, undefined, selected), { initialProps: "" });
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    expect(read.length).toBe(24);
+    hook.rerender("agent-519");
+    await waitFor(() => expect(read.slice(24)).toEqual(["agent-519"]));
+    hook.rerender("agent-5");
+    hook.rerender("agent-519");
+    hook.rerender("outside-the-roster");
+    expect(read.length).toBe(25);
+  });
+
   it("is read once the mob is loaded and the roster changes, without a person's act", async () => {
     // What the mob of `support/reviewer` is, and which reads were made.
     let mobLoaded = false;

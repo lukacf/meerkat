@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { SeverityStrip, severityBinWords, severityBins } from "./severity-strip";
-import { Swimlanes, type SwimlaneLane, type SwimlaneLink, type SwimlaneMark, type SwimlaneSpan } from "./swimlanes";
+import { Swimlanes, type SwimlaneItem, type SwimlaneLane, type SwimlaneLink, type SwimlaneMark, type SwimlaneSpan } from "./swimlanes";
 
 afterEach(() => {
   cleanup();
@@ -89,6 +89,22 @@ describe("Swimlanes", () => {
     expect(view.getByTestId("t-problem:p-1").getAttribute("data-tone")).toBe("crit");
   });
 
+  it("surfaces failures inside a burst and opens the complete group from its single mark", () => {
+    const grouped = vi.fn();
+    const turns: SwimlaneSpan[] = Array.from({ length: 60 }, (_, index) => ({
+      id: "turn-" + index, label: "Turn " + index, lane: "triage", state: index === 22 ? "failed" : "done",
+      start: at(30) + index, end: at(30) + index + 1,
+    }));
+    const view = render(<Swimlanes lanes={LANES} spans={turns} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} onSelectGroup={grouped} testIdPrefix="d" />);
+    expect(view.container.querySelectorAll("[data-item]")).toHaveLength(1);
+    const mark = view.getByTestId("d-span:turn-0");
+    expect(mark.getAttribute("aria-label")).toContain("60 turns here, 1 failed");
+    expect(mark.querySelector(".cc-lanes__failure")).toBeTruthy();
+    fireEvent.click(mark);
+    expect(grouped.mock.calls[0][1].map((item: SwimlaneItem) => item.id)).toEqual(turns.map(turn => turn.id));
+  });
+
   it("draws overlapping short turns once per state and lets the keyboard inspect every turn", () => {
     const onSelect = vi.fn();
     const turns: SwimlaneSpan[] = Array.from({ length: 200 }, (_, index) => ({
@@ -115,6 +131,40 @@ describe("Swimlanes", () => {
     // underneath it, even when both fill the exact same pixels.
     fireEvent.click(failedBar, { clientX: x(30) + 1, clientY: 34 });
     expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "failed" }));
+  });
+
+  it("keeps a short turn solid and leaves ink between neighbouring tool ticks", () => {
+    const spans = [2, 60].map((seconds, i) => ({
+      ...SPANS[0], id: String(i), start: at(100), end: at(100 + seconds),
+      ticks: Array.from({ length: 200 }, (_, j) => at(100 + j * 0.3)),
+    }));
+    const view = render(<Swimlanes lanes={LANES} spans={spans} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" testIdPrefix="d" />);
+    expect(view.getByTestId("d-span:0").querySelectorAll(".cc-lanes__tick")).toHaveLength(0);
+    const ticks = Array.from(view.getByTestId("d-span:1").querySelectorAll(".cc-lanes__tick"), el => Number(el.getAttribute("x1")));
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks.every((value, i) => value >= x(100) + 3 && value <= x(160) - 3 && (!i || value - ticks[i - 1] >= 4))).toBe(true);
+  });
+
+  it("shows dense messages in time buckets and traces exactly the keyboard-selected route", () => {
+    const links = Array.from({ length: 100 }, (_, i) => ({
+      ...LINKS[0], id: `msg-${i}`, at: at(200) + i, label: `Handoff ${i}`,
+    }));
+    const grouped = vi.fn();
+    const view = render(<Swimlanes lanes={LANES} links={links} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} onSelectGroup={grouped} testIdPrefix="d" />);
+    const svg = view.container.querySelector("svg")!;
+    expect(view.getByTestId("d-lane:messages").textContent).toBe("Messages");
+    expect(svg.querySelectorAll(".cc-lanes__volume")).toHaveLength(1);
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
+    fireEvent.keyDown(svg, { key: "End" });
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(1);
+    expect(view.container.querySelector(".cc-chart-tip")?.textContent).toContain("Handoff 99");
+    fireEvent.keyDown(svg, { key: "Enter" });
+    expect(grouped.mock.calls[0][0].id).toBe("msg-99");
+    expect(grouped.mock.calls[0][1].length).toBe(100);
+    fireEvent.keyDown(svg, { key: "Escape" });
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
   });
 
   it("shows no problems lane without problems", () => {

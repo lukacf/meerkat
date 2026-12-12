@@ -10,7 +10,7 @@ import React from "react";
 import type { ConsoleAgent } from "../../types";
 import { backfillOrder, inBatches } from "./history-frames";
 
-const BACKFILL_AGENTS = 24;
+export const BACKFILL_AGENTS = 24;
 const BACKFILL_CONCURRENCY = 4;
 
 /**
@@ -42,6 +42,8 @@ export function useHistoryBackfill(
    * this value changes too.
    */
   loadedMobs?: string,
+  /** A direct selection can request one history outside the initial set. */
+  selected?: string,
 ): HistoryBackfill {
   const [loading, setLoading] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
@@ -49,6 +51,8 @@ export function useHistoryBackfill(
     () => (agents ?? []).map((agent) => ({ identity: (agent.identity || agent.member_id || "").trim(), lastActivityMs: agent.last_activity_ms })),
     [agents],
   );
+  const pending = React.useRef(0);
+  const recent = React.useMemo(() => backfillOrder(agentKeys, BACKFILL_AGENTS), [agentKeys]);
   const run = React.useCallback((force: boolean) => {
     if (!loadHistory) return;
     let done = LOADED.get(loadHistory);
@@ -57,22 +61,25 @@ export function useHistoryBackfill(
       LOADED.set(loadHistory, done);
     }
     if (force) done.clear();
-    const wanted = backfillOrder(agentKeys, BACKFILL_AGENTS).filter((identity) => !done!.has(identity));
+    const requested = selected && selected !== "_system" && !recent.includes(selected)
+      && agentKeys.some(agent => agent.identity === selected) ? [selected, ...recent] : recent;
+    const wanted = requested.filter((identity) => !done!.has(identity));
     if (!wanted.length) {
       setLoaded(true);
       return;
     }
     for (const identity of wanted) done.add(identity);
+    pending.current++;
     setLoading(true);
     const reading = done;
     void inBatches(wanted, BACKFILL_CONCURRENCY, async (identity) => {
       // An agent whose history was not read is not counted as loaded.
       if ((await loadHistory(identity)) === false) reading.delete(identity);
     }).finally(() => {
-      setLoading(false);
+      if (--pending.current === 0) setLoading(false);
       setLoaded(true);
     });
-  }, [agentKeys, loadHistory]);
+  }, [agentKeys, loadHistory, recent, selected]);
   React.useEffect(() => {
     run(false);
   }, [run, loadedMobs]);

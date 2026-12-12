@@ -1005,3 +1005,70 @@ describe("a listed gateway that has not answered yet", () => {
     release();
   });
 });
+
+describe("a console whose host gives it another gateway while a listed gateway is shown", () => {
+  // A product that embeds the console may change what it gives the console:
+  // here the address of the console's own gateway. The list, the choice and
+  // the note of which origins take the browser's credentials were the earlier
+  // gateway's, and end with it.
+  const OTHER = "https://other.example.test";
+
+  it("is that gateway's console at once: the earlier host's list and choice are gone, and neither the listed gateway nor the earlier host is asked anything more", async () => {
+    const home = homeGateway();
+    const other = createTwoRootGateway({ addressing: false, moreLaunchMembers: ["other-only"], experience: {} });
+    const sent = twoGateways(home, eastGateway());
+    const toOther: Array<{ path: string; credentials: unknown }> = [];
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (!url.startsWith(OTHER)) return routed(input, init);
+      toOther.push({ path: url.slice(OTHER.length), credentials: init.credentials });
+      return other.fetch(url.slice(OTHER.length), init);
+    })(globalThis.fetch));
+    const view = render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    const askedOfEast = sent.filter((request) => request.gateway === "east").length;
+    const askedOfHome = home.requests.length;
+
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={OTHER} />); });
+    // The console is the new gateway's: its roster, and no strip, for it lists none.
+    await screen.findByTestId("sidebar-agent:other-only");
+    await settle(700);
+    expect(screen.queryByTestId("sidebar-agent:east-only")).toBeNull();
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    // The gateway the earlier host listed is asked nothing more, and neither is that host.
+    expect(sent.filter((request) => request.gateway === "east").length).toBe(askedOfEast);
+    expect(home.requests.length).toBe(askedOfHome);
+    // The new gateway is asked as a console's own gateway is: never with the credentials mode.
+    expect(toOther.length).toBeGreaterThan(0);
+    expect(toOther.filter((request) => request.credentials === "include")).toEqual([]);
+  });
+
+  it("asks the gateway it is given as its own gateway from the first request on, also when that is the gateway the earlier host listed and the page showed", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    const view = render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    expect(sent.filter((request) => request.gateway === "east").every((request) => request.credentials === "include")).toBe(true);
+    const before = sent.length;
+    const askedOfHome = home.requests.length;
+
+    // The host now gives the console that same gateway as its own.
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={EAST} />); });
+    await settle(700);
+    await screen.findByTestId("sidebar-agent:east-only");
+    // It is the console's own gateway, not a listed one: it lists none, so there is no strip.
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    // It was asked anew, and no request since the change took the credentials
+    // mode: that mode is for a gateway the console's own gateway lists.
+    const since = sent.slice(before);
+    expect(since.filter((request) => request.gateway === "east" && request.path.replace(/\?.*$/, "") === "/console/experience").length).toBeGreaterThan(0);
+    expect(since.filter((request) => request.credentials === "include")).toEqual([]);
+    expect(home.requests.length).toBe(askedOfHome);
+  });
+});

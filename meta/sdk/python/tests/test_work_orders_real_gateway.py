@@ -44,6 +44,38 @@ accept, record evidence and close the order completed with a result, and
 reads that result on the offering member's own half. They need a gateway
 whose Core answers ``carried`` and takes a close's ``result``.
 
+Two rows, which stand after the row of a colleague's offer and are not
+counted in the paragraph below, are about one spelling of Core's own
+designation: an agent key whose id is a name alone, with no
+``mob/<mob id>/agent/`` before it. Such a key names the member of the
+handle's mob that the name names, as the member form does: the first row
+offers to a member by it (a name that is no member id, and a name that is
+one), and the member finds the order pending under its own key and accepts
+it; the second offers to names no member holds and is answered what the
+member form is answered. They need a gateway that reads such a key at the
+order door: a gateway that hands it on as it was written commits an order
+whose acceptor no member is.
+
+The last four rows are about a member whose name is no member id as written.
+A gateway seats a member under its name where the name is a member id: an
+ASCII letter or ``_``, then letters, digits, ``-`` or ``_``, and not beginning
+with ``mk--``. Any other name is seated under the id that encodes it
+(``identity:lead-1`` under ``mk--identity_clead-1``, ``2nd.shift`` under
+``mk--2nd_x2e_shift``), and the member's owner key holds that id. The sixth
+row offers to two such members by their names, through ``work_order_member``:
+each offer is admitted, the order's acceptor is the member's key, and the
+member finds the order pending by its own read and accepts it by its own
+tool; an offer by Core's own designation, with the key written from the name,
+is stored under the same key. The seventh has a colleague offer to such a
+member through its own tool, with the key written from the name
+(``mob/<mob id>/agent/<member name>``). Both need a gateway that makes an
+acceptor's key the member's own before the order is pinned: a gateway that
+puts the name into the key as written refuses the offers
+(``authority_not_live``). The eighth offers by the member id, which names the
+same member on every gateway that serves the order doors, and the ninth offers
+to names no member holds: each is refused with the one value, the answers do
+not differ, and nothing is written.
+
 Which gateway. The Python SDK's rows read ``META_GATEWAY_BIN`` (the
 TypeScript SDK's rows read ``META_RPC_GATEWAY_BIN``; neither SDK reads the
 other's variable). When ``META_GATEWAY_BIN`` is set, the rows run against
@@ -1249,3 +1281,345 @@ async def test_the_offerer_reads_the_result_the_other_side_closed_with(
         assert sending.closure is not None and sending.closure.get("result") == result, sending
         assert (receiving.state, receiving.counterpart_order) == ("closed", sent_id), receiving
         assert receiving.closure is not None and receiving.closure.get("result") == result
+
+
+# -- an offer to a member whose name is no member id as written ---------------
+
+# Names the gateway seats under an id that encodes the name, and those ids: a
+# name with a colon, and a name with a leading digit and a dot. A second name
+# with a colon is a colleague's.
+_NAMED = "identity:lead-1"
+_NAMED_ID = "mk--identity_clead-1"
+_NAMED_TOO = "2nd.shift"
+_NAMED_TOO_ID = "mk--2nd_x2e_shift"
+_COLLEAGUE = "team:alice"
+
+
+def _the_key_of(mob_id: str, member_id: str) -> dict[str, str]:
+    """The owner key of the member of ``mob_id`` seated under ``member_id``."""
+    return {"kind": "agent", "id": f"mob/{mob_id}/agent/{member_id}"}
+
+
+async def _the_member_finds_and_accepts(
+    handle, fake: _SteppingModel, mob_id: str, member: str, member_id: str, order_id: str, step: str
+) -> None:
+    """The member named ``member``, seated under ``member_id``, finds the
+    order ``order_id`` pending by its own read, with its own key as the
+    acceptor, and accepts it by its own tool; the host's read of the order
+    then says accepted."""
+    shown = await _the_member_calls(
+        handle, fake, member, f"{step}-reads-pending", "workgraph_order_pending", {"answer": "full"}
+    )
+    orders = json.loads(shown).get("orders")
+    assert orders is not None and len(orders) == 1, shown
+    (received,) = orders
+    assert (received["id"], received["state"], received["standing"]) == (
+        order_id,
+        "offered",
+        "current",
+    ), shown
+    assert received["acceptor"]["key"] == _the_key_of(mob_id, member_id), shown
+    shown = await _the_member_calls(
+        handle,
+        fake,
+        member,
+        f"{step}-accepts",
+        "workgraph_order_accept",
+        {
+            "order_id": order_id,
+            "expected_version": received["version"],
+            "input_key": f"{step}-accepts",
+        },
+    )
+    accepted = json.loads(shown)
+    assert accepted.get("outcome") == "committed", shown
+    assert accepted["receipt"]["state"] == "accepted", shown
+    held = await handle.workgraph_orders_get(order_id)
+    assert (held.state, held.known_state) == ("accepted", True), held
+
+
+async def test_a_member_whose_name_is_no_member_id_is_offered_work_by_its_name(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """``work_order_member`` with a name the gateway seats under an encoded
+    id, for two shapes of such a name: the offer is admitted, the order's
+    acceptor is the member's key (the id it is seated under, not the name as
+    written), and the member finds the order pending by its own read and
+    accepts it by its own tool. An offer by Core's own designation, with the
+    key written from the name, is stored under the same key. A gateway that
+    puts the name into the key as written refuses the first offer
+    (``authority_not_live``), and the row fails there."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-named-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, fake):
+        handle = runtime.mob_handle()
+        for member in (_NAMED, _NAMED_TOO):
+            await handle.ensure_member(member, "worker")
+
+        for member, member_id, step in (
+            (_NAMED, _NAMED_ID, "named"),
+            (_NAMED_TOO, _NAMED_TOO_ID, "named-too"),
+        ):
+            # The host offers by the member's name.
+            committed = await handle.workgraph_orders_offer(
+                f"host-offers-to-{step}", WorkOrderOffer.assign(member, "Check the figures")
+            )
+            assert (committed.outcome, committed.known_outcome) == ("committed", True), (
+                member,
+                committed,
+            )
+            order_id = committed.receipt.order_id
+
+            # The stored acceptor is the member's key.
+            stored = await handle.workgraph_orders_get(order_id)
+            assert (stored.kind, stored.state, stored.standing) == (
+                "assign",
+                "offered",
+                "current",
+            ), stored
+            assert stored.acceptor is not None, stored
+            assert stored.acceptor.get("key") == _the_key_of(mob_id, member_id), (member, stored)
+            assert [order.id for order in (await handle.workgraph_orders_pending()).orders] == [
+                order_id
+            ]
+
+            # The member finds it and accepts it, by its own tools.
+            await _the_member_finds_and_accepts(
+                handle, fake, mob_id, member, member_id, order_id, step
+            )
+            assert (await handle.workgraph_orders_pending()).orders == ()
+
+        # The door's other form of an acceptor, Core's own designation of an
+        # owner of this graph, with the member's key written from its name:
+        # the same member, and the stored key is the member's.
+        by_key = await handle.workgraph_orders_offer(
+            "host-offers-by-the-key-of-the-name",
+            WorkOrderOffer.assign(
+                {"kind": "local", "key": _the_key_of(mob_id, _NAMED)}, "Check the totals"
+            ),
+        )
+        assert (by_key.outcome, by_key.known_outcome) == ("committed", True), by_key
+        second = await handle.workgraph_orders_get(by_key.receipt.order_id)
+        assert second.acceptor is not None, second
+        assert second.acceptor.get("key") == _the_key_of(mob_id, _NAMED_ID), second
+
+
+async def test_a_colleague_offers_work_to_a_member_by_the_key_of_its_name(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """A member offers work to a colleague through its own tool
+    (``workgraph_order_offer``), with the colleague's key written from its
+    name, ``mob/<mob id>/agent/<member name>``: the offer is admitted, the
+    order's acceptor is the colleague's key, and the colleague finds the order
+    pending by its own read and accepts it. The offering member's own name is
+    no member id either. A gateway that hands the key to the order service as
+    the member wrote it answers the member the refusal ``authority_not_live``,
+    and the row fails there."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-colleague-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, fake):
+        handle = runtime.mob_handle()
+        await handle.ensure_member(_NAMED, "worker")
+        await handle.ensure_member(_COLLEAGUE, "worker")
+
+        shown = await _the_member_calls(
+            handle,
+            fake,
+            _COLLEAGUE,
+            "colleague-offers-by-name",
+            "workgraph_order_offer",
+            {
+                "kind": "assign",
+                "acceptor": {"kind": "local", "key": _the_key_of(mob_id, _NAMED)},
+                "subject": {"proposed": {"title": "Count the stock"}},
+                "input_key": "colleague-offers-by-name",
+            },
+        )
+        offered = json.loads(shown)
+        assert offered.get("outcome") == "committed", shown
+        assert offered["receipt"]["state"] == "offered", shown
+        order_id = offered["receipt"]["order_id"]
+
+        # The stored acceptor is the colleague's key.
+        stored = await handle.workgraph_orders_get(order_id)
+        assert (stored.kind, stored.state) == ("assign", "offered"), stored
+        assert stored.acceptor is not None, stored
+        assert stored.acceptor.get("key") == _the_key_of(mob_id, _NAMED_ID), stored
+
+        # The colleague finds it and accepts it, by its own tools.
+        await _the_member_finds_and_accepts(
+            handle, fake, mob_id, _NAMED, _NAMED_ID, order_id, "offered-by-a-colleague"
+        )
+
+
+def _an_agent_key_that_holds_the_name_alone(name: str) -> dict[str, Any]:
+    """Core's own designation of an owner of this graph, with an agent key
+    whose id is a name alone: no ``mob/<mob id>/agent/`` stands before it."""
+    return {"kind": "local", "key": {"kind": "agent", "id": name}}
+
+
+async def test_an_offer_by_an_agent_key_that_holds_a_name_alone_reaches_the_member(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """An offer whose acceptor is Core's own designation with an agent key
+    that holds a name alone names the member of the handle's mob that the
+    name names: the offer is committed, the order's acceptor is the member's
+    key with its seat, and the member finds the order pending by its own
+    read and accepts it by its own tool. For a name that is no member id and
+    for a name that is one. A gateway that hands such a key on as it was
+    written commits an order no member can find: its acceptor is the key as
+    written, with no seat."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-bare-key-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, fake):
+        handle = runtime.mob_handle()
+        members = ((_NAMED, _NAMED_ID, "name"), ("clerk", "clerk", "member-id"))
+        for member, _member_id, _step in members:
+            await handle.ensure_member(member, "worker")
+
+        readings: dict[str, Any] = {}
+        wanted: dict[str, Any] = {}
+        order_ids: dict[str, str] = {}
+        for member, member_id, step in members:
+            committed = await handle.workgraph_orders_offer(
+                f"host-offers-by-a-bare-key-{step}",
+                WorkOrderOffer.assign(
+                    _an_agent_key_that_holds_the_name_alone(member), "Check the figures"
+                ),
+            )
+            order_id = committed.receipt.order_id
+            order_ids[member] = order_id
+            stored = await handle.workgraph_orders_get(order_id)
+            acceptor = stored.acceptor or {}
+            pending = json.loads(
+                await _the_member_calls(
+                    handle,
+                    fake,
+                    member,
+                    f"bare-key-{step}-looks",
+                    "workgraph_order_pending",
+                    {"answer": "full"},
+                )
+            ).get("orders")
+            readings[member] = {
+                "outcome": committed.outcome,
+                "acceptor key": acceptor.get("key"),
+                "acceptor has a seat": acceptor.get("seat") is not None,
+                "the member finds the order pending": [order["id"] for order in pending or []]
+                == [order_id],
+            }
+            wanted[member] = {
+                "outcome": "committed",
+                "acceptor key": _the_key_of(mob_id, member_id),
+                "acceptor has a seat": True,
+                "the member finds the order pending": True,
+            }
+        assert readings == wanted, readings
+
+        # Each member accepts its order by its own tool.
+        for member, member_id, step in members:
+            await _the_member_finds_and_accepts(
+                handle, fake, mob_id, member, member_id, order_ids[member], f"bare-key-{step}"
+            )
+
+
+async def test_an_offer_by_an_agent_key_that_holds_a_name_nobody_holds_is_refused_as_the_member_form_is(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """An agent key that holds a name alone, where no member of the handle's
+    mob holds the name, is answered what the member form is answered for that
+    name: the one refusal about an acceptor (``authority_not_live``), the
+    same in every field, and nothing is written. A gateway that hands such a
+    key on as it was written commits the offer."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-bare-nobody-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, _fake):
+        handle = runtime.mob_handle()
+        # The mob seats a member: the answers below are about the names.
+        await handle.ensure_member(_NAMED, "worker")
+
+        async def answered(operation_key: str, acceptor: Any) -> list[Any]:
+            try:
+                committed = await handle.workgraph_orders_offer(
+                    operation_key, WorkOrderOffer.assign(acceptor, "Nobody's work")
+                )
+            except WorkOrderRefusedError as refused:
+                return ["refused", refused.code, refused.kind, refused.details, str(refused)]
+            return [committed.outcome]
+
+        readings: dict[str, Any] = {}
+        wanted: dict[str, Any] = {}
+        for attempt, nobody in enumerate(("ghost", "identity:nobody")):
+            by_the_member_form = await answered(f"host-offers-to-nobody-{attempt}-member", nobody)
+            assert by_the_member_form[:3] == ["refused", -32061, "authority_not_live"], (
+                nobody,
+                by_the_member_form,
+            )
+            readings[nobody] = await answered(
+                f"host-offers-to-nobody-{attempt}-bare-key",
+                _an_agent_key_that_holds_the_name_alone(nobody),
+            )
+            wanted[nobody] = by_the_member_form
+        readings["orders written"] = len((await handle.workgraph_orders_list()).orders)
+        wanted["orders written"] = 0
+        assert readings == wanted, readings
+
+
+async def test_a_member_offered_work_by_its_member_id_is_the_member_its_name_names(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """The id a member is seated under names it as well: an offer by
+    ``work_order_member`` with that id is admitted, the order's acceptor is
+    the same key as an offer by the name gets, and the member finds the order
+    pending by its own read and accepts it."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-member-id-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, fake):
+        handle = runtime.mob_handle()
+        await handle.ensure_member(_NAMED, "worker")
+
+        committed = await handle.workgraph_orders_offer(
+            "host-offers-by-member-id", WorkOrderOffer.assign(_NAMED_ID, "Check the figures")
+        )
+        assert (committed.outcome, committed.known_outcome) == ("committed", True), committed
+        order_id = committed.receipt.order_id
+        stored = await handle.workgraph_orders_get(order_id)
+        assert stored.acceptor is not None, stored
+        assert stored.acceptor.get("key") == _the_key_of(mob_id, _NAMED_ID), stored
+
+        await _the_member_finds_and_accepts(
+            handle, fake, mob_id, _NAMED, _NAMED_ID, order_id, "offered-by-id"
+        )
+
+
+async def test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing(
+    tmp_path: Path, keyless_gateway_transport,
+) -> None:
+    """A name no member of the mob holds is answered the one refusal about
+    an acceptor (``authority_not_live``), whether it is a member id as
+    written, a name that would be seated under an encoded id, or such an id.
+    The three answers are one answer, and nothing is written."""
+    _the_gateway_is_an_executable_file()
+    mob_id = "work-orders-nobody-python"
+    async with _gateway(tmp_path, mob_id, _SteppingModel, keyless_gateway_transport) as (runtime, fake):
+        handle = runtime.mob_handle()
+        # The mob seats a member: the refusals below are about the names.
+        await handle.ensure_member(_NAMED, "worker")
+
+        told = []
+        for attempt, nobody in enumerate(("ghost", "identity:nobody", "mk--identity_cnobody")):
+            with pytest.raises(WorkOrderRefusedError) as refused:
+                await handle.workgraph_orders_offer(
+                    f"host-offers-to-nobody-{attempt}",
+                    WorkOrderOffer.assign(nobody, "Nobody's work"),
+                )
+            assert (refused.value.code, refused.value.kind, refused.value.known_kind) == (
+                -32061,
+                "authority_not_live",
+                True,
+            ), (nobody, refused.value)
+            told.append((refused.value.details, str(refused.value)))
+        # None of the answers tells which of the three the name was.
+        assert told[0] == told[1] == told[2], told
+        assert (await handle.workgraph_orders_pending()).orders == ()
+        assert (await handle.workgraph_orders_list()).orders == ()

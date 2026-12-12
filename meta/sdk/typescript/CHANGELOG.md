@@ -229,6 +229,19 @@
 
 ### Fixed
 
+- `workOrderMember(name)`, and an offer whose acceptor is a member's name,
+  reach a member whose name is no member id. A member id starts with an
+  ASCII letter or `_` and holds ASCII letters, digits, `-` and `_`; a member
+  whose name has another shape (a colon, a dot or a non-ASCII letter in it,
+  or a digit first) is seated under the id the mob's name rule gives the
+  name (`team:alice` under `mk--team_calice`). A 0.9.21 or 0.9.22 gateway
+  lowered the name into the member's key as it was written, so an offer by
+  the name was answered `authority_not_live` and only the member id was
+  admitted. The gateway now reads the name by that rule: the offer is
+  admitted, and the member finds the order pending and can accept it. The
+  member id is admitted as before, and a name that begins with `mk--` is
+  read as a member id. The change is the gateway's; the SDK sends what it
+  sent.
 - `initDeadline(ms)` no longer fails an init that the gateway settled while
   the process's event loop was busy. The deadline is noticed on that loop.
   Held by blocking work in an I/O callback or what follows one (or by an

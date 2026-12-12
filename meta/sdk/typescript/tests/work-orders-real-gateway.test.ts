@@ -46,6 +46,38 @@
  * reads that result on the offering member's own half. They need a gateway
  * whose Core answers `carried` and takes a close's `result`.
  *
+ * Two rows, which stand after the row of a colleague's offer and are not
+ * counted in the paragraph below, are about one spelling of Core's own
+ * designation: an agent key whose id is a name alone, with no
+ * `mob/<mob id>/agent/` before it. Such a key names the member of the
+ * handle's mob that the name names, as the member form does: the first row
+ * offers to a member by it (a name that is no member id, and a name that is
+ * one), and the member finds the order pending under its own key and
+ * accepts it; the second offers to names no member holds and is answered
+ * what the member form is answered. They need a gateway that reads such a
+ * key at the order door: a gateway that hands it on as it was written
+ * commits an order whose acceptor no member is.
+ *
+ * The last four rows are about a member whose name is no member id as
+ * written. A gateway seats a member under its name where the name is a
+ * member id: an ASCII letter or `_`, then letters, digits, `-` or `_`, and
+ * not beginning with `mk--`. Any other name is seated under the id that
+ * encodes it (`identity:lead-1` under `mk--identity_clead-1`, `2nd.shift`
+ * under `mk--2nd_x2e_shift`), and the member's owner key holds that id. The
+ * sixth row offers to two such members by their names, through
+ * `workOrderMember`: each offer is admitted, the order's acceptor is the
+ * member's key, and the member finds the order pending by its own read and
+ * accepts it by its own tool; an offer by Core's own designation, with the
+ * key written from the name, is stored under the same key. The seventh has
+ * a colleague offer to such a member through its own tool, with the key
+ * written from the name (`mob/<mob id>/agent/<member name>`). Both need a
+ * gateway that makes an acceptor's key the member's own before the order is
+ * pinned: a gateway that puts the name into the key as written refuses the
+ * offers (`authority_not_live`). The eighth offers by the member id, which
+ * names the same member on every gateway that serves the order doors, and
+ * the ninth offers to names no member holds: each is refused with the one
+ * value, the answers do not differ, and nothing is written.
+ *
  * Which gateway. The TypeScript SDK's rows read META_RPC_GATEWAY_BIN (the
  * Python SDK's rows read META_GATEWAY_BIN; neither SDK reads the other's
  * variable). The rows run when META_RPC_GATEWAY_BIN names a built
@@ -590,6 +622,72 @@ async function aPairAppliedAndAnOfferCarried(
     shown,
   );
   return { vault, text, sentId, received, pendingRow };
+}
+
+// Names the gateway seats under an id that encodes the name, and those ids:
+// a name with a colon, and a name with a leading digit and a dot. A second
+// name with a colon is a colleague's.
+const NAMED = "identity:lead-1";
+const NAMED_ID = "mk--identity_clead-1";
+const NAMED_TOO = "2nd.shift";
+const NAMED_TOO_ID = "mk--2nd_x2e_shift";
+const COLLEAGUE = "team:alice";
+
+/** The owner key of the member of `mobId` seated under `memberId`. */
+function theKeyOf(mobId: string, memberId: string): Json {
+  return { kind: "agent", id: `mob/${mobId}/agent/${memberId}` };
+}
+
+/**
+ * Core's own designation of an owner of this graph, with an agent key whose
+ * id is a name alone: no `mob/<mob id>/agent/` stands before it.
+ */
+function anAgentKeyThatHoldsTheNameAlone(name: string): Json {
+  return { kind: "local", key: { kind: "agent", id: name } };
+}
+
+/**
+ * The member named `member`, seated under `memberId`, finds the order
+ * `orderId` pending by its own read, with its own key as the acceptor, and
+ * accepts it by its own tool; the host's read of the order then says
+ * accepted.
+ */
+async function theMemberFindsAndAccepts(
+  handle: MobHandle,
+  fake: OfferingModel,
+  mobId: string,
+  member: string,
+  memberId: string,
+  orderId: string,
+  step: string,
+): Promise<void> {
+  let shown = await theMemberCalls(
+    handle,
+    fake,
+    member,
+    `${step}-reads-pending`,
+    "workgraph_order_pending",
+    { answer: "full" },
+  );
+  const orders = (JSON.parse(shown) as { orders?: Json[] }).orders ?? [];
+  assert.equal(orders.length, 1, shown);
+  const received = orders[0];
+  assert.deepEqual(
+    [received.id, received.state, received.standing],
+    [orderId, "offered", "current"],
+    shown,
+  );
+  assert.deepEqual((received.acceptor as Json).key, theKeyOf(mobId, memberId), shown);
+  shown = await theMemberCalls(handle, fake, member, `${step}-accepts`, "workgraph_order_accept", {
+    order_id: orderId,
+    expected_version: received.version,
+    input_key: `${step}-accepts`,
+  });
+  const accepted = JSON.parse(shown) as { outcome?: string; receipt?: { state?: string } };
+  assert.equal(accepted.outcome, "committed", shown);
+  assert.equal(accepted.receipt?.state, "accepted", shown);
+  const held = await handle.workgraphOrdersGet(orderId);
+  assert.deepEqual([held.state, held.knownState], ["accepted", true], JSON.stringify(held));
 }
 
 describe("the work order calls against a real gateway", { skip }, () => {
@@ -1442,6 +1540,294 @@ describe("the work order calls against a real gateway", { skip }, () => {
       assert.equal(sending.closure?.result, result, JSON.stringify(sending));
       assert.deepEqual([receiving.state, receiving.counterpartOrder], ["closed", sentId]);
       assert.equal(receiving.closure?.result, result, JSON.stringify(receiving));
+    });
+  });
+
+  it("a member whose name is no member id is offered work by its name", async () => {
+    const mobId = "work-orders-named-typescript";
+    await withAGateway(mobId, async (handle, fake) => {
+      const named: [string, string, string][] = [
+        [NAMED, NAMED_ID, "named"],
+        [NAMED_TOO, NAMED_TOO_ID, "named-too"],
+      ];
+      for (const [member] of named) await handle.ensureMember(member, "worker");
+
+      for (const [member, memberId, step] of named) {
+        // The host offers by the member's name. A gateway that puts the name
+        // into the key as written refuses the offer (`authority_not_live`),
+        // and the row fails here.
+        const committed = await handle.workgraphOrdersOffer(
+          `host-offers-to-${step}`,
+          workOrderAssign(member, "Check the figures"),
+        );
+        assert.deepEqual(
+          [committed.outcome, committed.knownOutcome],
+          ["committed", true],
+          `${member}: ${JSON.stringify(committed)}`,
+        );
+        const orderId = committed.receipt?.orderId;
+        assert.ok(orderId, JSON.stringify(committed));
+
+        // The stored acceptor is the member's key: the id it is seated
+        // under, not the name as written.
+        const stored = await handle.workgraphOrdersGet(orderId);
+        assert.deepEqual(
+          [stored.kind, stored.state, stored.standing],
+          ["assign", "offered", "current"],
+          JSON.stringify(stored),
+        );
+        assert.deepEqual(
+          stored.acceptor?.key,
+          theKeyOf(mobId, memberId),
+          `${member}: ${JSON.stringify(stored)}`,
+        );
+        assert.deepEqual(
+          (await handle.workgraphOrdersPending()).orders.map((order) => order.id),
+          [orderId],
+        );
+
+        // The member finds it and accepts it, by its own tools.
+        await theMemberFindsAndAccepts(handle, fake, mobId, member, memberId, orderId, step);
+        assert.equal((await handle.workgraphOrdersPending()).orders.length, 0);
+      }
+
+      // The door's other form of an acceptor, Core's own designation of an
+      // owner of this graph, with the member's key written from its name:
+      // the same member, and the stored key is the member's.
+      const byKey = await handle.workgraphOrdersOffer(
+        "host-offers-by-the-key-of-the-name",
+        workOrderAssign({ kind: "local", key: theKeyOf(mobId, NAMED) }, "Check the totals"),
+      );
+      assert.deepEqual(
+        [byKey.outcome, byKey.knownOutcome],
+        ["committed", true],
+        JSON.stringify(byKey),
+      );
+      const secondId = byKey.receipt?.orderId;
+      assert.ok(secondId, JSON.stringify(byKey));
+      const second = await handle.workgraphOrdersGet(secondId);
+      assert.deepEqual(second.acceptor?.key, theKeyOf(mobId, NAMED_ID), JSON.stringify(second));
+    });
+  });
+
+  it("a colleague offers work to a member by the key of its name", async () => {
+    const mobId = "work-orders-colleague-typescript";
+    await withAGateway(mobId, async (handle, fake) => {
+      await handle.ensureMember(NAMED, "worker");
+      await handle.ensureMember(COLLEAGUE, "worker");
+
+      // The colleague, whose own name is no member id either, offers
+      // through its own tool, with the key written from the name:
+      // `mob/<mob id>/agent/<member name>`. A gateway that hands the key to
+      // the order service as the member wrote it answers the member
+      // `authority_not_live`, and the row fails here.
+      const shown = await theMemberCalls(
+        handle,
+        fake,
+        COLLEAGUE,
+        "colleague-offers-by-name",
+        "workgraph_order_offer",
+        {
+          kind: "assign",
+          acceptor: { kind: "local", key: theKeyOf(mobId, NAMED) },
+          subject: { proposed: { title: "Count the stock" } },
+          input_key: "colleague-offers-by-name",
+        },
+      );
+      const offered = JSON.parse(shown) as {
+        outcome?: string;
+        receipt?: { state?: string; order_id?: string };
+      };
+      assert.equal(offered.outcome, "committed", shown);
+      assert.equal(offered.receipt?.state, "offered", shown);
+      const orderId = offered.receipt?.order_id;
+      assert.ok(orderId, shown);
+
+      // The stored acceptor is the colleague's key.
+      const stored = await handle.workgraphOrdersGet(orderId);
+      assert.deepEqual([stored.kind, stored.state], ["assign", "offered"], JSON.stringify(stored));
+      assert.deepEqual(stored.acceptor?.key, theKeyOf(mobId, NAMED_ID), JSON.stringify(stored));
+
+      // The colleague finds it and accepts it, by its own tools.
+      await theMemberFindsAndAccepts(
+        handle,
+        fake,
+        mobId,
+        NAMED,
+        NAMED_ID,
+        orderId,
+        "offered-by-a-colleague",
+      );
+    });
+  });
+
+  it("an offer by an agent key that holds a name alone reaches the member", async () => {
+    // Core's own designation with an agent key whose id is a name alone
+    // names the member of the handle's mob that the name names: for a name
+    // that is no member id and for a name that is one. A gateway that hands
+    // such a key on as it was written commits an order no member can find:
+    // its acceptor is the key as written, with no seat.
+    const mobId = "work-orders-bare-key-typescript";
+    await withAGateway(mobId, async (handle, fake) => {
+      const members: [string, string, string][] = [
+        [NAMED, NAMED_ID, "name"],
+        ["clerk", "clerk", "member-id"],
+      ];
+      for (const [member] of members) await handle.ensureMember(member, "worker");
+
+      const readings: Json = {};
+      const wanted: Json = {};
+      const orderIds = new Map<string, string>();
+      for (const [member, memberId, step] of members) {
+        const committed = await handle.workgraphOrdersOffer(
+          `host-offers-by-a-bare-key-${step}`,
+          workOrderAssign(anAgentKeyThatHoldsTheNameAlone(member), "Check the figures"),
+        );
+        const orderId = committed.receipt?.orderId;
+        assert.ok(orderId, JSON.stringify(committed));
+        orderIds.set(member, orderId);
+        const stored = await handle.workgraphOrdersGet(orderId);
+        const acceptor = (stored.acceptor ?? {}) as Json;
+        const shown = await theMemberCalls(
+          handle,
+          fake,
+          member,
+          `bare-key-${step}-looks`,
+          "workgraph_order_pending",
+          { answer: "full" },
+        );
+        const pending = (JSON.parse(shown) as { orders?: Json[] }).orders ?? [];
+        readings[member] = {
+          outcome: committed.outcome,
+          "acceptor key": acceptor.key ?? null,
+          "acceptor has a seat": (acceptor.seat ?? null) !== null,
+          "the member finds the order pending":
+            pending.length === 1 && pending[0].id === orderId,
+        };
+        wanted[member] = {
+          outcome: "committed",
+          "acceptor key": theKeyOf(mobId, memberId),
+          "acceptor has a seat": true,
+          "the member finds the order pending": true,
+        };
+      }
+      assert.deepEqual(readings, wanted, JSON.stringify(readings));
+
+      // Each member accepts its order by its own tool.
+      for (const [member, memberId, step] of members) {
+        await theMemberFindsAndAccepts(
+          handle,
+          fake,
+          mobId,
+          member,
+          memberId,
+          orderIds.get(member) as string,
+          `bare-key-${step}`,
+        );
+      }
+    });
+  });
+
+  it("an offer by an agent key that holds a name nobody holds is refused as the member form is", async () => {
+    // Where no member of the handle's mob holds the name, such a key is
+    // answered what the member form is answered for that name: the one
+    // refusal about an acceptor, the same in every field, and nothing is
+    // written. A gateway that hands the key on as it was written commits
+    // the offer.
+    const mobId = "work-orders-bare-nobody-typescript";
+    await withAGateway(mobId, async (handle) => {
+      // The mob seats a member: the answers below are about the names.
+      await handle.ensureMember(NAMED, "worker");
+      const answered = async (operationKey: string, acceptor: string | Json): Promise<unknown[]> => {
+        try {
+          const committed = await handle.workgraphOrdersOffer(
+            operationKey,
+            workOrderAssign(acceptor, "Nobody's work"),
+          );
+          return [committed.outcome];
+        } catch (error) {
+          if (!(error instanceof WorkOrderRefusedError)) throw error;
+          return ["refused", error.code, error.kind, error.details, error.message];
+        }
+      };
+
+      const readings: Json = {};
+      const wanted: Json = {};
+      for (const [attempt, nobody] of ["ghost", "identity:nobody"].entries()) {
+        const byTheMemberForm = await answered(`host-offers-to-nobody-${attempt}-member`, nobody);
+        assert.deepEqual(
+          byTheMemberForm.slice(0, 3),
+          ["refused", -32061, "authority_not_live"],
+          `${nobody}: ${JSON.stringify(byTheMemberForm)}`,
+        );
+        readings[nobody] = await answered(
+          `host-offers-to-nobody-${attempt}-bare-key`,
+          anAgentKeyThatHoldsTheNameAlone(nobody),
+        );
+        wanted[nobody] = byTheMemberForm;
+      }
+      readings["orders written"] = (await handle.workgraphOrdersList()).orders.length;
+      wanted["orders written"] = 0;
+      assert.deepEqual(readings, wanted, JSON.stringify(readings));
+    });
+  });
+
+  it("a member offered work by its member id is the member its name names", async () => {
+    const mobId = "work-orders-member-id-typescript";
+    await withAGateway(mobId, async (handle, fake) => {
+      await handle.ensureMember(NAMED, "worker");
+
+      // The id a member is seated under names it as well, and the order's
+      // acceptor is the same key as an offer by the name gets.
+      const committed = await handle.workgraphOrdersOffer(
+        "host-offers-by-member-id",
+        workOrderAssign(NAMED_ID, "Check the figures"),
+      );
+      assert.deepEqual(
+        [committed.outcome, committed.knownOutcome],
+        ["committed", true],
+        JSON.stringify(committed),
+      );
+      const orderId = committed.receipt?.orderId;
+      assert.ok(orderId, JSON.stringify(committed));
+      const stored = await handle.workgraphOrdersGet(orderId);
+      assert.deepEqual(stored.acceptor?.key, theKeyOf(mobId, NAMED_ID), JSON.stringify(stored));
+
+      await theMemberFindsAndAccepts(handle, fake, mobId, NAMED, NAMED_ID, orderId, "offered-by-id");
+    });
+  });
+
+  it("an offer to a name no member holds is refused and writes nothing", async () => {
+    const mobId = "work-orders-nobody-typescript";
+    await withAGateway(mobId, async (handle) => {
+      // The mob seats a member: the refusals below are about the names. A
+      // member id as written, a name that would be seated under an encoded
+      // id, and such an id.
+      await handle.ensureMember(NAMED, "worker");
+      const nobodies = ["ghost", "identity:nobody", "mk--identity_cnobody"];
+      const told: string[] = [];
+      for (const [attempt, nobody] of nobodies.entries()) {
+        await assert.rejects(
+          handle.workgraphOrdersOffer(
+            `host-offers-to-nobody-${attempt}`,
+            workOrderAssign(nobody, "Nobody's work"),
+          ),
+          (error) => {
+            assert.ok(error instanceof WorkOrderRefusedError, `${nobody}: ${String(error)}`);
+            assert.deepEqual(
+              [error.code, error.kind, error.knownKind],
+              [-32061, "authority_not_live", true],
+              nobody,
+            );
+            told.push(JSON.stringify([error.details, error.message]));
+            return true;
+          },
+        );
+      }
+      // None of the answers tells which of the three the name was.
+      assert.deepEqual(told, [told[0], told[0], told[0]]);
+      assert.equal((await handle.workgraphOrdersPending()).orders.length, 0);
+      assert.equal((await handle.workgraphOrdersList()).orders.length, 0);
     });
   });
 });

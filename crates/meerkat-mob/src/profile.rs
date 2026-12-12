@@ -206,6 +206,30 @@ pub struct ToolConfig {
         skip_serializing_if = "meerkat_core::tool_grant::GrantGatedTools::is_empty"
     )]
     pub grant_gated: meerkat_core::tool_grant::GrantGatedTools,
+    /// Give the members of this profile that are placed on another host the
+    /// four work order tools of a placed member (`workgraph_order_pending`,
+    /// `workgraph_order_get`, `workgraph_order_accept` and
+    /// `workgraph_order_decline`).
+    ///
+    /// It is the definition's way to make the choice a Rust host makes with
+    /// [`crate::MobBuilder::with_placed_member_work_order_tools`], and the
+    /// two add up: a placed member is given the tools when either names its
+    /// profile. The key is the role's: each placed spawn reads it from the
+    /// role's profile, an inline profile as the definition the mob was
+    /// created or resumed with states it, a realm profile the role names as
+    /// the realm holds it at that spawn. A spawn's own profile is not asked:
+    /// it can switch the tools neither on nor off, and no member states the
+    /// key.
+    ///
+    /// It changes nothing for a member on the controlling host, whose
+    /// WorkGraph tools are [`Self::workgraph`], and it does not lift the
+    /// refusal of a placement for a profile that enables `workgraph`. The
+    /// member host has to serve the tools as well, and the mob needs a
+    /// WorkGraph service: without one the placed spawn is refused before
+    /// anything is sent. Omitted when false, so a profile that does not
+    /// state it keeps its serialized bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placed_work_orders: bool,
 }
 
 impl ToolConfig {
@@ -237,6 +261,7 @@ impl ToolConfig {
         "rust_bundles",
         "bundles",
         "grant_gated",
+        "placed_work_orders",
     ];
 }
 
@@ -947,6 +972,7 @@ mod tests {
             rust_bundles: vec!["custom-tools".to_string()],
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: ToolConfig = serde_json::from_str(&json).unwrap();
@@ -973,6 +999,7 @@ mod tests {
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         };
         let toml_str = toml::to_string(&config).unwrap();
         let parsed: ToolConfig = toml::from_str(&toml_str).unwrap();
@@ -1009,6 +1036,7 @@ mod tests {
                 rust_bundles: vec![],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "Orchestrates worker agents".to_string(),
             external_addressable: true,
@@ -1054,6 +1082,7 @@ mod tests {
                 rust_bundles: vec!["custom".to_string()],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "Writes code".to_string(),
             external_addressable: false,
@@ -1486,5 +1515,29 @@ provider_params = { thinking_budget = 8192, top_k = 20 }
         let json = serde_json::to_string(&tooling).unwrap();
         let parsed: SpawnTooling = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, tooling);
+    }
+
+    /// The definition's key for the work order tools of placed members: a
+    /// tool table that does not state it keeps its serialized bytes, one
+    /// that states it writes it and reads it back, and a TOML table states
+    /// it as any other key.
+    #[test]
+    fn placed_work_orders_is_written_only_when_set_and_read_from_toml() {
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("placed_work_orders").is_none(), "{plain}");
+
+        let set = ToolConfig {
+            placed_work_orders: true,
+            ..ToolConfig::default()
+        };
+        let written = serde_json::to_value(&set).unwrap();
+        assert_eq!(written["placed_work_orders"], serde_json::json!(true));
+        let read: ToolConfig = serde_json::from_value(written).unwrap();
+        assert_eq!(read, set);
+
+        let table: ToolConfig =
+            toml::from_str("comms = true\nplaced_work_orders = true\n").unwrap();
+        assert!(table.placed_work_orders);
+        assert!(ToolConfig::FIELD_NAMES.contains(&"placed_work_orders"));
     }
 }

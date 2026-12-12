@@ -85,7 +85,12 @@ obligations, grants, merged observation, and teardown. A bound member host owns
 the realm-local session execution, transcript, credentials, compaction, and
 memory of members placed there. Realms are not distributed.
 
-Placement is transparent to member identity and ordinary work APIs. Operators
+A placed member keeps its identity, and work is sent to it as to a local
+member. It is not a local member in every other respect yet:
+[Multi-Host Placement](/guides/mobs#multi-host-placement) says what a placed
+member lacks in this release, among it a status read of its session (the
+status answers no preview and a token count of 0), the mob tools other than
+the operator tools, and the controlling realm's hooks and schedules. Operators
 use `mob/hosts`, `mob/route_installs`, and `mob/member_history` to distinguish
 host reachability, route convergence, and remote session history when they need
 the underlying evidence.
